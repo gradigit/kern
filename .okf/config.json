@@ -1,0 +1,5 @@
+{
+  "wikiDir": "wiki",
+  "profile": "full",
+  "typeVocab": ["reference", "concept", "decision", "method", "case-study", "asset", "idea", "hypothesis", "evidence", "index"]
+}

@@ -1,0 +1,51 @@
+---
+type: decision
+title: Windows Rewrite Stack Decision
+description: Rust with Win32, DirectWrite shaping, Direct2D rendering, a rope buffer, and MD4C is the recommended stack for the fastest WYSIWYG Markdown editor on Windows.
+tags: [windows, rust, directwrite, architecture, decision]
+timestamp: 2026-12-07
+status: verified
+---
+# Windows Rewrite Stack Decision
+
+## Decision
+Build the Windows Kern as a native Rust application:
+- **Window/UI:** Win32 via `windows-rs` (no XAML shell).
+- **Text shaping:** DirectWrite (`IDWriteTextAnalyzer`, per-block `IDWriteTextLayout`).
+- **Rendering:** Direct2D/D3D with a DXGI flip-model swap chain, glyph atlas, and dirty-rect presents.
+- **Buffer:** a rope with per-node line and UTF-16 summaries (`ropey` to start; a Zed-style SumTree rope if cheap snapshots are needed).
+- **Markdown:** MD4C via FFI on the hot path; `pulldown-cmark` as the pure-Rust fallback.
+- **Model:** Markdown source is canonical; a derived block tree holds attributed spans; only the dirty block is reparsed and only visible blocks are inline-parsed and laid out.
+
+## Why
+- **Rust vs C++:** at runtime they are peers (no GC). Rust wins on memory safety and on the availability of the text/parser crates this project needs. C++ wins on Windows UI maturity; keep the UI layer thin and call DirectWrite/Direct2D directly.
+- **Not RichEdit/WinUI:** RichEdit degrades badly on large documents (a 50 MB document took about a minute in a Microsoft Q&A report), and TOM decoration is O(N^2) if done naively. It is an MVP option, not the final engine.
+- **Not WebView2:** Electron/WebView WYSIWYG editors (Typora, Obsidian) already struggle on multi-MB documents; a WebView would violate Kern's native identity.
+- **Not Swift on Windows:** the toolchain works, but there is no AppKit/TextKit/SwiftUI, so the entire UI and text engine would still need to be built.
+
+## Local evidence (this machine, Kern's 3.8 MB fixture)
+| Eval | Result |
+|---|---:|
+| MD4C (C) parse all GFM events | 10.5 ms |
+| pulldown-cmark (Rust) parse all events | 13.4 ms |
+| comrak (Rust) parse to GFM AST | 33.8 ms |
+| Rope, 2000 random edits | 2.4 ms |
+| Flat `Vec<char>`, same edits | 310 ms |
+| Gap buffer, same edits | 484 ms |
+
+The buffer choice is worth ~130x on edit-heavy workloads; MD4C is ~27% faster than pulldown-cmark. [S1]
+
+## Architecture blueprint
+- **UI thread** owns buffer, selection, caret, IME (TSF), viewport, and layout cache.
+- **Parser workers** consume immutable rope snapshots and return version-tagged block/inline results; stale results are discarded.
+- **Layout workers** build per-block DirectWrite layouts keyed by `(block hash, width, font, DPI, theme)`; a height summary tree maps scroll offset to block in O(log n).
+- **Renderer** replays per-block command lists, uses a glyph atlas, and presents with `SetMaximumFrameLatency(1)`.
+- **Budget:** app-side keystroke-to-present ≤ 8 ms P99 (one 120 Hz frame); first paint of a 10 MB file ≤ 100 ms; full parse in the background.
+
+## What to port from the macOS Kern
+- **Keep:** the product contract, codec semantics and test corpus (CommonMark/GFM JSON, golden fixtures, idempotency), settings semantics, claim-safety methodology, staged-open invariants, and the exhaustive typing-matrix concept.
+- **Port:** the parser/exporter as a platform-neutral core; file lifecycle (atomic save, debounce, encoding detection); benchmark suites and schema.
+- **Discard:** AppKit/TextKit views, NSDocument, NSWorkspace, AppleScript benchmark scripts, `defaults` preference plumbing, and DMG/notarization tooling.
+
+## Sources
+[S1] Local: `/tmp/opencode/kbench` benchmark run (Rust 1.94, gcc 13.3, this machine); `/tmp/opencode/md4c`

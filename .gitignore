@@ -132,3 +132,12 @@ docs/assets/readme/*-imagegen-concept.png
 *.bak
 *.orig
 *.rej
+
+# OKF per-clone state (tracked: config.json, lint.py, githooks/)
+.okf/last-update.json
+.okf/session-head
+.okf/session-dirty.json
+.okf/hook-seen.json
+.okf/hooks-fragment.json
+.okf/hooks-codex-fragment.json
+.okf/log.lock
