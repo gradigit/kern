@@ -1,0 +1,479 @@
+//! Rope-backed text buffer for the editor core.
+//!
+//! `TextBuffer` wraps a [`ropey::Rope`]. Line queries use the rope's built-in
+//! line tree (O(log n), maintained incrementally by the rope), so edits never
+//! trigger a full-document reindex.
+//!
+//! Line semantics are unified on `\n`: a line ends at a `\n` (or at the end of
+//! the document) and `line()` / `line_range()` exclude the line break. For
+//! CRLF documents the `\r` before the `\n` is also excluded, so `"a\r\nb"`
+//! yields `"a"` and `"b"`, never `"a\r"`. A lone `\r` not followed by `\n` is
+//! ordinary line content.
+
+use std::fmt;
+use std::ops::Range;
+
+use ropey::Rope;
+
+/// A growable text buffer addressed by character offsets.
+///
+/// All positions are *char* offsets (Unicode scalar values). Out-of-range
+/// positions are clamped, so callers can pass a stale caret position after an
+/// external edit without panicking. UTF-16 conversions are provided for the
+/// Windows text APIs.
+///
+/// The buffer is `Send + Sync`: it holds only the rope and can be shared
+/// across threads (parser workers consume [`TextBuffer::snapshot`]s).
+#[derive(Clone)]
+pub struct TextBuffer {
+    rope: Rope,
+}
+
+impl TextBuffer {
+    /// Create an empty buffer.
+    pub fn new() -> Self {
+        Self { rope: Rope::new() }
+    }
+
+    /// Create a buffer from `text`.
+    pub fn from_text(text: &str) -> Self {
+        Self {
+            rope: Rope::from_str(text),
+        }
+    }
+
+    /// O(1) immutable snapshot of the current contents.
+    ///
+    /// `ropey` clones share chunks copy-on-write, so handing snapshots to
+    /// parser workers is cheap; the first write after a clone copies only the
+    /// touched chunks.
+    pub fn snapshot(&self) -> Rope {
+        self.rope.clone()
+    }
+
+    /// Number of characters (Unicode scalar values) in the buffer.
+    pub fn len_chars(&self) -> usize {
+        self.rope.len_chars()
+    }
+
+    /// Number of UTF-8 bytes in the buffer.
+    pub fn len_bytes(&self) -> usize {
+        self.rope.len_bytes()
+    }
+
+    /// Number of UTF-16 code units in the buffer.
+    pub fn len_utf16(&self) -> usize {
+        self.rope.len_utf16_cu()
+    }
+
+    /// Number of lines (`\n`s + 1), as maintained by the rope's line tree.
+    pub fn len_lines(&self) -> usize {
+        self.rope.len_lines()
+    }
+
+    /// Whether the buffer is empty.
+    pub fn is_empty(&self) -> bool {
+        self.rope.len_chars() == 0
+    }
+
+    /// Insert `text` before char offset `char_idx` (clamped to the end).
+    pub fn insert(&mut self, char_idx: usize, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let char_idx = char_idx.min(self.rope.len_chars());
+        self.rope.insert(char_idx, text);
+    }
+
+    /// Remove the char range and return the removed text.
+    ///
+    /// The range is clamped to the buffer; an empty or inverted range removes
+    /// nothing and returns an empty string.
+    pub fn remove(&mut self, range: Range<usize>) -> String {
+        let len = self.rope.len_chars();
+        let start = range.start.min(len);
+        let end = range.end.min(len).max(start);
+        if start == end {
+            return String::new();
+        }
+        let removed = self.rope.slice(start..end).to_string();
+        self.rope.remove(start..end);
+        removed
+    }
+
+    /// Get the char at `char_idx`, if it exists.
+    pub fn char_at(&self, char_idx: usize) -> Option<char> {
+        if char_idx < self.rope.len_chars() {
+            Some(self.rope.char(char_idx))
+        } else {
+            None
+        }
+    }
+
+    /// Iterate over every char in the buffer.
+    pub fn chars(&self) -> impl Iterator<Item = char> + '_ {
+        self.rope.chars()
+    }
+
+    /// Copy of the text in `range`, clamped to the buffer.
+    pub fn slice(&self, range: Range<usize>) -> String {
+        let len = self.rope.len_chars();
+        let start = range.start.min(len);
+        let end = range.end.min(len).max(start);
+        self.rope.slice(start..end).to_string()
+    }
+
+    /// Content of `line`, excluding its line break (and a trailing `\r` for
+    /// CRLF), or `None` if out of range.
+    pub fn line(&self, line: usize) -> Option<String> {
+        let range = self.line_range(line)?;
+        Some(self.slice(range))
+    }
+
+    /// Line containing `char_idx` (clamped to the last line).
+    pub fn char_to_line(&self, char_idx: usize) -> usize {
+        self.rope.char_to_line(char_idx.min(self.len_chars()))
+    }
+
+    /// Char offset of the start of `line`, or `None` if out of range.
+    pub fn line_to_char(&self, line: usize) -> Option<usize> {
+        (line < self.rope.len_lines()).then(|| self.rope.line_to_char(line))
+    }
+
+    /// Char range of `line`'s content, excluding its line break (and a
+    /// trailing `\r` for CRLF), or `None` if out of range.
+    ///
+    /// Always agrees with [`line`](Self::line): `slice(line_range(i))` equals
+    /// `line(i)`.
+    pub fn line_range(&self, line: usize) -> Option<Range<usize>> {
+        if line >= self.rope.len_lines() {
+            return None;
+        }
+        let start = self.rope.line_to_char(line);
+        let mut end = if line + 1 < self.rope.len_lines() {
+            // The next line starts right after this line's `\n`.
+            self.rope.line_to_char(line + 1) - 1
+        } else {
+            self.rope.len_chars()
+        };
+        // CRLF: drop the `\r` that belongs to the line break.
+        if end > start && self.rope.char(end - 1) == '\r' {
+            end -= 1;
+        }
+        Some(start..end)
+    }
+
+    /// UTF-16 code unit offset of char `char_idx` (clamped).
+    pub fn char_to_utf16(&self, char_idx: usize) -> usize {
+        self.rope.char_to_utf16_cu(char_idx.min(self.len_chars()))
+    }
+
+    /// Char offset of UTF-16 code unit `utf16_idx` (clamped).
+    ///
+    /// A UTF-16 index that falls in the middle of a surrogate pair maps to the
+    /// char containing it.
+    pub fn utf16_to_char(&self, utf16_idx: usize) -> usize {
+        self.rope.utf16_cu_to_char(utf16_idx.min(self.len_utf16()))
+    }
+}
+
+impl Default for TextBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl From<&str> for TextBuffer {
+    fn from(text: &str) -> Self {
+        Self::from_text(text)
+    }
+}
+
+impl From<String> for TextBuffer {
+    fn from(text: String) -> Self {
+        Self::from_text(&text)
+    }
+}
+
+impl std::str::FromStr for TextBuffer {
+    type Err = std::convert::Infallible;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Ok(Self::from_text(text))
+    }
+}
+
+impl fmt::Display for TextBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.rope.slice(..))
+    }
+}
+
+impl fmt::Debug for TextBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TextBuffer")
+            .field("chars", &self.len_chars())
+            .field("lines", &self.len_lines())
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Walk every line and check that all line accessors agree.
+    fn assert_line_accessors_agree(buffer: &TextBuffer) {
+        for line in 0..buffer.len_lines() {
+            let range = buffer
+                .line_range(line)
+                .unwrap_or_else(|| panic!("missing line range for line {line}"));
+            let content = buffer
+                .line(line)
+                .unwrap_or_else(|| panic!("missing line {line}"));
+            let start = buffer
+                .line_to_char(line)
+                .unwrap_or_else(|| panic!("missing line start for line {line}"));
+            assert_eq!(
+                range.start, start,
+                "line {line}: range start vs line_to_char"
+            );
+            assert_eq!(
+                buffer.slice(range.clone()),
+                content,
+                "line {line}: slice vs line"
+            );
+            assert_eq!(buffer.char_to_line(start), line, "line {line}: round trip");
+            assert!(!content.ends_with('\n'), "line {line} kept its newline");
+        }
+        assert_eq!(buffer.line(buffer.len_lines()), None);
+        assert_eq!(buffer.line_range(buffer.len_lines()), None);
+        assert_eq!(buffer.line_to_char(buffer.len_lines()), None);
+    }
+
+    #[test]
+    fn new_is_empty() {
+        let buffer = TextBuffer::new();
+        assert!(buffer.is_empty());
+        assert_eq!(buffer.len_chars(), 0);
+        assert_eq!(buffer.len_bytes(), 0);
+        assert_eq!(buffer.len_utf16(), 0);
+        assert_eq!(buffer.len_lines(), 1);
+        assert_eq!(buffer.to_string(), "");
+        assert_eq!(buffer.char_to_line(0), 0);
+        assert_eq!(buffer.line_to_char(0), Some(0));
+        assert_eq!(buffer.line(0).as_deref(), Some(""));
+        assert_eq!(buffer.line_range(0), Some(0..0));
+        assert_eq!(buffer.char_to_utf16(0), 0);
+        assert_eq!(buffer.utf16_to_char(0), 0);
+        assert_line_accessors_agree(&buffer);
+    }
+
+    #[test]
+    fn insert_and_remove_ascii() {
+        let mut buffer = TextBuffer::from("hello world");
+        buffer.insert(5, ",");
+        assert_eq!(buffer.to_string(), "hello, world");
+        buffer.insert(0, ">> ");
+        assert_eq!(buffer.to_string(), ">> hello, world");
+        buffer.insert(buffer.len_chars(), "!");
+        assert_eq!(buffer.to_string(), ">> hello, world!");
+
+        let removed = buffer.remove(0..3);
+        assert_eq!(removed, ">> ");
+        assert_eq!(buffer.to_string(), "hello, world!");
+        assert_line_accessors_agree(&buffer);
+    }
+
+    #[test]
+    fn handles_multibyte_text() {
+        let mut buffer = TextBuffer::new();
+        buffer.insert(0, "aé中🙂");
+        assert_eq!(buffer.len_chars(), 4);
+        assert_eq!(buffer.len_bytes(), 1 + 2 + 3 + 4);
+        assert_eq!(buffer.char_at(1), Some('é'));
+        assert_eq!(buffer.char_at(4), None);
+
+        let removed = buffer.remove(1..3);
+        assert_eq!(removed, "é中");
+        assert_eq!(buffer.to_string(), "a🙂");
+    }
+
+    #[test]
+    fn utf16_conversions() {
+        // '🙂' is a surrogate pair (2 UTF-16 code units).
+        let buffer = TextBuffer::from("aé中🙂z");
+        assert_eq!(buffer.len_utf16(), 1 + 1 + 1 + 2 + 1);
+        assert_eq!(buffer.char_to_utf16(0), 0);
+        assert_eq!(buffer.char_to_utf16(1), 1); // after 'a'
+        assert_eq!(buffer.char_to_utf16(2), 2); // after 'é'
+        assert_eq!(buffer.char_to_utf16(3), 3); // after '中'
+        assert_eq!(buffer.char_to_utf16(4), 5); // after the surrogate pair
+        assert_eq!(buffer.char_to_utf16(5), 6); // end
+
+        assert_eq!(buffer.utf16_to_char(0), 0);
+        assert_eq!(buffer.utf16_to_char(1), 1);
+        assert_eq!(buffer.utf16_to_char(3), 3);
+        // Inside the pair: maps to the char containing it.
+        assert_eq!(buffer.utf16_to_char(4), 3);
+        assert_eq!(buffer.utf16_to_char(5), 4);
+        assert_eq!(buffer.utf16_to_char(6), 5);
+
+        // Out of range clamps instead of panicking.
+        assert_eq!(buffer.char_to_utf16(99), buffer.len_utf16());
+        assert_eq!(buffer.utf16_to_char(99), buffer.len_chars());
+    }
+
+    #[test]
+    fn clamps_out_of_range_positions() {
+        let mut buffer = TextBuffer::from("abc");
+        buffer.insert(99, "d");
+        assert_eq!(buffer.to_string(), "abcd");
+        let removed = buffer.remove(2..99);
+        assert_eq!(removed, "cd");
+        assert_eq!(buffer.to_string(), "ab");
+        let (start, end) = (5, 2);
+        assert_eq!(buffer.remove(start..end), "");
+        assert_eq!(buffer.slice(1..99), "b");
+    }
+
+    #[test]
+    fn line_conversions_round_trip() {
+        let buffer = TextBuffer::from("alpha\nbeta\ngamma");
+        assert_eq!(buffer.len_lines(), 3);
+        assert_eq!(buffer.char_to_line(0), 0);
+        assert_eq!(buffer.char_to_line(6), 1);
+        assert_eq!(buffer.char_to_line(11), 2);
+        assert_eq!(buffer.char_to_line(16), 2);
+
+        for line in 0..3 {
+            let start = buffer.line_to_char(line).unwrap();
+            assert_eq!(buffer.char_to_line(start), line);
+        }
+        assert_eq!(buffer.line_to_char(3), None);
+        assert_eq!(buffer.line(1).as_deref(), Some("beta"));
+        assert_eq!(buffer.line(3), None);
+        assert_line_accessors_agree(&buffer);
+    }
+
+    #[test]
+    fn line_accessors_after_edits() {
+        let mut buffer = TextBuffer::from("one\ntwo");
+        assert_eq!(buffer.len_lines(), 2);
+        assert_eq!(buffer.char_to_line(4), 1);
+
+        buffer.insert(3, "\n1.5");
+        assert_eq!(buffer.to_string(), "one\n1.5\ntwo");
+        assert_eq!(buffer.len_lines(), 3);
+        assert_eq!(buffer.char_to_line(4), 1);
+        assert_eq!(buffer.char_to_line(8), 2);
+        assert_eq!(buffer.line(1).as_deref(), Some("1.5"));
+        assert_line_accessors_agree(&buffer);
+
+        buffer.remove(3..7);
+        assert_eq!(buffer.to_string(), "one\ntwo");
+        assert_eq!(buffer.len_lines(), 2);
+        assert_eq!(buffer.char_to_line(4), 1);
+        assert_line_accessors_agree(&buffer);
+    }
+
+    #[test]
+    fn line_ranges_stay_consistent_after_deletes() {
+        let mut buffer = TextBuffer::from("a\nbb\nccc\ndddd");
+        assert_eq!(buffer.remove(1..8), "\nbb\nccc");
+        assert_eq!(buffer.to_string(), "a\ndddd");
+        assert_eq!(buffer.len_lines(), 2);
+        assert_eq!(buffer.line(0).as_deref(), Some("a"));
+        assert_eq!(buffer.line(1).as_deref(), Some("dddd"));
+        assert_eq!(buffer.line_range(1), Some(2..6));
+        assert_line_accessors_agree(&buffer);
+
+        // Delete the remaining newline: the document becomes one line.
+        assert_eq!(buffer.remove(1..2), "\n");
+        assert_eq!(buffer.len_lines(), 1);
+        assert_eq!(buffer.line(0).as_deref(), Some("adddd"));
+        assert_line_accessors_agree(&buffer);
+    }
+
+    #[test]
+    fn len_lines_matches_iteration() {
+        for text in [
+            "",
+            "a",
+            "a\n",
+            "a\nb",
+            "a\n\n",
+            "é中\n🙂",
+            "a\r\nb\r\n",
+            "a\rb",
+            "a\r",
+            "\n\n\n",
+        ] {
+            let buffer = TextBuffer::from(text);
+            assert_eq!(
+                buffer.len_lines(),
+                text.matches('\n').count() + 1,
+                "line count for {text:?}"
+            );
+            assert_line_accessors_agree(&buffer);
+        }
+    }
+
+    #[test]
+    fn crlf_and_cr_line_content() {
+        let buffer = TextBuffer::from("a\r\nb");
+        assert_eq!(buffer.len_lines(), 2);
+        assert_eq!(buffer.line(0).as_deref(), Some("a"));
+        assert_eq!(buffer.line(1).as_deref(), Some("b"));
+        assert_line_accessors_agree(&buffer);
+
+        // A lone `\r` is content, not a line break, under `\n` semantics.
+        let buffer = TextBuffer::from("a\rb");
+        assert_eq!(buffer.len_lines(), 1);
+        assert_eq!(buffer.line(0).as_deref(), Some("a\rb"));
+        assert_line_accessors_agree(&buffer);
+
+        // Iterating every line must never panic.
+        for line in 0..buffer.len_lines() {
+            let _ = buffer.line(line);
+            let _ = buffer.line_range(line);
+            let _ = buffer.line_to_char(line);
+        }
+    }
+
+    #[test]
+    fn line_content_excludes_newline() {
+        let buffer = TextBuffer::from("a\n\nb\n");
+        assert_eq!(buffer.len_lines(), 4);
+        assert_eq!(buffer.line(0).as_deref(), Some("a"));
+        assert_eq!(buffer.line(1).as_deref(), Some(""));
+        assert_eq!(buffer.line(2).as_deref(), Some("b"));
+        assert_eq!(buffer.line(3).as_deref(), Some(""));
+        assert_line_accessors_agree(&buffer);
+    }
+
+    #[test]
+    fn unicode_line_content() {
+        let buffer = TextBuffer::from("é中🙂\nsecond\n");
+        assert_eq!(buffer.line(0).as_deref(), Some("é中🙂"));
+        assert_eq!(buffer.line(1).as_deref(), Some("second"));
+        assert_eq!(buffer.line(2).as_deref(), Some(""));
+        assert_line_accessors_agree(&buffer);
+    }
+
+    #[test]
+    fn snapshot_is_independent() {
+        let mut buffer = TextBuffer::from("before");
+        let snapshot = buffer.snapshot();
+        buffer.insert(6, " after");
+        assert_eq!(snapshot.to_string(), "before");
+        assert_eq!(buffer.to_string(), "before after");
+    }
+
+    #[test]
+    fn text_buffer_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<TextBuffer>();
+        assert_send_sync::<Rope>();
+    }
+}

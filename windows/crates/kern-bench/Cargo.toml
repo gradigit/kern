@@ -1,0 +1,11 @@
+[package]
+name = "kern-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Benchmark binary for the portable Kern core (rope buffer, Markdown parse, edit latency)"
+
+[dependencies]
+kern-core.workspace = true
+ropey.workspace = true

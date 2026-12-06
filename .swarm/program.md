@@ -1,0 +1,18 @@
+# Kern Windows Program
+
+Goal: a Windows-native WYSIWYG Markdown editor that is the fastest WYSIWYG Markdown editor on Windows, without becoming dishonest about the claim.
+
+## Non-negotiables
+- Native Windows text surface (DirectWrite shaping, Direct2D/D3D rendering); no WebView, Electron, or Tauri.
+- Markdown source is canonical; deterministic round-trip.
+- Every performance claim is backed by a claim-safe benchmark archive.
+- The OKF wiki in `wiki/` is the durable knowledge base.
+
+## Current decision
+- Stack: Rust + Win32 (`windows-rs`) + DirectWrite + Direct2D/D3D; rope buffer; MD4C hot path with pulldown-cmark fallback.
+- Code location: `windows/` Cargo workspace in this repo (decision 2026-12-07).
+
+## Work units
+| Unit | Outcome | State |
+|---|---|---|
+| KU-win-001 | Rust workspace: rope buffer, line index, markdown baseline parse, benchmark harness | in progress |

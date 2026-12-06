@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["crates/kern-core", "crates/kern-bench"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.71.1"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+# `default-features = false` disables ropey's `unicode_lines`/`cr_lines`
+# features so its line tree is `\n`-only, matching Markdown line semantics.
+# `\r` is stripped from line content by `TextBuffer::line`.
+ropey = { version = "1.6.1", default-features = false }
+pulldown-cmark = "0.13.6"
+kern-core = { path = "crates/kern-core" }

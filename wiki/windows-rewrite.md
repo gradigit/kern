@@ -47,5 +47,9 @@ The buffer choice is worth ~130x on edit-heavy workloads; MD4C is ~27% faster th
 - **Port:** the parser/exporter as a platform-neutral core; file lifecycle (atomic save, debounce, encoding detection); benchmark suites and schema.
 - **Discard:** AppKit/TextKit views, NSDocument, NSWorkspace, AppleScript benchmark scripts, `defaults` preference plumbing, and DMG/notarization tooling.
 
+## Implementation status
+KU-win-001 (2026-12-07) created the `windows/` Cargo workspace: a rope-backed `TextBuffer` on ropey's line tree (CRLF-aware line content, UTF-16 conversions, O(1) snapshots, `Send + Sync`), a GFM `pulldown-cmark` baseline parser with source offsets, and a benchmark binary. Gates: 29 tests, clippy and fmt clean. Measured on the 3.8 MB fixture: rope build 3.0 ms, parse 30.0 ms (423K events), 2,000 random edits 0.60 ms (rope) vs 261.8 ms (`Vec<char>`) vs 2311.6 ms (flat `String`, including UTF-8 boundary resolution). The structural rope speedup is ~438x; the flat-String ratio (~3863x) is inflated by the per-edit UTF-8 scan. [S2]
+
 ## Sources
 [S1] Local: `/tmp/opencode/kbench` benchmark run (Rust 1.94, gcc 13.3, this machine); `/tmp/opencode/md4c`
+[S2] Local: windows/crates/kern-core; .swarm/units/KU-win-001/reconciliation.md

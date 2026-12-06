@@ -1,0 +1,11 @@
+[package]
+name = "kern-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Portable text-buffer and Markdown parsing core for the Windows Kern editor"
+
+[dependencies]
+ropey.workspace = true
+pulldown-cmark.workspace = true
