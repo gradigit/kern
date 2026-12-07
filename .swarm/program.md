@@ -2,6 +2,11 @@
 
 Goal: a Windows-native WYSIWYG Markdown editor that is the fastest WYSIWYG Markdown editor on Windows, without becoming dishonest about the claim.
 
+## Working rules
+- **No destructive commands.** Never run `rm`, `rm -rf`, `git clean`, `git reset --hard`, force pushes, or anything that deletes files. Deletions and cleanup are deferred until the user explicitly asks for them.
+- Scratch work goes under `.swarm/scratch/<unit>/` inside the repo, not `/tmp`; leave it in place for later cleanup.
+- Additive edits, normal builds/tests/commits only.
+
 ## Non-negotiables
 - Native Windows text surface (DirectWrite shaping, Direct2D/D3D rendering); no WebView, Electron, or Tauri.
 - Markdown source is canonical; deterministic round-trip.
@@ -16,4 +21,5 @@ Goal: a Windows-native WYSIWYG Markdown editor that is the fastest WYSIWYG Markd
 | Unit | Outcome | State |
 |---|---|---|
 | KU-win-001 | Rust workspace: rope buffer, line index, markdown baseline parse, benchmark harness | accepted (9703a1b) |
-| KU-win-003 | Claim-safe bench harness v1: fixture hash, environment, percentiles, JSON, variance gate, regression detection | accepted |
+| KU-win-003 | Claim-safe bench harness v1: fixture hash, environment, percentiles, JSON, variance gate, regression detection | accepted (32450f7) |
+| KU-win-004 | Block index + incremental Markdown reparser with an incremental == full invariant | accepted |

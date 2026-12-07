@@ -12,8 +12,10 @@
 //! Buffer setup (e.g. building the rope) happens outside the timed region.
 
 use std::hint::black_box;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
+use kern_core::block_index::{BlockIndex, BlockKind};
 use kern_core::count_events;
 use kern_core::rng::SplitMix64;
 use ropey::Rope;
@@ -41,6 +43,7 @@ pub const MAX_BATCH_REPETITIONS: u32 = 1_000_000;
 pub enum Metric {
     RopeBuild,
     Parse,
+    IncrementalReparse,
     EditRope,
     EditFlatString,
     EditFlatVecChar,
@@ -48,9 +51,10 @@ pub enum Metric {
 
 impl Metric {
     /// Every metric, in execution order.
-    pub const ALL: [Metric; 5] = [
+    pub const ALL: [Metric; 6] = [
         Self::RopeBuild,
         Self::Parse,
+        Self::IncrementalReparse,
         Self::EditRope,
         Self::EditFlatString,
         Self::EditFlatVecChar,
@@ -61,6 +65,7 @@ impl Metric {
         match self {
             Self::RopeBuild => "rope_build_ms",
             Self::Parse => "parse_ms",
+            Self::IncrementalReparse => "incremental_reparse_ms",
             Self::EditRope => "edit_rope_ms",
             Self::EditFlatString => "edit_flat_string_incl_utf8_index_ms",
             Self::EditFlatVecChar => "edit_flat_vec_char_ms",
@@ -88,6 +93,11 @@ enum Edit {
 pub struct Workload {
     text: String,
     edits: Vec<Edit>,
+    /// Base index for the incremental-reparse metric.
+    reparse_index: BlockIndex,
+    /// The single mid-document paragraph edit measured by
+    /// `incremental_reparse_ms`.
+    reparse_edit: (Range<usize>, &'static str),
     pub doc_bytes: usize,
     pub doc_chars: usize,
     pub doc_lines: usize,
@@ -104,9 +114,13 @@ impl Workload {
         let parse_events = count_events(&text);
         let edits = generate_edits(doc_chars, edit_count, seed);
         let equivalence = check_equivalence(&text, &edits);
+        let reparse_index = BlockIndex::new(&text);
+        let reparse_edit = mid_document_paragraph_edit(&reparse_index);
         Self {
             text,
             edits,
+            reparse_index,
+            reparse_edit,
             doc_bytes,
             doc_chars,
             doc_lines,
@@ -141,6 +155,28 @@ impl Workload {
         })?;
         samples.push(Sample {
             metric: Metric::Parse,
+            duration,
+            repetitions,
+        });
+
+        // One paragraph edit through the incremental block index: the
+        // paragraph nearest the document midpoint. The base index is cloned
+        // outside the timed region, so the sample is just the edit +
+        // dirty-region reparse + splice.
+        //
+        // This is the well-behaved case: a top-level paragraph at a blank-line
+        // boundary. An edit in a document without safe boundaries (one long
+        // list, no blank lines) degenerates to a full rebuild (~1x), so the
+        // ratio against `parse_ms` is fixture-specific, not a general claim.
+        let (duration, repetitions) = timed_batch(|| {
+            let mut index = self.reparse_index.clone();
+            let started = Instant::now();
+            index.apply_edit(self.reparse_edit.0.clone(), self.reparse_edit.1);
+            black_box(&index);
+            started.elapsed()
+        })?;
+        samples.push(Sample {
+            metric: Metric::IncrementalReparse,
             duration,
             repetitions,
         });
@@ -212,6 +248,32 @@ fn timed_batch(mut op: impl FnMut() -> Duration) -> Result<(Duration, u32), Stri
                  repetitions (zero-duration measurement?)"
             ));
         }
+    }
+}
+
+/// Pick the single edit measured by `incremental_reparse_ms`: a one-character
+/// insertion in the middle of the paragraph block nearest the document
+/// midpoint (offset 0 when the document has no paragraph).
+fn mid_document_paragraph_edit(index: &BlockIndex) -> (Range<usize>, &'static str) {
+    let mid = index.text_buffer().len_chars() / 2;
+    let distance = |block: &&kern_core::Block| {
+        if block.range.start > mid {
+            block.range.start - mid
+        } else {
+            mid.saturating_sub(block.range.end)
+        }
+    };
+    let paragraph = index
+        .blocks()
+        .iter()
+        .filter(|block| block.kind == BlockKind::Paragraph)
+        .min_by_key(distance);
+    match paragraph {
+        Some(block) => {
+            let at = block.range.start + (block.range.end - block.range.start) / 2;
+            (at..at, "x")
+        }
+        None => (0..0, "x"),
     }
 }
 
@@ -334,11 +396,19 @@ mod tests {
     #[test]
     fn metric_names_are_unique_and_cover_every_metric() {
         let names: Vec<&str> = Metric::ALL.iter().map(|metric| metric.name()).collect();
-        assert_eq!(names.len(), 5);
-        let mut unique = names.clone();
-        unique.sort_unstable();
-        unique.dedup();
-        assert_eq!(unique.len(), names.len(), "metric names must be unique");
+        // The literal set is part of the harness contract: assert it directly
+        // so a metric accidentally dropped from `Metric::ALL` is caught.
+        assert_eq!(
+            names,
+            vec![
+                "rope_build_ms",
+                "parse_ms",
+                "incremental_reparse_ms",
+                "edit_rope_ms",
+                "edit_flat_string_incl_utf8_index_ms",
+                "edit_flat_vec_char_ms",
+            ]
+        );
     }
 
     #[test]
@@ -351,6 +421,27 @@ mod tests {
             assert!(!sample.duration.is_zero());
             assert!(sample.repetitions >= 1);
         }
+    }
+
+    #[test]
+    fn incremental_reparse_edit_matches_a_full_parse() {
+        let text =
+            "# Title\n\nfirst paragraph with some words\n\nsecond paragraph\n\n```\ncode\n```\n";
+        let workload = Workload::new(text.to_string(), 10, EDIT_SEED);
+        let (range, replacement) = workload.reparse_edit.clone();
+        let mut index = workload.reparse_index.clone();
+        index.apply_edit(range, replacement);
+        let incremental: Vec<(BlockKind, std::ops::Range<usize>)> = index
+            .blocks()
+            .iter()
+            .map(|block| (block.kind, block.range.clone()))
+            .collect();
+        let full: Vec<(BlockKind, std::ops::Range<usize>)> = index
+            .full_parse()
+            .iter()
+            .map(|block| (block.kind, block.range.clone()))
+            .collect();
+        assert_eq!(incremental, full);
     }
 
     #[test]

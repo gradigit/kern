@@ -1,0 +1,1509 @@
+//! Block-level Markdown index with incremental reparsing.
+//!
+//! The index is a flat, ordered sequence of [`Block`]s that partitions the
+//! document's non-blank lines. Each block records the source range it covers
+//! (char offsets, matching [`TextBuffer`]'s addressing) and a
+//! [`BlockKind`] naming the construct that owns it.
+//!
+//! # Block model
+//!
+//! A block's public `kind` names the **outermost** construct that starts it:
+//! inside a blockquote everything is [`BlockKind::BlockQuote`], inside a list
+//! everything is a list kind. Nested structure (quote depth, list items,
+//! fences, tables) is kept in the per-block container stack, available through
+//! [`BlockIndex::block_containers`], and in the scanner state.
+//!
+//! # Incremental reparse
+//!
+//! [`BlockIndex::apply_edit`] applies the edit to the rope, then rescans from
+//! the start of the block that contained the edit with that block's container
+//! stack as the initial state. The scan stops at the first line whose
+//! container stack equals the stack the old index recorded at the
+//! corresponding source offset ("container-stack convergence"): from there on
+//! the old parse is deterministic and can be reused verbatim. Everything
+//! between is reparsed, so an edit can open or close fences, promote or demote
+//! setext headings, start or end tables and change list nesting without
+//! special cases.
+//!
+//! The invariant this module is built around is
+//! `incremental blocks == full_parse blocks` after every edit; the tests
+//! exercise it with seeded random edits.
+
+use std::ops::Range;
+
+use crate::buffer::TextBuffer;
+
+/// Kind of a block in the index.
+///
+/// Heading kinds carry their level (1..=6). List kinds describe the outermost
+/// list container; a task item is [`BlockKind::TaskList`] regardless of
+/// whether its list is ordered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BlockKind {
+    Paragraph,
+    AtxHeading(u8),
+    SetextHeading(u8),
+    FencedCode,
+    IndentedCode,
+    UnorderedList,
+    OrderedList,
+    TaskList,
+    BlockQuote,
+    Table,
+    ThematicBreak,
+    HtmlBlock,
+    ReferenceDefinition,
+}
+
+/// One open container level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ContainerKind {
+    BlockQuote,
+    List { ordered: bool, task: bool },
+}
+
+/// A container level with the indentation it established.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Container {
+    pub kind: ContainerKind,
+    /// Byte column (within the line) where the container's content starts.
+    pub content_indent: usize,
+    /// Byte column of the container's marker (`>` or the list bullet).
+    pub marker_indent: usize,
+}
+
+/// One indexed block: a stable id, its kind and its char range.
+///
+/// `id` is stable across edits when the block survives unchanged; the suffix
+/// after an edit keeps its ids and a reparsed region keeps them when it
+/// produces the same number of blocks with the same kinds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    pub id: u64,
+    pub kind: BlockKind,
+    pub range: Range<usize>,
+}
+
+/// A block index over a [`TextBuffer`] with incremental reparsing.
+#[derive(Debug, Clone)]
+pub struct BlockIndex {
+    buffer: TextBuffer,
+    blocks: Vec<Block>,
+    /// Boundary state at each block's start, parallel to `blocks`.
+    boundaries: Vec<Boundary>,
+    next_id: u64,
+}
+
+/// Recorded state at a block's start line boundary.
+///
+/// Convergence is only allowed at blocks whose boundary state is fully
+/// described by `containers`: no leaf block was open before the block's first
+/// line and that line did not open, close or update a container. At such a
+/// block the container stack at the boundary equals the stack after the line,
+/// so comparing it (with the new scanner also having no open leaf) compares
+/// the complete parser state.
+#[derive(Debug, Clone)]
+struct Boundary {
+    /// Container stack at the boundary.
+    containers: Vec<Container>,
+    /// Whether the boundary state is completely described by `containers`.
+    convergeable: bool,
+}
+
+impl BlockIndex {
+    /// Build an index over `text`.
+    pub fn new(text: &str) -> Self {
+        let buffer = TextBuffer::from_text(text);
+        let (blocks, boundaries) = full_scan(&buffer);
+        let next_id = blocks.len() as u64;
+        Self {
+            buffer,
+            blocks,
+            boundaries,
+            next_id,
+        }
+    }
+
+    /// The indexed blocks, in document order.
+    pub fn blocks(&self) -> &[Block] {
+        &self.blocks
+    }
+
+    /// Container stack recorded at the start of block `block_index`.
+    pub fn block_containers(&self, block_index: usize) -> Option<&[Container]> {
+        self.boundaries
+            .get(block_index)
+            .map(|boundary| boundary.containers.as_slice())
+    }
+
+    /// The text buffer the index was built over.
+    pub fn text_buffer(&self) -> &TextBuffer {
+        &self.buffer
+    }
+
+    /// Fully rescan the current text and return the blocks.
+    ///
+    /// Ids are assigned from zero and are not comparable with the ids of the
+    /// incrementally maintained index; this helper exists for tests and
+    /// diagnostics.
+    pub fn full_parse(&self) -> Vec<Block> {
+        full_scan(&self.buffer).0
+    }
+
+    /// Whether block `idx` starts at a boundary no edit at or after it can
+    /// affect.
+    ///
+    /// A boundary is safe when the container stack is empty, the previous
+    /// line is blank, and the last block before it is not a construct that
+    /// survives a blank line: a list stays open across blanks and indented
+    /// code continues when the next line is indented again.
+    fn is_safe_boundary(&self, idx: usize) -> bool {
+        if !self.boundaries[idx].containers.is_empty() {
+            return false;
+        }
+        let line = self.buffer.char_to_line(self.blocks[idx].range.start);
+        if line == 0 {
+            return true;
+        }
+        if !self
+            .buffer
+            .line(line - 1)
+            .is_some_and(|text| is_blank(&text))
+        {
+            return false;
+        }
+        match idx.checked_sub(1) {
+            Some(previous) => !matches!(
+                self.blocks[previous].kind,
+                BlockKind::UnorderedList
+                    | BlockKind::OrderedList
+                    | BlockKind::TaskList
+                    | BlockKind::IndentedCode
+            ),
+            None => true,
+        }
+    }
+
+    /// Apply one edit and reparse only the affected region.
+    ///
+    /// `range` is a char range (clamped to the buffer, like
+    /// [`TextBuffer::remove`]); `replacement` is inserted at `range.start`.
+    /// Afterwards the index is indistinguishable from a fresh
+    /// [`BlockIndex::new`] over the edited text, except for block ids.
+    ///
+    /// Work is proportional to the region between the last safe boundary
+    /// before the edit and the convergence point. A document with no safe
+    /// boundaries (for example one long list with no blank lines) degenerates
+    /// to a full rescan, so a single edit can cost about as much as rebuilding
+    /// the index.
+    pub fn apply_edit(&mut self, range: Range<usize>, replacement: &str) {
+        let len = self.buffer.len_chars();
+        let start = range.start.min(len);
+        let end = range.end.min(len).max(start);
+        let removed = end - start;
+        let inserted = replacement.chars().count();
+        let delta = inserted as isize - removed as isize;
+
+        // Reparse from the block containing the edit start, expanded
+        // backwards to a boundary no edit at or after it can affect. A block
+        // start with an empty container stack right after a blank line is
+        // such a boundary: the blank line ends paragraphs, tables, lists and
+        // quotes, and a fence/HTML block would have swallowed it instead of
+        // ending there. Without one, the document start is the boundary.
+        let mut from_idx = self
+            .blocks
+            .partition_point(|block| block.range.start <= start)
+            .saturating_sub(1);
+        while from_idx > 0 && !self.is_safe_boundary(from_idx) {
+            from_idx -= 1;
+        }
+        let (from_line, initial_containers) = if from_idx > 0 {
+            let block = &self.blocks[from_idx];
+            (
+                self.buffer.char_to_line(block.range.start),
+                self.boundaries[from_idx].containers.clone(),
+            )
+        } else {
+            (0, Vec::new())
+        };
+
+        self.buffer.remove(start..end);
+        self.buffer.insert(start, replacement);
+        let new_end = start + inserted;
+
+        // Scan forward until the parser state matches the old index at the
+        // corresponding source offset; the rest of the document is unchanged.
+        // The stop check only fires at a clean line boundary (no open block,
+        // no open leaf), and only reuses an old block whose own boundary state
+        // is fully known, so equal container stacks mean equal full state.
+        let buffer = &self.buffer;
+        let blocks = &self.blocks;
+        let boundaries = &self.boundaries;
+        let mut scanner = Scanner::resume(buffer, initial_containers, self.next_id);
+        let stop_line = scanner.scan_until(from_line, |offset, state| {
+            if offset < new_end {
+                return false;
+            }
+            let old_offset = offset as isize - delta;
+            if old_offset < 0 {
+                return false;
+            }
+            match blocks.binary_search_by_key(&(old_offset as usize), |block| block.range.start) {
+                Ok(index) => {
+                    state.leaf == Leaf::None
+                        && boundaries[index].convergeable
+                        && state.containers == boundaries[index].containers
+                }
+                Err(_) => false,
+            }
+        });
+        let new_blocks = scanner.blocks;
+        let new_boundaries = scanner.boundaries;
+        let next_id = scanner.next_id;
+
+        let stop_offset = self
+            .buffer
+            .line_to_char(stop_line)
+            .unwrap_or_else(|| self.buffer.len_chars());
+        let suffix_idx = if stop_line < self.buffer.len_lines() {
+            let old_offset = (stop_offset as isize - delta) as usize;
+            self.blocks
+                .binary_search_by_key(&old_offset, |block| block.range.start)
+                .ok()
+        } else {
+            None
+        };
+
+        // Splice: keep the prefix, replace the dirty region, keep (and shift)
+        // the converged suffix.
+        let suffix_start = suffix_idx.unwrap_or(self.blocks.len());
+        let suffix_blocks: Vec<Block> = self.blocks.drain(suffix_start..).collect();
+        let suffix_boundaries: Vec<Boundary> = self.boundaries.drain(suffix_start..).collect();
+        let replaced: Vec<(u64, BlockKind)> = self.blocks[from_idx..]
+            .iter()
+            .map(|block| (block.id, block.kind))
+            .collect();
+        self.blocks.truncate(from_idx);
+        self.boundaries.truncate(from_idx);
+
+        let mut new_blocks = new_blocks;
+        if replaced.len() == new_blocks.len()
+            && replaced
+                .iter()
+                .zip(&new_blocks)
+                .all(|((_, kind), new)| *kind == new.kind)
+        {
+            for ((id, _), new) in replaced.iter().zip(new_blocks.iter_mut()) {
+                new.id = *id;
+            }
+        }
+        self.next_id = self.next_id.max(next_id);
+        self.blocks.extend(new_blocks);
+        self.boundaries.extend(new_boundaries);
+        for mut block in suffix_blocks {
+            block.range.start = (block.range.start as isize + delta) as usize;
+            block.range.end = (block.range.end as isize + delta) as usize;
+            self.blocks.push(block);
+        }
+        self.boundaries.extend(suffix_boundaries);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scanner
+// ---------------------------------------------------------------------------
+
+/// Leaf construct currently open at the end of a scanned line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leaf {
+    None,
+    Paragraph,
+    Fence { ch: u8, len: usize },
+    Table,
+    Html(HtmlEnd),
+    IndentedCode,
+}
+
+/// How an HTML block terminates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HtmlEnd {
+    /// End when the line contains this marker (case-insensitive).
+    Marker(&'static str),
+    /// End at the next blank line (HTML block types 6 and 7).
+    BlankLine,
+}
+
+/// A recognized HTML block start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HtmlStart {
+    end: HtmlEnd,
+    /// CommonMark types 1-6 can interrupt a paragraph; type 7 cannot.
+    interrupts_paragraph: bool,
+}
+
+/// Parser state at a line boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScanState {
+    containers: Vec<Container>,
+    leaf: Leaf,
+}
+
+/// Block being accumulated.
+struct Builder {
+    id: u64,
+    kind: BlockKind,
+    start: usize,
+    end: usize,
+    boundary: Boundary,
+}
+
+struct Scanner<'a> {
+    buffer: &'a TextBuffer,
+    state: ScanState,
+    blocks: Vec<Block>,
+    boundaries: Vec<Boundary>,
+    next_id: u64,
+    current: Option<Builder>,
+    /// Leaf state at the start of the current line.
+    line_start_leaf: Leaf,
+    /// Whether the current line opened, closed or updated a container.
+    containers_changed: bool,
+    /// The open paragraph's last line contains a `|` (GFM table header test).
+    last_paragraph_line_has_pipe: bool,
+    /// Cell count of the open paragraph's last line, when it contains a `|`.
+    last_paragraph_cells: usize,
+    /// Char offset where the open paragraph's last line starts.
+    last_paragraph_line_start: usize,
+    /// First trailing blank line after indented code, trimmed on close.
+    pending_blank: Option<usize>,
+}
+
+impl<'a> Scanner<'a> {
+    fn resume(buffer: &'a TextBuffer, containers: Vec<Container>, next_id: u64) -> Self {
+        Self {
+            buffer,
+            state: ScanState {
+                containers,
+                leaf: Leaf::None,
+            },
+            blocks: Vec::new(),
+            boundaries: Vec::new(),
+            next_id,
+            current: None,
+            line_start_leaf: Leaf::None,
+            containers_changed: false,
+            last_paragraph_line_has_pipe: false,
+            last_paragraph_cells: 0,
+            last_paragraph_line_start: 0,
+            pending_blank: None,
+        }
+    }
+
+    /// Scan lines until `stop` accepts a clean line boundary.
+    ///
+    /// `stop` is called at the start of each line after the first with the
+    /// line's char offset and the current container stack; it is only called
+    /// when no leaf block or block is open, i.e. when the parse state is a
+    /// pure container stack. Returns the line reached (the stop line, or EOF).
+    fn scan_until(
+        &mut self,
+        from_line: usize,
+        mut stop: impl FnMut(usize, &ScanState) -> bool,
+    ) -> usize {
+        let total = self.buffer.len_lines();
+        let mut line = from_line;
+        while line < total {
+            if line > from_line && self.current.is_none() && self.state.leaf == Leaf::None {
+                let offset = self
+                    .buffer
+                    .line_to_char(line)
+                    .unwrap_or_else(|| self.buffer.len_chars());
+                if stop(offset, &self.state) {
+                    return line;
+                }
+            }
+            self.process(line);
+            line += 1;
+        }
+        self.finish();
+        line
+    }
+
+    fn finish(&mut self) {
+        self.close_current();
+    }
+
+    fn close_current(&mut self) {
+        // Trailing blank lines belong to indented code only when more code
+        // follows; trim them when the block actually ends.
+        if let Some(pending) = self.pending_blank.take() {
+            if let Some(current) = &mut self.current {
+                current.end = pending;
+            }
+        }
+        if let Some(current) = self.current.take() {
+            self.blocks.push(Block {
+                id: current.id,
+                kind: current.kind,
+                range: current.start..current.end,
+            });
+            self.boundaries.push(current.boundary);
+        }
+    }
+
+    fn start_block(&mut self, kind: BlockKind, start: usize, end: usize) {
+        debug_assert!(self.current.is_none());
+        let kind = public_kind(&self.state, kind);
+        let boundary = Boundary {
+            containers: self.state.containers.clone(),
+            convergeable: !self.containers_changed && self.line_start_leaf == Leaf::None,
+        };
+        self.current = Some(Builder {
+            id: self.next_id,
+            kind,
+            start,
+            end,
+            boundary,
+        });
+        self.next_id += 1;
+    }
+
+    fn append_line(&mut self, end: usize) {
+        if let Some(current) = &mut self.current {
+            current.end = end;
+        }
+    }
+
+    fn can_continue_lazily(&self, text: &str, pos: usize) -> bool {
+        let rest = text.get(pos..).unwrap_or("");
+        self.state.leaf == Leaf::Paragraph && !is_blank(rest) && !starts_new_block(rest, true)
+    }
+
+    fn process(&mut self, line: usize) {
+        let text = self.buffer.line(line).expect("line in range");
+        let start = self.buffer.line_to_char(line).expect("line start");
+        let end = self
+            .buffer
+            .line_to_char(line + 1)
+            .unwrap_or_else(|| self.buffer.len_chars());
+        let bytes = text.as_bytes();
+        self.line_start_leaf = self.state.leaf;
+        self.containers_changed = false;
+
+        // 1. Match the containers that are already open.
+        let mut pos = 0usize;
+        let mut matched = 0usize;
+        let mut lazy = false;
+        let mut new_item = false;
+        let mut saw_list_marker = false;
+        while matched < self.state.containers.len() {
+            let container = self.state.containers[matched];
+            match container.kind {
+                ContainerKind::BlockQuote => {
+                    let p = skip_spaces(bytes, pos, 3);
+                    if bytes.get(p) == Some(&b'>') {
+                        self.containers_changed = true;
+                        let container = &mut self.state.containers[matched];
+                        container.marker_indent = p;
+                        pos = p + 1;
+                        if matches!(bytes.get(pos), Some(b' ' | b'\t')) {
+                            pos += 1;
+                        }
+                        container.content_indent = pos;
+                        matched += 1;
+                    } else if !new_item && self.can_continue_lazily(&text, pos) {
+                        lazy = true;
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                ContainerKind::List { ordered, .. } => {
+                    if is_blank(text.get(pos..).unwrap_or("")) {
+                        matched += 1;
+                        continue;
+                    }
+                    let indent = count_spaces(bytes, pos);
+                    if pos + indent >= container.content_indent {
+                        pos = container.content_indent.min(text.len());
+                        matched += 1;
+                    } else if let Some(marker) = parse_list_marker(&text, pos + indent) {
+                        if marker.ordered != ordered {
+                            break;
+                        }
+                        self.containers_changed = true;
+                        let container = &mut self.state.containers[matched];
+                        container.marker_indent = pos + indent;
+                        container.content_indent = marker.content_start;
+                        container.kind = ContainerKind::List {
+                            ordered,
+                            task: marker.task,
+                        };
+                        pos = marker.content_start.min(text.len());
+                        matched += 1;
+                        new_item = true;
+                        saw_list_marker = true;
+                    } else if !new_item && self.can_continue_lazily(&text, pos) {
+                        lazy = true;
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 2. Close containers that no longer continue (lazy paragraph
+        //    continuation keeps them open).
+        if !lazy && matched < self.state.containers.len() {
+            self.containers_changed = true;
+            self.state.containers.truncate(matched);
+            if self.state.leaf != Leaf::None {
+                self.close_current();
+                self.state.leaf = Leaf::None;
+            }
+        }
+        if new_item {
+            self.close_current();
+            self.state.leaf = Leaf::None;
+        }
+
+        let content = text.get(pos..).unwrap_or("");
+
+        // 3. Continue the leaf that is open, if any.
+        match self.state.leaf {
+            Leaf::Fence { ch, len } => {
+                let p = skip_spaces(content.as_bytes(), 0, 3);
+                if fence_close(&content[p..], ch, len) {
+                    self.append_line(end);
+                    self.close_current();
+                    self.state.leaf = Leaf::None;
+                } else {
+                    self.append_line(end);
+                }
+                return;
+            }
+            Leaf::Html(html_end) => {
+                if html_end == HtmlEnd::BlankLine && is_blank(content) {
+                    self.close_current();
+                    self.state.leaf = Leaf::None;
+                } else {
+                    self.append_line(end);
+                    if html_ends(content, html_end) {
+                        self.close_current();
+                        self.state.leaf = Leaf::None;
+                    }
+                }
+                return;
+            }
+            Leaf::IndentedCode => {
+                let indent = count_spaces(content.as_bytes(), 0);
+                if is_blank(content) {
+                    if self.pending_blank.is_none() {
+                        self.pending_blank = Some(start);
+                    }
+                    self.append_line(end);
+                    return;
+                }
+                if indent >= 4 {
+                    self.pending_blank = None;
+                    self.append_line(end);
+                    return;
+                }
+                if let (Some(pending), Some(current)) =
+                    (self.pending_blank.take(), &mut self.current)
+                {
+                    current.end = pending;
+                }
+                self.close_current();
+                self.state.leaf = Leaf::None;
+            }
+            Leaf::Table => {
+                if !is_blank(content) && content.contains('|') && !starts_new_block(content, false)
+                {
+                    self.append_line(end);
+                    return;
+                }
+                self.close_current();
+                self.state.leaf = Leaf::None;
+            }
+            _ => {}
+        }
+
+        // 4. Blank line: ends paragraphs and tables, keeps containers.
+        if is_blank(content) {
+            if saw_list_marker && self.current.is_none() {
+                self.start_block(BlockKind::Paragraph, start, end);
+                self.append_line(end);
+                self.close_current();
+            } else {
+                self.close_current();
+                self.state.leaf = Leaf::None;
+            }
+            return;
+        }
+
+        // 5. Open new containers (blockquote first, then lists; a thematic
+        //    break or a setext underline wins over a list marker).
+        loop {
+            let rest = text.get(pos..).unwrap_or("");
+            let p = skip_spaces(rest.as_bytes(), 0, 3);
+            let after = &rest[p..];
+            if after.starts_with('>') {
+                self.close_current();
+                self.state.leaf = Leaf::None;
+                self.containers_changed = true;
+                let marker = pos + p;
+                pos = marker + 1;
+                if matches!(text.as_bytes().get(pos), Some(b' ' | b'\t')) {
+                    pos += 1;
+                }
+                self.state.containers.push(Container {
+                    kind: ContainerKind::BlockQuote,
+                    content_indent: pos,
+                    marker_indent: marker,
+                });
+                continue;
+            }
+            if self.state.leaf == Leaf::Paragraph && setext_level(after).is_some() {
+                break;
+            }
+            if is_thematic_break(after) {
+                break;
+            }
+            if let Some(marker) = parse_list_marker(&text, pos + p) {
+                // CommonMark: a list interrupts a paragraph only if the item
+                // is non-empty and an ordered list starts at 1.
+                if self.state.leaf == Leaf::Paragraph
+                    && !marker_interrupts_paragraph(&marker, &text)
+                {
+                    break;
+                }
+                self.close_current();
+                self.state.leaf = Leaf::None;
+                self.containers_changed = true;
+                self.state.containers.push(Container {
+                    kind: ContainerKind::List {
+                        ordered: marker.ordered,
+                        task: marker.task,
+                    },
+                    content_indent: marker.content_start,
+                    marker_indent: pos + p,
+                });
+                pos = marker.content_start.min(text.len());
+                continue;
+            }
+            break;
+        }
+
+        // 6. Start or continue a leaf.
+        let rest = text.get(pos..).unwrap_or("");
+        let indent = count_spaces(rest.as_bytes(), 0);
+        let body = &rest[indent..];
+
+        if indent < 4 {
+            if let Some(level) = atx_heading(body) {
+                self.close_current();
+                self.state.leaf = Leaf::None;
+                self.start_block(BlockKind::AtxHeading(level), start, end);
+                self.append_line(end);
+                self.close_current();
+                return;
+            }
+            if let Some((ch, len)) = fence_open(body) {
+                self.close_current();
+                self.state.leaf = Leaf::Fence { ch, len };
+                self.start_block(BlockKind::FencedCode, start, end);
+                self.append_line(end);
+                return;
+            }
+            if let Some(html) = html_start(body) {
+                // Type 7 cannot interrupt a paragraph; types 1-6 can.
+                if self.state.leaf != Leaf::Paragraph || html.interrupts_paragraph {
+                    self.close_current();
+                    self.state.leaf = Leaf::Html(html.end);
+                    self.start_block(BlockKind::HtmlBlock, start, end);
+                    self.append_line(end);
+                    if html_ends(body, html.end) {
+                        self.close_current();
+                        self.state.leaf = Leaf::None;
+                    }
+                    return;
+                }
+            }
+            if self.state.leaf == Leaf::Paragraph {
+                if let Some(level) = setext_level(body) {
+                    if let Some(current) = &mut self.current {
+                        current.kind = public_kind(&self.state, BlockKind::SetextHeading(level));
+                    }
+                    self.append_line(end);
+                    self.close_current();
+                    self.state.leaf = Leaf::None;
+                    return;
+                }
+            }
+            if is_thematic_break(body) {
+                self.close_current();
+                self.state.leaf = Leaf::None;
+                self.start_block(BlockKind::ThematicBreak, start, end);
+                self.append_line(end);
+                self.close_current();
+                return;
+            }
+            if self.state.leaf != Leaf::Paragraph && is_reference_definition(body) {
+                self.close_current();
+                self.state.leaf = Leaf::None;
+                self.start_block(BlockKind::ReferenceDefinition, start, end);
+                self.append_line(end);
+                self.close_current();
+                return;
+            }
+            if self.state.leaf == Leaf::Paragraph
+                && self.last_paragraph_line_has_pipe
+                && is_table_delimiter(body)
+                && cell_count(body) == self.last_paragraph_cells
+            {
+                self.promote_paragraph_to_table(end);
+                return;
+            }
+        }
+
+        if indent >= 4 && self.state.leaf != Leaf::Paragraph {
+            self.close_current();
+            self.state.leaf = Leaf::IndentedCode;
+            self.start_block(BlockKind::IndentedCode, start, end);
+            self.append_line(end);
+            return;
+        }
+
+        if self.state.leaf == Leaf::Paragraph {
+            self.append_line(end);
+        } else {
+            self.close_current();
+            self.state.leaf = Leaf::Paragraph;
+            self.start_block(BlockKind::Paragraph, start, end);
+            self.append_line(end);
+        }
+        self.last_paragraph_line_start = start;
+        self.last_paragraph_line_has_pipe = body.contains('|');
+        self.last_paragraph_cells = if self.last_paragraph_line_has_pipe {
+            cell_count(body)
+        } else {
+            0
+        };
+    }
+
+    /// Turn the open paragraph into a table: the header row is the paragraph's
+    /// last line, so a multi-line paragraph is split there.
+    fn promote_paragraph_to_table(&mut self, end: usize) {
+        let table_kind = public_kind(&self.state, BlockKind::Table);
+        let header_start = self.last_paragraph_line_start;
+        let paragraph_start = self.current.as_ref().map(|current| current.start);
+        if let (Some(paragraph_start), Some(current)) = (paragraph_start, &mut self.current) {
+            if paragraph_start < header_start {
+                current.end = header_start;
+                self.close_current();
+                self.start_block(table_kind, header_start, end);
+                self.append_line(end);
+                self.state.leaf = Leaf::Table;
+                return;
+            }
+        }
+        if let Some(current) = &mut self.current {
+            current.kind = table_kind;
+        }
+        self.append_line(end);
+        self.state.leaf = Leaf::Table;
+    }
+}
+
+fn full_scan(buffer: &TextBuffer) -> (Vec<Block>, Vec<Boundary>) {
+    let mut scanner = Scanner::resume(buffer, Vec::new(), 0);
+    for line in 0..buffer.len_lines() {
+        scanner.process(line);
+    }
+    scanner.finish();
+    (scanner.blocks, scanner.boundaries)
+}
+
+fn public_kind(state: &ScanState, leaf: BlockKind) -> BlockKind {
+    match state.containers.first().map(|container| container.kind) {
+        Some(ContainerKind::BlockQuote) => BlockKind::BlockQuote,
+        Some(ContainerKind::List { ordered, task }) => match (task, ordered) {
+            (true, _) => BlockKind::TaskList,
+            (false, true) => BlockKind::OrderedList,
+            (false, false) => BlockKind::UnorderedList,
+        },
+        None => leaf,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Line-level helpers
+// ---------------------------------------------------------------------------
+
+fn skip_spaces(bytes: &[u8], mut pos: usize, max: usize) -> usize {
+    let mut count = 0;
+    while count < max && bytes.get(pos) == Some(&b' ') {
+        pos += 1;
+        count += 1;
+    }
+    pos
+}
+
+fn count_spaces(bytes: &[u8], mut pos: usize) -> usize {
+    let start = pos;
+    while matches!(bytes.get(pos), Some(b' ' | b'\t')) {
+        pos += 1;
+    }
+    pos - start
+}
+
+fn is_blank(text: &str) -> bool {
+    text.chars().all(|ch| ch == ' ' || ch == '\t')
+}
+
+fn atx_heading(text: &str) -> Option<u8> {
+    let bytes = text.as_bytes();
+    let mut level = 0usize;
+    while level < 6 && bytes.get(level) == Some(&b'#') {
+        level += 1;
+    }
+    if level == 0 {
+        return None;
+    }
+    match bytes.get(level) {
+        None | Some(b' ' | b'\t') => Some(level as u8),
+        _ => None,
+    }
+}
+
+fn fence_open(text: &str) -> Option<(u8, usize)> {
+    let bytes = text.as_bytes();
+    let ch = *bytes.first()?;
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let mut len = 0;
+    while bytes.get(len) == Some(&ch) {
+        len += 1;
+    }
+    if len < 3 {
+        return None;
+    }
+    // A backtick fence's info string may not contain backticks.
+    if ch == b'`' && text[len..].contains('`') {
+        return None;
+    }
+    Some((ch, len))
+}
+
+fn fence_close(text: &str, ch: u8, open_len: usize) -> bool {
+    let bytes = text.as_bytes();
+    let mut len = 0;
+    while bytes.get(len) == Some(&ch) {
+        len += 1;
+    }
+    len >= open_len && text[len..].chars().all(|c| c == ' ' || c == '\t')
+}
+
+fn is_thematic_break(text: &str) -> bool {
+    let mut marker = None;
+    let mut count = 0usize;
+    for ch in text.chars() {
+        match ch {
+            ' ' | '\t' => continue,
+            '-' | '*' | '_' => {
+                if marker.is_some_and(|prev| prev != ch) {
+                    return false;
+                }
+                marker = Some(ch);
+                count += 1;
+            }
+            _ => return false,
+        }
+    }
+    count >= 3
+}
+
+fn setext_level(text: &str) -> Option<u8> {
+    let trimmed = text.trim_end_matches([' ', '\t']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().all(|ch| ch == '=') {
+        Some(1)
+    } else if trimmed.chars().all(|ch| ch == '-') {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+struct ListMarker {
+    ordered: bool,
+    /// Ordered-list start number (0 for bullets).
+    start: u64,
+    task: bool,
+    /// Byte column where the item content starts.
+    content_start: usize,
+}
+
+fn parse_list_marker(text: &str, pos: usize) -> Option<ListMarker> {
+    let bytes = text.as_bytes();
+    let mut i = pos;
+    let mut start = 0u64;
+    let ordered = match bytes.get(i) {
+        Some(b'-' | b'+' | b'*') => {
+            i += 1;
+            false
+        }
+        Some(ch) if ch.is_ascii_digit() => {
+            let digits_start = i;
+            while matches!(bytes.get(i), Some(ch) if ch.is_ascii_digit()) && i - digits_start < 9 {
+                i += 1;
+            }
+            start = text[digits_start..i].parse().unwrap_or(1);
+            match bytes.get(i) {
+                Some(b'.' | b')') => i += 1,
+                _ => return None,
+            }
+            true
+        }
+        _ => return None,
+    };
+    // The marker must be followed by whitespace or the end of the line.
+    match bytes.get(i) {
+        None => {}
+        Some(b' ' | b'\t') => {}
+        _ => return None,
+    }
+    let marker_end = i;
+    let mut content_start = i;
+    let mut spaces = 0usize;
+    while spaces < 5 && matches!(bytes.get(content_start), Some(b' ' | b'\t')) {
+        content_start += 1;
+        spaces += 1;
+    }
+    // An empty item, or 5+ spaces after the marker, puts content one column
+    // after the marker.
+    if spaces == 0 || spaces > 4 {
+        content_start = marker_end + 1;
+    }
+    let rest = text.get(content_start..).unwrap_or("");
+    let task = !ordered && is_task_marker(rest);
+    Some(ListMarker {
+        ordered,
+        start,
+        task,
+        content_start,
+    })
+}
+
+/// CommonMark: a list interrupts a paragraph only when the item is not empty
+/// and an ordered list starts at 1.
+fn marker_interrupts_paragraph(marker: &ListMarker, text: &str) -> bool {
+    let empty = text.get(marker.content_start..).map_or(true, is_blank);
+    !empty && (!marker.ordered || marker.start == 1)
+}
+
+fn is_task_marker(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    matches!(
+        bytes,
+        [b'[', b' ', b']', ..] | [b'[', b'x' | b'X', b']', ..]
+    ) && matches!(bytes.get(3), None | Some(b' ' | b'\t'))
+}
+
+fn is_reference_definition(text: &str) -> bool {
+    if !text.starts_with('[') {
+        return false;
+    }
+    let Some(close) = text.find("]:") else {
+        return false;
+    };
+    if close <= 1 {
+        return false;
+    }
+    !text[close + 2..].trim_start().is_empty()
+}
+
+fn html_start(text: &str) -> Option<HtmlStart> {
+    let lower = text.to_ascii_lowercase();
+    if text.starts_with("<!--") {
+        return Some(HtmlStart {
+            end: HtmlEnd::Marker("-->"),
+            interrupts_paragraph: true,
+        });
+    }
+    if text.starts_with("<?") {
+        return Some(HtmlStart {
+            end: HtmlEnd::Marker("?>"),
+            interrupts_paragraph: true,
+        });
+    }
+    if text.starts_with("<![CDATA[") {
+        return Some(HtmlStart {
+            end: HtmlEnd::Marker("]]>"),
+            interrupts_paragraph: true,
+        });
+    }
+    if text.starts_with("<!") {
+        return Some(HtmlStart {
+            end: HtmlEnd::Marker(">"),
+            interrupts_paragraph: true,
+        });
+    }
+    for (tag, end) in [
+        ("<script", "</script>"),
+        ("<pre", "</pre>"),
+        ("<style", "</style>"),
+        ("<textarea", "</textarea>"),
+    ] {
+        if let Some(rest) = lower.strip_prefix(tag) {
+            // The tag name must end here (`<scriptx>` is not a script tag).
+            if matches!(rest.chars().next(), None | Some(' ' | '\t' | '>' | '/')) {
+                return Some(HtmlStart {
+                    end: HtmlEnd::Marker(end),
+                    interrupts_paragraph: true,
+                });
+            }
+        }
+    }
+    let (tag, after) = html_tag_name(&lower)?;
+    if HTML_BLOCK_TAGS.contains(&tag)
+        && matches!(
+            lower.as_bytes().get(after),
+            None | Some(b' ' | b'\t' | b'>' | b'/')
+        )
+    {
+        return Some(HtmlStart {
+            end: HtmlEnd::BlankLine,
+            interrupts_paragraph: true,
+        });
+    }
+    // Type 7: a complete open or closing tag alone on the line. It cannot
+    // interrupt a paragraph.
+    if complete_tag_alone(text) {
+        return Some(HtmlStart {
+            end: HtmlEnd::BlankLine,
+            interrupts_paragraph: false,
+        });
+    }
+    None
+}
+
+/// Tag name and the byte offset just past it, for text starting with `<`.
+fn html_tag_name(text: &str) -> Option<(&str, usize)> {
+    let mut i = 1; // skip '<'
+    if text.as_bytes().get(i) == Some(&b'/') {
+        i += 1;
+    }
+    let start = i;
+    if !text
+        .as_bytes()
+        .get(i)
+        .is_some_and(|byte| byte.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    while text
+        .as_bytes()
+        .get(i)
+        .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+    {
+        i += 1;
+    }
+    Some((&text[start..i], i))
+}
+
+/// Whether the line is exactly one complete open or closing tag (plus
+/// trailing whitespace), ignoring `>` inside quoted attribute values.
+fn complete_tag_alone(text: &str) -> bool {
+    let Some((_, mut i)) = html_tag_name(text) else {
+        return false;
+    };
+    let mut quote = None;
+    while let Some(ch) = text[i..].chars().next() {
+        match quote {
+            Some(open) => {
+                if ch == open {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '"' | '\'' => quote = Some(ch),
+                '>' => {
+                    return text[i + 1..].chars().all(|c| c == ' ' || c == '\t');
+                }
+                _ => {}
+            },
+        }
+        i += ch.len_utf8();
+    }
+    false
+}
+
+fn html_ends(text: &str, end: HtmlEnd) -> bool {
+    match end {
+        HtmlEnd::Marker(marker) => text.to_ascii_lowercase().contains(marker),
+        HtmlEnd::BlankLine => false,
+    }
+}
+
+const HTML_BLOCK_TAGS: &[&str] = &[
+    "address",
+    "article",
+    "aside",
+    "base",
+    "basefont",
+    "blockquote",
+    "body",
+    "caption",
+    "center",
+    "col",
+    "colgroup",
+    "dd",
+    "details",
+    "dialog",
+    "dir",
+    "div",
+    "dl",
+    "dt",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "frame",
+    "frameset",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "head",
+    "header",
+    "hr",
+    "html",
+    "iframe",
+    "legend",
+    "li",
+    "link",
+    "main",
+    "menu",
+    "menuitem",
+    "nav",
+    "noframes",
+    "ol",
+    "optgroup",
+    "option",
+    "p",
+    "param",
+    "search",
+    "section",
+    "summary",
+    "table",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "title",
+    "tr",
+    "track",
+    "ul",
+];
+
+fn split_cells(text: &str) -> Vec<&str> {
+    let trimmed = text.trim();
+    let trimmed = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let trimmed = trimmed.strip_suffix('|').unwrap_or(trimmed);
+    trimmed.split('|').collect()
+}
+
+fn cell_count(text: &str) -> usize {
+    split_cells(text).len()
+}
+
+fn is_table_delimiter(text: &str) -> bool {
+    if !text.contains('|') {
+        return false;
+    }
+    split_cells(text).iter().all(|cell| {
+        let cell = cell.trim();
+        let cell = cell.strip_prefix(':').unwrap_or(cell);
+        let cell = cell.strip_suffix(':').unwrap_or(cell);
+        !cell.is_empty() && cell.chars().all(|ch| ch == '-')
+    })
+}
+
+/// Whether `text` would start a new block, for lazy-continuation and table
+/// continuation decisions.
+///
+/// `in_paragraph` enables the CommonMark interruption rules: type-7 HTML and
+/// non-qualifying list items do not interrupt a paragraph, and a setext
+/// underline is never a lazy-continuation boundary.
+fn starts_new_block(text: &str, in_paragraph: bool) -> bool {
+    let bytes = text.as_bytes();
+    let p = skip_spaces(bytes, 0, 3);
+    let rest = &text[p..];
+    atx_heading(rest).is_some()
+        || fence_open(rest).is_some()
+        || is_thematic_break(rest)
+        || parse_list_marker(text, p)
+            .is_some_and(|marker| !in_paragraph || marker_interrupts_paragraph(&marker, text))
+        || rest.starts_with('>')
+        || html_start(rest).is_some_and(|html| !in_paragraph || html.interrupts_paragraph)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn index(text: &str) -> BlockIndex {
+        BlockIndex::new(text)
+    }
+
+    fn kinds(index: &BlockIndex) -> Vec<BlockKind> {
+        index.blocks().iter().map(|block| block.kind).collect()
+    }
+
+    fn sources(index: &BlockIndex) -> Vec<String> {
+        index
+            .blocks()
+            .iter()
+            .map(|block| index.text_buffer().slice(block.range.clone()))
+            .collect()
+    }
+
+    fn containers(index: &BlockIndex) -> Vec<Vec<Container>> {
+        (0..index.blocks().len())
+            .map(|i| index.block_containers(i).expect("containers").to_vec())
+            .collect()
+    }
+
+    /// Blocks must be ordered, in range and non-overlapping.
+    fn assert_valid(index: &BlockIndex) {
+        let len = index.text_buffer().len_chars();
+        let mut previous_end = 0usize;
+        for block in index.blocks() {
+            assert!(
+                block.range.start <= block.range.end,
+                "inverted range {:?}",
+                block.range
+            );
+            assert!(
+                block.range.end <= len,
+                "range {:?} out of document",
+                block.range
+            );
+            assert!(
+                previous_end <= block.range.start,
+                "blocks overlap at {:?}",
+                block.range
+            );
+            previous_end = block.range.end;
+        }
+    }
+
+    #[test]
+    fn empty_document_has_no_blocks() {
+        let index = index("");
+        assert!(index.blocks().is_empty());
+        assert!(index.full_parse().is_empty());
+        assert_valid(&index);
+    }
+
+    #[test]
+    fn paragraphs_merge_lines_and_split_on_blank_lines() {
+        let index = index("alpha\nbeta\n\ngamma\n");
+        assert_eq!(kinds(&index), vec![BlockKind::Paragraph; 2]);
+        assert_eq!(sources(&index), vec!["alpha\nbeta\n", "gamma\n"]);
+        assert_valid(&index);
+    }
+
+    #[test]
+    fn atx_headings_carry_their_level() {
+        let index = index("# one\n\n### three\n\n###### six\n\n####### seven\n");
+        assert_eq!(
+            kinds(&index),
+            vec![
+                BlockKind::AtxHeading(1),
+                BlockKind::AtxHeading(3),
+                BlockKind::AtxHeading(6),
+                BlockKind::Paragraph,
+            ]
+        );
+        assert_valid(&index);
+    }
+
+    #[test]
+    fn setext_headings_promote_paragraphs() {
+        let index = index("title\n=====\n\nsubtitle\n---\n\nplain\n");
+        assert_eq!(
+            kinds(&index),
+            vec![
+                BlockKind::SetextHeading(1),
+                BlockKind::SetextHeading(2),
+                BlockKind::Paragraph,
+            ]
+        );
+        assert_eq!(
+            sources(&index),
+            vec!["title\n=====\n", "subtitle\n---\n", "plain\n"]
+        );
+    }
+
+    #[test]
+    fn setext_underline_can_follow_a_multi_line_paragraph() {
+        let index = index("first\nsecond\n===\n");
+        assert_eq!(kinds(&index), vec![BlockKind::SetextHeading(1)]);
+        assert_eq!(sources(&index), vec!["first\nsecond\n===\n"]);
+    }
+
+    #[test]
+    fn thematic_breaks_are_recognized_before_list_markers() {
+        let index = index("---\n\n***\n\n___\n\n- - -\n");
+        assert_eq!(kinds(&index), vec![BlockKind::ThematicBreak; 4]);
+        assert_valid(&index);
+    }
+
+    #[test]
+    fn fenced_code_spans_until_the_matching_fence() {
+        let text = "```rust\n# not a heading\n```\n\n~~~\n```\nlonger:\n~~~~\n\npara\n";
+        let index = index(text);
+        assert_eq!(
+            kinds(&index),
+            vec![
+                BlockKind::FencedCode,
+                BlockKind::FencedCode,
+                BlockKind::Paragraph,
+            ]
+        );
+        assert_eq!(
+            sources(&index),
+            vec![
+                "```rust\n# not a heading\n```\n",
+                "~~~\n```\nlonger:\n~~~~\n",
+                "para\n",
+            ]
+        );
+    }
+
+    #[test]
+    fn unclosed_fence_runs_to_end_of_document() {
+        let index = index("```\ncode\n\nstill code\n");
+        assert_eq!(kinds(&index), vec![BlockKind::FencedCode]);
+        assert_eq!(sources(&index), vec!["```\ncode\n\nstill code\n"]);
+    }
+
+    #[test]
+    fn indented_code_drops_trailing_blank_lines() {
+        let index = index("    code\n    more\n\ntext\n");
+        assert_eq!(
+            kinds(&index),
+            vec![BlockKind::IndentedCode, BlockKind::Paragraph]
+        );
+        assert_eq!(sources(&index), vec!["    code\n    more\n", "text\n"]);
+    }
+
+    #[test]
+    fn lists_split_on_items_and_classify_their_flavor() {
+        let index = index("- one\n- two\n\n1. first\n2. second\n\n- [ ] todo\n- [x] done\n");
+        assert_eq!(
+            kinds(&index),
+            vec![
+                BlockKind::UnorderedList,
+                BlockKind::UnorderedList,
+                BlockKind::OrderedList,
+                BlockKind::OrderedList,
+                BlockKind::TaskList,
+                BlockKind::TaskList,
+            ]
+        );
+    }
+
+    #[test]
+    fn nested_lists_record_their_container_stack() {
+        let index = index("- one\n  - two\n- three\n");
+        assert_eq!(kinds(&index), vec![BlockKind::UnorderedList; 3]);
+        let paths = containers(&index);
+        assert_eq!(paths[0].len(), 1);
+        assert_eq!(paths[1].len(), 2);
+        assert_eq!(paths[2].len(), 1);
+        assert!(paths.iter().flatten().all(|container| matches!(
+            container.kind,
+            ContainerKind::List {
+                ordered: false,
+                task: false
+            }
+        )));
+    }
+
+    #[test]
+    fn blockquote_nesting_is_tracked_and_lazy_lines_continue() {
+        let index = index("> outer\n> > inner\n> back\n");
+        assert_eq!(kinds(&index), vec![BlockKind::BlockQuote; 2]);
+        let paths = containers(&index);
+        assert_eq!(paths[0].len(), 1);
+        assert_eq!(paths[1].len(), 2);
+        // The third line lazily continues the nested paragraph.
+        assert_eq!(sources(&index), vec!["> outer\n", "> > inner\n> back\n"]);
+    }
+
+    #[test]
+    fn list_inside_blockquote_keeps_the_outermost_kind() {
+        let index = index("> - item\n>   more\n");
+        assert_eq!(kinds(&index), vec![BlockKind::BlockQuote]);
+        let path = &containers(&index)[0];
+        assert_eq!(path.len(), 2);
+        assert_eq!(path[0].kind, ContainerKind::BlockQuote);
+        assert!(matches!(path[1].kind, ContainerKind::List { .. }));
+    }
+
+    #[test]
+    fn gfm_table_spans_header_delimiter_and_rows() {
+        let index = index("| a | b |\n|---|---|\n| 1 | 2 |\n\npara\n");
+        assert_eq!(kinds(&index), vec![BlockKind::Table, BlockKind::Paragraph]);
+        assert_eq!(sources(&index)[0], "| a | b |\n|---|---|\n| 1 | 2 |\n");
+    }
+
+    #[test]
+    fn table_start_splits_a_preceding_paragraph() {
+        let index = index("intro\n| a | b |\n|---|---|\n| 1 | 2 |\n");
+        assert_eq!(kinds(&index), vec![BlockKind::Paragraph, BlockKind::Table]);
+        assert_eq!(
+            sources(&index),
+            vec!["intro\n", "| a | b |\n|---|---|\n| 1 | 2 |\n"]
+        );
+    }
+
+    #[test]
+    fn reference_definitions_are_their_own_blocks() {
+        let index = index("[foo]: /url\n\n[bar]: /other \"title\"\n");
+        assert_eq!(kinds(&index), vec![BlockKind::ReferenceDefinition; 2]);
+    }
+
+    #[test]
+    fn html_blocks_end_at_their_terminator_or_blank_line() {
+        let index = index("<div>\ncontent\n</div>\n\n<!-- comment -->\nafter\n");
+        assert_eq!(
+            kinds(&index),
+            vec![
+                BlockKind::HtmlBlock,
+                BlockKind::HtmlBlock,
+                BlockKind::Paragraph
+            ]
+        );
+        assert_eq!(sources(&index)[0], "<div>\ncontent\n</div>\n");
+        assert_eq!(sources(&index)[1], "<!-- comment -->\n");
+    }
+
+    #[test]
+    fn task_marker_sets_the_task_kind() {
+        let index = index("- [ ] todo\n- [x] done\n");
+        assert_eq!(kinds(&index), vec![BlockKind::TaskList; 2]);
+    }
+}

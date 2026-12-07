@@ -133,6 +133,9 @@ docs/assets/readme/*-imagegen-concept.png
 *.orig
 *.rej
 
+# Swarm scratch (kept for later cleanup, not tracked)
+.swarm/scratch/
+
 # OKF per-clone state (tracked: config.json, lint.py, githooks/)
 .okf/last-update.json
 .okf/session-head

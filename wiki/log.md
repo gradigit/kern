@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-07] unit | KU-win-004 block index accepted
+- Block index + incremental Markdown reparser with a proven incremental==full invariant, pulldown-cmark differential oracle, and honest mid-document ratio (0.11 ms vs 28.3 ms, ~268x; worst case ~1x). Two S1 defects found by adversarial review were fixed and re-verified.
+
 ## [2026-12-07] unit | KU-win-003 benchmark harness accepted
 - `kern-bench` v2: fixture SHA-256, environment record, R-7 percentiles, variance gate (n>=3, CV<=10%), noise-aware baseline regression, JSON schema v2, exit codes 0/1/2. 85 tests, clippy/fmt clean.
 
