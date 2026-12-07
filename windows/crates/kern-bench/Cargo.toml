@@ -4,8 +4,11 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Benchmark binary for the portable Kern core (rope buffer, Markdown parse, edit latency)"
+description = "Claim-safe benchmark harness for the portable Kern core (rope buffer, Markdown parse, edit latency)"
 
 [dependencies]
 kern-core.workspace = true
 ropey.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"

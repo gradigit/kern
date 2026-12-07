@@ -1,263 +1,210 @@
-//! Benchmark binary for the portable Kern core.
+//! Claim-safe benchmark harness for the portable Kern core.
 //!
-//! Resolves the repository root from `CARGO_MANIFEST_DIR` (searching ancestors
-//! for the fixture, never hardcoding a path), then reports document size, rope
-//! build time, Markdown parse time, and 2,000 random edits for the rope vs a
-//! flat `String` vs a flat `Vec<char>`. Every timing is the best of 3 runs.
+//! Every run records the fixture SHA-256 and the environment, warms up,
+//! takes N measured samples per metric, and reports R type-7 percentiles
+//! with a coefficient-of-variation gate. `--baseline` turns the run into a
+//! regression gate; `--save-baseline` writes the baseline file.
 //!
-//! `KERN_BENCH_FIXTURE` overrides the fixture path (absolute, or relative to
-//! the repository root).
+//! Exit codes: 0 pass, 1 gate/regression/equivalence failure, 2 error.
 
 #![forbid(unsafe_code)]
 
-use std::hint::black_box;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+mod bench;
+mod cli;
+mod env;
+mod gate;
+mod metrics;
+mod report;
 
-use kern_core::count_events;
-use kern_core::rng::SplitMix64;
-use ropey::Rope;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-const FIXTURE: &str = "test-fixtures/native-editor-benchmark.md";
-const FIXTURE_ENV: &str = "KERN_BENCH_FIXTURE";
-const EDITS: usize = 2000;
-const RUNS: usize = 3;
-const EDIT_SEED: u64 = 0xB0FF_5EED;
+use metrics::MetricStats;
+use report::{
+    BenchConfig, BenchReport, DocumentRecord, FixtureRecord, MEASUREMENT_MODE, SCHEMA_VERSION, TOOL,
+};
 
-/// One pre-generated edit, addressed by char offset so every buffer replays
-/// exactly the same sequence.
-#[derive(Debug, Clone)]
-enum Edit {
-    Insert { at: usize, text: String },
-    Delete { at: usize, len: usize },
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(message) => {
+            eprintln!("kern-bench: error: {message}");
+            ExitCode::from(2)
+        }
+    }
 }
 
-fn repo_root() -> PathBuf {
-    let start = Path::new(env!("CARGO_MANIFEST_DIR"));
-    start
-        .ancestors()
-        .find(|dir| dir.join("test-fixtures").is_dir())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| {
-            panic!(
-                "could not find repo root with a test-fixtures/ directory above {}",
-                start.display()
+fn run() -> Result<ExitCode, String> {
+    let options = match cli::parse(std::env::args().skip(1))? {
+        Some(options) => options,
+        None => {
+            write_stdout(cli::usage())?;
+            return Ok(ExitCode::SUCCESS);
+        }
+    };
+
+    let root = env::repo_root()?;
+    let (fixture_path, fixture_label) = env::fixture_path(&root);
+    let fixture_bytes = fs::read(&fixture_path)
+        .map_err(|err| format!("failed to read fixture {}: {err}", fixture_path.display()))?;
+    let fixture_sha256 = env::sha256_hex(&fixture_bytes);
+    let text = String::from_utf8(fixture_bytes).map_err(|err| {
+        format!(
+            "fixture {} is not valid UTF-8: {err}",
+            fixture_path.display()
+        )
+    })?;
+
+    let metric_names: Vec<&str> = bench::Metric::ALL
+        .iter()
+        .map(|metric| metric.name())
+        .collect();
+
+    // Fail fast on an unusable baseline: validating after the run would
+    // waste the whole measurement.
+    let baseline = match &options.baseline {
+        Some(path) => {
+            let raw = fs::read_to_string(path)
+                .map_err(|err| format!("failed to read baseline {}: {err}", path.display()))?;
+            let baseline = BenchReport::from_json(&raw)?;
+            gate::validate_baseline(
+                &baseline,
+                &fixture_sha256,
+                bench::EDITS,
+                bench::EDIT_SEED,
+                &metric_names,
             )
-        })
-}
-
-/// Fixture path: `KERN_BENCH_FIXTURE` when set (absolute or repo-relative),
-/// otherwise the default benchmark fixture.
-fn fixture_path(root: &Path) -> (PathBuf, String) {
-    match std::env::var_os(FIXTURE_ENV) {
-        Some(value) if !value.is_empty() => {
-            let label = value.to_string_lossy().into_owned();
-            let path = PathBuf::from(value);
-            let path = if path.is_absolute() {
-                path
-            } else {
-                root.join(path)
-            };
-            (path, label)
+            .map_err(|err| format!("baseline {}: {err}", path.display()))?;
+            Some(baseline)
         }
-        _ => (root.join(FIXTURE), FIXTURE.to_string()),
+        None => None,
+    };
+
+    let workload = bench::Workload::new(text, bench::EDITS, bench::EDIT_SEED);
+    let environment = env::capture_environment(&root);
+
+    // Warmup passes are discarded: they pay allocator and branch-predictor
+    // warmup so the measured samples are not dominated by first-run effects.
+    for _ in 0..options.warmup {
+        workload.run_once()?;
     }
-}
 
-/// Best (minimum) of `RUNS` timings of `f`.
-fn best_of(runs: usize, mut f: impl FnMut() -> Duration) -> Duration {
-    (0..runs).map(|_| f()).min().expect("runs must be non-zero")
-}
+    let mut samples: BTreeMap<&'static str, Vec<f64>> = BTreeMap::new();
+    let mut repetitions: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    for _ in 0..options.runs {
+        for sample in workload.run_once()? {
+            let name = sample.metric.name();
+            samples
+                .entry(name)
+                .or_default()
+                .push(sample.duration.as_secs_f64() * 1000.0);
+            repetitions
+                .entry(name.to_string())
+                .or_default()
+                .push(sample.repetitions);
+        }
+    }
 
-fn millis(duration: Duration) -> f64 {
-    duration.as_secs_f64() * 1000.0
-}
+    let mut metric_stats: BTreeMap<String, MetricStats> = BTreeMap::new();
+    for (name, values) in samples {
+        let stats = MetricStats::from_samples(&values)
+            .ok_or_else(|| format!("no samples recorded for `{name}`"))?;
+        stats.validate().map_err(|err| format!("{name}: {err}"))?;
+        metric_stats.insert(name.to_string(), stats);
+    }
 
-/// Generate `count` mixed insert/delete edits against a shadow document length
-/// so every edit is in range for the real document too.
-fn generate_edits(initial_len: usize, count: usize, seed: u64) -> Vec<Edit> {
-    let mut rng = SplitMix64::new(seed);
-    let mut shadow_len = initial_len;
-    let mut edits = Vec::with_capacity(count);
+    let variance_gate = gate::variance_gate(&metric_stats, options.runs, options.max_cv_pct);
 
-    for _ in 0..count {
-        let do_insert = shadow_len == 0 || rng.below(100) < 50;
-        if do_insert {
-            let at = rng.below(shadow_len + 1);
-            let text_len = 1 + rng.below(8);
-            let text: String = (0..text_len)
-                .map(|_| {
-                    if rng.below(10) == 0 {
-                        ['é', '中', '🙂'][rng.below(3)]
-                    } else {
-                        ['a', 'b', 'c', 'x', ' ', '\n'][rng.below(6)]
-                    }
-                })
-                .collect();
-            shadow_len += text.chars().count();
-            edits.push(Edit::Insert { at, text });
+    let mut report = BenchReport {
+        schema_version: SCHEMA_VERSION,
+        tool: TOOL.to_string(),
+        generated_unix_s: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0),
+        measurement_mode: MEASUREMENT_MODE.to_string(),
+        fixture: FixtureRecord {
+            path: fixture_label,
+            sha256: fixture_sha256,
+            bytes: workload.doc_bytes,
+        },
+        document: DocumentRecord {
+            bytes: workload.doc_bytes,
+            chars: workload.doc_chars,
+            lines: workload.doc_lines,
+            parse_events: workload.parse_events,
+        },
+        environment,
+        config: BenchConfig {
+            runs: options.runs,
+            warmup: options.warmup,
+            edits: bench::EDITS,
+            edit_seed: bench::EDIT_SEED,
+            batch_budget_ms: bench::MIN_BATCH.as_millis() as u64,
+        },
+        edit_equivalence: workload.equivalence,
+        metrics: metric_stats,
+        batch_repetitions: repetitions,
+        variance_gate,
+        baseline: None,
+    };
+
+    if let (Some(path), Some(baseline)) = (&options.baseline, &baseline) {
+        let comparison = gate::compare_baseline(
+            baseline,
+            &report,
+            &path.display().to_string(),
+            options.threshold_pct.unwrap_or(cli::DEFAULT_THRESHOLD_PCT),
+        )?;
+        report.baseline = Some(comparison);
+    }
+
+    let output = if options.json {
+        format!("{}\n", report.to_json_pretty()?)
+    } else {
+        report.table()
+    };
+    write_stdout(&output)?;
+
+    // A baseline must describe a claim-safe run: never persist one from a
+    // failed gate or a failed equivalence check.
+    if let Some(path) = &options.save_baseline {
+        if report.variance_gate.passed && report.edit_equivalence {
+            fs::write(path, report.to_json_pretty()?)
+                .map_err(|err| format!("failed to write baseline {}: {err}", path.display()))?;
         } else {
-            let at = rng.below(shadow_len);
-            let len = 1 + rng.below((shadow_len - at).min(8));
-            shadow_len -= len;
-            edits.push(Edit::Delete { at, len });
+            eprintln!(
+                "kern-bench: not saving baseline {}: the run failed its variance gate \
+                 or edit-equivalence check",
+                path.display()
+            );
         }
     }
-    edits
+
+    let failed = !report.variance_gate.passed
+        || !report.edit_equivalence
+        || report
+            .baseline
+            .as_ref()
+            .is_some_and(|baseline| !baseline.passed);
+    Ok(if failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
-fn apply_rope(rope: &mut Rope, edits: &[Edit]) {
-    for edit in edits {
-        match edit {
-            Edit::Insert { at, text } => rope.insert(*at, text),
-            Edit::Delete { at, len } => {
-                rope.remove(*at..*at + *len);
-            }
-        }
-    }
-}
-
-fn char_to_byte(text: &str, char_idx: usize) -> usize {
-    text.char_indices()
-        .nth(char_idx)
-        .map(|(byte, _)| byte)
-        .unwrap_or(text.len())
-}
-
-/// Flat `String` edits. Each op pays a linear UTF-8 char->byte boundary scan on
-/// top of the O(n) memmove - that cost is part of this buffer's design.
-fn apply_string(text: &mut String, edits: &[Edit]) {
-    for edit in edits {
-        match edit {
-            Edit::Insert { at, text: inserted } => {
-                let byte = char_to_byte(text, *at);
-                text.insert_str(byte, inserted);
-            }
-            Edit::Delete { at, len } => {
-                let start = char_to_byte(text, *at);
-                let end = char_to_byte(text, *at + *len);
-                text.replace_range(start..end, "");
-            }
-        }
-    }
-}
-
-/// Flat `Vec<char>` edits: O(1) indexing, O(n) memmove. This isolates the
-/// structural cost of a contiguous buffer without the UTF-8 boundary scan.
-fn apply_vec_char(chars: &mut Vec<char>, edits: &[Edit]) {
-    for edit in edits {
-        match edit {
-            Edit::Insert { at, text } => {
-                let at = (*at).min(chars.len());
-                chars.splice(at..at, text.chars());
-            }
-            Edit::Delete { at, len } => {
-                let start = (*at).min(chars.len());
-                let end = (*at + *len).min(chars.len()).max(start);
-                chars.drain(start..end);
-            }
-        }
-    }
-}
-
-fn main() {
-    let root = repo_root();
-    let (fixture, fixture_label) = fixture_path(&root);
-    let text = std::fs::read_to_string(&fixture)
-        .unwrap_or_else(|err| panic!("failed to read {}: {err}", fixture.display()));
-
-    let doc_bytes = text.len();
-    let doc_chars = text.chars().count();
-    let doc_lines = text.matches('\n').count() + 1;
-
-    // --- rope build -------------------------------------------------------
-    let rope_build = best_of(RUNS, || {
-        let started = Instant::now();
-        let rope = Rope::from_str(black_box(&text));
-        black_box(&rope);
-        started.elapsed()
-    });
-
-    // --- Markdown parse ---------------------------------------------------
-    let parse = best_of(RUNS, || {
-        let started = Instant::now();
-        let events = count_events(black_box(&text));
-        black_box(events);
-        started.elapsed()
-    });
-    let parse_events = count_events(&text);
-
-    // --- 2,000 random edits ----------------------------------------------
-    let edits = generate_edits(doc_chars, EDITS, EDIT_SEED);
-
-    let rope_edits = best_of(RUNS, || {
-        let mut rope = Rope::from_str(&text);
-        let started = Instant::now();
-        apply_rope(&mut rope, &edits);
-        black_box(&rope);
-        started.elapsed()
-    });
-
-    let string_edits = best_of(RUNS, || {
-        let mut flat = text.clone();
-        let started = Instant::now();
-        apply_string(&mut flat, &edits);
-        black_box(&flat);
-        started.elapsed()
-    });
-
-    let vec_char_edits = best_of(RUNS, || {
-        let mut flat: Vec<char> = text.chars().collect();
-        let started = Instant::now();
-        apply_vec_char(&mut flat, &edits);
-        black_box(&flat);
-        started.elapsed()
-    });
-
-    // Prove every buffer replayed the identical edit sequence to the same text.
-    let mut rope = Rope::from_str(&text);
-    apply_rope(&mut rope, &edits);
-    let mut flat_string = text.clone();
-    apply_string(&mut flat_string, &edits);
-    let mut flat_chars: Vec<char> = text.chars().collect();
-    apply_vec_char(&mut flat_chars, &edits);
-    let rope_text = rope.to_string();
-    let equivalent = rope_text == flat_string
-        && rope_text.chars().eq(flat_chars.iter().copied())
-        && rope.len_chars() == flat_chars.len();
-
-    // --- stable, greppable output -----------------------------------------
-    println!("== kern-bench ==");
-    println!("fixture = {fixture_label}");
-    println!("doc_bytes = {doc_bytes}");
-    println!("doc_chars = {doc_chars}");
-    println!("doc_lines = {doc_lines}");
-    println!("rope_build_ms = {:.3}", millis(rope_build));
-    println!("parse_events = {parse_events}");
-    println!("parse_ms = {:.3}", millis(parse));
-    println!("edit_ops = {EDITS}");
-    println!("edit_rope_ms = {:.3}", millis(rope_edits));
-    // Includes the UTF-8 char->byte boundary scan a flat String must do.
-    println!(
-        "edit_flat_string_incl_utf8_index_ms = {:.3}",
-        millis(string_edits)
-    );
-    // Structural comparison: O(1) indexing + O(n) memmove, no UTF-8 scan.
-    println!("edit_flat_vec_char_ms = {:.3}", millis(vec_char_edits));
-    println!(
-        "edit_speedup_rope_vs_flat_string = {:.1}x",
-        millis(string_edits) / millis(rope_edits)
-    );
-    println!(
-        "edit_speedup_rope_vs_vec_char = {:.1}x",
-        millis(vec_char_edits) / millis(rope_edits)
-    );
-    println!(
-        "edit_equivalence = {}",
-        if equivalent { "ok" } else { "MISMATCH" }
-    );
-
-    if !equivalent {
-        std::process::exit(1);
+/// Write to stdout, treating a closed pipe (`kern-bench ... | head`) as
+/// success instead of panicking on `EPIPE`.
+fn write_stdout(text: &str) -> Result<(), String> {
+    let stdout = std::io::stdout();
+    let mut lock = stdout.lock();
+    match lock.write_all(text.as_bytes()).and_then(|()| lock.flush()) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(format!("failed to write output: {err}")),
     }
 }

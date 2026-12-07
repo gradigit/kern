@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-07] unit | KU-win-003 benchmark harness accepted
+- `kern-bench` v2: fixture SHA-256, environment record, R-7 percentiles, variance gate (n>=3, CV<=10%), noise-aware baseline regression, JSON schema v2, exit codes 0/1/2. 85 tests, clippy/fmt clean.
+
 ## [2026-12-07] unit | KU-win-001 Rust core accepted
 - `windows/` Cargo workspace: rope `TextBuffer` on ropey's line tree, GFM parser baseline with offsets, bench binary. 29 tests, clippy/fmt clean. Structural rope edit speedup ~438x vs `Vec<char>` on the 3.8 MB fixture.
 

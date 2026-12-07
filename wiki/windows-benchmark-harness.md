@@ -1,0 +1,31 @@
+---
+type: reference
+title: Windows Benchmark Harness
+description: kern-bench v2 claim-safe harness with fixture hashing, environment capture, R-7 percentiles, a variance gate, noise-aware baseline regression, and a versioned JSON schema.
+tags: [benchmarks, windows, rust, harness]
+timestamp: 2026-12-07
+status: verified
+---
+# Windows Benchmark Harness
+
+`windows/crates/kern-bench` is the Windows-side measurement harness. KU-win-003 built v1 (JSON schema v2). [S1]
+
+## What it records
+- Fixture path and SHA-256; document bytes, chars, lines, and parse events.
+- Environment: OS, arch, CPU count, rustc/cargo versions, git commit and dirty flag. Machine identity is recorded but not enforced in v1.
+- Warmup runs are discarded; N measured runs; per-metric p50/p95/p99, mean, SD, CV; batch repetition counts.
+- `measurement_mode: "library-warm"`: process-level cold/warm, first paint, and typing latency are not implemented yet.
+
+## Gates
+- **Variance gate:** CV <= 10% (configurable with `--max-cv`, diagnostic only) and n >= 3; non-finite values fail.
+- **Baseline comparison:** validates tool, schema, fixture SHA, edit count/seed, and the baseline's own gate and equivalence verdict before running. A regression requires the p50 delta to exceed the threshold (default 10%) and the pooled noise; this is a heuristic, not a significance test.
+- **Exit codes:** 0 pass, 1 regression or gate failure, 2 usage/baseline error.
+- `--save-baseline` refuses to persist a failed-gate or failed-equivalence run.
+
+## Known limits
+- At n=3 the CV gate is a smoke alarm; p95 needs n>=30 and p99 n>=100 to be meaningful.
+- Between-window drift on a shared machine can exceed within-run CV; the noise-aware rule reduces but does not eliminate false regressions.
+- Bootstrap CI and Mann-Whitney are deferred to the bench statistics unit (KU-win-004).
+
+## Sources
+[S1] Local: windows/crates/kern-bench; .swarm/units/KU-win-003/reconciliation.md
