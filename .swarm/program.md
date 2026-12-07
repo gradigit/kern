@@ -22,4 +22,5 @@ Goal: a Windows-native WYSIWYG Markdown editor that is the fastest WYSIWYG Markd
 |---|---|---|
 | KU-win-001 | Rust workspace: rope buffer, line index, markdown baseline parse, benchmark harness | accepted (9703a1b) |
 | KU-win-003 | Claim-safe bench harness v1: fixture hash, environment, percentiles, JSON, variance gate, regression detection | accepted (32450f7) |
-| KU-win-004 | Block index + incremental Markdown reparser with an incremental == full invariant | accepted |
+| KU-win-004 | Block index + incremental Markdown reparser with an incremental == full invariant | accepted (5da14ad) |
+| KU-win-005 | Block model v2 (leaf kind, content hash) + inline spans with tiling oracle | accepted |

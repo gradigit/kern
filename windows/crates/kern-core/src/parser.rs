@@ -6,8 +6,9 @@
 //! against.
 //!
 //! The enabled option set is explicit GFM: tables, strikethrough and task
-//! lists (autolink literals are part of the parser's default inline
-//! behavior). Smart punctuation, YAML metadata blocks, math and wikilinks are
+//! lists. Angle-bracket autolinks (`<https://...>`, `<user@example.com>`) are
+//! core CommonMark and always on; GFM bare-URL autolink literals are **not**
+//! enabled. Smart punctuation, YAML metadata blocks, math and wikilinks are
 //! deliberately off so parsing never rewrites the author's text.
 
 use std::ops::Range;
@@ -15,7 +16,7 @@ use std::ops::Range;
 use pulldown_cmark::{Event, Options, Parser};
 
 /// The GFM extensions Kern enables, and nothing else.
-const GFM_OPTIONS: Options = Options::ENABLE_TABLES
+pub(crate) const GFM_OPTIONS: Options = Options::ENABLE_TABLES
     .union(Options::ENABLE_STRIKETHROUGH)
     .union(Options::ENABLE_TASKLISTS);
 

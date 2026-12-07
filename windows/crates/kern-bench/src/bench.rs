@@ -1,5 +1,5 @@
-//! The measured workloads: rope build, Markdown parse, and mixed edits on a
-//! rope vs a flat `String` vs a flat `Vec<char>`.
+//! The measured workloads: rope build, Markdown parse, inline span parse and
+//! mixed edits on a rope vs a flat `String` vs a flat `Vec<char>`.
 //!
 //! One call to [`Workload::run_once`] executes every metric once. Warmup
 //! passes are discarded; measured passes are the samples behind the
@@ -17,11 +17,86 @@ use std::time::{Duration, Instant};
 
 use kern_core::block_index::{BlockIndex, BlockKind};
 use kern_core::count_events;
+use kern_core::parse_inlines;
 use kern_core::rng::SplitMix64;
 use ropey::Rope;
 
 pub const EDITS: usize = 2000;
 pub const EDIT_SEED: u64 = 0xB0FF_5EED;
+/// Number of blocks in the stratified `inline_parse_ms` sample: the
+/// "visible-ish" block count, spread across block families (see
+/// [`inline_sample_blocks`]).
+pub const INLINE_BLOCKS: usize = 200;
+
+/// Block families the inline sample is stratified across.
+const INLINE_FAMILIES: usize = 7;
+
+/// Family of a block for [`inline_sample_blocks`]: paragraph, heading, list,
+/// quote, code, table, other.
+///
+/// The leaf decides code/table/heading first (a fence or table inside a list is
+/// code/table), then the outermost container decides quote/list, then the
+/// paragraph leaf. This keeps every family reachable in a real document.
+fn inline_family(block: &kern_core::Block) -> usize {
+    match block.leaf {
+        BlockKind::FencedCode | BlockKind::IndentedCode => 4,
+        BlockKind::Table => 5,
+        BlockKind::AtxHeading(_) | BlockKind::SetextHeading(_) => 1,
+        _ => match block.kind {
+            BlockKind::BlockQuote => 3,
+            BlockKind::UnorderedList | BlockKind::OrderedList | BlockKind::TaskList => 2,
+            BlockKind::Paragraph => 0,
+            _ => 6,
+        },
+    }
+}
+
+/// Block indices for the `inline_parse_ms` sample.
+///
+/// Exactly [`INLINE_BLOCKS`] indices (or every block of a smaller document),
+/// stratified across [`INLINE_FAMILIES`]: slots are assigned round-robin to
+/// non-empty families and each family's picks are evenly spaced through its
+/// document order (first and last block at the extremes). The sample is
+/// therefore not the first N blocks and always contains code, tables, lists
+/// and quotes when the document has them.
+fn inline_sample_blocks(index: &BlockIndex) -> Vec<usize> {
+    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); INLINE_FAMILIES];
+    for (i, block) in index.blocks().iter().enumerate() {
+        buckets[inline_family(block)].push(i);
+    }
+
+    let target = INLINE_BLOCKS.min(index.blocks().len());
+    let mut quotas = [0usize; INLINE_FAMILIES];
+    let mut remaining = target;
+    while remaining > 0 {
+        let mut progressed = false;
+        for family in 0..INLINE_FAMILIES {
+            if remaining == 0 {
+                break;
+            }
+            if quotas[family] < buckets[family].len() {
+                quotas[family] += 1;
+                remaining -= 1;
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+
+    let mut sample = Vec::with_capacity(target);
+    for (family, bucket) in buckets.iter().enumerate() {
+        let quota = quotas[family];
+        for slot in 0..quota {
+            // Evenly spaced, distinct while quota <= bucket.len().
+            let pos = slot * bucket.len() / quota;
+            sample.push(bucket[pos]);
+        }
+    }
+    sample.sort_unstable();
+    sample
+}
 
 /// Minimum time one sample spends executing its operation.
 ///
@@ -43,6 +118,7 @@ pub const MAX_BATCH_REPETITIONS: u32 = 1_000_000;
 pub enum Metric {
     RopeBuild,
     Parse,
+    InlineParse,
     IncrementalReparse,
     EditRope,
     EditFlatString,
@@ -51,9 +127,10 @@ pub enum Metric {
 
 impl Metric {
     /// Every metric, in execution order.
-    pub const ALL: [Metric; 6] = [
+    pub const ALL: [Metric; 7] = [
         Self::RopeBuild,
         Self::Parse,
+        Self::InlineParse,
         Self::IncrementalReparse,
         Self::EditRope,
         Self::EditFlatString,
@@ -65,6 +142,7 @@ impl Metric {
         match self {
             Self::RopeBuild => "rope_build_ms",
             Self::Parse => "parse_ms",
+            Self::InlineParse => "inline_parse_ms",
             Self::IncrementalReparse => "incremental_reparse_ms",
             Self::EditRope => "edit_rope_ms",
             Self::EditFlatString => "edit_flat_string_incl_utf8_index_ms",
@@ -98,6 +176,8 @@ pub struct Workload {
     /// The single mid-document paragraph edit measured by
     /// `incremental_reparse_ms`.
     reparse_edit: (Range<usize>, &'static str),
+    /// Stratified block indices measured by `inline_parse_ms`.
+    inline_blocks: Vec<usize>,
     pub doc_bytes: usize,
     pub doc_chars: usize,
     pub doc_lines: usize,
@@ -116,11 +196,13 @@ impl Workload {
         let equivalence = check_equivalence(&text, &edits);
         let reparse_index = BlockIndex::new(&text);
         let reparse_edit = mid_document_paragraph_edit(&reparse_index);
+        let inline_blocks = inline_sample_blocks(&reparse_index);
         Self {
             text,
             edits,
             reparse_index,
             reparse_edit,
+            inline_blocks,
             doc_bytes,
             doc_chars,
             doc_lines,
@@ -155,6 +237,26 @@ impl Workload {
         })?;
         samples.push(Sample {
             metric: Metric::Parse,
+            duration,
+            repetitions,
+        });
+
+        // Inline spans for the stratified sample of INLINE_BLOCKS blocks: the
+        // per-block work a renderer does for visible-ish content. The index is
+        // shared with the incremental-reparse metric and is built outside the
+        // timer; only the per-block inline parse is measured.
+        let inline_blocks = &self.inline_blocks;
+        let (duration, repetitions) = timed_batch(|| {
+            let started = Instant::now();
+            let mut span_count = 0usize;
+            for &block_index in inline_blocks {
+                span_count += parse_inlines(&self.reparse_index, block_index).len();
+            }
+            black_box(span_count);
+            started.elapsed()
+        })?;
+        samples.push(Sample {
+            metric: Metric::InlineParse,
             duration,
             repetitions,
         });
@@ -403,12 +505,50 @@ mod tests {
             vec![
                 "rope_build_ms",
                 "parse_ms",
+                "inline_parse_ms",
                 "incremental_reparse_ms",
                 "edit_rope_ms",
                 "edit_flat_string_incl_utf8_index_ms",
                 "edit_flat_vec_char_ms",
             ]
         );
+    }
+
+    #[test]
+    fn inline_sample_is_stratified_across_block_families() {
+        let text = "# h\n\npara\n\n- item\n\n> quote\n\n```\ncode\n```\n\n| a |\n|---|\n| 1 |\n";
+        let index = BlockIndex::new(text);
+        let sample = inline_sample_blocks(&index);
+        // Small document: every block is sampled.
+        assert_eq!(sample.len(), index.blocks().len());
+        let families: std::collections::BTreeSet<usize> = sample
+            .iter()
+            .map(|&i| inline_family(&index.blocks()[i]))
+            .collect();
+        // paragraph, heading, list, quote, code, table
+        for family in [0usize, 1, 2, 3, 4, 5] {
+            assert!(
+                families.contains(&family),
+                "family {family} missing from {families:?}"
+            );
+        }
+        // Sorted and unique.
+        assert!(sample.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn inline_sample_keeps_its_count_fixed() {
+        let text = format!(
+            "{}{}",
+            "para *em*\n\n".repeat(300),
+            "# heading\n\n```\ncode\n```\n\n| a |\n|---|\n| 1 |\n"
+        );
+        let index = BlockIndex::new(&text);
+        assert!(index.blocks().len() > INLINE_BLOCKS);
+        let sample = inline_sample_blocks(&index);
+        assert_eq!(sample.len(), INLINE_BLOCKS);
+        // Not the first N blocks: the sample reaches the end of the document.
+        assert!(sample.last().is_some_and(|&last| last > INLINE_BLOCKS));
     }
 
     #[test]

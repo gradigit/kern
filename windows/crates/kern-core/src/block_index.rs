@@ -9,9 +9,11 @@
 //!
 //! A block's public `kind` names the **outermost** construct that starts it:
 //! inside a blockquote everything is [`BlockKind::BlockQuote`], inside a list
-//! everything is a list kind. Nested structure (quote depth, list items,
-//! fences, tables) is kept in the per-block container stack, available through
-//! [`BlockIndex::block_containers`], and in the scanner state.
+//! everything is a list kind. The inner construct that actually owns the
+//! block's content is [`Block::leaf`], and the container stack (quote depth,
+//! list items) is [`Block::container_path`]. Every block also carries a
+//! [`Block::content_hash`] of its source slice, so a layout cache can key on
+//! block content without re-slicing the rope.
 //!
 //! # Incremental reparse
 //!
@@ -72,16 +74,47 @@ pub struct Container {
     pub marker_indent: usize,
 }
 
-/// One indexed block: a stable id, its kind and its char range.
+/// One indexed block: a stable id, its outermost kind, its leaf construct,
+/// its char range and a content hash.
 ///
 /// `id` is stable across edits when the block survives unchanged; the suffix
 /// after an edit keeps its ids and a reparsed region keeps them when it
 /// produces the same number of blocks with the same kinds.
+///
+/// `kind` is the outermost container kind (see the module docs), while `leaf`
+/// is the construct that owns the block's content: inside `> - item` the
+/// block's `kind` is [`BlockKind::BlockQuote`] but its `leaf` is
+/// [`BlockKind::Paragraph`]. The container path between the two is available
+/// through [`Block::container_path`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Block {
     pub id: u64,
     pub kind: BlockKind,
+    /// Construct that owns the block's content, independent of containers.
+    pub leaf: BlockKind,
     pub range: Range<usize>,
+    /// FNV-1a 64 hash of the block's source slice (UTF-8 bytes).
+    ///
+    /// Equal content always hashes equal; a changed byte changes the hash
+    /// except for a 64-bit collision (probability 2^-64 per pair). The hash
+    /// covers the **raw block slice, container markers included** (`> `, list
+    /// bullets and indentation), so the same text at a different quote depth
+    /// hashes differently. Document position and block id are not hashed
+    /// separately, and neither is the `containers` vector: its markers are
+    /// already bytes of the slice.
+    pub content_hash: u64,
+    /// Container stack at the block's first line (outermost first).
+    containers: Vec<Container>,
+}
+
+impl Block {
+    /// The outermost-to-innermost container stack at the block's start.
+    ///
+    /// Empty for a top-level block; `[BlockQuote, List{..}]` for a list item
+    /// inside a blockquote.
+    pub fn container_path(&self) -> &[Container] {
+        &self.containers
+    }
 }
 
 /// A block index over a [`TextBuffer`] with incremental reparsing.
@@ -89,37 +122,22 @@ pub struct Block {
 pub struct BlockIndex {
     buffer: TextBuffer,
     blocks: Vec<Block>,
-    /// Boundary state at each block's start, parallel to `blocks`.
-    boundaries: Vec<Boundary>,
+    /// Whether each block's start boundary is fully described by its
+    /// container path, parallel to `blocks`.
+    convergeable: Vec<bool>,
     next_id: u64,
-}
-
-/// Recorded state at a block's start line boundary.
-///
-/// Convergence is only allowed at blocks whose boundary state is fully
-/// described by `containers`: no leaf block was open before the block's first
-/// line and that line did not open, close or update a container. At such a
-/// block the container stack at the boundary equals the stack after the line,
-/// so comparing it (with the new scanner also having no open leaf) compares
-/// the complete parser state.
-#[derive(Debug, Clone)]
-struct Boundary {
-    /// Container stack at the boundary.
-    containers: Vec<Container>,
-    /// Whether the boundary state is completely described by `containers`.
-    convergeable: bool,
 }
 
 impl BlockIndex {
     /// Build an index over `text`.
     pub fn new(text: &str) -> Self {
         let buffer = TextBuffer::from_text(text);
-        let (blocks, boundaries) = full_scan(&buffer);
+        let (blocks, convergeable) = full_scan(&buffer);
         let next_id = blocks.len() as u64;
         Self {
             buffer,
             blocks,
-            boundaries,
+            convergeable,
             next_id,
         }
     }
@@ -131,9 +149,9 @@ impl BlockIndex {
 
     /// Container stack recorded at the start of block `block_index`.
     pub fn block_containers(&self, block_index: usize) -> Option<&[Container]> {
-        self.boundaries
+        self.blocks
             .get(block_index)
-            .map(|boundary| boundary.containers.as_slice())
+            .map(|block| block.container_path())
     }
 
     /// The text buffer the index was built over.
@@ -158,7 +176,7 @@ impl BlockIndex {
     /// survives a blank line: a list stays open across blanks and indented
     /// code continues when the next line is indented again.
     fn is_safe_boundary(&self, idx: usize) -> bool {
-        if !self.boundaries[idx].containers.is_empty() {
+        if !self.blocks[idx].container_path().is_empty() {
             return false;
         }
         let line = self.buffer.char_to_line(self.blocks[idx].range.start);
@@ -221,7 +239,7 @@ impl BlockIndex {
             let block = &self.blocks[from_idx];
             (
                 self.buffer.char_to_line(block.range.start),
-                self.boundaries[from_idx].containers.clone(),
+                block.container_path().to_vec(),
             )
         } else {
             (0, Vec::new())
@@ -238,7 +256,7 @@ impl BlockIndex {
         // is fully known, so equal container stacks mean equal full state.
         let buffer = &self.buffer;
         let blocks = &self.blocks;
-        let boundaries = &self.boundaries;
+        let convergeable = &self.convergeable;
         let mut scanner = Scanner::resume(buffer, initial_containers, self.next_id);
         let stop_line = scanner.scan_until(from_line, |offset, state| {
             if offset < new_end {
@@ -251,14 +269,14 @@ impl BlockIndex {
             match blocks.binary_search_by_key(&(old_offset as usize), |block| block.range.start) {
                 Ok(index) => {
                     state.leaf == Leaf::None
-                        && boundaries[index].convergeable
-                        && state.containers == boundaries[index].containers
+                        && convergeable[index]
+                        && state.containers.as_slice() == blocks[index].container_path()
                 }
                 Err(_) => false,
             }
         });
         let new_blocks = scanner.blocks;
-        let new_boundaries = scanner.boundaries;
+        let new_convergeable = scanner.convergeable;
         let next_id = scanner.next_id;
 
         let stop_offset = self
@@ -278,13 +296,13 @@ impl BlockIndex {
         // the converged suffix.
         let suffix_start = suffix_idx.unwrap_or(self.blocks.len());
         let suffix_blocks: Vec<Block> = self.blocks.drain(suffix_start..).collect();
-        let suffix_boundaries: Vec<Boundary> = self.boundaries.drain(suffix_start..).collect();
+        let suffix_convergeable: Vec<bool> = self.convergeable.drain(suffix_start..).collect();
         let replaced: Vec<(u64, BlockKind)> = self.blocks[from_idx..]
             .iter()
             .map(|block| (block.id, block.kind))
             .collect();
         self.blocks.truncate(from_idx);
-        self.boundaries.truncate(from_idx);
+        self.convergeable.truncate(from_idx);
 
         let mut new_blocks = new_blocks;
         if replaced.len() == new_blocks.len()
@@ -299,13 +317,13 @@ impl BlockIndex {
         }
         self.next_id = self.next_id.max(next_id);
         self.blocks.extend(new_blocks);
-        self.boundaries.extend(new_boundaries);
+        self.convergeable.extend(new_convergeable);
         for mut block in suffix_blocks {
             block.range.start = (block.range.start as isize + delta) as usize;
             block.range.end = (block.range.end as isize + delta) as usize;
             self.blocks.push(block);
         }
-        self.boundaries.extend(suffix_boundaries);
+        self.convergeable.extend(suffix_convergeable);
     }
 }
 
@@ -352,16 +370,20 @@ struct ScanState {
 struct Builder {
     id: u64,
     kind: BlockKind,
+    leaf: BlockKind,
     start: usize,
     end: usize,
-    boundary: Boundary,
+    containers: Vec<Container>,
+    convergeable: bool,
 }
 
 struct Scanner<'a> {
     buffer: &'a TextBuffer,
     state: ScanState,
     blocks: Vec<Block>,
-    boundaries: Vec<Boundary>,
+    /// Parallel to `blocks`: whether the block's start state is fully
+    /// described by its container path.
+    convergeable: Vec<bool>,
     next_id: u64,
     current: Option<Builder>,
     /// Leaf state at the start of the current line.
@@ -387,7 +409,7 @@ impl<'a> Scanner<'a> {
                 leaf: Leaf::None,
             },
             blocks: Vec::new(),
-            boundaries: Vec::new(),
+            convergeable: Vec::new(),
             next_id,
             current: None,
             line_start_leaf: Leaf::None,
@@ -442,28 +464,32 @@ impl<'a> Scanner<'a> {
             }
         }
         if let Some(current) = self.current.take() {
+            let content = self.buffer.slice(current.start..current.end);
             self.blocks.push(Block {
                 id: current.id,
                 kind: current.kind,
+                leaf: current.leaf,
+                content_hash: fnv1a64(content.as_bytes()),
                 range: current.start..current.end,
+                containers: current.containers,
             });
-            self.boundaries.push(current.boundary);
+            self.convergeable.push(current.convergeable);
         }
     }
 
     fn start_block(&mut self, kind: BlockKind, start: usize, end: usize) {
         debug_assert!(self.current.is_none());
+        let leaf = kind;
         let kind = public_kind(&self.state, kind);
-        let boundary = Boundary {
-            containers: self.state.containers.clone(),
-            convergeable: !self.containers_changed && self.line_start_leaf == Leaf::None,
-        };
+        let convergeable = !self.containers_changed && self.line_start_leaf == Leaf::None;
         self.current = Some(Builder {
             id: self.next_id,
             kind,
+            leaf,
             start,
             end,
-            boundary,
+            containers: self.state.containers.clone(),
+            convergeable,
         });
         self.next_id += 1;
     }
@@ -735,6 +761,7 @@ impl<'a> Scanner<'a> {
                 if let Some(level) = setext_level(body) {
                     if let Some(current) = &mut self.current {
                         current.kind = public_kind(&self.state, BlockKind::SetextHeading(level));
+                        current.leaf = BlockKind::SetextHeading(level);
                     }
                     self.append_line(end);
                     self.close_current();
@@ -803,7 +830,7 @@ impl<'a> Scanner<'a> {
             if paragraph_start < header_start {
                 current.end = header_start;
                 self.close_current();
-                self.start_block(table_kind, header_start, end);
+                self.start_block(BlockKind::Table, header_start, end);
                 self.append_line(end);
                 self.state.leaf = Leaf::Table;
                 return;
@@ -811,19 +838,37 @@ impl<'a> Scanner<'a> {
         }
         if let Some(current) = &mut self.current {
             current.kind = table_kind;
+            current.leaf = BlockKind::Table;
         }
         self.append_line(end);
         self.state.leaf = Leaf::Table;
     }
 }
 
-fn full_scan(buffer: &TextBuffer) -> (Vec<Block>, Vec<Boundary>) {
+fn full_scan(buffer: &TextBuffer) -> (Vec<Block>, Vec<bool>) {
     let mut scanner = Scanner::resume(buffer, Vec::new(), 0);
     for line in 0..buffer.len_lines() {
         scanner.process(line);
     }
     scanner.finish();
-    (scanner.blocks, scanner.boundaries)
+    (scanner.blocks, scanner.convergeable)
+}
+
+/// FNV-1a 64 over `bytes`.
+///
+/// Chosen for the per-block content hash: one multiply and xor per byte, no
+/// table, no allocation beyond the caller's slice, and good avalanche for
+/// short inputs. It is a hash, not a checksum: a 64-bit collision is possible
+/// with probability 2^-64 per compared pair.
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET_BASIS;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
 }
 
 fn public_kind(state: &ScanState, leaf: BlockKind) -> BlockKind {
@@ -1505,5 +1550,100 @@ mod tests {
     fn task_marker_sets_the_task_kind() {
         let index = index("- [ ] todo\n- [x] done\n");
         assert_eq!(kinds(&index), vec![BlockKind::TaskList; 2]);
+    }
+
+    #[test]
+    fn nested_list_in_blockquote_exposes_leaf_and_container_path() {
+        let index = index("> - item\n>   - inner\n> - back\n");
+        for block in index.blocks() {
+            assert_eq!(block.kind, BlockKind::BlockQuote);
+            assert_eq!(block.leaf, BlockKind::Paragraph);
+            assert_eq!(block.container_path()[0].kind, ContainerKind::BlockQuote);
+        }
+        // The nested item is inside quote + two list levels.
+        assert!(index
+            .blocks()
+            .iter()
+            .any(|block| block.container_path().len() >= 3));
+        // The accessor and the index API agree.
+        for (i, block) in index.blocks().iter().enumerate() {
+            assert_eq!(
+                Some(block.container_path()),
+                index.block_containers(i),
+                "block {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn table_block_exposes_the_table_leaf() {
+        let text = "| a | b |\n|---|---|\n| 1 | 2 |\n";
+        let index = index(text);
+        assert_eq!(index.blocks().len(), 1);
+        let block = &index.blocks()[0];
+        assert_eq!(block.kind, BlockKind::Table);
+        assert_eq!(block.leaf, BlockKind::Table);
+        assert!(block.container_path().is_empty());
+    }
+
+    #[test]
+    fn fence_inside_a_list_keeps_the_list_kind_and_fence_leaf() {
+        let index = index("- item\n  ```\n  code\n  ```\n");
+        let fence = index
+            .blocks()
+            .iter()
+            .find(|block| block.leaf == BlockKind::FencedCode)
+            .expect("fence block");
+        assert_eq!(fence.kind, BlockKind::UnorderedList);
+        assert_eq!(fence.container_path().len(), 1);
+        assert!(matches!(
+            fence.container_path()[0].kind,
+            ContainerKind::List { .. }
+        ));
+        // The item's paragraph is in the same list container.
+        let paragraph = index
+            .blocks()
+            .iter()
+            .find(|block| block.leaf == BlockKind::Paragraph)
+            .expect("paragraph block");
+        assert_eq!(paragraph.kind, BlockKind::UnorderedList);
+        assert_eq!(paragraph.container_path(), fence.container_path());
+    }
+
+    #[test]
+    fn content_hash_tracks_content_not_position_or_id() {
+        let a = index("alpha\n\nbeta\n");
+        let b = index("alpha\n\nbeta\n");
+        assert_eq!(a.blocks()[0].content_hash, b.blocks()[0].content_hash);
+        assert_ne!(a.blocks()[0].content_hash, a.blocks()[1].content_hash);
+
+        // Any content change changes the hash.
+        for changed in ["alpha!\n\nbeta\n", "alpha \n\nbeta\n", "alph\n\nbeta\n"] {
+            assert_ne!(
+                a.blocks()[0].content_hash,
+                index(changed).blocks()[0].content_hash,
+                "{changed:?}"
+            );
+        }
+
+        // Position and id are not part of the hash: the same text at a
+        // different document offset hashes the same.
+        let moved = index("beta\n\nalpha\n");
+        assert_eq!(a.blocks()[0].content_hash, moved.blocks()[1].content_hash);
+        assert_ne!(a.blocks()[0].id, moved.blocks()[1].id);
+    }
+
+    #[test]
+    fn content_hash_is_fnv1a_of_the_block_slice() {
+        let index = index("# title\n\npara\n");
+        assert_eq!(
+            index.blocks()[0].content_hash,
+            fnv1a64(b"# title\n"),
+            "known FNV-1a 64 vector"
+        );
+        // FNV-1a 64 of the empty input is the offset basis; no block is empty,
+        // but the function itself is the documented one.
+        assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
     }
 }

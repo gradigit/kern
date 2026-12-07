@@ -163,6 +163,14 @@ impl TextBuffer {
         Some(start..end)
     }
 
+    /// UTF-8 byte offset of char `char_idx` (clamped).
+    ///
+    /// This is the bridge between char addressing (the block index) and byte
+    /// addressing (the Markdown parsers' offset iterators).
+    pub fn char_to_byte(&self, char_idx: usize) -> usize {
+        self.rope.char_to_byte(char_idx.min(self.len_chars()))
+    }
+
     /// UTF-16 code unit offset of char `char_idx` (clamped).
     pub fn char_to_utf16(&self, char_idx: usize) -> usize {
         self.rope.char_to_utf16_cu(char_idx.min(self.len_chars()))
@@ -322,6 +330,19 @@ mod tests {
         // Out of range clamps instead of panicking.
         assert_eq!(buffer.char_to_utf16(99), buffer.len_utf16());
         assert_eq!(buffer.utf16_to_char(99), buffer.len_chars());
+    }
+
+    #[test]
+    fn char_to_byte_handles_multibyte_text() {
+        let buffer = TextBuffer::from("aé中🙂z");
+        assert_eq!(buffer.char_to_byte(0), 0);
+        assert_eq!(buffer.char_to_byte(1), 1);
+        assert_eq!(buffer.char_to_byte(2), 3);
+        assert_eq!(buffer.char_to_byte(3), 6);
+        assert_eq!(buffer.char_to_byte(4), 10);
+        assert_eq!(buffer.char_to_byte(5), 11);
+        // Clamps instead of panicking.
+        assert_eq!(buffer.char_to_byte(99), buffer.len_bytes());
     }
 
     #[test]

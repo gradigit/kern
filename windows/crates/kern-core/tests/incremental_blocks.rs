@@ -17,35 +17,30 @@ fn char_to_byte(text: &str, char_idx: usize) -> usize {
         .unwrap_or(text.len())
 }
 
+type NormalizedBlock = (BlockKind, BlockKind, Range<usize>, Vec<Container>, u64);
+
+fn normalized(index: &BlockIndex) -> Vec<NormalizedBlock> {
+    index
+        .blocks()
+        .iter()
+        .map(|block| {
+            (
+                block.kind,
+                block.leaf,
+                block.range.clone(),
+                block.container_path().to_vec(),
+                block.content_hash,
+            )
+        })
+        .collect()
+}
+
 /// Compare an incrementally maintained index against a fresh one built from
-/// `text`, including the per-block container stacks.
+/// `text`, including the per-block container stacks, leaf kinds and content
+/// hashes.
 fn assert_matches_fresh(index: &BlockIndex, text: &str, context: &str) {
     let fresh = BlockIndex::new(text);
-    let actual: Vec<(BlockKind, Range<usize>, Vec<Container>)> = index
-        .blocks()
-        .iter()
-        .enumerate()
-        .map(|(i, block)| {
-            (
-                block.kind,
-                block.range.clone(),
-                index.block_containers(i).expect("containers").to_vec(),
-            )
-        })
-        .collect();
-    let expected: Vec<(BlockKind, Range<usize>, Vec<Container>)> = fresh
-        .blocks()
-        .iter()
-        .enumerate()
-        .map(|(i, block)| {
-            (
-                block.kind,
-                block.range.clone(),
-                fresh.block_containers(i).expect("containers").to_vec(),
-            )
-        })
-        .collect();
-    assert_eq!(actual, expected, "{context}");
+    assert_eq!(normalized(index), normalized(&fresh), "{context}");
     assert_eq!(
         index.text_buffer().to_string(),
         text,
@@ -63,15 +58,29 @@ fn assert_matches_fresh(index: &BlockIndex, text: &str, context: &str) {
         previous_end = block.range.end;
     }
     // `full_parse` agrees with the fresh index as well.
-    let full: Vec<(BlockKind, Range<usize>)> = index
+    let full: Vec<(BlockKind, BlockKind, Range<usize>, u64)> = index
         .full_parse()
         .iter()
-        .map(|block| (block.kind, block.range.clone()))
+        .map(|block| {
+            (
+                block.kind,
+                block.leaf,
+                block.range.clone(),
+                block.content_hash,
+            )
+        })
         .collect();
-    let fresh_blocks: Vec<(BlockKind, Range<usize>)> = fresh
+    let fresh_blocks: Vec<(BlockKind, BlockKind, Range<usize>, u64)> = fresh
         .blocks()
         .iter()
-        .map(|block| (block.kind, block.range.clone()))
+        .map(|block| {
+            (
+                block.kind,
+                block.leaf,
+                block.range.clone(),
+                block.content_hash,
+            )
+        })
         .collect();
     assert_eq!(full, fresh_blocks, "full_parse diverged: {context}");
 }

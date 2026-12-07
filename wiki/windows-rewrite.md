@@ -52,7 +52,10 @@ KU-win-001 (2026-12-07) created the `windows/` Cargo workspace: a rope-backed `T
 
 KU-win-004 added a block index and incremental Markdown reparser: a line-oriented scanner with container-stack convergence, dirty-range expansion, and a proven `incremental == full` invariant (seeded fuzz, plus a pulldown-cmark block-structure differential oracle). A true mid-document paragraph edit reparses in ~0.11 ms vs ~28.3 ms for a full parse (~268x); the worst case (a 100k-item list with no blank lines) is ~1x a full rebuild until resume checkpoints land. [S3]
 
+KU-win-005 extended the block model with a leaf kind, content hash, and container path, and added inline spans (emphasis, strong, code, links, images, autolinks, strikethrough, escapes) in document byte offsets. After the block-index refactor, incremental reparse measured ~0.051 ms, about 0.2% of a 27-31 ms full parse (~500-590x depending on the run; full-parse noise dominates). Known deferred gaps: cross-block reference links and ancestor-preserving span metadata. [S4]
+
 ## Sources
 [S1] Local: `/tmp/opencode/kbench` benchmark run (Rust 1.94, gcc 13.3, this machine); `/tmp/opencode/md4c`
 [S2] Local: windows/crates/kern-core; .swarm/units/KU-win-001/reconciliation.md
 [S3] Local: windows/crates/kern-core/src/block_index.rs; .swarm/units/KU-win-004/reconciliation.md
+[S4] Local: windows/crates/kern-core/src/inline.rs; .swarm/units/KU-win-005/reconciliation.md

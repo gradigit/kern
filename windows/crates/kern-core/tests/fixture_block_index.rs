@@ -26,16 +26,19 @@ fn char_to_byte(text: &str, char_idx: usize) -> usize {
         .unwrap_or(text.len())
 }
 
-fn normalized(index: &BlockIndex) -> Vec<(BlockKind, Range<usize>, Vec<Container>)> {
+type NormalizedBlock = (BlockKind, BlockKind, Range<usize>, Vec<Container>, u64);
+
+fn normalized(index: &BlockIndex) -> Vec<NormalizedBlock> {
     index
         .blocks()
         .iter()
-        .enumerate()
-        .map(|(i, block)| {
+        .map(|block| {
             (
                 block.kind,
+                block.leaf,
                 block.range.clone(),
-                index.block_containers(i).expect("containers").to_vec(),
+                block.container_path().to_vec(),
+                block.content_hash,
             )
         })
         .collect()

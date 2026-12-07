@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-07] unit | KU-win-005 inline spans accepted
+- Block model v2 (leaf kind, content hash, container path) + inline spans with a tiling oracle. Blocking autolink frame bug found by review, fixed and re-verified. Deferred: cross-block reference links, ancestor-aware spans. Incremental reparse now ~0.051 ms (~0.2% of a full parse).
+
 ## [2026-12-07] unit | KU-win-004 block index accepted
 - Block index + incremental Markdown reparser with a proven incremental==full invariant, pulldown-cmark differential oracle, and honest mid-document ratio (0.11 ms vs 28.3 ms, ~268x; worst case ~1x). Two S1 defects found by adversarial review were fixed and re-verified.
 
