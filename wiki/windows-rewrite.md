@@ -68,6 +68,8 @@ KU-win-011 made the inline cache store the full `InlineParse` (tree, links, span
 
 KU-win-012 added the display map: source byte offsets <-> display UTF-16 offsets with affinity, atomic widgets, surrogate-safe clamping, line segmentation, range mapping, caret normalization, and a canonical display string. All 1,322 spec examples build maps under invariant checks (8,537 maps, 39,109 entries). A CR/CRLF line bug, overflow at extreme `display_base`, and an oracle that trusted the map were found by review and fixed; `display_map_ms` is ~1.6 ms over the cached decoration path. [S11]
 
+KU-win-013 added `kern-layout` M0: a `TextMetrics` abstraction with mock metrics, greedy wrapping into tiled line boxes, a height-summary index for exact scroll mapping, viewport computation, and bidirectional hit testing. Review found an S2 hit-test clamp bug, fractional-height inconsistencies, and empty-line geometry gaps; all were fixed. A full layout build of the 3.8 MB fixture is ~230 ms (27,096 blocks, 56,454 lines), so incremental layout and reusable display maps are the next performance unit. [S12]
+
 ## Sources
 [S1] Local: `/tmp/opencode/kbench` benchmark run (Rust 1.94, gcc 13.3, this machine); `/tmp/opencode/md4c`
 [S2] Local: windows/crates/kern-core; .swarm/units/KU-win-001/reconciliation.md
@@ -80,3 +82,4 @@ KU-win-012 added the display map: source byte offsets <-> display UTF-16 offsets
 [S9] Local: windows/crates/kern-core/tests/spec_conformance.rs; windows/mutants.toml; .swarm/units/KU-win-010/reconciliation.md
 [S10] Local: windows/crates/kern-core/src/cache.rs; .swarm/units/KU-win-011/reconciliation.md
 [S11] Local: windows/crates/kern-core/src/display.rs; .swarm/units/KU-win-012/reconciliation.md
+[S12] Local: windows/crates/kern-layout; .swarm/units/KU-win-013/reconciliation.md

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/kern-core", "crates/kern-bench"]
+members = ["crates/kern-core", "crates/kern-bench", "crates/kern-layout"]
 
 [workspace.package]
 version = "0.1.0"

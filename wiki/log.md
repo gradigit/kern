@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-07] unit | KU-win-013 layout engine accepted
+- `kern-layout` M0: mock TextMetrics, wrapping into tiled line boxes, height summary, viewport, hit testing. S2 hit-test clamp bug and fractional-height/empty-line issues fixed after review. Full 3.8 MB build ~230 ms; incremental layout is next. 343 tests.
+
 ## [2026-12-07] unit | KU-win-012 display map accepted
 - Source-byte <-> display-UTF-16 mapping with affinity, atomic widgets, surrogate clamping, line segmentation, range mapping and canonical display text. Invariants hold over all 1,322 spec examples (8,537 maps). CR/CRLF line bug, overflow and a map-trusting oracle found by review and fixed. 282 tests.
 

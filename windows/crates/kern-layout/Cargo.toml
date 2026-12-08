@@ -1,0 +1,10 @@
+[package]
+name = "kern-layout"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Portable line layout, height summary, viewport and hit testing for the Windows Kern editor"
+
+[dependencies]
+kern-core.workspace = true
