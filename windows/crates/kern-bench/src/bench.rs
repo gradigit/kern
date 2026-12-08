@@ -20,6 +20,7 @@ use kern_core::count_events;
 use kern_core::parse_inlines_with;
 use kern_core::rng::SplitMix64;
 use kern_core::DefinitionMap;
+use kern_core::InlineCache;
 use ropey::Rope;
 
 pub const EDITS: usize = 2000;
@@ -146,6 +147,7 @@ pub enum Metric {
     RopeBuild,
     Parse,
     InlineParse,
+    InlineCacheHit,
     IncrementalReparse,
     EditRope,
     EditFlatString,
@@ -154,10 +156,11 @@ pub enum Metric {
 
 impl Metric {
     /// Every metric, in execution order.
-    pub const ALL: [Metric; 7] = [
+    pub const ALL: [Metric; 8] = [
         Self::RopeBuild,
         Self::Parse,
         Self::InlineParse,
+        Self::InlineCacheHit,
         Self::IncrementalReparse,
         Self::EditRope,
         Self::EditFlatString,
@@ -170,6 +173,7 @@ impl Metric {
             Self::RopeBuild => "rope_build_ms",
             Self::Parse => "parse_ms",
             Self::InlineParse => "inline_parse_ms",
+            Self::InlineCacheHit => "inline_cache_hit_ms",
             Self::IncrementalReparse => "incremental_reparse_ms",
             Self::EditRope => "edit_rope_ms",
             Self::EditFlatString => "edit_flat_string_incl_utf8_index_ms",
@@ -306,6 +310,35 @@ impl Workload {
         })?;
         samples.push(Sample {
             metric: Metric::InlineParse,
+            duration,
+            repetitions,
+        });
+
+        // The same sweep through a warmed `InlineCache`: every lookup is a hit,
+        // so this is the re-render cost. Populating the cache happens outside
+        // the timer of each repetition.
+        let (duration, repetitions) = timed_batch(|| {
+            let mut cache =
+                InlineCache::with_capacity(inline_blocks.len() + reference_index.blocks().len());
+            for &block_index in inline_blocks {
+                cache.parse(&self.reparse_index, block_index);
+            }
+            for block_index in 0..reference_index.blocks().len() {
+                cache.parse(reference_index, block_index);
+            }
+            let started = Instant::now();
+            let mut span_count = 0usize;
+            for &block_index in inline_blocks {
+                span_count += cache.parse(&self.reparse_index, block_index).len();
+            }
+            for block_index in 0..reference_index.blocks().len() {
+                span_count += cache.parse(reference_index, block_index).len();
+            }
+            black_box(span_count);
+            started.elapsed()
+        })?;
+        samples.push(Sample {
+            metric: Metric::InlineCacheHit,
             duration,
             repetitions,
         });
@@ -555,6 +588,7 @@ mod tests {
                 "rope_build_ms",
                 "parse_ms",
                 "inline_parse_ms",
+                "inline_cache_hit_ms",
                 "incremental_reparse_ms",
                 "edit_rope_ms",
                 "edit_flat_string_incl_utf8_index_ms",

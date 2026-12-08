@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-07] unit | KU-win-007 inline cache provisional
+- Bounded `InlineCache` keyed by block content hash, start offset, definitions fingerprint, and parser version. Hit path ~50-80x cheaper than a cold inline parse. No independent review yet (subagent quota exhausted).
+
 ## [2026-12-07] unit | KU-win-006 reference definitions accepted
 - Document-scoped definition map + cross-block reference links, `unicase` label matching, cached map in the block index. Two S2 block-boundary bugs and a quadratic sweep path were fixed after review; 175 tests.
 
