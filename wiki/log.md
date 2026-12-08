@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-07] unit | KU-win-008 decoration model accepted
+- Ancestor-preserving inline tree, link/image targets, tiling Text/Hidden/Widget pieces, caret marker reveal. S1 escape leak and S2 span-path regression found by review and fixed; span output byte-identical to before, semantic oracle added. 224 tests.
+
 ## [2026-12-07] unit | KU-win-007 inline cache accepted
 - Bounded `InlineCache` keyed by block content hash, byte start offset, definitions fingerprint, and parser version. Independent review found an S1 char-vs-byte key bug (fixed with a regression test) and test-strength gaps (fixed). Hit path ~16-20x cheaper than a cold inline parse after the byte-key fix.
 

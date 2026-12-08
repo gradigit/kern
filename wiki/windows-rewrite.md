@@ -56,9 +56,15 @@ KU-win-005 extended the block model with a leaf kind, content hash, and containe
 
 KU-win-006 added document-scoped reference definitions and cross-block resolution for full, collapsed, shortcut, and image references. Label matching uses `unicase` (the same comparison as pulldown-cmark) over ASCII-whitespace-normalized labels; the definition map is cached on the block index and invalidated by edits. Adversarial review found two S2 block-boundary bugs (definition continuation lines, table continuation rows) that were fixed with regression tests; a whole-document sweep now costs ~1.1x a shared-map parse instead of 36-137x. [S5]
 
+KU-win-007 added a bounded inline-span cache keyed by block content hash, byte start, definitions fingerprint, and parser version. Review found an S1 char-vs-byte key bug that served stale spans after multibyte edits; it was fixed with a regression test. A hit costs ~16-20x less than a cold inline parse. [S6]
+
+KU-win-008 added the decoration model: an arena tree that preserves ancestor constructs, link/image targets with resolved definitions, and exactly-tiling `Text`/`Hidden`/`Widget` pieces with ancestry-composed styles and caret-based marker reveal. Review found an S1 escape leak inside hidden markers and an S2 span-path regression; both were fixed (span output byte-identical, timing back to baseline, semantic oracle added). Block-level hiding is deferred. [S7]
+
 ## Sources
 [S1] Local: `/tmp/opencode/kbench` benchmark run (Rust 1.94, gcc 13.3, this machine); `/tmp/opencode/md4c`
 [S2] Local: windows/crates/kern-core; .swarm/units/KU-win-001/reconciliation.md
 [S3] Local: windows/crates/kern-core/src/block_index.rs; .swarm/units/KU-win-004/reconciliation.md
 [S4] Local: windows/crates/kern-core/src/inline.rs; .swarm/units/KU-win-005/reconciliation.md
 [S5] Local: windows/crates/kern-core/src/definitions.rs; .swarm/units/KU-win-006/reconciliation.md
+[S6] Local: windows/crates/kern-core/src/cache.rs; .swarm/units/KU-win-007/reconciliation.md
+[S7] Local: windows/crates/kern-core/src/decoration.rs; .swarm/units/KU-win-008/reconciliation.md

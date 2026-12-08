@@ -1,10 +1,12 @@
-//! Inline span extraction over a block's source range.
+//! Inline parse over a block's source range.
 //!
-//! [`parse_inlines`] runs `pulldown-cmark` (the same explicit GFM option set
-//! as [`crate::parser`]) over one block's source slice with
+//! [`parse_inline_tree`] runs `pulldown-cmark` (the same explicit GFM option
+//! set as [`crate::parser`]) over one block's source slice with
 //! [`pulldown_cmark::Parser::into_offset_iter`], so every event carries the
-//! byte range of the source it came from. The events are folded into
-//! [`InlineSpan`]s: one span per maximal region owned by an inline construct.
+//! byte range of the source it came from. The events are folded into an
+//! [`InlineParse`]: an arena tree of [`InlineNode`]s that keeps every construct
+//! with its ancestors, a flat list of [`InlineSpan`]s derived from that tree,
+//! and the resolved [`LinkInfo`] of every link/image/autolink.
 //!
 //! # Span model
 //!
@@ -24,28 +26,44 @@
 //! the [`BlockIndex`] (not offsets into the block), so `&document[span.range]`
 //! is always the source of that span.
 //!
+//! # Node tree
+//!
+//! Unlike spans, nodes are nested: `***x***` is an [`InlineKind::Emphasis`]
+//! node containing an [`InlineKind::Strong`] node, so a decoration layer can
+//! compose every style that applies to `x` by walking the parent chain.
+//! `nodes` is an arena in document order (a parent always precedes its
+//! children); each node's `content` lists the sub-ranges that render as text,
+//! and the delimiters are the rest of its range.
+//!
 //! # Reference links
 //!
 //! Link reference definitions are document-global, so a block parsed in
 //! isolation cannot resolve `[foo]` against `[foo]: /url` in another block.
-//! [`parse_inlines`] therefore resolves against the document's
+//! The tree entry points therefore resolve against the document's
 //! [`DefinitionMap`](crate::DefinitionMap) (cached on the [`BlockIndex`]) and
-//! hands the labels the block could not resolve to pulldown-cmark's
+//! hand the labels the block could not resolve to pulldown-cmark's
 //! broken-link callback: full (`[foo][bar]`), collapsed (`[foo][]`), shortcut
 //! (`[foo]`) and image (`![alt][ref]`) references become ordinary
-//! [`InlineKind::Link`] / [`InlineKind::Image`] spans over the whole reference
-//! construct, and a label with no definition produces no span. Callers that
-//! already hold a map can share it with [`parse_inlines_with`].
+//! [`InlineKind::Link`] / [`InlineKind::Image`] nodes over the whole reference
+//! construct, and a label with no definition produces no node. A resolved
+//! reference keeps its [`LinkTarget::Reference`] with the definition epoch
+//! when a map was supplied. Callers that already hold a map can share it with
+//! [`parse_inline_tree_with`].
+//!
+//! The span-only entry points ([`parse_inlines`] and friends) are thin
+//! wrappers over the tree ones and return [`InlineParse::spans`].
 
 use std::ops::Range;
 
-use pulldown_cmark::{BrokenLink, BrokenLinkCallback, CowStr, Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    BrokenLink, BrokenLinkCallback, CowStr, Event, LinkType, Parser, Tag, TagEnd,
+};
 
 use crate::block_index::BlockIndex;
-use crate::definitions::DefinitionMap;
+use crate::definitions::{normalize_label, DefinitionMap};
 use crate::parser::GFM_OPTIONS;
 
-/// Kind of inline construct a span belongs to.
+/// Kind of inline construct a span or node belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum InlineKind {
     /// `*em*` / `_em_`.
@@ -89,25 +107,182 @@ impl InlineSpan {
     }
 }
 
-/// Parse the inline spans of block `block_index` in `index`.
+/// One construct of the inline tree.
 ///
-/// Returns an empty vector when the index has no such block. `block_index`
+/// Nodes form an arena: `children` index other nodes and `parent` points back
+/// (`None` and empty for a root). `range` is the construct's full source
+/// range, delimiters included; `content` holds the sub-ranges that render as
+/// text (text events assigned to this construct, code span interiors, escaped
+/// characters that are real text). A construct's Markdown markers are `range`
+/// minus `content` minus the children's ranges.
+///
+/// An escape's content is context-dependent: the escaped character is content
+/// only where an enclosing construct renders text around it. In a hidden
+/// marker (a link/image destination, title or reference label) it is syntax,
+/// so the escape has no content and its whole range is a marker.
+///
+/// Nodes are in document order: sorted by `range.start`, with a parent before
+/// its children (equal starts sort the longer range first), so a child's index
+/// is always greater than its parent's. `range` and `content` are absolute
+/// document byte offsets, like [`InlineSpan::range`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineNode {
+    pub kind: InlineKind,
+    pub range: Range<usize>,
+    pub parent: Option<usize>,
+    pub children: Vec<usize>,
+    pub content: Vec<Range<usize>>,
+}
+
+/// Where a link or image points, with the definition epoch for references.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkTarget {
+    /// Inline link/image destination (`[x](dest "title")`) or an autolink.
+    Inline {
+        destination: String,
+        title: Option<String>,
+    },
+    /// Reference link/image resolved against a [`DefinitionMap`]:
+    /// `[x][label]`, `[label][]` or `[label]`.
+    Reference {
+        /// Normalized reference label (see [`normalize_label`]).
+        label: String,
+        destination: String,
+        title: Option<String>,
+        /// [`Definition::epoch`](crate::Definition::epoch) of `label` when the
+        /// parse had a definition map, so a cache can tell when the target
+        /// changes.
+        def_epoch: Option<u64>,
+    },
+}
+
+/// A link, image or autolink node with its resolved target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkInfo {
+    /// Full source range of the construct, same as its node's range.
+    pub range: Range<usize>,
+    /// Where it points.
+    pub target: LinkTarget,
+    /// Display text of the construct: the link label or image alt text,
+    /// flattened from the parser's text events (nested constructs flattened,
+    /// escapes resolved). It is raw source, not a rendered string - entities
+    /// stay encoded and code padding is kept - and the destination is not
+    /// included.
+    pub text: String,
+}
+
+/// One block's inline parse: flat spans, the construct tree and link targets.
+///
+/// `spans` is derived from `nodes` (each node's range minus its children), so
+/// the two views can never disagree.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InlineParse {
+    /// Flat, non-overlapping spans (see the module docs).
+    pub spans: Vec<InlineSpan>,
+    /// Construct tree in document order (see [`InlineNode`]).
+    pub nodes: Vec<InlineNode>,
+    /// Resolved link/image/autolink targets, in document order.
+    pub links: Vec<LinkInfo>,
+}
+
+/// Parse block `block_index` of `index` into the inline tree.
+///
+/// Returns an empty parse when the index has no such block. `block_index`
 /// addresses [`BlockIndex::blocks`] (the block's position in document order);
-/// spans are returned in document byte offsets.
+/// ranges are document byte offsets.
 ///
 /// The document's reference definitions come from
 /// [`BlockIndex::definitions`], which builds them once per document revision:
 /// walking every block costs one map build, not one per block.
-pub fn parse_inlines(index: &BlockIndex, block_index: usize) -> Vec<InlineSpan> {
-    parse_inlines_with(index, block_index, index.definitions())
+pub fn parse_inline_tree(index: &BlockIndex, block_index: usize) -> InlineParse {
+    parse_inline_tree_with(index, block_index, index.definitions())
 }
 
-/// [`parse_inlines`] with a prebuilt definition map.
+/// [`parse_inline_tree`] with a prebuilt definition map.
 ///
 /// `definitions` must have been built from the same document as `index`
 /// (see [`DefinitionMap::from_index`]); a stale map resolves against old
 /// labels, which is exactly what [`Definition::epoch`](crate::Definition::epoch)
 /// lets a cache detect.
+pub fn parse_inline_tree_with(
+    index: &BlockIndex,
+    block_index: usize,
+    definitions: &DefinitionMap,
+) -> InlineParse {
+    let Some(block) = index.blocks().get(block_index) else {
+        return InlineParse::default();
+    };
+    let buffer = index.text_buffer();
+    let source = buffer.slice(block.range.clone());
+    let start_byte = buffer.char_to_byte(block.range.start);
+    parse_inline_tree_in_block_with(&source, start_byte, definitions)
+}
+
+impl BlockIndex {
+    /// Convenience for [`parse_inline_tree`] on this index.
+    pub fn parse_inline_tree(&self, block_index: usize) -> InlineParse {
+        parse_inline_tree(self, block_index)
+    }
+
+    /// Convenience for [`parse_inline_tree_with`] on this index.
+    pub fn parse_inline_tree_with(
+        &self,
+        block_index: usize,
+        definitions: &DefinitionMap,
+    ) -> InlineParse {
+        parse_inline_tree_with(self, block_index, definitions)
+    }
+}
+
+/// Parse the inline tree of `source`, a block's source slice that starts at
+/// document byte offset `start_byte`.
+///
+/// Ranges are shifted by `start_byte`, so the result is already in document
+/// coordinates. This is the block-independent half of [`parse_inline_tree`],
+/// exposed for callers that hold a slice of the document rather than a
+/// [`BlockIndex`]. Reference definitions are unknown here, so reference links
+/// stay unresolved; use [`parse_inline_tree_in_block_with`] to supply them.
+pub fn parse_inline_tree_in_block(source: &str, start_byte: usize) -> InlineParse {
+    fold_parse(
+        source,
+        Parser::new_ext(source, GFM_OPTIONS),
+        start_byte,
+        None,
+    )
+}
+
+/// [`parse_inline_tree_in_block`] resolving reference links against
+/// `definitions`.
+pub fn parse_inline_tree_in_block_with(
+    source: &str,
+    start_byte: usize,
+    definitions: &DefinitionMap,
+) -> InlineParse {
+    let callback = |link: BrokenLink<'_>| -> Option<(CowStr<'_>, CowStr<'_>)> {
+        definitions.get(link.reference.as_ref()).map(|definition| {
+            (
+                CowStr::from(definition.destination.clone()),
+                CowStr::from(definition.title.clone().unwrap_or_default()),
+            )
+        })
+    };
+    fold_parse(
+        source,
+        Parser::new_with_broken_link_callback(source, GFM_OPTIONS, Some(callback)),
+        start_byte,
+        Some(definitions),
+    )
+}
+
+/// Parse the inline spans of block `block_index` in `index`.
+///
+/// Returns an empty vector when the index has no such block. This is
+/// [`parse_inline_tree`]'s [`InlineParse::spans`].
+pub fn parse_inlines(index: &BlockIndex, block_index: usize) -> Vec<InlineSpan> {
+    parse_inlines_with(index, block_index, index.definitions())
+}
+
+/// [`parse_inlines`] with a prebuilt definition map.
 pub fn parse_inlines_with(
     index: &BlockIndex,
     block_index: usize,
@@ -142,12 +317,10 @@ impl BlockIndex {
 /// document byte offset `start_byte`.
 ///
 /// Ranges are shifted by `start_byte`, so the result is already in document
-/// coordinates. This is the block-independent half of [`parse_inlines`],
-/// exposed for callers that hold a slice of the document rather than a
-/// [`BlockIndex`]. Reference definitions are unknown here, so reference links
-/// stay unresolved; use [`parse_inlines_in_block_with`] to supply them.
+/// coordinates. This is [`parse_inline_tree_in_block`]'s
+/// [`InlineParse::spans`].
 pub fn parse_inlines_in_block(source: &str, start_byte: usize) -> Vec<InlineSpan> {
-    fold_events(source, Parser::new_ext(source, GFM_OPTIONS), start_byte)
+    fold_spans(source, Parser::new_ext(source, GFM_OPTIONS), start_byte)
 }
 
 /// [`parse_inlines_in_block`] resolving reference links against `definitions`.
@@ -164,19 +337,26 @@ pub fn parse_inlines_in_block_with(
             )
         })
     };
-    fold_events(
+    fold_spans(
         source,
         Parser::new_with_broken_link_callback(source, GFM_OPTIONS, Some(callback)),
         start_byte,
     )
 }
 
-/// Fold the events of `parser` into [`InlineSpan`]s (see the module docs).
-fn fold_events<'a, F: BrokenLinkCallback<'a>>(
+/// Fold the events of `parser` into the inline frame tree.
+///
+/// `collect` selects the parse mode: when true, text content, code-span
+/// interiors and link targets are recorded for the tree API; when false only
+/// construct ranges and nesting are kept, which is all [`spans_from_frames`]
+/// needs. Both modes share this one event loop, so a span can never come from
+/// a different reading of the events than a node.
+fn fold_frames<'a, F: BrokenLinkCallback<'a>>(
     source: &str,
     parser: Parser<'a, F>,
-    start_byte: usize,
-) -> Vec<InlineSpan> {
+    definitions: Option<&DefinitionMap>,
+    collect: bool,
+) -> Vec<Frame> {
     let mut frames: Vec<Frame> = Vec::new();
     let mut roots: Vec<usize> = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
@@ -189,12 +369,48 @@ fn fold_events<'a, F: BrokenLinkCallback<'a>>(
         match event {
             Event::Start(tag) => match tag {
                 Tag::CodeBlock(_) | Tag::HtmlBlock => raw_blocks.push(range.start),
+                Tag::Link {
+                    link_type,
+                    dest_url,
+                    title,
+                    id,
+                } => {
+                    let kind = if matches!(link_type, LinkType::Autolink | LinkType::Email) {
+                        // `<...>` is raw: escapes inside it are not escapes.
+                        raw.push(range.clone());
+                        InlineKind::Autolink
+                    } else {
+                        InlineKind::Link
+                    };
+                    if let Some(idx) = push_frame(&mut frames, &mut roots, &mut stack, kind, range)
+                    {
+                        if collect {
+                            frames[idx].link =
+                                Some(link_target(link_type, dest_url, title, id, definitions));
+                        }
+                    }
+                }
+                Tag::Image {
+                    link_type,
+                    dest_url,
+                    title,
+                    id,
+                } => {
+                    if let Some(idx) = push_frame(
+                        &mut frames,
+                        &mut roots,
+                        &mut stack,
+                        InlineKind::Image,
+                        range,
+                    ) {
+                        if collect {
+                            frames[idx].link =
+                                Some(link_target(link_type, dest_url, title, id, definitions));
+                        }
+                    }
+                }
                 _ => {
                     if let Some(kind) = start_kind(&tag) {
-                        if kind == InlineKind::Autolink {
-                            // `<...>` is raw: escapes inside it are not escapes.
-                            raw.push(range.clone());
-                        }
                         push_frame(&mut frames, &mut roots, &mut stack, kind, range);
                     }
                 }
@@ -210,68 +426,138 @@ fn fold_events<'a, F: BrokenLinkCallback<'a>>(
             }
             Event::Code(_) => {
                 raw.push(range.clone());
-                push_leaf(&mut frames, &mut stack, InlineKind::Code, range);
+                if let Some(idx) = push_leaf(&mut frames, &stack, InlineKind::Code, range) {
+                    if collect {
+                        let full = frames[idx].full.clone();
+                        frames[idx].content = code_content(source, &full);
+                    }
+                }
             }
-            Event::InlineHtml(_) => raw.push(range),
+            Event::Text(_) | Event::SoftBreak | Event::HardBreak => {
+                if collect {
+                    push_content(&mut frames, &stack, range);
+                }
+            }
+            Event::InlineHtml(_) => {
+                raw.push(range.clone());
+                if collect {
+                    push_content(&mut frames, &stack, range);
+                }
+            }
             _ => {}
         }
     }
 
     // Escapes are not events: pulldown-cmark resolves them and the backslash
     // is outside every returned range. Scan the raw source instead, skipping
-    // code/HTML regions where a backslash is literal. Each escape splits the
-    // innermost enclosing construct and is emitted as a leaf span itself.
-    let mut escape_spans = Vec::new();
+    // code/HTML regions where a backslash is literal. Each escape becomes a
+    // leaf in its innermost enclosing construct (or a root) and splits that
+    // construct's span.
     for escape in escape_ranges(source, raw) {
-        if let Some(frame) = innermost_frame(&frames, &roots, &escape) {
-            frames[frame].children.push(Child::Escape(escape.clone()));
-        }
-        escape_spans.push(InlineSpan {
+        let parent = innermost_frame(&frames, &roots, &escape);
+        // The escaped character is renderable text only when it is real text
+        // of an enclosing construct. In a hidden marker (link/image
+        // destination, title, reference label) pulldown emits no text event,
+        // so the escape is syntax like the bytes around it and stays a
+        // marker: keeping its content would leak destination characters into
+        // the display and into link/alt text.
+        let content = if collect && escape_is_text(&frames, parent, &escape) {
+            range_list((escape.start + 1)..escape.end)
+        } else {
+            Vec::new()
+        };
+        let idx = frames.len();
+        frames.push(Frame {
             kind: InlineKind::Escape,
-            range: (escape.start + start_byte)..(escape.end + start_byte),
+            full: escape,
+            parent,
+            children: Vec::new(),
+            content,
+            link: None,
         });
+        if let Some(parent) = parent {
+            frames[parent].children.push(idx);
+        }
     }
 
+    frames
+}
+
+/// Whether an escape's escaped character is text of an enclosing construct.
+///
+/// True when no construct encloses it (top-level `\*` is literal text) or when
+/// it overlaps a content range of the innermost frame or one of its ancestors.
+/// An escape inside a marker region overlaps no content and is not text.
+fn escape_is_text(frames: &[Frame], parent: Option<usize>, escape: &Range<usize>) -> bool {
+    let escaped = (escape.start + 1)..escape.end;
+    let mut current = parent;
+    while let Some(idx) = current {
+        let frame = &frames[idx];
+        if frame
+            .content
+            .iter()
+            .any(|content| content.start < escaped.end && escaped.start < content.end)
+        {
+            return true;
+        }
+        current = frame.parent;
+    }
+    parent.is_none()
+}
+
+/// Span-only fold: the fast path of the `parse_inlines*` entry points.
+fn fold_spans<'a, F: BrokenLinkCallback<'a>>(
+    source: &str,
+    parser: Parser<'a, F>,
+    start_byte: usize,
+) -> Vec<InlineSpan> {
+    let frames = fold_frames(source, parser, None, false);
+    spans_from_frames(&frames, start_byte)
+}
+
+/// Tree fold: the `parse_inline_tree*` entry points.
+fn fold_parse<'a, F: BrokenLinkCallback<'a>>(
+    source: &str,
+    parser: Parser<'a, F>,
+    start_byte: usize,
+    definitions: Option<&DefinitionMap>,
+) -> InlineParse {
+    let frames = fold_frames(source, parser, definitions, true);
+    let spans = spans_from_frames(&frames, start_byte);
+    build_parse(frames, spans, source, start_byte)
+}
+
+/// The flat span view of a frame tree: each frame's range minus its children.
+fn spans_from_frames(frames: &[Frame], start_byte: usize) -> Vec<InlineSpan> {
     let mut spans = Vec::new();
-    for frame in &frames {
+    for frame in frames {
         let children: Vec<Range<usize>> = frame
             .children
             .iter()
-            .map(|child| child.range(&frames).clone())
+            .map(|&child| frames[child].full.clone())
             .collect();
         for range in own_regions(&frame.full, &children) {
             spans.push(InlineSpan {
                 kind: frame.kind,
-                range: (range.start + start_byte)..(range.end + start_byte),
+                range: shift(&range, start_byte),
             });
         }
     }
-    spans.extend(escape_spans);
     spans.sort_by_key(|span| (span.range.start, span.range.end));
     spans
 }
 
-/// One inline construct: its full source range and the constructs nested in
-/// it (or escapes inside it).
+/// One inline construct: its full source range, its parent and the constructs
+/// nested in it.
 struct Frame {
     kind: InlineKind,
     full: Range<usize>,
-    children: Vec<Child>,
-}
-
-/// A child that splits its parent's range.
-enum Child {
-    Frame(usize),
-    Escape(Range<usize>),
-}
-
-impl Child {
-    fn range<'a>(&'a self, frames: &'a [Frame]) -> &'a Range<usize> {
-        match self {
-            Child::Frame(idx) => &frames[*idx].full,
-            Child::Escape(range) => range,
-        }
-    }
+    parent: Option<usize>,
+    children: Vec<usize>,
+    /// Ranges inside this construct that render as text.
+    content: Vec<Range<usize>>,
+    /// Resolved target for link/image/autolink frames.
+    link: Option<LinkTarget>,
 }
 
 fn start_kind(tag: &Tag<'_>) -> Option<InlineKind> {
@@ -279,13 +565,6 @@ fn start_kind(tag: &Tag<'_>) -> Option<InlineKind> {
         Tag::Emphasis => Some(InlineKind::Emphasis),
         Tag::Strong => Some(InlineKind::Strong),
         Tag::Strikethrough => Some(InlineKind::Strikethrough),
-        Tag::Link { link_type, .. } => Some(match link_type {
-            pulldown_cmark::LinkType::Autolink | pulldown_cmark::LinkType::Email => {
-                InlineKind::Autolink
-            }
-            _ => InlineKind::Link,
-        }),
-        Tag::Image { .. } => Some(InlineKind::Image),
         _ => None,
     }
 }
@@ -301,43 +580,68 @@ fn end_kind(tag: &TagEnd) -> Option<InlineKind> {
     }
 }
 
-/// Push a frame with a matching `End` event.
+/// Push a frame with a matching `End` event, returning its index.
 fn push_frame(
     frames: &mut Vec<Frame>,
     roots: &mut Vec<usize>,
     stack: &mut Vec<usize>,
     kind: InlineKind,
     full: Range<usize>,
-) {
+) -> Option<usize> {
     if full.start >= full.end {
-        return;
+        return None;
     }
     let idx = frames.len();
+    let parent = stack.last().copied();
     frames.push(Frame {
         kind,
         full: full.clone(),
+        parent,
         children: Vec::new(),
+        content: Vec::new(),
+        link: None,
     });
-    match stack.last() {
-        Some(&parent) => frames[parent].children.push(Child::Frame(idx)),
+    match parent {
+        Some(parent) => frames[parent].children.push(idx),
         None => roots.push(idx),
     }
     stack.push(idx);
+    Some(idx)
 }
 
 /// Push an atomic frame (a code span) that has no `End` event.
-fn push_leaf(frames: &mut Vec<Frame>, stack: &mut [usize], kind: InlineKind, full: Range<usize>) {
+fn push_leaf(
+    frames: &mut Vec<Frame>,
+    stack: &[usize],
+    kind: InlineKind,
+    full: Range<usize>,
+) -> Option<usize> {
     if full.start >= full.end {
-        return;
+        return None;
     }
     let idx = frames.len();
+    let parent = stack.last().copied();
     frames.push(Frame {
         kind,
         full: full.clone(),
+        parent,
         children: Vec::new(),
+        content: Vec::new(),
+        link: None,
     });
-    if let Some(&parent) = stack.last() {
-        frames[parent].children.push(Child::Frame(idx));
+    if let Some(parent) = parent {
+        frames[parent].children.push(idx);
+    }
+    Some(idx)
+}
+
+/// Assign a text-bearing event's range to the innermost open construct.
+fn push_content(frames: &mut [Frame], stack: &[usize], range: Range<usize>) {
+    if range.start >= range.end {
+        return;
+    }
+    if let Some(&frame) = stack.last() {
+        frames[frame].content.push(range);
     }
 }
 
@@ -368,11 +672,7 @@ fn innermost_frame(frames: &[Frame], roots: &[usize], range: &Range<usize>) -> O
         let frame = &frames[idx];
         if frame.full.start <= range.start && range.end <= frame.full.end {
             best = Some(idx);
-            for child in &frame.children {
-                if let Child::Frame(child_idx) = child {
-                    to_visit.push(*child_idx);
-                }
-            }
+            to_visit.extend(frame.children.iter().copied());
         }
     }
     best
@@ -444,6 +744,175 @@ fn is_escapable(byte: u8) -> bool {
     )
 }
 
+/// The text range of a code span: everything between the backtick runs.
+///
+/// `pulldown-cmark` reports the whole code span (backticks included) as the
+/// event range, so the content is derived from the source. When the range is
+/// not backtick-delimited (a different pulldown behavior), the whole range is
+/// content - nothing is hidden rather than hiding everything.
+fn code_content(source: &str, range: &Range<usize>) -> Vec<Range<usize>> {
+    let text = &source[range.clone()];
+    let open = text.bytes().take_while(|&byte| byte == b'`').count();
+    let close = text.bytes().rev().take_while(|&byte| byte == b'`').count();
+    if open > 0 && close >= open && open + close <= text.len() {
+        let content = (range.start + open)..(range.end - close);
+        if content.start < content.end {
+            return vec![content];
+        }
+    }
+    vec![range.clone()]
+}
+
+/// Resolved [`LinkTarget`] of a link/image start event.
+fn link_target(
+    link_type: LinkType,
+    destination: CowStr<'_>,
+    title: CowStr<'_>,
+    id: CowStr<'_>,
+    definitions: Option<&DefinitionMap>,
+) -> LinkTarget {
+    let optional_title = || (!title.is_empty()).then(|| title.to_string());
+    match link_type {
+        LinkType::Inline => LinkTarget::Inline {
+            destination: destination.to_string(),
+            title: optional_title(),
+        },
+        LinkType::Autolink | LinkType::Email => LinkTarget::Inline {
+            destination: destination.to_string(),
+            title: None,
+        },
+        _ => {
+            let label = normalize_label(id.as_ref());
+            let definition = definitions.and_then(|map| map.get(&label));
+            LinkTarget::Reference {
+                destination: destination.to_string(),
+                // The map keeps absent and empty titles distinct; the event
+                // cannot, so prefer the definition's exact title.
+                title: definition
+                    .and_then(|definition| definition.title.clone())
+                    .or_else(optional_title),
+                label,
+                def_epoch: definition.map(|definition| definition.epoch),
+            }
+        }
+    }
+}
+
+/// Sort the folded frames into the arena and attach link info.
+///
+/// `spans` is the already-derived flat view of the same frames (see
+/// [`spans_from_frames`]), so the tree and span views share one derivation.
+fn build_parse(
+    frames: Vec<Frame>,
+    spans: Vec<InlineSpan>,
+    source: &str,
+    start_byte: usize,
+) -> InlineParse {
+    // Document order: by start, longer first (a parent before its children),
+    // then by construction order for determinism.
+    let mut order: Vec<usize> = (0..frames.len()).collect();
+    order.sort_by_key(|&idx| {
+        (
+            frames[idx].full.start,
+            std::cmp::Reverse(frames[idx].full.end),
+            idx,
+        )
+    });
+    let mut new_of_old = vec![0usize; frames.len()];
+    for (new, &old) in order.iter().enumerate() {
+        new_of_old[old] = new;
+    }
+
+    // Move frames into arena order (never clone their content or targets).
+    let mut slots: Vec<Option<Frame>> = frames.into_iter().map(Some).collect();
+    let mut nodes: Vec<InlineNode> = Vec::with_capacity(slots.len());
+    let mut targets: Vec<Option<LinkTarget>> = Vec::with_capacity(slots.len());
+    for &old in &order {
+        let frame = slots[old].take().expect("each frame taken exactly once");
+        nodes.push(InlineNode {
+            kind: frame.kind,
+            range: shift(&frame.full, start_byte),
+            parent: frame.parent.map(|parent| new_of_old[parent]),
+            children: Vec::new(),
+            content: merge_ranges(
+                frame
+                    .content
+                    .into_iter()
+                    .map(|range| shift(&range, start_byte)),
+            ),
+        });
+        targets.push(frame.link);
+    }
+    for idx in 0..nodes.len() {
+        if let Some(parent) = nodes[idx].parent {
+            nodes[parent].children.push(idx);
+        }
+    }
+
+    let mut links = Vec::new();
+    for (idx, target) in targets.into_iter().enumerate() {
+        let Some(target) = target else { continue };
+        links.push(LinkInfo {
+            range: nodes[idx].range.clone(),
+            target,
+            text: subtree_text(idx, &nodes, source, start_byte),
+        });
+    }
+
+    InlineParse {
+        spans,
+        nodes,
+        links,
+    }
+}
+
+/// Shift a local range by the block's document byte offset.
+fn shift(range: &Range<usize>, start_byte: usize) -> Range<usize> {
+    (range.start + start_byte)..(range.end + start_byte)
+}
+
+/// A one-element range list.
+///
+/// Written as a function because `vec![a..b]` (and `[a..b].to_vec()`) trip
+/// clippy's `single_range_in_vec_init`, which cannot tell an intentional
+/// one-range list from a mistaken range-to-vec conversion.
+fn range_list(range: Range<usize>) -> Vec<Range<usize>> {
+    vec![range]
+}
+
+/// Sort and merge overlapping or adjacent ranges.
+fn merge_ranges(ranges: impl Iterator<Item = Range<usize>>) -> Vec<Range<usize>> {
+    let mut ranges: Vec<Range<usize>> = ranges.filter(|range| range.start < range.end).collect();
+    ranges.sort_by_key(|range| (range.start, range.end));
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
+    }
+    merged
+}
+
+/// Concatenated content text of `node` and its descendants.
+///
+/// Content ranges can overlap across a node and an escape child (the escaped
+/// character is text of both), so ranges are merged before slicing.
+fn subtree_text(node: usize, nodes: &[InlineNode], source: &str, start_byte: usize) -> String {
+    let mut content: Vec<Range<usize>> = Vec::new();
+    let mut stack = vec![node];
+    while let Some(idx) = stack.pop() {
+        content.extend(nodes[idx].content.iter().cloned());
+        stack.extend(nodes[idx].children.iter().copied());
+    }
+    let mut text = String::new();
+    for range in merge_ranges(content.into_iter()) {
+        debug_assert!(start_byte <= range.start && range.end <= start_byte + source.len());
+        text.push_str(&source[(range.start - start_byte)..(range.end - start_byte)]);
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,6 +924,10 @@ mod tests {
 
     fn span_text<'a>(source: &'a str, span: &InlineSpan) -> &'a str {
         &source[span.range.clone()]
+    }
+
+    fn tree(source: &str) -> InlineParse {
+        parse_inline_tree_in_block(source, 0)
     }
 
     /// Structural invariants: non-empty, sorted, non-overlapping, in source,
@@ -765,5 +1238,329 @@ mod tests {
     fn out_of_range_block_is_empty() {
         let index = BlockIndex::new("para\n");
         assert!(parse_inlines(&index, 99).is_empty());
+        assert_eq!(parse_inline_tree(&index, 99), InlineParse::default());
+    }
+
+    // -----------------------------------------------------------------------
+    // Node tree
+    // -----------------------------------------------------------------------
+
+    /// Every node is reachable from a root, parents precede children, and
+    /// parent/child links agree.
+    fn assert_tree_valid(parse: &InlineParse) {
+        for (idx, node) in parse.nodes.iter().enumerate() {
+            assert!(node.range.start < node.range.end, "empty node {idx}");
+            if let Some(parent) = node.parent {
+                assert!(parent < idx, "parent after child: {idx} in {parent}");
+                assert!(
+                    parse.nodes[parent].children.contains(&idx),
+                    "node {idx} missing from parent {parent}'s children"
+                );
+                assert!(
+                    parse.nodes[parent].range.start <= node.range.start
+                        && node.range.end <= parse.nodes[parent].range.end,
+                    "child {idx} outside parent {parent}"
+                );
+            }
+            for &child in &node.children {
+                assert!(child > idx, "child {child} before parent {idx}");
+                assert_eq!(
+                    parse.nodes[child].parent,
+                    Some(idx),
+                    "child {child} disagrees about its parent"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn triple_emphasis_keeps_both_kinds_in_the_tree() {
+        let parse = tree("***x***");
+        assert_tree_valid(&parse);
+        let strong = parse
+            .nodes
+            .iter()
+            .position(|node| node.kind == InlineKind::Strong)
+            .expect("strong node");
+        let parent = parse.nodes[strong].parent.expect("strong has a parent");
+        assert_eq!(parse.nodes[parent].kind, InlineKind::Emphasis);
+        assert_eq!(parse.nodes[parent].parent, None);
+        assert_eq!(parse.nodes[parent].range, 0..7);
+        assert_eq!(parse.nodes[strong].range, 1..6);
+        // The text `x` belongs to the strong node.
+        assert_eq!(parse.nodes[strong].content, range_list(3..4));
+    }
+
+    #[test]
+    fn nested_strong_and_emphasis_form_a_chain() {
+        let parse = tree("**a *b* c**");
+        assert_tree_valid(&parse);
+        let strong = parse
+            .nodes
+            .iter()
+            .position(|node| node.kind == InlineKind::Strong)
+            .expect("strong");
+        let emphasis = parse
+            .nodes
+            .iter()
+            .position(|node| node.kind == InlineKind::Emphasis)
+            .expect("emphasis");
+        assert_eq!(parse.nodes[emphasis].parent, Some(strong));
+        assert_eq!(parse.nodes[strong].children, vec![emphasis]);
+        assert_eq!(parse.nodes[strong].content, vec![2..4, 7..9]);
+        assert_eq!(parse.nodes[emphasis].content, range_list(5..6));
+    }
+
+    #[test]
+    fn link_with_nested_strong_keeps_the_chain() {
+        let parse = tree("[**a**](u)");
+        assert_tree_valid(&parse);
+        let link = parse
+            .nodes
+            .iter()
+            .position(|node| node.kind == InlineKind::Link)
+            .expect("link");
+        let strong = parse
+            .nodes
+            .iter()
+            .position(|node| node.kind == InlineKind::Strong)
+            .expect("strong");
+        assert_eq!(parse.nodes[link].parent, None);
+        assert_eq!(parse.nodes[strong].parent, Some(link));
+        assert_eq!(parse.nodes[link].range, 0..10);
+        assert_eq!(parse.nodes[strong].range, 1..6);
+        assert_eq!(parse.nodes[strong].content, range_list(3..4));
+    }
+
+    #[test]
+    fn nodes_are_in_document_order_and_spans_derive_from_them() {
+        for source in [
+            "a *b* **c** `d` [e](f) ![g](h) <https://i> ~~j~~ \\* k",
+            "**a *b* c** and [x](y)",
+            "> quoted *em* and `code`\n",
+        ] {
+            let parse = tree(source);
+            assert_tree_valid(&parse);
+            let mut previous = 0;
+            for node in &parse.nodes {
+                assert!(
+                    previous <= node.range.start,
+                    "{source:?}: {:?}",
+                    parse.nodes
+                );
+                previous = node.range.start;
+            }
+            // The flat view is exactly the tree's own regions.
+            let mut derived = Vec::new();
+            for node in &parse.nodes {
+                let children: Vec<Range<usize>> = node
+                    .children
+                    .iter()
+                    .map(|&child| parse.nodes[child].range.clone())
+                    .collect();
+                for range in own_regions(&node.range, &children) {
+                    derived.push(InlineSpan {
+                        kind: node.kind,
+                        range,
+                    });
+                }
+            }
+            derived.sort_by_key(|span| (span.range.start, span.range.end));
+            assert_eq!(parse.spans, derived, "{source:?}");
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Link targets
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn inline_link_keeps_destination_and_title() {
+        let parse = tree("[x](u \"t\")");
+        assert_eq!(parse.links.len(), 1);
+        assert_eq!(parse.links[0].range, 0..10);
+        assert_eq!(
+            parse.links[0].target,
+            LinkTarget::Inline {
+                destination: "u".to_string(),
+                title: Some("t".to_string()),
+            }
+        );
+        assert_eq!(parse.links[0].text, "x");
+    }
+
+    #[test]
+    fn inline_link_without_title_has_none() {
+        let parse = tree("[x](u)");
+        assert_eq!(
+            parse.links[0].target,
+            LinkTarget::Inline {
+                destination: "u".to_string(),
+                title: None,
+            }
+        );
+    }
+
+    #[test]
+    fn autolink_keeps_its_destination() {
+        let parse = tree("<https://x>");
+        assert_eq!(parse.links.len(), 1);
+        assert_eq!(
+            parse.links[0].target,
+            LinkTarget::Inline {
+                destination: "https://x".to_string(),
+                title: None,
+            }
+        );
+        assert_eq!(parse.links[0].text, "https://x");
+    }
+
+    #[test]
+    fn reference_forms_keep_label_and_definition_epoch() {
+        let index = BlockIndex::new("[ref]: /url \"t\"\n\n[x][ref] [ref][] [ref]\n");
+        let block = index
+            .blocks()
+            .iter()
+            .position(|block| block.leaf == BlockKind::Paragraph)
+            .expect("paragraph");
+        let epoch = index.definitions().epoch("ref").expect("epoch");
+        let parse = parse_inline_tree(&index, block);
+        assert_eq!(parse.links.len(), 3, "{:?}", parse.links);
+        for info in &parse.links {
+            assert_eq!(
+                info.target,
+                LinkTarget::Reference {
+                    label: "ref".to_string(),
+                    destination: "/url".to_string(),
+                    title: Some("t".to_string()),
+                    def_epoch: Some(epoch),
+                }
+            );
+        }
+        let texts: Vec<&str> = parse.links.iter().map(|info| info.text.as_str()).collect();
+        assert_eq!(texts, vec!["x", "ref", "ref"]);
+    }
+
+    #[test]
+    fn undefined_reference_produces_no_link() {
+        let index = BlockIndex::new("[nope] and [x][missing]\n");
+        let parse = parse_inline_tree(&index, 0);
+        assert!(parse.links.is_empty());
+        assert!(parse.nodes.is_empty());
+    }
+
+    #[test]
+    fn image_reference_keeps_its_target() {
+        let index = BlockIndex::new("[img]: /pic.png\n\n![alt][img]\n");
+        let block = index
+            .blocks()
+            .iter()
+            .position(|block| block.leaf == BlockKind::Paragraph)
+            .expect("paragraph");
+        let epoch = index.definitions().epoch("img");
+        let parse = parse_inline_tree(&index, block);
+        assert_eq!(parse.links.len(), 1);
+        assert_eq!(
+            parse.links[0].target,
+            LinkTarget::Reference {
+                label: "img".to_string(),
+                destination: "/pic.png".to_string(),
+                title: None,
+                def_epoch: epoch,
+            }
+        );
+        assert_eq!(parse.links[0].text, "alt");
+        assert!(parse
+            .nodes
+            .iter()
+            .any(|node| node.kind == InlineKind::Image));
+    }
+
+    #[test]
+    fn escape_is_a_node_with_the_escaped_char_as_content() {
+        let parse = tree(r"\*");
+        assert_tree_valid(&parse);
+        assert_eq!(parse.nodes.len(), 1);
+        assert_eq!(parse.nodes[0].kind, InlineKind::Escape);
+        assert_eq!(parse.nodes[0].range, 0..2);
+        assert_eq!(parse.nodes[0].content, range_list(1..2));
+    }
+
+    /// F-TR-001 / F-AR-001: an escaped character inside a hidden marker
+    /// (destination, title, reference label) is syntax, not text. Keeping its
+    /// content leaked it into the display and into link/alt text.
+    #[test]
+    fn escape_content_is_kept_only_in_visible_text() {
+        let escape = |parse: &InlineParse| {
+            parse
+                .nodes
+                .iter()
+                .find(|node| node.kind == InlineKind::Escape)
+                .expect("escape node")
+                .clone()
+        };
+        // Visible: top level, emphasis content, link label, image alt.
+        for source in [r"\*", "*a\\*b*", "[a\\*b](u)", "![a\\*b](i)"] {
+            assert!(
+                !escape(&tree(source)).content.is_empty(),
+                "{source:?} should keep the escaped character"
+            );
+        }
+        // Hidden: link/image destination, title, reference label.
+        for source in ["[x](a\\*b)", "[x](u \"a\\*b\")", "![alt](a\\*b)"] {
+            assert!(
+                escape(&tree(source)).content.is_empty(),
+                "{source:?} should hide the escaped character"
+            );
+        }
+        let definitions = DefinitionMap::from_text("[a\\*b]: /url\n");
+        let parse = parse_inline_tree_in_block_with("[x][a\\*b]", 0, &definitions);
+        assert!(escape(&parse).content.is_empty());
+    }
+
+    /// The span-only fast path and the tree path share one event fold, so
+    /// their span views must agree byte for byte.
+    #[test]
+    fn span_path_matches_tree_path() {
+        let sources = [
+            "",
+            "plain text",
+            "***x*** and **a *b* c**",
+            "[x](a\\*b) and ![alt](u) and <https://x>",
+            r"a \*not em\* `code` ~~gone~~",
+            "> quoted *em* and `code`\n",
+            "| a | b |\n|---|---|\n| `x|y` | *z* |\n",
+            "[ref]: /url\n\nuse [ref] and [x][ref]\n",
+            "é中🙂 *é*",
+        ];
+        for source in sources {
+            for start_byte in [0usize, 7] {
+                assert_eq!(
+                    parse_inlines_in_block(source, start_byte),
+                    parse_inline_tree_in_block(source, start_byte).spans,
+                    "{source:?} at {start_byte}"
+                );
+            }
+            let definitions = DefinitionMap::from_text("[ref]: /url\n");
+            assert_eq!(
+                parse_inlines_in_block_with(source, 3, &definitions),
+                parse_inline_tree_in_block_with(source, 3, &definitions).spans,
+                "{source:?}"
+            );
+        }
+
+        let index = BlockIndex::new("# é\n\npara *em* [ref] `code`\n\n[ref]: /url\n");
+        for block in 0..index.blocks().len() {
+            assert_eq!(
+                parse_inlines(&index, block),
+                parse_inline_tree(&index, block).spans,
+                "block {block}"
+            );
+            assert_eq!(
+                parse_inlines_with(&index, block, index.definitions()),
+                parse_inline_tree_with(&index, block, index.definitions()).spans,
+                "block {block} with definitions"
+            );
+        }
     }
 }
