@@ -569,7 +569,19 @@ fn container_prefix_claims(
                 let indent = count_spaces(bytes, pos);
                 if pos + indent >= container.content_indent {
                     pos = container.content_indent.min(content.len());
-                } else if let Some(marker) = parse_list_marker(content, pos + indent) {
+                } else {
+                    // Mirror the scanner: a marker more than three columns
+                    // past the parent content start is not a list item.
+                    // Tabs count as one column here (F-AR-004), the same
+                    // approximation the scanner makes.
+                    let marker = if indent <= 3 {
+                        parse_list_marker(content, pos + indent)
+                    } else {
+                        None
+                    };
+                    let Some(marker) = marker else {
+                        break;
+                    };
                     let start = pos + indent;
                     let end = marker.content_start.min(content.len());
                     claims.push(Claim::marker(
@@ -588,8 +600,6 @@ fn container_prefix_claims(
                         }
                     }
                     pos = marker.content_start.min(content.len());
-                } else {
-                    break;
                 }
             }
         }
@@ -1281,6 +1291,25 @@ mod tests {
             cursor, block_range.end,
             "tiling stops at {cursor} in {source:?}: {pieces:?}"
         );
+    }
+
+    #[test]
+    fn subtract_widgets_keeps_the_subtracted_range() {
+        let claim = Claim::marker(0..10, BlockMarkerRole::TableDelimiter, Some(0));
+        let widget = DecorationPiece {
+            range: 3..7,
+            kind: PieceKind::Widget {
+                node: 0,
+                widget: WidgetKind::Image {
+                    destination: "x.png".into(),
+                    title: None,
+                    alt: "a".into(),
+                },
+            },
+        };
+        let pieces = subtract_widgets(vec![claim], std::slice::from_ref(&widget));
+        let ranges: Vec<Range<usize>> = pieces.iter().map(|claim| claim.range.clone()).collect();
+        assert_eq!(ranges, vec![0..3, 7..10], "a claim never covers a widget");
     }
 
     #[test]

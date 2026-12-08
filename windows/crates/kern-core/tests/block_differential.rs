@@ -161,6 +161,19 @@ const CORPUS: &[(&str, &str)] = &[
     ("quote_blank", "> a\n>\n> b\n"),
     ("quote_lazy_setext", "> foo\n===\n"),
     ("list_lazy_setext", "- a\n===\n"),
+    // A setext underline cannot be a lazy continuation after another lazy
+    // line (CommonMark example 93).
+    ("quote_lazy_setext_after_lazy", "> foo\nbar\n===\n"),
+    // A list marker more than three columns past the parent content start is
+    // text or code, not an item (CommonMark examples 312/313).
+    (
+        "list_deep_marker_is_text",
+        "- a\n - b\n  - c\n   - d\n    - e\n",
+    ),
+    (
+        "list_deep_marker_after_blank_is_code",
+        "1. a\n\n  2. b\n\n    3. c\n",
+    ),
     ("quote_list", "> - item\n>   more\n"),
     ("table", "| a | b |\n|---|---|\n| 1 | 2 |\n\npara\n"),
     (

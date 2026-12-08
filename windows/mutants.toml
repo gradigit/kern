@@ -1,0 +1,29 @@
+# cargo-mutants configuration for the Kern Windows core.
+#
+# Run through scripts/mutants.sh (bounded: one file and one shard per
+# invocation), or directly from windows/:
+#
+#   cargo mutants --config mutants.toml --file crates/kern-core/src/decoration.rs --shard 1/4
+#
+# The unit brief scopes `internal.rs`/`cache.rs`/`decoration.rs`; this tree has
+# no `internal.rs`, so the inline parser (`inline.rs`), the inline cache
+# (`cache.rs`) and the decoration model (`decoration.rs`) are scoped - the
+# inline/decoration core the unit targets.
+
+examine_globs = [
+    "crates/kern-core/src/inline.rs",
+    "crates/kern-core/src/cache.rs",
+    "crates/kern-core/src/decoration.rs",
+]
+
+# Only kern-core's tests can observe these mutants; the benchmark harness in
+# kern-bench does not assert decoration behavior.
+test_package = ["kern-core"]
+
+# Bound each mutant. The per-mutant timeout is a CLI option (the config schema
+# only has multipliers), so scripts/mutants.sh passes `--timeout 120`: the
+# kern-core suite takes seconds in debug, so 120s is generous for a hang.
+timeout_multiplier = 5
+
+# Debug formatting is not behavior; do not spend mutants on it.
+exclude_re = ["impl Debug"]

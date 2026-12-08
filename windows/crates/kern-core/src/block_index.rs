@@ -605,27 +605,44 @@ impl<'a> Scanner<'a> {
                     if pos + indent >= container.content_indent {
                         pos = container.content_indent.min(text.len());
                         matched += 1;
-                    } else if let Some(marker) = parse_list_marker(&text, pos + indent) {
-                        if marker.ordered != ordered {
+                    } else {
+                        // A sibling marker sits at most three columns past the
+                        // parent content start. A deeper marker is not an item:
+                        // it is lazy paragraph text or indented code
+                        // (CommonMark examples 312/313).
+                        //
+                        // `count_spaces` counts a tab as one column while
+                        // CommonMark expands it to the next tab stop, so on
+                        // tab-indented lines this guard can be off by a few
+                        // columns (F-AR-004); erring toward "not a marker"
+                        // never hides indented-code text.
+                        let marker = if indent <= 3 {
+                            parse_list_marker(&text, pos + indent)
+                        } else {
+                            None
+                        };
+                        if let Some(marker) = marker {
+                            if marker.ordered != ordered {
+                                break;
+                            }
+                            self.containers_changed = true;
+                            let container = &mut self.state.containers[matched];
+                            container.marker_indent = pos + indent;
+                            container.content_indent = marker.content_start;
+                            container.kind = ContainerKind::List {
+                                ordered,
+                                task: marker.task,
+                            };
+                            pos = marker.content_start.min(text.len());
+                            matched += 1;
+                            new_item = true;
+                            saw_list_marker = true;
+                        } else if !new_item && self.can_continue_lazily(&text, pos) {
+                            lazy = true;
+                            break;
+                        } else {
                             break;
                         }
-                        self.containers_changed = true;
-                        let container = &mut self.state.containers[matched];
-                        container.marker_indent = pos + indent;
-                        container.content_indent = marker.content_start;
-                        container.kind = ContainerKind::List {
-                            ordered,
-                            task: marker.task,
-                        };
-                        pos = marker.content_start.min(text.len());
-                        matched += 1;
-                        new_item = true;
-                        saw_list_marker = true;
-                    } else if !new_item && self.can_continue_lazily(&text, pos) {
-                        lazy = true;
-                        break;
-                    } else {
-                        break;
                     }
                 }
             }
@@ -834,7 +851,9 @@ impl<'a> Scanner<'a> {
                     return;
                 }
             }
-            if self.state.leaf == Leaf::Paragraph {
+            // A setext underline cannot be a lazy continuation line of a
+            // block quote or list item (CommonMark example 93).
+            if self.state.leaf == Leaf::Paragraph && !lazy {
                 if let Some(level) = setext_level(body) {
                     if let Some(current) = &mut self.current {
                         current.kind = public_kind(&self.state, BlockKind::SetextHeading(level));
@@ -1678,6 +1697,40 @@ mod tests {
         let index = index("first\nsecond\n===\n");
         assert_eq!(kinds(&index), vec![BlockKind::SetextHeading(1)]);
         assert_eq!(sources(&index), vec!["first\nsecond\n===\n"]);
+    }
+
+    #[test]
+    fn setext_underline_cannot_be_a_lazy_continuation() {
+        // CommonMark example 93: the underline never matches the quote prefix,
+        // so it is paragraph text, not a heading.
+        for text in ["> foo\nbar\n===\n", "- foo\nbar\n===\n"] {
+            let index = index(text);
+            assert!(
+                index
+                    .blocks()
+                    .iter()
+                    .all(|block| !matches!(block.leaf, BlockKind::SetextHeading(_))),
+                "{text:?}: {:?}",
+                kinds(&index)
+            );
+        }
+        // A marked underline is still a heading inside the container.
+        let index = index("> foo\n> ===\n");
+        assert_eq!(index.blocks()[0].leaf, BlockKind::SetextHeading(1));
+    }
+
+    #[test]
+    fn markers_more_than_three_columns_past_the_content_are_not_items() {
+        // CommonMark example 312: `    - e` continues item d's paragraph.
+        let shallow = index("- a\n - b\n  - c\n   - d\n    - e\n");
+        let last = shallow.blocks().last().expect("blocks");
+        assert_eq!(last.leaf, BlockKind::Paragraph);
+        assert_eq!(last.container_path().len(), 1);
+        assert_eq!(shallow.text_buffer().char_to_line(last.range.start), 3);
+        // CommonMark example 313: `    3. c` is indented code after a blank line.
+        let deep = index("1. a\n\n  2. b\n\n    3. c\n");
+        let last = deep.blocks().last().expect("blocks");
+        assert_eq!(last.leaf, BlockKind::IndentedCode);
     }
 
     #[test]

@@ -62,6 +62,8 @@ KU-win-008 added the decoration model: an arena tree that preserves ancestor con
 
 KU-win-009 added block-level decoration: `HiddenBlock` roles for heading hashes, setext underlines, quote markers, list markers, task boxes (with checked state), table delimiters, code fences, definitions, and thematic breaks, with line-scoped caret reveal. Review found over-hiding of non-definition lines, indentation/tab gaps, and two performance cliffs; fixes cut the definition scan from 3.05 s to 10.6 ms and table claim merging from 39.1 ms to 1.3 ms. [S8]
 
+KU-win-010 added the external conformance lane: all 1,322 pinned CommonMark/GFM spec examples run through the block index and decoration with bidirectional marker assertions, document-coverage checks, and 77 reviewed golden entries; it exposed and fixed two real block-scanner bugs (setext lazy continuation; list markers more than 3 columns past content start). A scoped `cargo-mutants` gate covers inline/decoration/cache; a bounded `cache.rs` run caught 16/16 viable mutants. [S9]
+
 ## Sources
 [S1] Local: `/tmp/opencode/kbench` benchmark run (Rust 1.94, gcc 13.3, this machine); `/tmp/opencode/md4c`
 [S2] Local: windows/crates/kern-core; .swarm/units/KU-win-001/reconciliation.md
@@ -71,3 +73,4 @@ KU-win-009 added block-level decoration: `HiddenBlock` roles for heading hashes,
 [S6] Local: windows/crates/kern-core/src/cache.rs; .swarm/units/KU-win-007/reconciliation.md
 [S7] Local: windows/crates/kern-core/src/decoration.rs; .swarm/units/KU-win-008/reconciliation.md
 [S8] Local: windows/crates/kern-core/src/decoration.rs; .swarm/units/KU-win-009/reconciliation.md
+[S9] Local: windows/crates/kern-core/tests/spec_conformance.rs; windows/mutants.toml; .swarm/units/KU-win-010/reconciliation.md

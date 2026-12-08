@@ -152,6 +152,19 @@ mod tests {
     use crate::rng::SplitMix64;
 
     #[test]
+    fn accessors_report_the_bounded_state() {
+        let index = BlockIndex::new("**strong** and *em*\n");
+        let mut cache = InlineCache::with_capacity(2);
+        assert_eq!(cache.len(), 0);
+        assert!(cache.is_empty());
+        assert_eq!(cache.capacity(), 2);
+        cache.parse(&index, 0);
+        assert_eq!(cache.len(), 1);
+        assert!(!cache.is_empty());
+        assert!(cache.len() <= cache.capacity());
+    }
+
+    #[test]
     fn hit_returns_the_uncached_spans() {
         let index = BlockIndex::new("**strong** and *em* and `code`\n");
         let mut cache = InlineCache::with_capacity(8);

@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-07] unit | KU-win-010 conformance + mutation gate accepted
+- Spec-conformance lane over all 1,322 CommonMark/GFM examples with bidirectional marker oracles, document coverage, and 77 goldens; it found and fixed two block-scanner bugs. Scoped cargo-mutants gate (580 mutants), bounded cache.rs run 16/16. 254 tests.
+
 ## [2026-12-07] unit | KU-win-009 block decoration accepted
 - Block-level decoration v2: heading/setext/quote/list/task/table/fence/definition/thematic-break roles, line-scoped reveal. Over-hiding, indentation/tab gaps, and two perf cliffs (definition scan 3.05 s -> 10.6 ms; table merge 39.1 ms -> 1.3 ms) fixed after review. 248 tests.
 

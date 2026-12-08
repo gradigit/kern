@@ -10,3 +10,8 @@ description = "Portable text-buffer and Markdown parsing core for the Windows Ke
 ropey.workspace = true
 pulldown-cmark.workspace = true
 unicase = "2.10"
+
+[dev-dependencies]
+# Spec JSON parsing for the conformance lane; already in the workspace lock
+# through kern-bench.
+serde_json = "1"
