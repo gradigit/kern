@@ -26,4 +26,5 @@ Goal: a Windows-native WYSIWYG Markdown editor that is the fastest WYSIWYG Markd
 | KU-win-005 | Block model v2 (leaf kind, content hash) + inline spans with tiling oracle | accepted (f89612c) |
 | KU-win-006 | Document-scoped reference definitions + cross-block reference links | accepted (42e648b) |
 | KU-win-007 | Bounded inline span cache keyed by block hash + definitions fingerprint | accepted (5fcff94) |
-| KU-win-008 | Decoration model v1: ancestor-preserving inline tree, link targets, tiling pieces, caret marker reveal | accepted |
+| KU-win-008 | Decoration model v1: ancestor-preserving inline tree, link targets, tiling pieces, caret marker reveal | accepted (ffb2449) |
+| KU-win-009 | Block-level decoration v2: heading/list/quote/task/table/fence markers, hidden definitions, line-scoped reveal | accepted |

@@ -121,7 +121,7 @@ fn assert_against_pulldown_mask(
                         );
                     }
                 }
-                PieceKind::Hidden { .. } => {
+                PieceKind::Hidden { .. } | PieceKind::HiddenBlock { .. } => {
                     assert!(!mask[byte], "{described}: hidden but pulldown renders text");
                 }
                 PieceKind::Widget { .. } => {}
@@ -168,7 +168,10 @@ fn assert_displayed_text(source: &str, block_range: &Range<usize>, pieces: &[Dec
     let mut expected = String::new();
     let mut cursor = block_range.start;
     for piece in pieces {
-        if matches!(piece.kind, PieceKind::Hidden { .. }) {
+        if matches!(
+            piece.kind,
+            PieceKind::Hidden { .. } | PieceKind::HiddenBlock { .. }
+        ) {
             expected.push_str(&source[cursor..piece.range.start]);
             cursor = piece.range.end;
         }
@@ -177,7 +180,12 @@ fn assert_displayed_text(source: &str, block_range: &Range<usize>, pieces: &[Dec
 
     let displayed: String = pieces
         .iter()
-        .filter(|piece| !matches!(piece.kind, PieceKind::Hidden { .. }))
+        .filter(|piece| {
+            !matches!(
+                piece.kind,
+                PieceKind::Hidden { .. } | PieceKind::HiddenBlock { .. }
+            )
+        })
         .map(|piece| &source[piece.range.clone()])
         .collect();
     assert_eq!(

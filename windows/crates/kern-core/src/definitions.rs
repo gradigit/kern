@@ -20,6 +20,7 @@
 //! [`epoch`]: Definition::epoch
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use pulldown_cmark::Parser;
 use unicase::UniCase;
@@ -65,6 +66,15 @@ pub struct Definition {
     pub destination: String,
     /// Optional title, exactly as written (delimiters stripped).
     pub title: Option<String>,
+    /// Full byte range of the definition source in the document, exactly as
+    /// `pulldown-cmark` recognizes it (label, destination, optional title and
+    /// any continuation lines of a multi-line definition).
+    ///
+    /// This is the range a WYSIWYG decoration hides; it is document-scoped
+    /// because a definition can live inside a paragraph or a container, not
+    /// only in a [`ReferenceDefinition`](crate::BlockKind::ReferenceDefinition)
+    /// block.
+    pub span: Range<usize>,
     /// Index into [`BlockIndex::blocks`] of the block containing the
     /// definition's first byte, when the map was built from an index.
     ///
@@ -99,6 +109,9 @@ pub struct Definition {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefinitionMap {
     definitions: BTreeMap<UniCase<String>, Definition>,
+    /// Every definition's source span, sorted by start offset (parallel to
+    /// nothing: spans are positional, labels are lookup).
+    spans: Vec<Range<usize>>,
     fingerprint: u64,
 }
 
@@ -113,6 +126,7 @@ impl DefinitionMap {
     pub fn new() -> Self {
         Self {
             definitions: BTreeMap::new(),
+            spans: Vec::new(),
             fingerprint: fnv1a64(&[]),
         }
     }
@@ -159,6 +173,7 @@ impl DefinitionMap {
                     Definition {
                         destination: definition.dest.to_string(),
                         title: definition.title.as_ref().map(|title| title.to_string()),
+                        span: definition.span.clone(),
                         block_index,
                         block_id,
                         epoch,
@@ -175,8 +190,14 @@ impl DefinitionMap {
             definitions.entry(UniCase::new(label)).or_insert(definition);
         }
         let fingerprint = map_fingerprint(&definitions);
+        let mut spans: Vec<Range<usize>> = definitions
+            .values()
+            .map(|definition| definition.span.clone())
+            .collect();
+        spans.sort_by_key(|span| (span.start, span.end));
         Self {
             definitions,
+            spans,
             fingerprint,
         }
     }
@@ -206,6 +227,19 @@ impl DefinitionMap {
         self.definitions
             .iter()
             .map(|(label, definition)| (label.as_ref(), definition))
+    }
+
+    /// Every effective definition's source span, sorted by start offset.
+    ///
+    /// Positional view of the same definitions as [`iter`](Self::iter): a
+    /// consumer that maps decorations onto document ranges can binary-search
+    /// or early-stop instead of scanning the label-ordered map. Like `iter`,
+    /// this is first-definition-wins: a shadowed duplicate label has no span
+    /// here (decoration of a duplicate inside a paragraph is a known gap; a
+    /// [`ReferenceDefinition`](crate::BlockKind::ReferenceDefinition) block is
+    /// still hidden by its own block kind).
+    pub fn spans(&self) -> &[Range<usize>] {
+        &self.spans
     }
 
     /// A hash of every effective definition (label, destination, title).
@@ -392,5 +426,20 @@ mod tests {
         let definitions = map("[B]: /b\n\n[a]: /a\n");
         let labels: Vec<&str> = definitions.iter().map(|(label, _)| label).collect();
         assert_eq!(labels, vec!["a", "B"]);
+    }
+
+    #[test]
+    fn spans_are_sorted_and_match_the_definitions() {
+        let definitions = map("[b]: /b\n\n[a]: /a \"t\"\n\n> [c]:\n> /c\n");
+        let spans = definitions.spans().to_vec();
+        assert_eq!(spans.len(), definitions.len());
+        let mut sorted = spans.clone();
+        sorted.sort_by_key(|span| (span.start, span.end));
+        assert_eq!(spans, sorted);
+        for span in spans {
+            assert!(definitions
+                .iter()
+                .any(|(_, definition)| definition.span == span));
+        }
     }
 }

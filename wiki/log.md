@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-07] unit | KU-win-009 block decoration accepted
+- Block-level decoration v2: heading/setext/quote/list/task/table/fence/definition/thematic-break roles, line-scoped reveal. Over-hiding, indentation/tab gaps, and two perf cliffs (definition scan 3.05 s -> 10.6 ms; table merge 39.1 ms -> 1.3 ms) fixed after review. 248 tests.
+
 ## [2026-12-07] unit | KU-win-008 decoration model accepted
 - Ancestor-preserving inline tree, link/image targets, tiling Text/Hidden/Widget pieces, caret marker reveal. S1 escape leak and S2 span-path regression found by review and fixed; span output byte-identical to before, semantic oracle added. 224 tests.
 

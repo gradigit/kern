@@ -165,6 +165,18 @@ impl BlockIndex {
         &self.buffer
     }
 
+    /// Absolute UTF-8 byte range of block `block_index`, or `None` when the
+    /// index has no such block.
+    ///
+    /// [`Block::range`] is in char offsets (the [`TextBuffer`]'s addressing);
+    /// this is the same range in the byte offsets the Markdown parsers and the
+    /// decoration model use. The conversion lives here so callers never mix
+    /// the two units.
+    pub fn block_byte_range(&self, block_index: usize) -> Option<Range<usize>> {
+        let block = self.blocks.get(block_index)?;
+        Some(self.buffer.char_to_byte(block.range.start)..self.buffer.char_to_byte(block.range.end))
+    }
+
     /// The document-scoped reference definitions of this index.
     ///
     /// Built on first call and cached until the next
@@ -961,7 +973,7 @@ fn public_kind(state: &ScanState, leaf: BlockKind) -> BlockKind {
 // Line-level helpers
 // ---------------------------------------------------------------------------
 
-fn skip_spaces(bytes: &[u8], mut pos: usize, max: usize) -> usize {
+pub(crate) fn skip_spaces(bytes: &[u8], mut pos: usize, max: usize) -> usize {
     let mut count = 0;
     while count < max && bytes.get(pos) == Some(&b' ') {
         pos += 1;
@@ -970,7 +982,7 @@ fn skip_spaces(bytes: &[u8], mut pos: usize, max: usize) -> usize {
     pos
 }
 
-fn count_spaces(bytes: &[u8], mut pos: usize) -> usize {
+pub(crate) fn count_spaces(bytes: &[u8], mut pos: usize) -> usize {
     let start = pos;
     while matches!(bytes.get(pos), Some(b' ' | b'\t')) {
         pos += 1;
@@ -978,11 +990,11 @@ fn count_spaces(bytes: &[u8], mut pos: usize) -> usize {
     pos - start
 }
 
-fn is_blank(text: &str) -> bool {
+pub(crate) fn is_blank(text: &str) -> bool {
     text.chars().all(|ch| ch == ' ' || ch == '\t')
 }
 
-fn atx_heading(text: &str) -> Option<u8> {
+pub(crate) fn atx_heading(text: &str) -> Option<u8> {
     let bytes = text.as_bytes();
     let mut level = 0usize;
     while level < 6 && bytes.get(level) == Some(&b'#') {
@@ -997,7 +1009,7 @@ fn atx_heading(text: &str) -> Option<u8> {
     }
 }
 
-fn fence_open(text: &str) -> Option<(u8, usize)> {
+pub(crate) fn fence_open(text: &str) -> Option<(u8, usize)> {
     let bytes = text.as_bytes();
     let ch = *bytes.first()?;
     if ch != b'`' && ch != b'~' {
@@ -1017,7 +1029,7 @@ fn fence_open(text: &str) -> Option<(u8, usize)> {
     Some((ch, len))
 }
 
-fn fence_close(text: &str, ch: u8, open_len: usize) -> bool {
+pub(crate) fn fence_close(text: &str, ch: u8, open_len: usize) -> bool {
     let bytes = text.as_bytes();
     let mut len = 0;
     while bytes.get(len) == Some(&ch) {
@@ -1026,7 +1038,7 @@ fn fence_close(text: &str, ch: u8, open_len: usize) -> bool {
     len >= open_len && text[len..].chars().all(|c| c == ' ' || c == '\t')
 }
 
-fn is_thematic_break(text: &str) -> bool {
+pub(crate) fn is_thematic_break(text: &str) -> bool {
     let mut marker = None;
     let mut count = 0usize;
     for ch in text.chars() {
@@ -1045,7 +1057,7 @@ fn is_thematic_break(text: &str) -> bool {
     count >= 3
 }
 
-fn setext_level(text: &str) -> Option<u8> {
+pub(crate) fn setext_level(text: &str) -> Option<u8> {
     let trimmed = text.trim_end_matches([' ', '\t']);
     if trimmed.is_empty() {
         return None;
@@ -1059,16 +1071,16 @@ fn setext_level(text: &str) -> Option<u8> {
     }
 }
 
-struct ListMarker {
-    ordered: bool,
+pub(crate) struct ListMarker {
+    pub(crate) ordered: bool,
     /// Ordered-list start number (0 for bullets).
-    start: u64,
-    task: bool,
+    pub(crate) start: u64,
+    pub(crate) task: bool,
     /// Byte column where the item content starts.
-    content_start: usize,
+    pub(crate) content_start: usize,
 }
 
-fn parse_list_marker(text: &str, pos: usize) -> Option<ListMarker> {
+pub(crate) fn parse_list_marker(text: &str, pos: usize) -> Option<ListMarker> {
     let bytes = text.as_bytes();
     let mut i = pos;
     let mut start = 0u64;
@@ -1110,7 +1122,8 @@ fn parse_list_marker(text: &str, pos: usize) -> Option<ListMarker> {
         content_start = marker_end + 1;
     }
     let rest = text.get(content_start..).unwrap_or("");
-    let task = !ordered && is_task_marker(rest);
+    // GFM task items exist in both bullet and ordered lists.
+    let task = is_task_marker(rest);
     Some(ListMarker {
         ordered,
         start,
@@ -1126,7 +1139,7 @@ fn marker_interrupts_paragraph(marker: &ListMarker, text: &str) -> bool {
     !empty && (!marker.ordered || marker.start == 1)
 }
 
-fn is_task_marker(text: &str) -> bool {
+pub(crate) fn is_task_marker(text: &str) -> bool {
     let bytes = text.as_bytes();
     matches!(
         bytes,
@@ -1147,11 +1160,36 @@ enum RefDefLine {
 
 /// Whether `text` starts a link reference definition (`[label]: dest`).
 ///
-/// This follows pulldown-cmark's grammar for the label and the destination: a
-/// label has no unescaped `[`, is closed by `]`, is followed by `:`, and a
-/// destination must follow (an empty destination is only valid as `<>`).
+/// This follows pulldown-cmark's grammar for the label, the destination and
+/// the tail: a label has no unescaped `[`, is closed by `]`, is followed by
+/// `:`, a destination must follow (an empty destination is only valid as
+/// `<>`), and after the destination (and an optional title) only whitespace
+/// may remain on the line. `[TODO]: fix this later` is therefore a paragraph,
+/// not a definition.
 fn is_reference_definition(text: &str) -> bool {
-    after_destination(text).is_some()
+    after_destination(text).is_some_and(definition_tail_is_valid)
+}
+
+/// Whether what follows a definition's destination is a valid tail.
+///
+/// Nothing, whitespace, or an optional title. A title that does not close on
+/// this line may continue on the next one - [`refdef_line`] tracks it - so an
+/// unclosed title opener is accepted here; anything else after a complete
+/// destination or title makes the line a paragraph.
+fn definition_tail_is_valid(after_destination: &str) -> bool {
+    let rest = after_destination.trim_start_matches([' ', '\t']);
+    match rest.as_bytes().first() {
+        None => true,
+        Some(&open @ (b'"' | b'\'' | b'(')) => {
+            let close = if open == b'(' { b')' } else { open };
+            match title_end(&rest[1..], close) {
+                Some(end) => rest[end + 2..].trim_matches([' ', '\t', '\r']).is_empty(),
+                // The title continues on a later line.
+                None => true,
+            }
+        }
+        Some(_) => false,
+    }
 }
 
 /// The text after a definition's `[label]: destination`, or `None` when
@@ -1290,16 +1328,21 @@ fn refdef_line(state: RefDefState, content: &str) -> RefDefLine {
 
 /// Whether `text` contains `close` outside a backslash escape.
 fn title_closes(text: &str, close: u8) -> bool {
+    title_end(text, close).is_some()
+}
+
+/// Byte offset of the first `close` in `text` outside a backslash escape.
+fn title_end(text: &str, close: u8) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut i = 0;
     while let Some(&byte) = bytes.get(i) {
         match byte {
             b'\\' => i += 2,
-            _ if byte == close => return true,
+            _ if byte == close => return Some(i),
             _ => i += 1,
         }
     }
-    false
+    None
 }
 
 fn html_start(text: &str) -> Option<HtmlStart> {
@@ -1501,7 +1544,7 @@ fn cell_count(text: &str) -> usize {
     split_cells(text).len()
 }
 
-fn is_table_delimiter(text: &str) -> bool {
+pub(crate) fn is_table_delimiter(text: &str) -> bool {
     if !text.contains('|') {
         return false;
     }

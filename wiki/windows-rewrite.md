@@ -60,6 +60,8 @@ KU-win-007 added a bounded inline-span cache keyed by block content hash, byte s
 
 KU-win-008 added the decoration model: an arena tree that preserves ancestor constructs, link/image targets with resolved definitions, and exactly-tiling `Text`/`Hidden`/`Widget` pieces with ancestry-composed styles and caret-based marker reveal. Review found an S1 escape leak inside hidden markers and an S2 span-path regression; both were fixed (span output byte-identical, timing back to baseline, semantic oracle added). Block-level hiding is deferred. [S7]
 
+KU-win-009 added block-level decoration: `HiddenBlock` roles for heading hashes, setext underlines, quote markers, list markers, task boxes (with checked state), table delimiters, code fences, definitions, and thematic breaks, with line-scoped caret reveal. Review found over-hiding of non-definition lines, indentation/tab gaps, and two performance cliffs; fixes cut the definition scan from 3.05 s to 10.6 ms and table claim merging from 39.1 ms to 1.3 ms. [S8]
+
 ## Sources
 [S1] Local: `/tmp/opencode/kbench` benchmark run (Rust 1.94, gcc 13.3, this machine); `/tmp/opencode/md4c`
 [S2] Local: windows/crates/kern-core; .swarm/units/KU-win-001/reconciliation.md
@@ -68,3 +70,4 @@ KU-win-008 added the decoration model: an arena tree that preserves ancestor con
 [S5] Local: windows/crates/kern-core/src/definitions.rs; .swarm/units/KU-win-006/reconciliation.md
 [S6] Local: windows/crates/kern-core/src/cache.rs; .swarm/units/KU-win-007/reconciliation.md
 [S7] Local: windows/crates/kern-core/src/decoration.rs; .swarm/units/KU-win-008/reconciliation.md
+[S8] Local: windows/crates/kern-core/src/decoration.rs; .swarm/units/KU-win-009/reconciliation.md

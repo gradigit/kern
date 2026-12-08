@@ -54,17 +54,40 @@
 //! [`StyleSet::EMPHASIS`] and [`StyleSet::STRONG`] - the ancestry the flat
 //! span view loses.
 //!
+//! # Block-level decoration (v2)
+//!
+//! [`decorate`] is the inline primitive; [`decorate_block`] is the full
+//! per-block entry point. It runs the inline decoration and overlays the
+//! block's own Markdown syntax - container prefixes (`>` and list markers),
+//! heading hashes, setext underlines, task boxes, table pipes and delimiter
+//! rows, code fences, thematic breaks and reference definitions - as
+//! [`PieceKind::HiddenBlock`] pieces with a [`BlockMarkerRole`].
+//!
+//! The overlay only splits and relabels the inline partition, so the combined
+//! output still tiles the block exactly. Block markers take priority over
+//! inline pieces: the `> ` on a continuation line is a quote marker even when
+//! an inline construct's range spans it, and a table pipe inside a code span
+//! stays code.
+//!
+//! Block-marker reveal is **line-scoped**: a marker is revealed when the caret
+//! is on its line (see [`Reveal`]), so a caret in a 100-line quote reveals one
+//! line's `>` markers, not all of them. Reference definitions are never
+//! revealed - they are metadata, not editable prose.
+//!
 //! # Deferred
 //!
-//! Reference-definition blocks have no inline nodes and decorate as fully
-//! visible plain text; hiding them (like heading hashes, quote markers, list
-//! bullets, task boxes and table alignment) is block-level decoration v2.
-//! No decoration cache exists in v1: decoration is a linear walk over an
-//! already-cached parse and changes with the caret.
+//! No decoration cache exists: decoration is a linear walk over an already
+//! cached parse and changes with the caret.
 
 use std::ops::{BitOr, Range};
 
-use crate::inline::{InlineKind, InlineNode, InlineParse, LinkTarget};
+use crate::block_index::{
+    atx_heading, count_spaces, fence_close, fence_open, is_blank, is_table_delimiter,
+    is_task_marker, parse_list_marker, setext_level, skip_spaces, BlockIndex, BlockKind, Container,
+    ContainerKind,
+};
+use crate::buffer::TextBuffer;
+use crate::inline::{parse_inline_tree, InlineKind, InlineNode, InlineParse, LinkTarget};
 
 /// Bit set of inline styles that apply to one text piece.
 ///
@@ -156,9 +179,67 @@ pub enum PieceKind {
     /// Markdown syntax hidden by the WYSIWYG view; `marker_of` is the node
     /// whose marker this is.
     Hidden { marker_of: usize },
+    /// Block-level Markdown syntax hidden by the WYSIWYG view; `role` says
+    /// which block marker it is. Unlike [`PieceKind::Hidden`] this is not
+    /// owned by an inline node: the block scanner's line structure owns it.
+    HiddenBlock { role: BlockMarkerRole },
     /// An atom rendered as a widget instead of its source; `node` indexes
     /// [`InlineParse::nodes`].
     Widget { node: usize, widget: WidgetKind },
+}
+
+/// Role of one block-level Markdown marker.
+///
+/// A [`PieceKind::HiddenBlock`] piece carries the role so a renderer can draw
+/// the right chrome (a quote bar, a checkbox, a rule) and diagnostics can say
+/// what was hidden. Revealed block markers become [`StyleSet::MARKER`] text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BlockMarkerRole {
+    /// The `#` run (opening, or an optional closing run) of an ATX heading.
+    HeadingHash,
+    /// The `===` / `---` underline of a setext heading.
+    SetextUnderline,
+    /// `>` and the space after it, on one block-quote line.
+    QuoteMarker,
+    /// A list bullet or ordered number and the spaces after it.
+    ListMarker,
+    /// `[ ]` / `[x]` of a task list item, with its checked state.
+    TaskBox { checked: bool },
+    /// The table's delimiter row (`|---|:-:|`).
+    TableDelimiter,
+    /// A code fence: the opening line with its info string, or the closing
+    /// run.
+    CodeFence,
+    /// A link reference definition. Never revealed.
+    Definition,
+    /// A thematic break line (`---`, `***`, `___`).
+    ThematicBreak,
+}
+
+/// What the caret reveals in [`decorate_block`].
+///
+/// Block markers are revealed only on the caret's line, so a caret anywhere
+/// in a multi-line quote reveals that line's `>` markers, not the whole
+/// quote. A caret at a line break belongs to the line it ends; a caret at the
+/// first byte of the next line belongs to that line. Reference-definition
+/// bytes are never revealed; a continuation line's quote prefix is container
+/// syntax, not definition syntax, so it still reveals on its line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Reveal {
+    /// Absolute byte offset of the caret; `None` reveals nothing.
+    pub caret: Option<usize>,
+}
+
+impl Reveal {
+    /// Nothing revealed.
+    pub const NONE: Reveal = Reveal { caret: None };
+
+    /// Reveal the block markers on the caret's line.
+    pub fn caret(offset: usize) -> Self {
+        Self {
+            caret: Some(offset),
+        }
+    }
 }
 
 /// One contiguous piece of a block's decoration.
@@ -188,6 +269,619 @@ pub fn decorate(
     };
     decorator.emit_roots(block_range, caret);
     decorator.pieces
+}
+
+/// Decorate block `block_index` of `index`: inline constructs plus the
+/// block-level Markdown markers.
+///
+/// This is the full per-block entry point. It runs [`decorate`] over the
+/// block's inline parse and overlays the block syntax - container prefixes,
+/// heading hashes, setext underlines, task boxes, table pipes and delimiter
+/// rows, code fences, thematic breaks and reference definitions - as
+/// [`PieceKind::HiddenBlock`] pieces (see [`BlockMarkerRole`]).
+///
+/// The result exactly tiles the block's byte range, in order. Block markers
+/// are hidden unless [`Reveal`] puts the caret on their line;
+/// reference-definition bytes are hidden even then. Returns an empty vector
+/// when the index has no such block.
+pub fn decorate_block(
+    index: &BlockIndex,
+    block_index: usize,
+    reveal: Reveal,
+) -> Vec<DecorationPiece> {
+    let Some(block_range) = index.block_byte_range(block_index) else {
+        return Vec::new();
+    };
+    if block_range.is_empty() {
+        return Vec::new();
+    }
+    let buffer = index.text_buffer();
+    let caret_line = reveal
+        .caret
+        .map(|caret| buffer.char_to_line(buffer.byte_to_char(caret)));
+    let parse = parse_inline_tree(index, block_index);
+    let inline = decorate(&parse, block_range.clone(), reveal.caret);
+    let claims = block_claims(index, block_index, &block_range);
+    let claims = subtract_widgets(claims, &inline);
+    let mut pieces = Vec::with_capacity(inline.len() + claims.len());
+    overlay(&mut pieces, inline, &claims, caret_line);
+    pieces
+}
+
+/// What a claim marks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaimRole {
+    /// A block marker that hides, and reveals on its line.
+    Marker(BlockMarkerRole),
+    /// A `|` between table cells: styled as marker text, never hidden.
+    TablePipe,
+}
+
+/// One block-syntax range to hide (or reveal), in absolute document bytes.
+#[derive(Debug, Clone)]
+struct Claim {
+    range: Range<usize>,
+    role: ClaimRole,
+    /// Document line whose caret reveals this claim; `None` never reveals.
+    line: Option<usize>,
+}
+
+impl Claim {
+    fn marker(range: Range<usize>, role: BlockMarkerRole, line: Option<usize>) -> Claim {
+        Claim {
+            range,
+            role: ClaimRole::Marker(role),
+            line,
+        }
+    }
+
+    fn table_pipe(range: Range<usize>, line: usize) -> Claim {
+        Claim {
+            range,
+            role: ClaimRole::TablePipe,
+            line: Some(line),
+        }
+    }
+
+    /// Lower runs first when claims overlap: a container prefix beats a
+    /// definition span (the prefix is not definition syntax and stays
+    /// editable), which beats a leaf marker, which beats a cosmetic pipe.
+    fn priority(&self) -> u8 {
+        match self.role {
+            ClaimRole::Marker(
+                BlockMarkerRole::QuoteMarker
+                | BlockMarkerRole::ListMarker
+                | BlockMarkerRole::TaskBox { .. },
+            ) => 0,
+            ClaimRole::Marker(BlockMarkerRole::Definition) => 1,
+            ClaimRole::TablePipe => 3,
+            ClaimRole::Marker(_) => 2,
+        }
+    }
+}
+
+/// One line of a block, in absolute document bytes.
+struct LineInfo<'a> {
+    /// Absolute byte offset of the line start.
+    start: usize,
+    /// Absolute byte offset just past the line's `\n` (or the block end for
+    /// the last line).
+    end: usize,
+    /// Line content without `\n` or a CRLF `\r`.
+    content: &'a str,
+    /// Document line number.
+    number: usize,
+}
+
+/// Every block-syntax claim of one block, disjoint and document-ordered.
+fn block_claims(index: &BlockIndex, block_index: usize, block_range: &Range<usize>) -> Vec<Claim> {
+    let buffer = index.text_buffer();
+    let block = &index.blocks()[block_index];
+    let source = buffer.slice(block.range.clone());
+    let containers = block.container_path();
+    let mut claims: Vec<Claim> = Vec::new();
+
+    // Reference definitions are document-scoped syntax: hide only the spans
+    // pulldown actually recognizes, wherever the definition lives (its own
+    // block, a paragraph, a container). The spans are position-sorted, so a
+    // binary search skips everything before the block and the loop stops at
+    // its end - no rope work for non-intersecting spans.
+    let spans = index.definitions().spans();
+    let mut span_index = spans
+        .partition_point(|span| span.start < block_range.start)
+        .saturating_sub(1);
+    while let Some(span) = spans.get(span_index) {
+        if span.start >= block_range.end {
+            break;
+        }
+        if span.end > block_range.start {
+            let span = definition_line_range(buffer, span);
+            let range = intersect(&span, block_range);
+            if range.start < range.end {
+                claims.push(Claim::marker(range, BlockMarkerRole::Definition, None));
+            }
+        }
+        span_index += 1;
+    }
+    // A block the scanner calls a definition but pulldown does not is ordinary
+    // prose: it stays visible (see the `[TODO]` regression test).
+
+    // Split the block into lines; block ranges always end at a line boundary.
+    let mut lines: Vec<LineInfo<'_>> = Vec::new();
+    let mut local = 0usize;
+    while local < source.len() {
+        let rest = &source[local..];
+        let line_len = rest.find('\n').map_or(rest.len(), |pos| pos + 1);
+        let raw = &rest[..line_len];
+        let content = raw.strip_suffix('\n').unwrap_or(raw);
+        let content = content.strip_suffix('\r').unwrap_or(content);
+        let start = block_range.start + local;
+        lines.push(LineInfo {
+            start,
+            end: start + line_len,
+            content,
+            number: buffer.char_to_line(buffer.byte_to_char(start)),
+        });
+        local += line_len;
+    }
+
+    // Container prefixes on every line.
+    let mut content_starts: Vec<usize> = Vec::with_capacity(lines.len());
+    for line in &lines {
+        content_starts.push(container_prefix_claims(
+            line.content,
+            line.start,
+            containers,
+            line.number,
+            &mut claims,
+        ));
+    }
+
+    // Leaf markers, from the block scanner's line structure. The scanner
+    // strips up to three columns of indentation after the container prefix
+    // before matching a leaf (four make indented code), so the same strip is
+    // applied here (see `leaf_body`).
+    match block.leaf {
+        BlockKind::AtxHeading(_) => {
+            if let Some(line) = lines.first() {
+                if let Some((body, body_start)) = leaf_body(line, content_starts[0]) {
+                    atx_heading_claims(body, body_start, line.number, &mut claims);
+                }
+            }
+        }
+        BlockKind::SetextHeading(_) => {
+            if let Some((line, content_start)) = lines.last().zip(content_starts.last()) {
+                if let Some((body, body_start)) = leaf_body(line, *content_start) {
+                    if setext_level(body).is_some() {
+                        claims.push(Claim::marker(
+                            body_start..line.end,
+                            BlockMarkerRole::SetextUnderline,
+                            Some(line.number),
+                        ));
+                    }
+                }
+            }
+        }
+        BlockKind::FencedCode => fence_claims(&lines, &content_starts, &mut claims),
+        BlockKind::Table => table_claims(&lines, &content_starts, &mut claims),
+        BlockKind::ThematicBreak => {
+            if let Some(line) = lines.first() {
+                claims.push(Claim::marker(
+                    line.start..line.end,
+                    BlockMarkerRole::ThematicBreak,
+                    Some(line.number),
+                ));
+            }
+        }
+        _ => {}
+    }
+
+    make_disjoint(claims)
+}
+
+/// The leaf content after the scanner's up-to-three-column indent strip, and
+/// its absolute byte start.
+///
+/// Returns `None` when the scanner would not consider this a leaf start (four
+/// or more columns) or when the indentation contains a tab. The block scanner
+/// counts a tab as one column while CommonMark expands it to the next tab
+/// stop, so the two models disagree about tab-indented lines (F-AR-004);
+/// claiming no marker there is the safe side, because hiding nothing never
+/// hides indented-code text.
+fn leaf_body<'a>(line: &LineInfo<'a>, content_start: usize) -> Option<(&'a str, usize)> {
+    let rest = line.content.get(content_start..)?;
+    let indent = count_spaces(rest.as_bytes(), 0);
+    if indent >= 4 || rest.as_bytes()[..indent].contains(&b'\t') {
+        return None;
+    }
+    Some((&rest[indent..], line.start + content_start + indent))
+}
+
+/// Extend a definition span over the rest of its last line when only
+/// whitespace follows: the line break belongs to the hidden definition too.
+///
+/// `pulldown-cmark`'s definition span stops at the last syntax byte, so a
+/// definition-only line would leave an empty line behind.
+fn definition_line_range(buffer: &TextBuffer, span: &Range<usize>) -> Range<usize> {
+    let char_end = buffer.byte_to_char(span.end);
+    let line = buffer.char_to_line(char_end);
+    let Some(line_range) = buffer.line_range(line) else {
+        return span.clone();
+    };
+    if char_end > line_range.end {
+        return span.clone();
+    }
+    let rest = buffer.slice(char_end..line_range.end);
+    if !rest.chars().all(|ch| matches!(ch, ' ' | '\t' | '\r')) {
+        return span.clone();
+    }
+    let end = buffer
+        .line_to_char(line + 1)
+        .unwrap_or_else(|| buffer.len_chars());
+    span.start..buffer.char_to_byte(end)
+}
+
+/// Claim the open-container prefix of one line; returns where content starts.
+///
+/// This mirrors the block scanner's container matching (up to three spaces
+/// before `>`, one space after it, list markers versus continuation
+/// indentation) so decoration and block classification cannot disagree about
+/// which bytes are prefix.
+///
+/// The matching *policy* is duplicated on purpose: the scanner's loop is
+/// intertwined with mutable state (lazy continuation, new-item updates,
+/// convergence) and extracting it would change the incremental parser's core
+/// for a decoration concern. The low-level matchers are shared, and the
+/// differential tests in `tests/block_decoration.rs` assert the two agree on
+/// which bytes each role owns; this function is the single place
+/// decoration-side policy lives.
+fn container_prefix_claims(
+    content: &str,
+    line_start: usize,
+    containers: &[Container],
+    line: usize,
+    claims: &mut Vec<Claim>,
+) -> usize {
+    let bytes = content.as_bytes();
+    let mut pos = 0usize;
+    for container in containers {
+        match container.kind {
+            ContainerKind::BlockQuote => {
+                let p = skip_spaces(bytes, pos, 3);
+                if bytes.get(p) != Some(&b'>') {
+                    break;
+                }
+                let mut end = p + 1;
+                if matches!(bytes.get(end), Some(b' ' | b'\t')) {
+                    end += 1;
+                }
+                claims.push(Claim::marker(
+                    (line_start + p)..(line_start + end),
+                    BlockMarkerRole::QuoteMarker,
+                    Some(line),
+                ));
+                pos = end;
+            }
+            ContainerKind::List { .. } => {
+                if is_blank(content.get(pos..).unwrap_or("")) {
+                    continue;
+                }
+                let indent = count_spaces(bytes, pos);
+                if pos + indent >= container.content_indent {
+                    pos = container.content_indent.min(content.len());
+                } else if let Some(marker) = parse_list_marker(content, pos + indent) {
+                    let start = pos + indent;
+                    let end = marker.content_start.min(content.len());
+                    claims.push(Claim::marker(
+                        (line_start + start)..(line_start + end),
+                        BlockMarkerRole::ListMarker,
+                        Some(line),
+                    ));
+                    if marker.task {
+                        if let Some((task, checked)) = task_box_range(content, marker.content_start)
+                        {
+                            claims.push(Claim::marker(
+                                (line_start + task.start)..(line_start + task.end),
+                                BlockMarkerRole::TaskBox { checked },
+                                Some(line),
+                            ));
+                        }
+                    }
+                    pos = marker.content_start.min(content.len());
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    pos
+}
+
+/// Range and checked state of a task checkbox at `pos` (`[ ]`, `[x]` or
+/// `[X]`, plus one following space).
+fn task_box_range(content: &str, pos: usize) -> Option<(Range<usize>, bool)> {
+    let rest = content.get(pos..)?;
+    if !is_task_marker(rest) {
+        return None;
+    }
+    let checked = !matches!(rest.as_bytes()[1], b' ');
+    let mut end = pos + 3;
+    if matches!(content.as_bytes().get(end), Some(b' ' | b'\t')) {
+        end += 1;
+    }
+    Some((pos..end, checked))
+}
+
+/// Claim an ATX heading's opening hash run and optional closing run.
+///
+/// `body` starts after the container prefix and the scanner's indent strip
+/// (see [`leaf_body`]); `body_start` is its absolute byte offset.
+fn atx_heading_claims(body: &str, body_start: usize, line: usize, claims: &mut Vec<Claim>) {
+    let Some(level) = atx_heading(body) else {
+        return;
+    };
+    let mut open_end = level as usize;
+    while matches!(body.as_bytes().get(open_end), Some(b' ' | b'\t')) {
+        open_end += 1;
+    }
+    claims.push(Claim::marker(
+        body_start..(body_start + open_end),
+        BlockMarkerRole::HeadingHash,
+        Some(line),
+    ));
+
+    // Optional closing run: `# title ###` (preceded by whitespace, after
+    // real content).
+    let trimmed_len = body.trim_end_matches([' ', '\t']).len();
+    let hashes = body[..trimmed_len]
+        .bytes()
+        .rev()
+        .take_while(|&byte| byte == b'#')
+        .count();
+    if hashes == 0 {
+        return;
+    }
+    let close_start = trimmed_len - hashes;
+    let before = &body[..close_start];
+    if before.trim().is_empty() || !before.ends_with([' ', '\t']) {
+        return;
+    }
+    let mut from = close_start;
+    while from > 0 && matches!(body.as_bytes()[from - 1], b' ' | b'\t') {
+        from -= 1;
+    }
+    claims.push(Claim::marker(
+        (body_start + from)..(body_start + body.len()),
+        BlockMarkerRole::HeadingHash,
+        Some(line),
+    ));
+}
+
+/// Claim a fenced code block's opening and closing fence lines.
+fn fence_claims(lines: &[LineInfo<'_>], content_starts: &[usize], claims: &mut Vec<Claim>) {
+    let (Some(first), Some(first_start)) = (lines.first(), content_starts.first()) else {
+        return;
+    };
+    let Some((body, body_start)) = leaf_body(first, *first_start) else {
+        return;
+    };
+    let Some((ch, len)) = fence_open(body) else {
+        return;
+    };
+    claims.push(Claim::marker(
+        body_start..first.end,
+        BlockMarkerRole::CodeFence,
+        Some(first.number),
+    ));
+    if lines.len() < 2 {
+        return;
+    }
+    let last = lines.last().expect("checked len");
+    let last_start = content_starts.last().expect("parallel");
+    let body = &last.content[*last_start..];
+    // The scanner allows up to three spaces (not tabs) before a closing run.
+    let p = skip_spaces(body.as_bytes(), 0, 3);
+    if fence_close(&body[p..], ch, len) {
+        claims.push(Claim::marker(
+            (last.start + last_start + p)..last.end,
+            BlockMarkerRole::CodeFence,
+            Some(last.number),
+        ));
+    }
+}
+
+/// Claim a table's delimiter row and style its cell pipes.
+fn table_claims(lines: &[LineInfo<'_>], content_starts: &[usize], claims: &mut Vec<Claim>) {
+    for (line_number, (line, content_start)) in lines.iter().zip(content_starts).enumerate() {
+        let body = &line.content[*content_start..];
+        if line_number == 1 && is_table_delimiter(body) {
+            claims.push(Claim::marker(
+                (line.start + content_start)..line.end,
+                BlockMarkerRole::TableDelimiter,
+                Some(line.number),
+            ));
+            continue;
+        }
+        // Cell pipes: cosmetic markers, never content. Pipes inside a code
+        // span are not cell separators (GFM splits cells around code spans),
+        // so track backtick runs and skip them while code is open.
+        let mut code: Option<usize> = None;
+        let mut i = 0usize;
+        while i < body.len() {
+            let byte = body.as_bytes()[i];
+            if byte == b'`' {
+                let run = body[i..].bytes().take_while(|&b| b == b'`').count();
+                match code {
+                    None => code = Some(run),
+                    Some(open) if open == run => code = None,
+                    Some(_) => {}
+                }
+                i += run;
+                continue;
+            }
+            if byte == b'|' && code.is_none() {
+                let escaped = body[..i]
+                    .bytes()
+                    .rev()
+                    .take_while(|&prev| prev == b'\\')
+                    .count()
+                    % 2
+                    == 1;
+                if !escaped {
+                    let at = line.start + content_start + i;
+                    claims.push(Claim::table_pipe(at..(at + 1), line.number));
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
+/// Resolve overlapping claims: the highest-priority claim owns each byte.
+///
+/// One sweep over the sorted start/end events with an active set; segments are
+/// emitted whenever the winning claim changes. O(k log k) for k claims, not
+/// the O(k²) of clipping every claim against every earlier one.
+fn make_disjoint(claims: Vec<Claim>) -> Vec<Claim> {
+    if claims.is_empty() {
+        return claims;
+    }
+    // (position, is_end, claim index). Ends sort before starts at the same
+    // position: half-open ranges do not overlap at a shared boundary.
+    let mut events: Vec<(usize, bool, usize)> = Vec::with_capacity(claims.len() * 2);
+    for (idx, claim) in claims.iter().enumerate() {
+        events.push((claim.range.start, false, idx));
+        events.push((claim.range.end, true, idx));
+    }
+    events.sort_unstable_by_key(|&(pos, end, idx)| (pos, end, idx));
+
+    // (priority, claim index); the first element is the winner.
+    let mut active: std::collections::BTreeSet<(u8, usize)> = std::collections::BTreeSet::new();
+    let mut out: Vec<Claim> = Vec::new();
+    let mut last = events[0].0;
+    let mut winner: Option<usize> = None;
+    for (pos, is_end, idx) in events {
+        if pos > last {
+            if let Some(owner) = winner {
+                out.push(Claim {
+                    range: last..pos,
+                    ..claims[owner].clone()
+                });
+            }
+            last = pos;
+        }
+        if is_end {
+            active.remove(&(claims[idx].priority(), idx));
+        } else {
+            active.insert((claims[idx].priority(), idx));
+        }
+        winner = active.iter().next().map(|&(_, idx)| idx);
+    }
+    out
+}
+
+/// Drop the parts of claims that fall inside an atom widget: a widget is
+/// never split by a claim.
+fn subtract_widgets(claims: Vec<Claim>, pieces: &[DecorationPiece]) -> Vec<Claim> {
+    let widgets: Vec<Range<usize>> = pieces
+        .iter()
+        .filter(|piece| matches!(piece.kind, PieceKind::Widget { .. }))
+        .map(|piece| piece.range.clone())
+        .collect();
+    if widgets.is_empty() {
+        return claims;
+    }
+    let mut out = Vec::new();
+    for claim in claims {
+        for range in subtract(&claim.range, &widgets) {
+            out.push(Claim {
+                range,
+                ..claim.clone()
+            });
+        }
+    }
+    out
+}
+
+/// Split `inline` at claim boundaries and emit the combined partition.
+fn overlay(
+    pieces: &mut Vec<DecorationPiece>,
+    inline: Vec<DecorationPiece>,
+    claims: &[Claim],
+    caret_line: Option<usize>,
+) {
+    let mut claim_index = 0usize;
+    for piece in inline {
+        let mut cursor = piece.range.start;
+        while cursor < piece.range.end {
+            while claim_index < claims.len() && claims[claim_index].range.end <= cursor {
+                claim_index += 1;
+            }
+            match claims.get(claim_index) {
+                Some(claim) if claim.range.start < piece.range.end => {
+                    let start = claim.range.start.max(cursor);
+                    let end = claim.range.end.min(piece.range.end);
+                    if cursor < start {
+                        emit_original(pieces, &piece.kind, cursor..start);
+                    }
+                    emit_claim(pieces, claim, start..end, &piece.kind, caret_line);
+                    cursor = end;
+                    if claim.range.end <= piece.range.end {
+                        claim_index += 1;
+                    }
+                }
+                _ => {
+                    emit_original(pieces, &piece.kind, cursor..piece.range.end);
+                    cursor = piece.range.end;
+                }
+            }
+        }
+    }
+}
+
+/// Emit a subrange of an inline piece unchanged.
+fn emit_original(pieces: &mut Vec<DecorationPiece>, kind: &PieceKind, range: Range<usize>) {
+    match kind {
+        PieceKind::Text { styles } => push_text(pieces, range, *styles),
+        PieceKind::Hidden { marker_of } => push_hidden(pieces, range, *marker_of),
+        PieceKind::Widget { node, widget } => push_widget(pieces, range, *node, widget.clone()),
+        PieceKind::HiddenBlock { role } => push_hidden_block(pieces, range, *role),
+    }
+}
+
+/// Emit a claimed subrange: hidden block marker, revealed marker text, or a
+/// cosmetic dimming of plain text.
+fn emit_claim(
+    pieces: &mut Vec<DecorationPiece>,
+    claim: &Claim,
+    range: Range<usize>,
+    underlying: &PieceKind,
+    caret_line: Option<usize>,
+) {
+    let role = match claim.role {
+        ClaimRole::TablePipe => {
+            match underlying {
+                PieceKind::Text { styles } if !styles.contains(StyleSet::CODE) => {
+                    push_text(pieces, range, StyleSet::MARKER);
+                }
+                // Code content, hidden syntax and widgets keep their own kind:
+                // a cosmetic pipe claim never hides or unstyles anything.
+                _ => emit_original(pieces, underlying, range),
+            }
+            return;
+        }
+        ClaimRole::Marker(role) => role,
+    };
+    if role == BlockMarkerRole::Definition {
+        push_hidden_block(pieces, range, role);
+        return;
+    }
+    let revealed = claim.line.is_some() && claim.line == caret_line;
+    if revealed {
+        push_text(pieces, range, StyleSet::MARKER);
+    } else {
+        push_hidden_block(pieces, range, role);
+    }
 }
 
 /// One segment of a node: its Markdown marker, its own text content, or a
@@ -274,65 +968,117 @@ impl Decorator<'_> {
     }
 
     fn push_text(&mut self, range: Range<usize>, styles: StyleSet) {
-        if range.start >= range.end {
-            return;
-        }
-        // Revealed markers never merge: one piece per marker region keeps the
-        // piece ranges identical whether the marker is hidden or revealed, so
-        // a caret move only flips kinds (see the module docs).
-        if !styles.contains(StyleSet::MARKER) {
-            if let Some(last) = self.pieces.last_mut() {
-                if last.range.end == range.start {
-                    if let PieceKind::Text {
-                        styles: last_styles,
-                    } = &mut last.kind
-                    {
-                        if *last_styles == styles {
-                            last.range.end = range.end;
-                            return;
-                        }
-                    }
-                }
-            }
-        }
-        self.pieces.push(DecorationPiece {
-            range,
-            kind: PieceKind::Text { styles },
-        });
+        push_text(&mut self.pieces, range, styles);
     }
 
     fn push_hidden(&mut self, range: Range<usize>, marker_of: usize) {
-        if range.start >= range.end {
-            return;
-        }
-        if let Some(last) = self.pieces.last_mut() {
+        push_hidden(&mut self.pieces, range, marker_of);
+    }
+
+    fn push_widget(&mut self, range: Range<usize>, node: usize, widget: WidgetKind) {
+        push_widget(&mut self.pieces, range, node, widget);
+    }
+}
+
+/// Push a text piece, merging adjacent equal-style runs.
+///
+/// Revealed markers never merge: one piece per marker region keeps the piece
+/// ranges identical whether the marker is hidden or revealed, so a caret move
+/// only flips kinds (see the module docs).
+fn push_text(pieces: &mut Vec<DecorationPiece>, range: Range<usize>, styles: StyleSet) {
+    if range.start >= range.end {
+        return;
+    }
+    if !styles.contains(StyleSet::MARKER) {
+        if let Some(last) = pieces.last_mut() {
             if last.range.end == range.start {
-                if let PieceKind::Hidden {
-                    marker_of: last_marker,
+                if let PieceKind::Text {
+                    styles: last_styles,
                 } = &mut last.kind
                 {
-                    if *last_marker == marker_of {
+                    if *last_styles == styles {
                         last.range.end = range.end;
                         return;
                     }
                 }
             }
         }
-        self.pieces.push(DecorationPiece {
-            range,
-            kind: PieceKind::Hidden { marker_of },
-        });
     }
+    pieces.push(DecorationPiece {
+        range,
+        kind: PieceKind::Text { styles },
+    });
+}
 
-    fn push_widget(&mut self, range: Range<usize>, node: usize, widget: WidgetKind) {
-        if range.start >= range.end {
-            return;
-        }
-        self.pieces.push(DecorationPiece {
-            range,
-            kind: PieceKind::Widget { node, widget },
-        });
+/// Push a hidden inline-marker piece, merging only with the same owner.
+fn push_hidden(pieces: &mut Vec<DecorationPiece>, range: Range<usize>, marker_of: usize) {
+    if range.start >= range.end {
+        return;
     }
+    if let Some(last) = pieces.last_mut() {
+        if last.range.end == range.start {
+            if let PieceKind::Hidden {
+                marker_of: last_marker,
+            } = &mut last.kind
+            {
+                if *last_marker == marker_of {
+                    last.range.end = range.end;
+                    return;
+                }
+            }
+        }
+    }
+    pieces.push(DecorationPiece {
+        range,
+        kind: PieceKind::Hidden { marker_of },
+    });
+}
+
+/// Push a hidden block-marker piece.
+///
+/// Definitions merge across adjacent chunks (they are never revealed, so the
+/// merged range is stable). Every other role stays one piece per claim: a
+/// caret move flips a piece between hidden and revealed marker text, and
+/// merging would make the piece ranges move with the caret.
+fn push_hidden_block(
+    pieces: &mut Vec<DecorationPiece>,
+    range: Range<usize>,
+    role: BlockMarkerRole,
+) {
+    if range.start >= range.end {
+        return;
+    }
+    if role == BlockMarkerRole::Definition {
+        if let Some(last) = pieces.last_mut() {
+            if last.range.end == range.start {
+                if let PieceKind::HiddenBlock { role: last_role } = &last.kind {
+                    if *last_role == role {
+                        last.range.end = range.end;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    pieces.push(DecorationPiece {
+        range,
+        kind: PieceKind::HiddenBlock { role },
+    });
+}
+
+fn push_widget(
+    pieces: &mut Vec<DecorationPiece>,
+    range: Range<usize>,
+    node: usize,
+    widget: WidgetKind,
+) {
+    if range.start >= range.end {
+        return;
+    }
+    pieces.push(DecorationPiece {
+        range,
+        kind: PieceKind::Widget { node, widget },
+    });
 }
 
 /// Widget payload for image node `idx`, from its [`LinkInfo`].
@@ -909,11 +1655,12 @@ mod tests {
         }
     }
 
-    /// F-AR-004: reference-definition blocks are plain visible text in v1;
-    /// hiding them is block-level decoration v2. Pinned so the deferral is a
-    /// decision, not an accident.
+    /// F-AR-004: reference-definition blocks have no inline nodes, so the
+    /// inline primitive decorates them as plain text. Block-level hiding is
+    /// `decorate_block`'s job (see `tests/block_decoration.rs`); pinned here so
+    /// the division stays a decision, not an accident.
     #[test]
-    fn reference_definition_blocks_stay_visible_text_for_now() {
+    fn reference_definition_blocks_have_no_inline_nodes() {
         let index = crate::BlockIndex::new("[a]: /u \"t\"\n\npara\n");
         let block = &index.blocks()[0];
         let start = index.text_buffer().char_to_byte(block.range.start);
