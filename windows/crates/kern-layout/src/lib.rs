@@ -39,13 +39,17 @@
 
 #![forbid(unsafe_code)]
 
+mod engine;
 mod geometry;
 mod hit;
 mod layout;
 mod metrics;
 mod summary;
 
+pub use engine::{
+    definitions_stamp, AnchorPosition, BlockMap, LayoutAnchor, LayoutEngine, LayoutView, SyncStats,
+};
 pub use geometry::{Point, Rect};
 pub use layout::{BlockLayout, Layout, LineBox, Viewport};
-pub use metrics::{MockFlavor, MockMetrics, TextMetrics};
+pub use metrics::{CountingMetrics, MockFlavor, MockMetrics, TextMetrics, WorkCounts};
 pub use summary::HeightSummary;

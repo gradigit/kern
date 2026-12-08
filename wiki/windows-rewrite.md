@@ -72,6 +72,8 @@ KU-win-013 added `kern-layout` M0: a `TextMetrics` abstraction with mock metrics
 
 KU-win-014 added `kern-view` M0: editor state, caret with affinity, selection, motion/edit/undo commands, and reveal-aware layout. Review found an S2 affinity bug in vertical motion and Home/End, non-atomic widget deletion, and test-independence gaps; all were fixed. Commands still rebuild the full layout (~290-330 ms each, ~3.9 commands/s on 3.8 MB), so incremental layout is the next blocker. [S13]
 
+KU-win-015 added `LayoutEngine`, an incremental layout layer that reuses block slots by id, content hash, reveal key, and definitions stamp, with block-relative storage and exact height-summary updates. A one-block sync is ~4.2 ms vs a ~247 ms full build (59.5x, gate 20x); idle sync is 0.07 ms. Review found three S2s (edit-delta derivation, absolute reveal key, zero-block definition refresh) which were fixed and re-verified. Blocks carrying block-level claims still pay a definition-map rebuild until a `kern-core` seam lands. [S14]
+
 ## Sources
 [S1] Local: `/tmp/opencode/kbench` benchmark run (Rust 1.94, gcc 13.3, this machine); `/tmp/opencode/md4c`
 [S2] Local: windows/crates/kern-core; .swarm/units/KU-win-001/reconciliation.md
@@ -86,3 +88,4 @@ KU-win-014 added `kern-view` M0: editor state, caret with affinity, selection, m
 [S11] Local: windows/crates/kern-core/src/display.rs; .swarm/units/KU-win-012/reconciliation.md
 [S12] Local: windows/crates/kern-layout; .swarm/units/KU-win-013/reconciliation.md
 [S13] Local: windows/crates/kern-view; .swarm/units/KU-win-014/reconciliation.md
+[S14] Local: windows/crates/kern-layout/src/engine.rs; .swarm/units/KU-win-015/reconciliation.md

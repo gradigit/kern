@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-09] unit | KU-win-015 incremental layout accepted
+- `LayoutEngine` reuses block slots by id/content hash/reveal/definitions stamp with block-relative storage and exact height summaries. One-block sync 4.16 ms vs 247.5 ms full build (59.5x); idle 0.07 ms. Three S2s (delta derivation, reveal key, zero-block definitions) fixed after review. Claimed blocks still await a kern-core seam. 426 tests.
+
 ## [2026-12-09] unit | KU-win-014 view model accepted
 - `kern-view` M0: editor state, caret/selection with affinity, motions, edits, undo/redo, reveal-aware layout. S2 affinity bug in vertical motion and Home/End, non-atomic widget deletion, and test-independence gaps fixed after review. Commands still rebuild the full layout (~3.9 cmd/s on 3.8 MB); incremental layout is next. 411 tests.
 

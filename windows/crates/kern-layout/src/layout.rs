@@ -481,50 +481,93 @@ struct LineBuilder<'a, M: TextMetrics> {
 impl<M: TextMetrics> LineBuilder<'_, M> {
     /// Wrap one display line and push its visual lines.
     fn push_display_line(&mut self, display_line: &DisplayLine) {
-        let atoms = display_line_atoms(self.map, self.source, display_line, self.metrics);
-        let ranges = wrap_atoms(&atoms, self.width, self.metrics);
-        let last_range = ranges.len() - 1;
-        for (range_index, range) in ranges.iter().enumerate() {
-            let mut line_width = 0.0;
-            for atom in &atoms[range.clone()] {
-                line_width += atom_advance(atom, line_width, self.metrics);
-            }
-            let (source, display) = if range.is_empty() {
-                let start = display_line.content_source.start;
-                let display_start = display_line.content_display.start;
-                (start..start, display_start..display_start)
-            } else {
-                (
-                    atoms[range.start].source.start..atoms[range.end - 1].source.end,
-                    atoms[range.start].display.start..atoms[range.end - 1].display.end,
-                )
-            };
-            let content_source = source.clone();
-            let content_display = display.clone();
-            // Only the last visual line owns the line break.
-            let (source, display) = if range_index == last_range {
-                (
-                    source.start..display_line.source.end,
-                    display.start..display_line.display.end,
-                )
-            } else {
-                (source, display)
-            };
+        for wrapped in wrap_display_line(
+            self.map,
+            self.source,
+            display_line,
+            self.metrics,
+            self.width,
+        ) {
             self.out.push(LineBox {
                 block: self.block,
                 line: 0,
-                source,
-                display,
-                content_source,
-                content_display,
+                source: wrapped.source,
+                display: wrapped.display,
+                content_source: wrapped.content_source,
+                content_display: wrapped.content_display,
                 x: 0.0,
                 y: 0.0,
-                width: line_width,
+                width: wrapped.width,
                 height: self.line_height,
                 baseline: self.ascent,
             });
         }
     }
+}
+
+/// One visual line of a display line, in the display map's own coordinate
+/// system (source ranges absolute to the document, display ranges as built).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct WrappedLine {
+    pub(crate) source: Range<usize>,
+    pub(crate) display: Range<usize>,
+    pub(crate) content_source: Range<usize>,
+    pub(crate) content_display: Range<usize>,
+    pub(crate) width: f32,
+}
+
+/// Wrap one display line of `map` into visual lines at `width`.
+///
+/// This is the single wrapping implementation shared by [`Layout`] and the
+/// incremental engine: the returned ranges are relative to whatever display
+/// base the map was built at, so a map at base 0 yields block-relative
+/// display ranges.
+pub(crate) fn wrap_display_line<M: TextMetrics>(
+    map: &DisplayMap,
+    source: &str,
+    display_line: &DisplayLine,
+    metrics: &M,
+    width: f32,
+) -> Vec<WrappedLine> {
+    let atoms = display_line_atoms(map, source, display_line, metrics);
+    let ranges = wrap_atoms(&atoms, width, metrics);
+    let last_range = ranges.len() - 1;
+    let mut out = Vec::with_capacity(ranges.len());
+    for (range_index, range) in ranges.iter().enumerate() {
+        let mut line_width = 0.0;
+        for atom in &atoms[range.clone()] {
+            line_width += atom_advance(atom, line_width, metrics);
+        }
+        let (source_range, display_range) = if range.is_empty() {
+            let start = display_line.content_source.start;
+            let display_start = display_line.content_display.start;
+            (start..start, display_start..display_start)
+        } else {
+            (
+                atoms[range.start].source.start..atoms[range.end - 1].source.end,
+                atoms[range.start].display.start..atoms[range.end - 1].display.end,
+            )
+        };
+        let content_source = source_range.clone();
+        let content_display = display_range.clone();
+        // Only the last visual line owns the line break.
+        let (source_range, display_range) = if range_index == last_range {
+            (
+                source_range.start..display_line.source.end,
+                display_range.start..display_line.display.end,
+            )
+        } else {
+            (source_range, display_range)
+        };
+        out.push(WrappedLine {
+            source: source_range,
+            display: display_range,
+            content_source,
+            content_display,
+            width: line_width,
+        });
+    }
+    out
 }
 
 /// One unbreakable piece of display content: a char (one or two UTF-16

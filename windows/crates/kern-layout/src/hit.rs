@@ -1,4 +1,11 @@
 //! Hit testing: source offset to caret geometry and back.
+//!
+//! The geometry helpers are free functions over `(display map, source text,
+//! metrics, line box)` in one coordinate system, so [`LayoutView`] (block-
+//! relative maps, rebased lines) reuses exactly the arithmetic [`Layout`]
+//! uses at absolute offsets.
+
+use std::ops::Range;
 
 use kern_core::Affinity;
 
@@ -30,14 +37,14 @@ impl<M: TextMetrics> Layout<M> {
             return None;
         }
         let (block, source) = self.block_for_source(source)?;
-        let map = &self.data[block].map;
-        let display = map.source_to_display(source, affinity);
+        let data = &self.data[block];
+        let display = data.map.source_to_display(source, affinity);
         // A source offset inside a CRLF break has a display offset that is not
         // a caret position; snap it to the break start.
-        let display = map.normalize_caret_position(display);
+        let display = data.map.normalize_caret_position(display);
         let line_index = self.caret_line(block, source, affinity)?;
         let line = &self.lines[line_index];
-        let x = self.x_at_display(line_index, display);
+        let x = x_at_display(&data.map, &data.source, &self.metrics, line, display);
         Some(Rect::new(line.x + x, line.y, CARET_WIDTH, line.height))
     }
 
@@ -70,52 +77,85 @@ impl<M: TextMetrics> Layout<M> {
         } else {
             point.x.clamp(0.0, line.width)
         };
-        let display = nearest_display(data, &self.metrics, line, x, affinity)?;
+        let display = nearest_display(&data.map, &data.source, &self.metrics, line, x, affinity)?;
         let source = data.map.display_to_source_with(display, affinity);
         Some(source.clamp(line.source.start, line.source.end))
     }
 
     /// Visual line owning `source` inside `block`.
-    ///
-    /// The line is found by source containment first, so an empty-display line
-    /// is reachable even when every later line shares its display offset. At a
-    /// shared boundary `Before` keeps the caret at the end of the previous
-    /// line when that line has drawable content and the two display ranges
-    /// touch (a soft wrap or hidden break, not a visible break); `After` takes
-    /// the later line.
     fn caret_line(&self, block: usize, source: usize, affinity: Affinity) -> Option<usize> {
         let block_layout = &self.blocks[block];
         let candidates = &self.lines[block_layout.lines.clone()];
-        let mut position = candidates
-            .iter()
-            .rposition(|line| line.source.start <= source)?;
-        if affinity == Affinity::Before
-            && position > 0
-            && candidates[position].source.start == source
-            && candidates[position - 1].source.end == source
-            // Only a soft boundary (no visible break on the previous line)
-            // keeps the caret upstream; a hard break belongs to the next line.
-            && candidates[position - 1].content_display.end
-                == candidates[position - 1].display.end
-            && !candidates[position - 1].content_display.is_empty()
-        {
-            position -= 1;
-        }
-        Some(block_layout.lines.start + position)
+        caret_line_among(candidates, source, affinity).map(|line| block_layout.lines.start + line)
+    }
+}
+
+/// One visual line's ranges, the fields line-boundary logic needs.
+pub(crate) trait LineGeometry {
+    fn source(&self) -> &Range<usize>;
+    fn display(&self) -> &Range<usize>;
+    fn content_display(&self) -> &Range<usize>;
+}
+
+impl LineGeometry for LineBox {
+    fn source(&self) -> &Range<usize> {
+        &self.source
     }
 
-    /// Pen x within `line` at display offset `target`.
-    fn x_at_display(&self, line_index: usize, target: usize) -> f32 {
-        let line = &self.lines[line_index];
-        let data = &self.data[line.block];
-        let mut x = 0.0;
-        walk_line_stops(data, &self.metrics, line, |display, stop_x| {
-            if display <= target {
-                x = stop_x;
-            }
-        });
-        x
+    fn display(&self) -> &Range<usize> {
+        &self.display
     }
+
+    fn content_display(&self) -> &Range<usize> {
+        &self.content_display
+    }
+}
+
+/// Visual line owning `source` among `lines`, with the shared-boundary rule
+/// of [`Layout::caret_rect_with`].
+///
+/// The line is found by source containment first, so an empty-display line is
+/// reachable even when every later line shares its display offset. At a shared
+/// boundary `Before` keeps the caret at the end of the previous line when that
+/// line has drawable content and the two display ranges touch (a soft wrap or
+/// hidden break, not a visible break); `After` takes the later line.
+pub(crate) fn caret_line_among(
+    lines: &[impl LineGeometry],
+    source: usize,
+    affinity: Affinity,
+) -> Option<usize> {
+    let mut position = lines
+        .iter()
+        .rposition(|line| line.source().start <= source)?;
+    if affinity == Affinity::Before
+        && position > 0
+        && lines[position].source().start == source
+        && lines[position - 1].source().end == source
+        // Only a soft boundary (no visible break on the previous line)
+        // keeps the caret upstream; a hard break belongs to the next line.
+        && lines[position - 1].content_display().end == lines[position - 1].display().end
+        && !lines[position - 1].content_display().is_empty()
+    {
+        position -= 1;
+    }
+    Some(position)
+}
+
+/// Pen x within `line` at display offset `target`.
+pub(crate) fn x_at_display<M: TextMetrics>(
+    map: &kern_core::DisplayMap,
+    source: &str,
+    metrics: &M,
+    line: &LineBox,
+    target: usize,
+) -> f32 {
+    let mut x = 0.0;
+    walk_line_stops(map, source, metrics, line, |display, stop_x| {
+        if display <= target {
+            x = stop_x;
+        }
+    });
+    x
 }
 
 /// Visit every caret stop of `line` in display order as `(display, x)`.
@@ -125,18 +165,18 @@ impl<M: TextMetrics> Layout<M> {
 /// owns a break) and the line's display end. A hidden run contributes two
 /// stops at one x, an astral char never contributes a stop inside its
 /// surrogate pair, and no stop of a later line is ever visited.
-fn walk_line_stops<M: TextMetrics>(
-    data: &crate::layout::BlockData,
+pub(crate) fn walk_line_stops<M: TextMetrics>(
+    map: &kern_core::DisplayMap,
+    source: &str,
     metrics: &M,
     line: &LineBox,
     mut visit: impl FnMut(usize, f32),
 ) {
-    let map = &data.map;
     let Some(display_line_index) = map.line_of_source(line.source.start) else {
         return;
     };
     let display_line = &map.lines()[display_line_index];
-    let atoms = display_line_atoms(map, &data.source, display_line, metrics);
+    let atoms = display_line_atoms(map, source, display_line, metrics);
     let mut x = 0.0f32;
     let mut started = false;
     for atom in &atoms {
@@ -169,15 +209,16 @@ fn walk_line_stops<M: TextMetrics>(
 }
 
 /// Display offset of the stop nearest to `x`.
-fn nearest_display<M: TextMetrics>(
-    data: &crate::layout::BlockData,
+pub(crate) fn nearest_display<M: TextMetrics>(
+    map: &kern_core::DisplayMap,
+    source: &str,
     metrics: &M,
     line: &LineBox,
     x: f32,
     affinity: Affinity,
 ) -> Option<usize> {
     let mut best: Option<(usize, f32)> = None;
-    walk_line_stops(data, metrics, line, |display, stop_x| {
+    walk_line_stops(map, source, metrics, line, |display, stop_x| {
         let distance = (stop_x - x).abs();
         let better = match best {
             None => true,

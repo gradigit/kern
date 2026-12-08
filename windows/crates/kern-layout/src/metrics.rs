@@ -185,6 +185,108 @@ fn is_wide(ch: char) -> bool {
     )
 }
 
+/// Work counters of a [`CountingMetrics`], in calls (never time).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WorkCounts {
+    /// `advance` calls, i.e. chars measured.
+    pub chars: u64,
+    /// `widget_advance` calls.
+    pub widgets: u64,
+    /// `line_height` calls.
+    pub line_heights: u64,
+    /// `ascent` calls.
+    pub ascents: u64,
+    /// `tab_advance` calls.
+    pub tab_advances: u64,
+}
+
+impl WorkCounts {
+    /// Total measurement calls.
+    pub fn total(&self) -> u64 {
+        self.chars + self.widgets + self.line_heights + self.ascents + self.tab_advances
+    }
+
+    /// Add `other` to this counter.
+    pub fn add(&mut self, other: WorkCounts) {
+        self.chars += other.chars;
+        self.widgets += other.widgets;
+        self.line_heights += other.line_heights;
+        self.ascents += other.ascents;
+        self.tab_advances += other.tab_advances;
+    }
+}
+
+/// A [`TextMetrics`] wrapper that counts every measurement call.
+///
+/// The counters are deterministic (calls, not time), so a test can prove that
+/// an incremental sync measured only the dirty blocks: after one edit the
+/// measured chars are bounded by the edited block's content, not the
+/// document. Interior mutability (`Rc<Cell>`) keeps the `&self` trait honest;
+/// the wrapper is single-threaded like the engine.
+#[derive(Debug, Clone)]
+pub struct CountingMetrics<M> {
+    inner: M,
+    counts: std::rc::Rc<std::cell::Cell<WorkCounts>>,
+}
+
+impl<M> CountingMetrics<M> {
+    /// Wrap `inner` with a fresh counter.
+    pub fn new(inner: M) -> Self {
+        Self {
+            inner,
+            counts: std::rc::Rc::new(std::cell::Cell::new(WorkCounts::default())),
+        }
+    }
+
+    /// The wrapped metrics.
+    pub fn inner(&self) -> &M {
+        &self.inner
+    }
+
+    /// A snapshot of the counters.
+    pub fn counts(&self) -> WorkCounts {
+        self.counts.get()
+    }
+
+    /// Reset the counters to zero.
+    pub fn reset(&self) {
+        self.counts.set(WorkCounts::default());
+    }
+
+    fn record(&self, update: impl FnOnce(&mut WorkCounts)) {
+        let mut counts = self.counts.get();
+        update(&mut counts);
+        self.counts.set(counts);
+    }
+}
+
+impl<M: TextMetrics> TextMetrics for CountingMetrics<M> {
+    fn advance(&self, ch: char) -> f32 {
+        self.record(|counts| counts.chars += 1);
+        self.inner.advance(ch)
+    }
+
+    fn widget_advance(&self, widget: &WidgetKind) -> f32 {
+        self.record(|counts| counts.widgets += 1);
+        self.inner.widget_advance(widget)
+    }
+
+    fn line_height(&self) -> f32 {
+        self.record(|counts| counts.line_heights += 1);
+        self.inner.line_height()
+    }
+
+    fn ascent(&self) -> f32 {
+        self.record(|counts| counts.ascents += 1);
+        self.inner.ascent()
+    }
+
+    fn tab_advance(&self, x: f32) -> f32 {
+        self.record(|counts| counts.tab_advances += 1);
+        self.inner.tab_advance(x)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

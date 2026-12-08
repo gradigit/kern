@@ -1,0 +1,767 @@
+//! Incremental engine contracts: differential equality with a fresh
+//! [`Layout`], slot reuse, summary round-trip, reveal and definition
+//! invalidation, anchoring and the measurement work proof.
+
+mod common;
+
+use common::index;
+use kern_core::{rng::SplitMix64, Affinity, BlockIndex, Reveal};
+use kern_layout::{
+    definitions_stamp, CountingMetrics, Layout, LayoutEngine, LayoutView, MockMetrics,
+};
+
+/// A pseudo-random Markdown document mixing every construct the display map
+/// distinguishes.
+fn generate(rng: &mut SplitMix64, fragments: usize) -> String {
+    const FRAGMENTS: &[&str] = &[
+        "plain text ",
+        "**strong** ",
+        "*em* ",
+        "`code` ",
+        "[link](https://example.com) ",
+        "![image](pic.png) ",
+        "é中🙂 ",
+        "combining é ",
+        "tab\there ",
+        "a\r\nb\r\n",
+        "> quote ",
+        "- item ",
+        "# heading ",
+        "[ref]: /url\n",
+        "```\ncode\n```\n",
+        "| a | b |\n|---|---|\n| 1 | 2 |\n",
+        "\n",
+        "word ",
+        "averylongwordwithoutanyspaces ",
+        "trailing   ",
+    ];
+    let mut document = String::new();
+    for _ in 0..fragments {
+        document.push_str(FRAGMENTS[rng.below(FRAGMENTS.len())]);
+        if rng.below(4) == 0 {
+            document.push('\n');
+        }
+    }
+    document
+}
+
+/// Apply one random edit (insert, delete, split or merge) to `index`.
+fn random_edit(rng: &mut SplitMix64, index: &mut BlockIndex) {
+    if index.blocks().is_empty() {
+        index.apply_edit(0..0, "seed text\n");
+        return;
+    }
+    let block = &index.blocks()[rng.below(index.blocks().len())];
+    let (start, end) = (block.range.start, block.range.end);
+    let at = start + rng.below(end - start + 1);
+    match rng.below(8) {
+        0 => index.apply_edit(at..at, "x"),
+        1 => index.apply_edit(at..at, " "),
+        2 => index.apply_edit(at..at, "\n"),
+        3 => index.apply_edit(at..(at + 1).min(end), ""),
+        4 => index.apply_edit(at..at, "**bold** "),
+        5 => index.apply_edit(at..at, "[foo]: /url\n"),
+        6 => index.apply_edit(at..at, "> "),
+        _ => index.apply_edit(at..(at + 5).min(end), ""),
+    }
+}
+
+/// A random caret byte offset on a char boundary of some block.
+fn random_caret(rng: &mut SplitMix64, index: &BlockIndex) -> usize {
+    if index.blocks().is_empty() {
+        return 0;
+    }
+    let block = rng.below(index.blocks().len());
+    let range = index.block_byte_range(block).unwrap();
+    let text = index
+        .text_buffer()
+        .slice(index.blocks()[block].range.clone());
+    let mut offsets: Vec<usize> = text.char_indices().map(|(o, _)| range.start + o).collect();
+    offsets.push(range.end);
+    offsets[rng.below(offsets.len())]
+}
+
+/// Assert the engine's materialized view equals a fresh layout on every
+/// observable: blocks, lines (ranges, widths, y, heights), total height,
+/// summary mappings at random offsets and viewports.
+fn assert_view_matches(
+    view: &LayoutView<'_, MockMetrics>,
+    oracle: &Layout,
+    rng: &mut SplitMix64,
+    context: &str,
+) {
+    assert_eq!(view.block_count(), oracle.block_count(), "{context}");
+    assert_eq!(view.line_count(), oracle.line_count(), "{context}");
+    assert_eq!(view.display(), oracle.display(), "{context}");
+    assert_eq!(view.total_height(), oracle.total_height(), "{context}");
+    assert_eq!(
+        view.y_for_line(oracle.line_count()),
+        oracle.summary().y_for_line(oracle.line_count()),
+        "{context}: total via y_for_line"
+    );
+    for block in 0..oracle.block_count() {
+        assert_eq!(
+            view.block(block).unwrap(),
+            oracle.blocks()[block],
+            "{context}: block {block}"
+        );
+        assert_eq!(
+            view.block_source_range(block).unwrap(),
+            oracle.blocks()[block].source,
+            "{context}: block {block} source"
+        );
+    }
+    for line in 0..oracle.line_count() {
+        assert_eq!(
+            view.line(line).unwrap(),
+            oracle.lines()[line],
+            "{context}: line {line}"
+        );
+        assert_eq!(
+            view.y_for_line(line),
+            oracle.summary().y_for_line(line),
+            "{context}: y_for_line {line}"
+        );
+    }
+    // Mapping surface: source <-> line <-> display, both affinities.
+    let document_end = oracle.blocks().last().map_or(0, |block| block.source.end);
+    for _ in 0..20 {
+        let source = rng.below(document_end + 1);
+        assert_eq!(
+            view.line_at_source(source),
+            oracle.line_at_source(source),
+            "{context}: line_at_source({source})"
+        );
+        assert_eq!(
+            view.block_at_source(source),
+            oracle.block_at_source(source),
+            "{context}: block_at_source({source})"
+        );
+        assert_eq!(
+            view.display_at_source(source),
+            oracle.display_at_source(source),
+            "{context}: display_at_source({source})"
+        );
+    }
+    for _ in 0..20 {
+        let display = rng.below(oracle.display().end + 1);
+        for affinity in [Affinity::Before, Affinity::After] {
+            assert_eq!(
+                view.line_at_display_with(display, affinity),
+                oracle.line_at_display_with(display, affinity),
+                "{context}: line_at_display_with({display}, {affinity:?})"
+            );
+        }
+    }
+    for block in oracle.blocks() {
+        for source in [block.source.start, block.source.end] {
+            for affinity in [Affinity::Before, Affinity::After] {
+                assert_eq!(
+                    view.caret_rect_with(source, affinity),
+                    oracle.caret_rect_with(source, affinity),
+                    "{context}: caret_rect_with({source}, {affinity:?})"
+                );
+            }
+        }
+    }
+    for _ in 0..20 {
+        let point = kern_layout::Point::new(
+            rng.below(2000) as f32 - 500.0,
+            rng.below(8000) as f32 - 1000.0,
+        );
+        for affinity in [Affinity::Before, Affinity::After] {
+            assert_eq!(
+                view.offset_at_point_with(point, affinity),
+                oracle.offset_at_point_with(point, affinity),
+                "{context}: offset_at_point_with({point:?}, {affinity:?})"
+            );
+        }
+    }
+    for _ in 0..25 {
+        let y = match rng.below(7) {
+            0 => -1.0,
+            1 => 0.0,
+            2 => oracle.total_height(),
+            3 => f32::NAN,
+            4 => oracle.total_height() / 2.0,
+            _ => (rng.below(10_000) as f32) / 2.0 - 500.0,
+        };
+        assert_eq!(
+            view.line_at_y(y),
+            oracle.summary().line_at_y(y),
+            "{context}: line_at_y({y})"
+        );
+        assert_eq!(
+            view.block_at_y(y),
+            oracle.block_at_y(y),
+            "{context}: block_at_y({y})"
+        );
+    }
+    for _ in 0..8 {
+        let scroll = (rng.below(8000) as f32) / 2.0 - 1000.0;
+        let height = (rng.below(800) as f32) / 2.0;
+        assert_eq!(
+            view.viewport(scroll, height),
+            oracle.viewport(scroll, height),
+            "{context}: viewport({scroll}, {height})"
+        );
+    }
+}
+
+#[test]
+fn differential_against_fresh_layout_after_every_edit() {
+    for seed in 0..40u64 {
+        let mut rng = SplitMix64::new(seed.wrapping_mul(7919).wrapping_add(13));
+        let fragments = 10 + rng.below(30);
+        let document = generate(&mut rng, fragments);
+        let mut index = index(&document);
+        let line_height = [20.0f32, 18.4, 13.7, 0.5, 0.0][seed as usize % 5];
+        let metrics = if seed % 3 == 0 {
+            MockMetrics::proportional()
+        } else {
+            MockMetrics::monospace()
+        }
+        .with_line_height(line_height);
+        let mut width = [24.0f32, 40.0, 97.0, 400.0][rng.below(4)];
+        let mut engine = LayoutEngine::new(&index, width, metrics);
+        let mut check_rng = SplitMix64::new(seed ^ 0xABCD);
+        for step in 0..40 {
+            random_edit(&mut rng, &mut index);
+            if rng.below(8) == 0 {
+                width = [8.0f32, 13.5, 24.0, 60.0, 300.0][rng.below(5)];
+            }
+            let reveal = if rng.below(2) == 0 {
+                Reveal::NONE
+            } else {
+                Reveal::caret(random_caret(&mut rng, &index))
+            };
+            let stats = engine.sync(&index, width, reveal);
+            // The incremental stamp (cached per-slot flags) equals the
+            // from-scratch stamp over the document.
+            assert_eq!(
+                engine.definitions_stamp(),
+                definitions_stamp(&index),
+                "seed {seed} step {step}: definitions stamp"
+            );
+            assert_eq!(
+                stats.lines_before,
+                stats.lines_reused + stats.lines_removed,
+                "seed {seed} step {step}: line accounting before"
+            );
+            assert_eq!(
+                stats.lines_after,
+                stats.lines_reused + stats.lines_inserted,
+                "seed {seed} step {step}: line accounting after"
+            );
+            let oracle = Layout::build_with_metrics_and_reveal(&index, width, metrics, reveal);
+            let context = format!("seed {seed} step {step} width {width}");
+            assert_view_matches(&engine.layout(), &oracle, &mut check_rng, &context);
+        }
+    }
+}
+
+#[test]
+fn one_block_edit_reuses_every_other_block() {
+    let document = "# one\n\npara two\n\n> quote three\n\n- item four\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```\ncode five\n```\n\nlast para six\n";
+    let mut index = index(document);
+    let mut engine = LayoutEngine::new(&index, 80.0, MockMetrics::monospace());
+    let count = engine.block_count();
+    assert!(count >= 7, "expected many blocks, got {count}");
+    let before: Vec<u64> = (0..count)
+        .map(|block| engine.block_generation(block).unwrap())
+        .collect();
+
+    // Insert enough text in the middle of block 1 to add wrapped lines: same
+    // block count, same id, new content hash and a new block height.
+    let block = index.blocks()[1].clone();
+    let middle = block.range.start + (block.range.end - block.range.start) / 2;
+    index.apply_edit(middle..middle, &"X".repeat(40));
+    let stats = engine.sync(&index, 80.0, Reveal::NONE);
+
+    assert_eq!(stats.blocks_total, count);
+    assert_eq!(stats.blocks_rebuilt, 1, "{stats:?}");
+    assert_eq!(stats.blocks_reused, count - 1, "{stats:?}");
+    assert_eq!(stats.blocks_inserted, 0);
+    assert_eq!(stats.blocks_removed, 0);
+    assert_eq!(stats.blocks_moved, 0);
+    assert_eq!(stats.summary_updates, 1);
+    assert!(!stats.summary_rebuilt);
+    assert_eq!(
+        stats.lines_changed(),
+        stats.lines_removed + stats.lines_inserted
+    );
+
+    let after: Vec<u64> = (0..count)
+        .map(|block| engine.block_generation(block).unwrap())
+        .collect();
+    for (block, (old, new)) in before.iter().zip(&after).enumerate() {
+        if block == 1 {
+            assert_ne!(old, new, "edited block must be rebuilt");
+        } else {
+            assert_eq!(old, new, "block {block} must be reused byte-identically");
+        }
+    }
+
+    // Reuse is exact: the view equals a fresh build.
+    let mut rng = SplitMix64::new(1);
+    let oracle = Layout::build(&index, 80.0);
+    assert_view_matches(&engine.layout(), &oracle, &mut rng, "after one edit");
+
+    // A second sync with the same index and request does no work.
+    let idle = engine.sync(&index, 80.0, Reveal::NONE);
+    assert!(idle.is_empty(), "{idle:?}");
+    assert_eq!(idle.blocks_reused, count);
+    assert_eq!(idle.lines_inserted, 0);
+    assert_eq!(idle.lines_removed, 0);
+    assert_eq!(idle.summary_updates, 0);
+}
+
+#[test]
+fn height_summary_round_trips_after_edits() {
+    for (seed, line_height) in [(1u64, 20.0f32), (2, 18.4), (3, 13.7), (4, 0.0)] {
+        let mut rng = SplitMix64::new(seed);
+        let fragments = 12 + rng.below(20);
+        let document = generate(&mut rng, fragments);
+        let mut index = index(&document);
+        let metrics = MockMetrics::monospace().with_line_height(line_height);
+        let mut engine = LayoutEngine::new(&index, 40.0, metrics);
+        for round in 0..15 {
+            random_edit(&mut rng, &mut index);
+            engine.sync(&index, 40.0, Reveal::NONE);
+            let view = engine.layout();
+            let count = view.line_count();
+            assert_eq!(view.total_height(), view.y_for_line(count));
+            let mut previous = 0.0f32;
+            for line in 0..count {
+                let boxed = view.line(line).unwrap();
+                assert_eq!(boxed.y, previous, "seed {seed} round {round} line {line}");
+                assert_eq!(view.y_for_line(line), boxed.y);
+                if boxed.height > 0.0 {
+                    assert_eq!(view.line_at_y(boxed.y), Some(line));
+                }
+                previous = boxed.y + boxed.height;
+            }
+            assert_eq!(previous, view.total_height());
+        }
+    }
+}
+
+/// Offset strictly outside every block's byte range.
+fn gap_offset(index: &BlockIndex) -> Option<usize> {
+    (0..index.text_buffer().len_bytes()).find(|&offset| {
+        index.blocks().iter().enumerate().all(|(block, _)| {
+            let range = index.block_byte_range(block).unwrap();
+            !(range.start <= offset && offset <= range.end)
+        })
+    })
+}
+
+#[test]
+fn reveal_changes_relayout_only_affected_blocks() {
+    let document =
+        "# heading\n\n\npara one\n\n> quote *em*\n\n- item one\n- item two\n\nlast para\n";
+    let index = index(document);
+    let metrics = MockMetrics::monospace();
+    let mut engine = LayoutEngine::new(&index, 100.0, metrics);
+    let count = engine.block_count();
+    let mut rng = SplitMix64::new(9);
+
+    // Caret in the middle of block 2 reveals (and rebuilds) just that block.
+    let range = index.block_byte_range(2).unwrap();
+    let caret = range.start + (range.end - range.start) / 2;
+    let stats = engine.sync(&index, 100.0, Reveal::caret(caret));
+    assert_eq!(stats.blocks_rebuilt, 1, "{stats:?}");
+    assert_eq!(stats.blocks_reused, count - 1);
+    let oracle =
+        Layout::build_with_metrics_and_reveal(&index, 100.0, metrics, Reveal::caret(caret));
+    assert_view_matches(&engine.layout(), &oracle, &mut rng, "caret mid block");
+
+    // Same reveal again: idempotent.
+    let idle = engine.sync(&index, 100.0, Reveal::caret(caret));
+    assert!(idle.is_empty(), "{idle:?}");
+
+    // Moving inside the same block keeps every other block untouched.
+    let stats = engine.sync(&index, 100.0, Reveal::caret(caret - 1));
+    assert_eq!(stats.blocks_rebuilt, 1, "{stats:?}");
+    assert_eq!(stats.blocks_reused, count - 1);
+
+    // A shared block boundary affects both neighbours (closed interval):
+    // adjacent list items have `end(i) == start(i + 1)`.
+    let (left, right) = index
+        .blocks()
+        .iter()
+        .enumerate()
+        .find_map(|(block, _)| {
+            let end = index.block_byte_range(block).unwrap().end;
+            (index.block_byte_range(block + 1).unwrap().start == end).then_some((block, block + 1))
+        })
+        .expect("the list items are adjacent blocks");
+    assert!(left + 1 == right);
+    let boundary = index.block_byte_range(left).unwrap().end;
+    engine.sync(&index, 100.0, Reveal::NONE);
+    let stats = engine.sync(&index, 100.0, Reveal::caret(boundary));
+    assert_eq!(stats.blocks_rebuilt, 2, "{stats:?}");
+    let oracle =
+        Layout::build_with_metrics_and_reveal(&index, 100.0, metrics, Reveal::caret(boundary));
+    assert_view_matches(&engine.layout(), &oracle, &mut rng, "boundary caret");
+
+    // A caret in a gap between blocks reveals nothing.
+    let gap = gap_offset(&index).expect("the document has blank-line gaps");
+    engine.sync(&index, 100.0, Reveal::NONE);
+    let stats = engine.sync(&index, 100.0, Reveal::caret(gap));
+    assert_eq!(stats.blocks_rebuilt, 0, "{stats:?}");
+    assert_eq!(stats.blocks_reused, count);
+}
+
+#[test]
+fn definition_changes_invalidate_every_slot() {
+    let document = "[foo]: /url\n\nplain text\n\nsee [foo] here\n\nmore\n";
+    let mut index = index(document);
+    let mut engine = LayoutEngine::new(&index, 200.0, MockMetrics::monospace());
+    let count = engine.block_count();
+    let stamp = engine.definitions_stamp();
+    assert_eq!(stamp, definitions_stamp(&index));
+
+    // Edit the definition destination.
+    let definition = index.blocks()[0].clone();
+    let text = index.text_buffer().slice(definition.range.clone());
+    let byte = text.find("/url").unwrap();
+    let start = definition.range.start + text[..byte].chars().count();
+    index.apply_edit(start..start + 4, "/other");
+    let stats = engine.sync(&index, 200.0, Reveal::NONE);
+    assert!(stats.definitions_changed, "{stats:?}");
+    assert_eq!(stats.blocks_rebuilt, count, "{stats:?}");
+    assert_eq!(stats.blocks_reused, 0);
+    assert_ne!(engine.definitions_stamp(), stamp);
+    let mut rng = SplitMix64::new(3);
+    let oracle = Layout::build(&index, 200.0);
+    assert_view_matches(&engine.layout(), &oracle, &mut rng, "after definition edit");
+
+    // An unrelated edit leaves the definitions stamp alone.
+    let block = index.blocks()[2].clone();
+    index.apply_edit(block.range.start..block.range.start, "x");
+    let stats = engine.sync(&index, 200.0, Reveal::NONE);
+    assert!(!stats.definitions_changed, "{stats:?}");
+    assert_eq!(stats.blocks_rebuilt, 1, "{stats:?}");
+    assert_eq!(stats.blocks_reused, count - 1);
+}
+
+#[test]
+fn anchor_stays_on_its_content_across_edits_above() {
+    let mut rng = SplitMix64::new(0xA11);
+    let document = generate(&mut rng, 30);
+    let mut index = index(&document);
+    let mut engine = LayoutEngine::new(&index, 60.0, MockMetrics::monospace());
+    let target_block = index.blocks().len() * 3 / 4;
+    let first_line = engine.layout().block(target_block).unwrap().lines.start;
+    let anchor = engine.anchor(first_line + 1, 12.0).unwrap();
+    let before = engine.resolve_anchor(anchor).unwrap();
+    assert_eq!(before.offset, 12.0);
+
+    // Insert two lines at the very top: content above the anchor grows.
+    let first = index.blocks()[0].clone();
+    index.apply_edit(
+        first.range.start..first.range.start,
+        "inserted line one\ninserted line two\n",
+    );
+    let stats = engine.sync(&index, 60.0, Reveal::NONE);
+    assert!(stats.lines_inserted >= 2);
+
+    let after = engine.resolve_anchor(anchor).unwrap();
+    assert_eq!(after.offset, 12.0);
+    assert!(after.block > before.block || after.line > before.line);
+    assert_eq!(
+        after.line as isize - before.line as isize,
+        stats.lines_inserted as isize - stats.lines_removed as isize
+    );
+    let delta_y = after.y - before.y;
+    assert!(delta_y > 0.0, "anchor must move down: {delta_y}");
+    // Keeping the anchor at the same screen position is a scroll shift.
+    let scroll = 100.0f32;
+    let anchored_before = before.y - scroll;
+    let anchored_after = after.y - (scroll + delta_y);
+    assert!((anchored_after - anchored_before).abs() < 0.01);
+
+    let mut check_rng = SplitMix64::new(1);
+    let oracle = Layout::build(&index, 60.0);
+    assert_view_matches(&engine.layout(), &oracle, &mut check_rng, "after top edit");
+}
+
+#[test]
+fn one_block_edit_measures_only_that_block() {
+    let mut rng = SplitMix64::new(0xB0B);
+    let mut document = String::new();
+    for _ in 0..120 {
+        document.push_str(&generate(&mut rng, 8));
+        document.push('\n');
+    }
+    let mut index = index(&document);
+    let metrics = CountingMetrics::new(MockMetrics::monospace());
+    let mut engine = LayoutEngine::new(&index, 80.0, metrics);
+    let full = engine.metrics().counts();
+    assert!(full.chars > 0, "a full build measures text");
+
+    engine.metrics().reset();
+    let block = index.blocks()[index.blocks().len() / 2].clone();
+    let block_chars = block.range.end - block.range.start;
+    let middle = block.range.start + block_chars / 2;
+    index.apply_edit(middle..middle, "zz");
+    let stats = engine.sync(&index, 80.0, Reveal::NONE);
+    let measured = engine.metrics().counts();
+
+    assert_eq!(stats.blocks_rebuilt, 1, "{stats:?}");
+    assert!(measured.chars > 0, "the edited block must be measured");
+    // The block is measured once (twice at most, for atoms re-measured after
+    // a wrap), never the document.
+    assert!(
+        measured.chars <= 2 * (block_chars as u64 + 2),
+        "measured {} chars for a {block_chars}-char block",
+        measured.chars
+    );
+    assert!(
+        measured.chars * 10 < full.chars,
+        "measured {} of {} full-build chars",
+        measured.chars,
+        full.chars
+    );
+    // An idle sync measures nothing at all.
+    engine.metrics().reset();
+    let idle = engine.sync(&index, 80.0, Reveal::NONE);
+    assert!(idle.is_empty());
+    assert_eq!(engine.metrics().counts(), Default::default());
+}
+
+// ---------------------------------------------------------------------------
+// Review repros (KU-win-015 fix round 1)
+// ---------------------------------------------------------------------------
+
+/// F-AR-001: the delta-derived byte ranges must never wrap, panic or go stale.
+#[test]
+fn derived_byte_ranges_are_never_wrong() {
+    let mut rng = SplitMix64::new(7);
+    let mut check = |engine: &LayoutEngine<MockMetrics>, index: &BlockIndex, context: &str| {
+        for block in 0..engine.block_count() {
+            assert_eq!(
+                engine.layout().block_source_range(block),
+                Some(index.block_byte_range(block).unwrap()),
+                "{context}: block {block} source range"
+            );
+        }
+        let oracle = Layout::build_with_metrics_and_reveal(
+            index,
+            200.0,
+            MockMetrics::monospace(),
+            Reveal::NONE,
+        );
+        assert_view_matches(&engine.layout(), &oracle, &mut rng, context);
+    };
+
+    // Minimal panic: an edit that changes bytes without the block count.
+    let mut doc = index("🙂");
+    let mut engine = LayoutEngine::new(&doc, 60.0, MockMetrics::monospace());
+    doc.apply_edit(0..1, "\nΣ");
+    engine.sync(&doc, 60.0, Reveal::NONE);
+    check(&engine, &doc, "minimal");
+
+    // Two edits with different char and byte deltas between syncs.
+    let mut doc = index("first\n\nmiddle\n\nlast\n");
+    let mut engine = LayoutEngine::new(&doc, 200.0, MockMetrics::monospace());
+    doc.apply_edit(0..0, "Σ");
+    let last = doc.blocks().last().unwrap().clone();
+    doc.apply_edit(last.range.start..last.range.start + 1, "Σ");
+    engine.sync(&doc, 200.0, Reveal::NONE);
+    check(&engine, &doc, "two edits");
+
+    // Silent stale reuse: a wrong derived range flips the reveal key.
+    let mut doc = index("aaa\n\n# one\n\n## two\n\n### three\n");
+    let mut engine = LayoutEngine::new(&doc, 200.0, MockMetrics::monospace());
+    doc.apply_edit(0..0, "Σ");
+    let last = doc.blocks().last().unwrap().clone();
+    doc.apply_edit(last.range.start..last.range.start + 1, "Σ");
+    let caret = doc.block_byte_range(2).unwrap().start;
+    engine.sync(&doc, 200.0, Reveal::caret(caret));
+    for block in 0..engine.block_count() {
+        assert_eq!(
+            engine.layout().block_source_range(block),
+            Some(doc.block_byte_range(block).unwrap()),
+            "stale reuse: block {block}"
+        );
+    }
+    let oracle = Layout::build_with_metrics_and_reveal(
+        &doc,
+        200.0,
+        MockMetrics::monospace(),
+        Reveal::caret(caret),
+    );
+    assert_view_matches(&engine.layout(), &oracle, &mut rng, "stale reuse");
+}
+
+/// F-AR-002: the reveal key is the caret's position inside the block, so a
+/// block moving under a stationary caret re-lays out.
+#[test]
+fn reveal_key_is_block_local_after_a_move() {
+    let mut index = index("| a |\na1. > 1. a\nb> | a |\n> \n");
+    let mut engine = LayoutEngine::new(&index, 30.0, MockMetrics::monospace());
+    engine.sync(&index, 30.0, Reveal::caret(27));
+    index.apply_edit(5..11, "1.  ");
+    let stats = engine.sync(&index, 30.0, Reveal::caret(27));
+    assert!(stats.blocks_rebuilt >= 1, "{stats:?}");
+    let oracle = Layout::build_with_metrics_and_reveal(
+        &index,
+        30.0,
+        MockMetrics::monospace(),
+        Reveal::caret(27),
+    );
+    let mut rng = SplitMix64::new(4);
+    assert_view_matches(
+        &engine.layout(),
+        &oracle,
+        &mut rng,
+        "moved block under caret",
+    );
+}
+
+/// F-AR-004: a document growing from zero blocks refreshes the retained
+/// definitions map (and the empty-to-nonempty differential).
+#[test]
+fn definitions_refresh_after_an_empty_document() {
+    let mut index = index("");
+    let mut engine = LayoutEngine::new(&index, 80.0, MockMetrics::monospace());
+    index.apply_edit(0..0, "[a]: /url\n\nsee [a] here\n");
+    let stats = engine.sync(&index, 80.0, Reveal::NONE);
+    assert!(stats.definitions_changed, "{stats:?}");
+    let mut rng = SplitMix64::new(5);
+    let oracle = Layout::build(&index, 80.0);
+    assert_view_matches(&engine.layout(), &oracle, &mut rng, "empty to nonempty");
+
+    // Empty again, then regrow with a different definition.
+    let len = index.text_buffer().len_chars();
+    index.apply_edit(0..len, "");
+    engine.sync(&index, 80.0, Reveal::NONE);
+    assert_eq!(engine.line_count(), 0);
+    index.apply_edit(0..0, "[b]: /u2\n\nsee [b]\n");
+    let stats = engine.sync(&index, 80.0, Reveal::NONE);
+    assert!(stats.definitions_changed, "{stats:?}");
+    let oracle = Layout::build(&index, 80.0);
+    assert_view_matches(&engine.layout(), &oracle, &mut rng, "emptied and regrown");
+}
+
+/// F-AR-005: an out-of-range caret is clamped for the key exactly like
+/// `Layout` clamps it for block-marker reveal.
+#[test]
+fn caret_past_the_document_end_is_clamped_like_layout() {
+    let index = index("# heading");
+    let mut engine = LayoutEngine::new(&index, 100.0, MockMetrics::monospace());
+    let stats = engine.sync(&index, 100.0, Reveal::caret(usize::MAX));
+    assert_eq!(stats.blocks_rebuilt, 1, "{stats:?}");
+    let oracle = Layout::build_with_metrics_and_reveal(
+        &index,
+        100.0,
+        MockMetrics::monospace(),
+        Reveal::caret(usize::MAX),
+    );
+    let mut rng = SplitMix64::new(6);
+    assert_view_matches(&engine.layout(), &oracle, &mut rng, "caret past end");
+}
+
+/// F-AR-003 / F-TR-002: the display-map view describes the block's current
+/// position, not the position it was built at.
+#[test]
+fn block_display_map_rebases_to_the_current_position() {
+    let mut index = index("first paragraph\n\nsecond paragraph\n\nthird paragraph\n");
+    let mut engine = LayoutEngine::new(&index, 200.0, MockMetrics::monospace());
+    index.apply_edit(0..0, "inserted line\n\n");
+    engine.sync(&index, 200.0, Reveal::NONE);
+    let oracle = Layout::build(&index, 200.0);
+    let view = engine.layout();
+    for block in 0..view.block_count() {
+        let map = view.block_display_map(block).unwrap();
+        assert_eq!(map.block(), oracle.blocks()[block].source, "block {block}");
+        assert_eq!(
+            map.display(),
+            oracle.blocks()[block].display,
+            "block {block}"
+        );
+        let oracle_map = oracle.display_map(block).unwrap();
+        for source in [map.block().start, map.block().start + 1, map.block().end] {
+            assert_eq!(
+                map.source_to_display(source, Affinity::Before),
+                oracle_map.source_to_display(source, Affinity::Before),
+                "block {block} source {source}"
+            );
+        }
+        for display in [
+            map.display().start,
+            map.display().start + 1,
+            map.display().end,
+        ] {
+            assert_eq!(
+                map.display_to_source(display),
+                oracle_map.display_to_source(display),
+                "block {block} display {display}"
+            );
+        }
+    }
+}
+
+/// F-TR-003: syncing a different document violates the documented
+/// precondition, but must be best-effort, not a panic.
+#[test]
+fn syncing_an_unrelated_index_is_best_effort() {
+    let mut engine = LayoutEngine::new(&index("aaaa\n\nbbbb\n"), 100.0, MockMetrics::monospace());
+    let unrelated = index("éééé\n\nbb\n");
+    engine.sync(&unrelated, 100.0, Reveal::NONE);
+    let mut rng = SplitMix64::new(10);
+    let oracle = Layout::build(&unrelated, 100.0);
+    assert_view_matches(&engine.layout(), &oracle, &mut rng, "unrelated document");
+}
+
+/// F-TR-007: the anchor pins a source offset, not a line number.
+#[test]
+fn anchor_pins_a_source_offset_inside_its_block() {
+    let mut index = index("first para\n\nsecond *para* with quite a lot of text\n\nthird\n");
+    let mut engine = LayoutEngine::new(&index, 60.0, MockMetrics::monospace());
+    let block = 1;
+    let line = engine.layout().block(block).unwrap().lines.start + 1;
+    let anchor = engine.anchor(line, 3.0).unwrap();
+    let before = engine.resolve_anchor(anchor).unwrap();
+    // Insert wrapped lines before the anchored line, inside the same block.
+    let start = index.blocks()[block].range.start;
+    index.apply_edit(start..start, "inserted words that wrap ");
+    engine.sync(&index, 60.0, Reveal::NONE);
+    let after = engine.resolve_anchor(anchor).unwrap();
+    assert_eq!(after.offset, 3.0);
+    assert_eq!(after.block, before.block, "same block id resolves to it");
+    let source_start = engine.layout().block_source_range(block).unwrap().start;
+    let line = engine.layout().line(after.line).unwrap();
+    assert!(
+        line.source.start <= source_start + anchor.source
+            && source_start + anchor.source <= line.source.end,
+        "resolved line contains the pinned offset: {:?} vs {}",
+        line.source,
+        source_start + anchor.source
+    );
+    // An edit after the anchor (inside its line) leaves its absolute line and
+    // top untouched.
+    let at = index.blocks()[block].range.start + anchor.source + 1;
+    index.apply_edit(at..at, " tail");
+    engine.sync(&index, 60.0, Reveal::NONE);
+    let after_tail = engine.resolve_anchor(anchor).unwrap();
+    assert_eq!(after_tail.line, after.line);
+    assert_eq!(after_tail.y, after.y);
+}
+
+/// F-AR-006: non-finite metrics are out of contract; the engine stays exact
+/// (`inf`) while `Layout` differences tops into `NaN`. Pinned, not a promise.
+#[test]
+fn non_finite_line_heights_are_out_of_contract() {
+    let metrics = MockMetrics::monospace().with_line_height(f32::INFINITY);
+    let index = index("one\n\ntwo *em*\n\nthree\n");
+    let engine = LayoutEngine::new(&index, 100.0, metrics);
+    let oracle = Layout::build_with_metrics(&index, 100.0, metrics);
+    assert!(engine.total_height().is_infinite());
+    assert!(oracle.total_height().is_nan());
+    // The engine still answers queries without panicking.
+    assert_eq!(engine.layout().line_at_y(0.0), Some(0));
+    assert!(engine.layout().viewport(0.0, 100.0).lines.start == 0);
+}
