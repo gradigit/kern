@@ -1,0 +1,1502 @@
+//! The headless editor view model: document, layout, caret, selection,
+//! scrolling and the command interpreter.
+
+use std::ops::Range;
+
+use kern_core::{Affinity, BlockIndex, BlockKind, DisplayKind, DisplayMap, Reveal};
+use kern_layout::{Layout, MockMetrics, Point, Rect, TextMetrics, Viewport};
+
+use crate::caret::{Caret, Selection};
+use crate::command::{Command, Composition, CopyFlavor, EditOutcome, Motion};
+use crate::history::{AppliedEdit, EditRecord, GroupKind, History};
+
+/// The editor state machine: one document, one layout, one caret and
+/// selection, one scroll offset.
+///
+/// # Coordinates
+///
+/// Caret and selection offsets are **source bytes** - the coordinate system of
+/// the display map and the layout's hit testing. Edits convert to the char
+/// offsets [`BlockIndex::apply_edit`] wants.
+///
+/// # Layout synchronization
+///
+/// The layout is reveal-aware: it is built with [`Reveal::caret`] at the
+/// caret, so the markers on the caret's line are visible and its height
+/// accounts for them. After every command the layout is rebuilt when the
+/// document changed or the caret offset changed - inline markers reveal per
+/// node range, so even two offsets on one line can decorate differently. A
+/// command that does not move the caret (scrolling, viewport resize) does no
+/// layout work. This is the documented M0 cost: one full layout build per
+/// caret move or edit, which incremental layout in a later unit removes.
+///
+/// # Word class
+///
+/// [`Motion::WordLeft`] / [`Motion::WordRight`] use one class table:
+/// alphanumeric chars plus `_` are word chars; everything else (whitespace,
+/// punctuation, Markdown markers) separates words.
+///
+/// # Edits
+///
+/// Every edit goes through [`BlockIndex::apply_edit`]:
+///
+/// - [`Command::Insert`] replaces the selection (or inserts at the caret) and
+///   leaves the caret after the inserted text.
+/// - [`Command::Backspace`] / [`Command::Delete`] remove the selection, or one
+///   atomic unit: a hidden marker entry or a widget is removed whole even when
+///   the caret reveals it as editable text (the unit comes from an unrevealed
+///   map), a line break (CRLF included) is one unit, and any other char is one
+///   unit.
+/// - [`Command::Enter`] splits: a blank line (`\n\n`) between paragraphs, a
+///   plain line break inside fenced or indented code.
+/// - [`Command::Join`] deletes the line break at the end of the caret's
+///   visual line, joining it with the next.
+///
+/// # Block gaps
+///
+/// Blank lines between blocks belong to no block. A caret in a gap is painted
+/// at the end of the previous block's last line (the layout clamps it), and
+/// every command treats it as belonging to that line: `Join` deletes the break
+/// before it, `Enter` uses that block's code policy, `Indent` edits its first
+/// line. `DocumentStart`/`DocumentEnd` and external [`set_caret`] calls can
+/// place the caret in a gap; horizontal motion leads out of one.
+#[derive(Debug)]
+pub struct EditorState<M: TextMetrics = MockMetrics> {
+    index: BlockIndex,
+    layout: Layout<M>,
+    width: f32,
+    caret: Caret,
+    selection: Selection,
+    scroll: f32,
+    viewport_height: f32,
+    /// Column kept across a run of vertical motions.
+    desired_x: Option<f32>,
+    history: History,
+    /// The caret offset the current layout was revealed for.
+    ///
+    /// The exact offset, not its line: inline markers reveal per node range,
+    /// so two offsets on one line can decorate differently.
+    revealed_caret: usize,
+    /// The layout no longer matches the document or the width.
+    ///
+    /// The layout contract is: it is always the full build at
+    /// `(index, width, Reveal::caret(revealed_caret))`.
+    layout_dirty: bool,
+    /// Primitive edits the last command applied, in order.
+    last_edits: Vec<AppliedEdit>,
+    /// Provisional IME composition (policy stub; cleared by any edit).
+    composition: Option<Composition>,
+}
+
+impl EditorState<MockMetrics> {
+    /// Editor over `text` with monospace mock metrics.
+    pub fn from_text(text: &str, width: f32, viewport_height: f32) -> Self {
+        Self::new(
+            BlockIndex::new(text),
+            width,
+            viewport_height,
+            MockMetrics::monospace(),
+        )
+    }
+}
+
+impl<M: TextMetrics + Clone> EditorState<M> {
+    /// Editor over `index`, wrapping at `width` and showing `viewport_height`
+    /// pixels.
+    ///
+    /// The caret starts at the first block's start (or the document start for
+    /// an empty document) and the layout is built with that caret revealed.
+    pub fn new(index: BlockIndex, width: f32, viewport_height: f32, metrics: M) -> Self {
+        let caret = Caret::before(index.blocks().first().map_or(0, |block| {
+            index.text_buffer().char_to_byte(block.range.start)
+        }));
+        let layout = Layout::build_with_metrics_and_reveal(
+            &index,
+            width,
+            metrics,
+            Reveal::caret(caret.offset),
+        );
+        let revealed_caret = caret.offset;
+        Self {
+            index,
+            layout,
+            width,
+            caret,
+            selection: Selection::caret(caret),
+            scroll: 0.0,
+            viewport_height: viewport_height.max(0.0),
+            desired_x: None,
+            history: History::new(),
+            revealed_caret,
+            layout_dirty: false,
+            last_edits: Vec::new(),
+            composition: None,
+        }
+    }
+
+    // -- accessors ---------------------------------------------------------
+
+    /// The document index.
+    pub fn index(&self) -> &BlockIndex {
+        &self.index
+    }
+
+    /// The current layout (revealed at the caret).
+    pub fn layout(&self) -> &Layout<M> {
+        &self.layout
+    }
+
+    /// The metrics the layout was measured with.
+    pub fn metrics(&self) -> &M {
+        self.layout.metrics()
+    }
+
+    /// The caret (the selection head).
+    pub fn caret(&self) -> Caret {
+        self.caret
+    }
+
+    /// The full selection.
+    pub fn selection(&self) -> Selection {
+        self.selection
+    }
+
+    /// The scroll offset in pixels.
+    pub fn scroll(&self) -> f32 {
+        self.scroll
+    }
+
+    /// The viewport height in pixels.
+    pub fn viewport_height(&self) -> f32 {
+        self.viewport_height
+    }
+
+    /// The wrap width in pixels.
+    pub fn width(&self) -> f32 {
+        self.width
+    }
+
+    /// The desired column of the current vertical run, if any.
+    pub fn desired_x(&self) -> Option<f32> {
+        self.desired_x
+    }
+
+    /// The whole document text.
+    pub fn text(&self) -> String {
+        let buffer = self.index.text_buffer();
+        buffer.slice(0..buffer.len_chars())
+    }
+
+    /// The document length in bytes.
+    pub fn byte_len(&self) -> usize {
+        self.index.text_buffer().len_bytes()
+    }
+
+    /// The undo/redo history.
+    pub fn history(&self) -> &History {
+        &self.history
+    }
+
+    /// Whether an undo step exists.
+    pub fn can_undo(&self) -> bool {
+        self.history.can_undo()
+    }
+
+    /// Whether a redo step exists.
+    pub fn can_redo(&self) -> bool {
+        self.history.can_redo()
+    }
+
+    /// The source text the selection covers (empty when collapsed).
+    pub fn selected_source(&self) -> String {
+        let range = self.selection.range();
+        let buffer = self.index.text_buffer();
+        buffer.slice(buffer.byte_to_char(range.start)..buffer.byte_to_char(range.end))
+    }
+
+    /// The visible display text of the selection (empty when collapsed).
+    ///
+    /// Hidden Markdown markers, hidden line breaks and hidden block syntax
+    /// contribute nothing; widgets contribute their `U+FFFC` placeholder, as
+    /// the display map defines them. This is the [`CopyFlavor::Plain`] payload.
+    pub fn selected_display_text(&self) -> String {
+        let range = self.selection.range();
+        if range.is_empty() {
+            return String::new();
+        }
+        let mut out = String::new();
+        for block in self.layout.blocks() {
+            let clipped = block.source.start.max(range.start)..block.source.end.min(range.end);
+            if clipped.start >= clipped.end {
+                continue;
+            }
+            let Some(map) = self.layout.display_map(block.block) else {
+                continue;
+            };
+            let display = map.source_range_to_display(clipped, Affinity::After);
+            out.push_str(&utf16_slice(
+                &map.display_text(),
+                display.start - map.display().start,
+                display.end - map.display().start,
+            ));
+        }
+        out
+    }
+
+    /// The clipboard payload of the selection in `flavor`.
+    pub fn copy_text(&self, flavor: CopyFlavor) -> String {
+        match flavor {
+            CopyFlavor::Plain => self.selected_display_text(),
+            CopyFlavor::Markdown => self.selected_source(),
+        }
+    }
+
+    /// The provisional IME composition, if any.
+    pub fn composition(&self) -> Option<&Composition> {
+        self.composition.as_ref()
+    }
+
+    /// The primitive edits the last command applied, in order.
+    ///
+    /// Empty for a command that changed no text. A test can replay a command
+    /// trace against an independent `String` model by applying each edit's
+    /// `range`, `removed` and `inserted` in order.
+    pub fn last_edits(&self) -> &[AppliedEdit] {
+        &self.last_edits
+    }
+
+    /// Seal the open undo run: the next edit starts a new step.
+    ///
+    /// The shell decides when a run ends (focus loss, a pause, a save); the
+    /// view has no clock.
+    pub fn seal_history(&mut self) {
+        self.apply(Command::SealHistory);
+    }
+
+    /// The caret rectangle in the current layout.
+    pub fn caret_rect(&self) -> Option<Rect> {
+        self.layout
+            .caret_rect_with(self.caret.offset, self.caret.affinity)
+    }
+
+    /// The visible viewport at the current scroll offset.
+    pub fn viewport(&self) -> Viewport {
+        self.layout.viewport(self.scroll, self.viewport_height)
+    }
+
+    /// The block containing `source`, clamped like the layout: offsets in a
+    /// gap between blocks belong to the block before them.
+    pub fn block_at_source(&self, source: usize) -> Option<usize> {
+        self.block_containing(source)
+    }
+
+    // -- external position setters ----------------------------------------
+
+    /// Place the caret (collapsing the selection), normalized to a legal
+    /// caret position.
+    pub fn set_caret(&mut self, caret: Caret) {
+        let caret = self.normalize_caret(caret);
+        self.caret = caret;
+        self.selection = Selection::caret(caret);
+        self.desired_x = None;
+        self.history.seal();
+        self.settle();
+    }
+
+    /// Place a selection, normalizing both ends.
+    pub fn set_selection(&mut self, selection: Selection) {
+        let anchor = self.normalize_caret(selection.anchor);
+        let head = self.normalize_caret(selection.head);
+        self.selection = Selection::new(anchor, head);
+        self.caret = head;
+        self.desired_x = None;
+        self.history.seal();
+        self.settle();
+    }
+
+    /// Scroll to `scroll_y`, clamped to the document.
+    ///
+    /// Equivalent to [`Command::ScrollTo`]; the caret does not follow (an
+    /// explicit scroll may take it off screen until the next motion).
+    pub fn scroll_to(&mut self, scroll_y: f32) {
+        self.apply(Command::ScrollTo(scroll_y));
+    }
+
+    /// Change the viewport height, re-clamp the scroll and keep the caret in
+    /// view.
+    ///
+    /// Equivalent to [`Command::SetViewportHeight`].
+    pub fn set_viewport_height(&mut self, height: f32) {
+        self.apply(Command::SetViewportHeight(height));
+    }
+
+    /// Change the wrap width, rewrap and keep the caret in view.
+    ///
+    /// Equivalent to [`Command::SetWidth`].
+    pub fn set_width(&mut self, width: f32) {
+        self.apply(Command::SetWidth(width));
+    }
+
+    // -- command interpreter ----------------------------------------------
+
+    /// Apply one command and return what it changed.
+    pub fn apply(&mut self, command: Command) -> EditOutcome {
+        let mut outcome = EditOutcome::default();
+        self.last_edits.clear();
+        let edit = matches!(
+            command,
+            Command::Insert(_)
+                | Command::Backspace
+                | Command::Delete
+                | Command::DeleteWordBackward
+                | Command::DeleteWordForward
+                | Command::Enter
+                | Command::Join
+                | Command::Indent
+                | Command::Outdent
+        );
+        let follow = matches!(
+            command,
+            Command::Move(_)
+                | Command::Select(_)
+                | Command::SelectAll
+                | Command::Insert(_)
+                | Command::Backspace
+                | Command::Delete
+                | Command::DeleteWordBackward
+                | Command::DeleteWordForward
+                | Command::Enter
+                | Command::Join
+                | Command::Indent
+                | Command::Outdent
+                | Command::Undo
+                | Command::Redo
+                | Command::SetWidth(_)
+                | Command::SetViewportHeight(_)
+        );
+        match command {
+            Command::Move(motion) => self.move_caret(motion, false, &mut outcome),
+            Command::Select(motion) => self.move_caret(motion, true, &mut outcome),
+            Command::SelectAll => {
+                self.caret = Caret::after(self.doc_end());
+                self.selection = Selection::new(Caret::before(0), self.caret);
+                self.desired_x = None;
+                outcome.selection_changed = true;
+            }
+            Command::Insert(text) => self.insert_text(&text, &mut outcome),
+            Command::Backspace => self.backspace(&mut outcome),
+            Command::Delete => self.delete_forward(&mut outcome),
+            Command::DeleteWordBackward => self.delete_word(false, &mut outcome),
+            Command::DeleteWordForward => self.delete_word(true, &mut outcome),
+            Command::Enter => self.enter(&mut outcome),
+            Command::Join => self.join(&mut outcome),
+            Command::Indent => self.indent(&mut outcome),
+            Command::Outdent => self.outdent(&mut outcome),
+            Command::Undo => self.undo(&mut outcome),
+            Command::Redo => self.redo(&mut outcome),
+            Command::SealHistory => {}
+            Command::Scroll(delta) => {
+                let before = self.scroll;
+                self.scroll += if delta.is_nan() { 0.0 } else { delta };
+                self.clamp_scroll();
+                outcome.viewport_changed = self.scroll != before;
+            }
+            Command::ScrollTo(y) => {
+                let before = self.scroll;
+                self.scroll = if y.is_nan() { 0.0 } else { y };
+                self.clamp_scroll();
+                outcome.viewport_changed = self.scroll != before;
+            }
+            Command::SetViewportHeight(height) => {
+                let before_height = self.viewport_height;
+                let before_scroll = self.scroll;
+                self.viewport_height = if height.is_nan() {
+                    0.0
+                } else {
+                    height.max(0.0)
+                };
+                self.clamp_scroll();
+                outcome.viewport_changed =
+                    self.viewport_height != before_height || self.scroll != before_scroll;
+            }
+            Command::SetWidth(width) => {
+                self.width = width;
+                self.layout_dirty = true;
+            }
+            Command::SetComposition(composition) => {
+                self.composition = composition;
+            }
+        }
+        if !edit {
+            self.history.seal();
+        }
+        self.sync_layout(&mut outcome);
+        if follow && self.follow_caret() {
+            outcome.viewport_changed = true;
+        }
+        outcome
+    }
+
+    // -- layout synchronization -------------------------------------------
+
+    /// Rebuild the layout with the caret revealed.
+    fn rebuild_layout(&mut self, outcome: &mut EditOutcome) {
+        let metrics = self.layout.metrics().clone();
+        let scroll_before = self.scroll;
+        self.layout = Layout::build_with_metrics_and_reveal(
+            &self.index,
+            self.width,
+            metrics,
+            Reveal::caret(self.caret.offset),
+        );
+        self.revealed_caret = self.caret.offset;
+        self.layout_dirty = false;
+        self.clamp_scroll();
+        if self.scroll != scroll_before {
+            outcome.viewport_changed = true;
+        }
+        outcome.layout_rebuilt = true;
+    }
+
+    /// Rebuild when the layout no longer matches the document, the width or
+    /// the revealed caret.
+    fn sync_layout(&mut self, outcome: &mut EditOutcome) {
+        if self.layout_dirty || self.caret.offset != self.revealed_caret {
+            self.rebuild_layout(outcome);
+        }
+    }
+
+    /// Sync the layout and keep the caret in view (for positional setters).
+    fn settle(&mut self) {
+        let mut outcome = EditOutcome::default();
+        self.sync_layout(&mut outcome);
+        self.follow_caret();
+    }
+
+    // -- coordinate helpers ------------------------------------------------
+
+    /// Document length in bytes.
+    fn doc_end(&self) -> usize {
+        self.index.text_buffer().len_bytes()
+    }
+
+    /// Whether `offset` is a char boundary of the document.
+    fn is_char_boundary(&self, offset: usize) -> bool {
+        let buffer = self.index.text_buffer();
+        offset <= buffer.len_bytes() && buffer.char_to_byte(buffer.byte_to_char(offset)) == offset
+    }
+
+    /// The char starting at byte `offset`.
+    fn char_at(&self, offset: usize) -> Option<char> {
+        let buffer = self.index.text_buffer();
+        buffer.char_at(buffer.byte_to_char(offset))
+    }
+
+    /// Start of the char before byte `offset` (a char boundary).
+    fn prev_char_offset(&self, offset: usize) -> usize {
+        let buffer = self.index.text_buffer();
+        let char_index = buffer.byte_to_char(offset);
+        buffer.char_to_byte(char_index.saturating_sub(1))
+    }
+
+    /// The block whose source range contains `source`, clamped to the nearest
+    /// block (see [`Layout::block_at_source`]).
+    fn block_containing(&self, source: usize) -> Option<usize> {
+        self.layout.block_at_source(source)
+    }
+
+    /// The index block containing `source`, clamped like the layout.
+    ///
+    /// Used right after an edit, when the layout's block table is stale and
+    /// only the index is authoritative.
+    fn index_block_at(&self, source: usize) -> Option<usize> {
+        let blocks = self.index.blocks();
+        if blocks.is_empty() {
+            return None;
+        }
+        let char_offset = self.index.text_buffer().byte_to_char(source);
+        Some(
+            blocks
+                .partition_point(|block| block.range.start <= char_offset)
+                .saturating_sub(1)
+                .min(blocks.len() - 1),
+        )
+    }
+
+    /// Start of the block after `block`, if any.
+    fn next_block_start(&self, block: usize) -> Option<usize> {
+        self.layout
+            .blocks()
+            .get(block + 1)
+            .map(|next| next.source.start)
+    }
+
+    /// The last caret stop strictly inside `block`'s display.
+    ///
+    /// Used when moving left across a block boundary: landing exactly on the
+    /// next block's start would keep the caret owned by the next block (the
+    /// layout assigns a shared boundary to the later block), so the move has
+    /// to stop one caret position earlier.
+    fn last_stop_before(&self, block: usize) -> Caret {
+        let Some(map) = self.layout.display_map(block) else {
+            return Caret::before(self.layout.blocks()[block].source.start);
+        };
+        let mut display = map.display().end;
+        while display > map.display().start {
+            display -= 1;
+            if map.is_caret_position(display) {
+                return Caret::new(
+                    map.display_to_source_with(display, Affinity::Before),
+                    Affinity::Before,
+                );
+            }
+        }
+        Caret::before(map.block().start)
+    }
+
+    /// x of the caret in the current layout.
+    fn caret_x(&self, caret: Caret) -> f32 {
+        self.layout
+            .caret_rect_with(caret.offset, caret.affinity)
+            .map_or(0.0, |rect| rect.x)
+    }
+
+    /// The caret rectangle for a position in the current layout.
+    fn rect_of(&self, caret: Caret) -> Option<Rect> {
+        self.layout.caret_rect_with(caret.offset, caret.affinity)
+    }
+
+    /// The visual line the caret is painted on.
+    ///
+    /// This is the layout's own ownership rule (a source offset shared by two
+    /// lines belongs to the line the caret is drawn on, which depends on the
+    /// affinity), derived from the painted rectangle so it can never drift
+    /// from [`Layout::caret_rect_with`].
+    fn painted_line(&self, caret: Caret) -> Option<usize> {
+        let rect = self.rect_of(caret)?;
+        self.layout.summary().line_at_y(rect.y)
+    }
+
+    /// The caret at `source` with the affinity that paints on `line`,
+    /// preferring `preferred` when both do.
+    ///
+    /// At a shared visual-line boundary one affinity paints on each line
+    /// (`Before` on the earlier, `After` on the later); everywhere else both
+    /// agree. This is how a motion names the line it lands on instead of
+    /// letting the default affinity decide.
+    fn caret_on_line(&self, source: usize, line: usize, preferred: Affinity) -> Caret {
+        let preferred = Caret::new(source, preferred);
+        if self.painted_line(preferred) == Some(line) {
+            return preferred;
+        }
+        let flipped = Caret::new(
+            source,
+            match preferred.affinity {
+                Affinity::Before => Affinity::After,
+                Affinity::After => Affinity::Before,
+            },
+        );
+        if self.painted_line(flipped) == Some(line) {
+            return flipped;
+        }
+        preferred
+    }
+
+    /// Normalize a caret inside one display map: snap the display offset to a
+    /// legal caret position and map it back to source.
+    fn normalize_in_map(map: &DisplayMap, offset: usize, affinity: Affinity) -> Caret {
+        let display = map.normalize_caret_position(map.source_to_display(offset, affinity));
+        Caret::new(map.display_to_source_with(display, affinity), affinity)
+    }
+
+    /// Snap a caret to a legal position: char boundary, outside widgets, never
+    /// between the units of a surrogate pair or CRLF break.
+    fn normalize_caret(&self, caret: Caret) -> Caret {
+        let offset = caret.offset.min(self.doc_end());
+        let buffer = self.index.text_buffer();
+        let offset = buffer.char_to_byte(buffer.byte_to_char(offset));
+        let Some(block) = self.block_containing(offset) else {
+            return Caret::new(offset, caret.affinity);
+        };
+        let range = self.layout.blocks()[block].source.clone();
+        if offset < range.start || offset > range.end {
+            return Caret::new(offset, caret.affinity);
+        }
+        let Some(map) = self.layout.display_map(block) else {
+            return Caret::new(offset, caret.affinity);
+        };
+        Self::normalize_in_map(map, offset, caret.affinity)
+    }
+
+    /// [`normalize_caret`](Self::normalize_caret) right after an edit, when the
+    /// layout is stale: only the edited block's map is built (with the caret
+    /// revealed, like the layout that follows).
+    fn normalize_caret_fresh(&self, caret: Caret) -> Caret {
+        let offset = caret.offset.min(self.doc_end());
+        let buffer = self.index.text_buffer();
+        let offset = buffer.char_to_byte(buffer.byte_to_char(offset));
+        let Some(block) = self.index_block_at(offset) else {
+            return Caret::new(offset, caret.affinity);
+        };
+        let Some(range) = self.index.block_byte_range(block) else {
+            return Caret::new(offset, caret.affinity);
+        };
+        if offset < range.start || offset > range.end {
+            return Caret::new(offset, caret.affinity);
+        }
+        let map = DisplayMap::build(&self.index, block, Reveal::caret(offset));
+        Self::normalize_in_map(&map, offset, caret.affinity)
+    }
+
+    // -- scrolling ---------------------------------------------------------
+
+    /// Largest scroll offset: the document minus one viewport.
+    fn max_scroll(&self) -> f32 {
+        (self.layout.total_height() - self.viewport_height).max(0.0)
+    }
+
+    /// Clamp the scroll offset into `[0, total - viewport]`.
+    fn clamp_scroll(&mut self) {
+        self.scroll = if self.scroll.is_nan() {
+            0.0
+        } else {
+            self.scroll.clamp(0.0, self.max_scroll())
+        };
+    }
+
+    /// Scroll the minimum amount that brings the caret back into view;
+    /// returns whether the scroll offset changed.
+    fn follow_caret(&mut self) -> bool {
+        let before = self.scroll;
+        if let Some(rect) = self.rect_of(self.caret) {
+            if rect.y < self.scroll {
+                self.scroll = rect.y;
+            } else if rect.bottom() > self.scroll + self.viewport_height {
+                self.scroll = rect.bottom() - self.viewport_height;
+            }
+        }
+        self.clamp_scroll();
+        self.scroll != before
+    }
+
+    // -- motions -----------------------------------------------------------
+
+    /// The next caret stop to the right of `caret`.
+    fn step_right(&self, caret: Caret) -> Caret {
+        let end = self.doc_end();
+        if caret.offset >= end {
+            return Caret::new(end, Affinity::Before);
+        }
+        let Some(block) = self.block_containing(caret.offset) else {
+            return Caret::new(end, Affinity::Before);
+        };
+        let range = self.layout.blocks()[block].source.clone();
+        if caret.offset < range.start {
+            return Caret::new(range.start, Affinity::Before);
+        }
+        if caret.offset > range.end {
+            return Caret::new(
+                self.next_block_start(block).unwrap_or(end),
+                Affinity::Before,
+            );
+        }
+        if caret.offset == range.end {
+            if let Some(map) = self.layout.display_map(block) {
+                let after = map.display_to_source_with(map.display().end, Affinity::After);
+                if after > caret.offset {
+                    return Caret::new(after, Affinity::After);
+                }
+            }
+            return Caret::new(
+                self.next_block_start(block).unwrap_or(end),
+                Affinity::Before,
+            );
+        }
+        let Some(map) = self.layout.display_map(block) else {
+            return Caret::new(range.end, Affinity::After);
+        };
+        let display =
+            map.normalize_caret_position(map.source_to_display(caret.offset, caret.affinity));
+        let mut next = display + 1;
+        while next <= map.display().end {
+            if map.is_caret_position(next) {
+                return Caret::new(
+                    map.display_to_source_with(next, Affinity::After),
+                    Affinity::After,
+                );
+            }
+            next += 1;
+        }
+        let after = map.display_to_source_with(map.display().end, Affinity::After);
+        if after > caret.offset {
+            return Caret::new(after, Affinity::After);
+        }
+        Caret::new(
+            self.next_block_start(block).unwrap_or(end),
+            Affinity::Before,
+        )
+    }
+
+    /// The next caret stop to the left of `caret`.
+    fn step_left(&self, caret: Caret) -> Caret {
+        if caret.offset == 0 {
+            return Caret::new(0, Affinity::Before);
+        }
+        let Some(block) = self.block_containing(caret.offset) else {
+            return Caret::new(0, Affinity::Before);
+        };
+        let range = self.layout.blocks()[block].source.clone();
+        if caret.offset > range.end {
+            return Caret::new(range.end, Affinity::After);
+        }
+        if caret.offset <= range.start {
+            if block > 0 {
+                return self.last_stop_before(block - 1);
+            }
+            if let Some(map) = self.layout.display_map(block) {
+                let before = map.display_to_source_with(map.display().start, Affinity::Before);
+                if before < caret.offset {
+                    return Caret::new(before, Affinity::Before);
+                }
+            }
+            return Caret::new(0, Affinity::Before);
+        }
+        let Some(map) = self.layout.display_map(block) else {
+            return Caret::new(range.start, Affinity::Before);
+        };
+        let display =
+            map.normalize_caret_position(map.source_to_display(caret.offset, caret.affinity));
+        let mut previous = display;
+        while previous > map.display().start {
+            previous -= 1;
+            if map.is_caret_position(previous) {
+                return Caret::new(
+                    map.display_to_source_with(previous, Affinity::Before),
+                    Affinity::Before,
+                );
+            }
+        }
+        let before = map.display_to_source_with(map.display().start, Affinity::Before);
+        if before < caret.offset {
+            return Caret::new(before, Affinity::Before);
+        }
+        if block > 0 {
+            self.last_stop_before(block - 1)
+        } else {
+            Caret::new(0, Affinity::Before)
+        }
+    }
+
+    /// One visual line up or down, keeping the desired column.
+    ///
+    /// The line the caret is *painted* on is the anchor (not the line its
+    /// source offset belongs to by containment), so a caret at a soft-wrap
+    /// boundary moves relative to what the user sees. The result's affinity is
+    /// chosen so it paints on the target line.
+    fn move_line(&self, caret: Caret, down: bool) -> Caret {
+        let desired = self.desired_x.unwrap_or_else(|| self.caret_x(caret));
+        let Some(line_index) = self.painted_line(caret) else {
+            return Caret::before(if down { self.doc_end() } else { 0 });
+        };
+        let target = if down {
+            if line_index + 1 >= self.layout.line_count() {
+                return Caret::after(self.doc_end());
+            }
+            line_index + 1
+        } else {
+            if line_index == 0 {
+                return Caret::before(0);
+            }
+            line_index - 1
+        };
+        let line = self.layout.line(target).expect("target line exists");
+        let point = Point::new(desired, line.y + line.height / 2.0);
+        let Some(source) = self.layout.offset_at_point_with(point, Affinity::Before) else {
+            return caret;
+        };
+        self.caret_on_line(
+            source,
+            target,
+            if down {
+                Affinity::After
+            } else {
+                Affinity::Before
+            },
+        )
+    }
+
+    /// One page up or down: a viewport minus one line of overlap.
+    fn move_page(&self, caret: Caret, down: bool) -> Caret {
+        let Some(rect) = self.rect_of(caret) else {
+            return Caret::before(if down { self.doc_end() } else { 0 });
+        };
+        let line_height = self.layout.metrics().line_height().max(1.0);
+        let page = (self.viewport_height - line_height).max(line_height);
+        let desired = self.desired_x.unwrap_or(rect.x);
+        let y = if down {
+            rect.y + page
+        } else {
+            (rect.y - page).max(0.0)
+        };
+        let point = Point::new(desired, y + line_height / 2.0);
+        let Some(source) = self.layout.offset_at_point_with(point, Affinity::Before) else {
+            return caret;
+        };
+        let Some(line) = self.layout.summary().line_at_y(y) else {
+            return Caret::new(source, Affinity::Before);
+        };
+        self.caret_on_line(
+            source,
+            line,
+            if down {
+                Affinity::After
+            } else {
+                Affinity::Before
+            },
+        )
+    }
+
+    /// Whether the char at `offset` is a word char (see the type docs).
+    fn is_word_at(&self, offset: usize) -> bool {
+        self.char_at(offset)
+            .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
+    }
+
+    /// Start of the next word: skip the current word, then the separators.
+    fn word_right(&self, offset: usize) -> usize {
+        let end = self.doc_end();
+        let mut pos = offset.min(end);
+        while pos < end && self.is_word_at(pos) {
+            pos += self.char_at(pos).map_or(1, char::len_utf8);
+        }
+        while pos < end && !self.is_word_at(pos) {
+            pos += self.char_at(pos).map_or(1, char::len_utf8);
+        }
+        pos
+    }
+
+    /// Start of the previous word.
+    fn word_left(&self, offset: usize) -> usize {
+        let mut pos = offset.min(self.doc_end());
+        while pos > 0 && !self.is_word_at(self.prev_char_offset(pos)) {
+            pos = self.prev_char_offset(pos);
+        }
+        while pos > 0 && self.is_word_at(self.prev_char_offset(pos)) {
+            pos = self.prev_char_offset(pos);
+        }
+        pos
+    }
+
+    /// A normalized caret at `source`, painted on the line `source` belongs to
+    /// by source containment (the later line at a shared boundary).
+    fn caret_at_source(&self, source: usize) -> Caret {
+        let normalized = self.normalize_caret(Caret::before(source));
+        match self.layout.line_at_source(normalized.offset) {
+            Some(line) => self.caret_on_line(normalized.offset, line, Affinity::After),
+            None => normalized,
+        }
+    }
+
+    /// Start or end of the caret's soft (visual) or hard (source) line.
+    ///
+    /// The affinity is chosen so the caret paints on the intended line: a
+    /// soft-wrapped continuation's start is a shared boundary where
+    /// `Affinity::Before` would paint at the previous line's end (and
+    /// `After` at the next line's start for an end), so the two edges use the
+    /// opposite affinity exactly there. Hidden-marker edges keep
+    /// `Before`/`After`.
+    fn line_edge(&self, caret: Caret, hard: bool, end: bool) -> Caret {
+        let fallback = if end { self.doc_end() } else { 0 };
+        let preferred = if end {
+            Affinity::After
+        } else {
+            Affinity::Before
+        };
+        if hard {
+            let Some(line_index) = self.layout.line_at_source(caret.offset) else {
+                return Caret::before(fallback);
+            };
+            let block = self.layout.line(line_index).expect("line exists").block;
+            let Some(map) = self.layout.display_map(block) else {
+                return Caret::before(fallback);
+            };
+            let Some(display_line) = map
+                .line_of_source(caret.offset.clamp(map.block().start, map.block().end))
+                .and_then(|index| map.lines().get(index))
+            else {
+                return Caret::before(fallback);
+            };
+            let display = if end {
+                display_line.content_display.end
+            } else {
+                display_line.content_display.start
+            };
+            return Caret::new(map.display_to_source_with(display, preferred), preferred);
+        }
+        let Some(painted) = self.painted_line(caret) else {
+            return Caret::before(fallback);
+        };
+        let line = self.layout.line(painted).expect("painted line exists");
+        let Some(map) = self.layout.display_map(line.block) else {
+            return Caret::before(fallback);
+        };
+        let display = if end {
+            line.content_display.end
+        } else {
+            line.content_display.start
+        };
+        let source = map.display_to_source_with(display, preferred);
+        self.caret_on_line(source, painted, preferred)
+    }
+
+    /// Move (or extend the selection) with `motion`.
+    fn move_caret(&mut self, motion: Motion, extend: bool, outcome: &mut EditOutcome) {
+        // A plain move with a live selection collapses it first; no motion is
+        // applied on that press.
+        if !extend && !self.selection.is_collapsed() {
+            let target = match motion {
+                Motion::Left
+                | Motion::WordLeft
+                | Motion::LineStart
+                | Motion::HardLineStart
+                | Motion::DocumentStart
+                | Motion::PageUp
+                | Motion::Up => self.selection.start(),
+                _ => self.selection.end(),
+            };
+            self.caret = target;
+            self.selection = Selection::caret(target);
+            self.desired_x = None;
+            outcome.selection_changed = true;
+            return;
+        }
+
+        let previous = self.caret;
+        let vertical = matches!(
+            motion,
+            Motion::Up | Motion::Down | Motion::PageUp | Motion::PageDown
+        );
+        if vertical {
+            if self.desired_x.is_none() {
+                self.desired_x = self.rect_of(previous).map(|rect| rect.x);
+            }
+        } else {
+            self.desired_x = None;
+        }
+
+        let target = match motion {
+            Motion::Left => self.step_left(previous),
+            Motion::Right => self.step_right(previous),
+            Motion::Up => self.move_line(previous, false),
+            Motion::Down => self.move_line(previous, true),
+            Motion::WordLeft => self.caret_at_source(self.word_left(previous.offset)),
+            Motion::WordRight => self.caret_at_source(self.word_right(previous.offset)),
+            Motion::LineStart => self.line_edge(previous, false, false),
+            Motion::LineEnd => self.line_edge(previous, false, true),
+            Motion::HardLineStart => self.line_edge(previous, true, false),
+            Motion::HardLineEnd => self.line_edge(previous, true, true),
+            Motion::DocumentStart => Caret::before(0),
+            Motion::DocumentEnd => Caret::before(self.doc_end()),
+            Motion::PageUp => self.move_page(previous, false),
+            Motion::PageDown => self.move_page(previous, true),
+        };
+
+        self.caret = target;
+        if extend {
+            if self.selection.is_collapsed() {
+                self.selection.anchor = previous;
+            }
+            self.selection.head = target;
+        } else {
+            self.selection = Selection::caret(target);
+        }
+        if target != previous {
+            outcome.selection_changed = true;
+        }
+        // Viewport follow happens after the layout sync in `apply`.
+    }
+
+    // -- edits -------------------------------------------------------------
+
+    /// Replace source `range` with `replacement`, recording one history edit.
+    fn replace_source(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+        group: GroupKind,
+        outcome: &mut EditOutcome,
+    ) -> Option<Range<usize>> {
+        let end = self.doc_end();
+        let buffer = self.index.text_buffer();
+        let start = range.start.min(end);
+        let stop = range.end.min(end).max(start);
+        let start = buffer.char_to_byte(buffer.byte_to_char(start));
+        let stop = buffer.char_to_byte(buffer.byte_to_char(stop));
+        let char_range = buffer.byte_to_char(start)..buffer.byte_to_char(stop);
+        let removed = buffer.slice(char_range.clone());
+        if removed == replacement {
+            // Typing over a selection can replace it with identical text: the
+            // document stays the same, but the selection is still consumed
+            // and the caret lands at the end of what was typed.
+            if !char_range.is_empty() {
+                let caret = self.normalize_caret(Caret::before(
+                    self.index.text_buffer().char_to_byte(char_range.end),
+                ));
+                self.caret = caret;
+                self.selection = Selection::caret(caret);
+                outcome.selection_changed = true;
+            }
+            return None;
+        }
+
+        let caret_before = self.caret;
+        let selection_before = self.selection;
+        self.index.apply_edit(char_range.clone(), replacement);
+        self.composition = None;
+
+        let inserted = replacement.chars().count();
+        let raw_caret = Caret::before(
+            self.index
+                .text_buffer()
+                .char_to_byte(char_range.start + inserted),
+        );
+        // Normalize against the *new* document before the one layout build:
+        // the edited block's fresh map is enough, the rest of the layout is
+        // stale anyway.
+        let caret = self.normalize_caret_fresh(raw_caret);
+        self.caret = caret;
+        self.selection = Selection::caret(caret);
+        self.desired_x = None;
+
+        let record = EditRecord {
+            start: char_range.start,
+            removed,
+            inserted: replacement.to_string(),
+            caret_before,
+            selection_before,
+            caret_after: caret,
+            selection_after: self.selection,
+        };
+        self.last_edits.push(record.applied());
+        self.history.record(record, group);
+        self.layout_dirty = true;
+        self.rebuild_layout(outcome);
+
+        outcome.document_changed = true;
+        outcome.selection_changed = true;
+        Some(start..start + replacement.len())
+    }
+
+    /// Insert `text`, replacing the selection.
+    fn insert_text(&mut self, text: &str, outcome: &mut EditOutcome) {
+        if text.is_empty() {
+            return;
+        }
+        let range = if self.selection.is_collapsed() {
+            self.caret.offset..self.caret.offset
+        } else {
+            self.selection.range()
+        };
+        let single_char = text.chars().count() == 1 && !text.contains('\n');
+        let group = if single_char && self.selection.is_collapsed() {
+            GroupKind::Insert
+        } else {
+            GroupKind::None
+        };
+        self.replace_source(range, text, group, outcome);
+    }
+
+    /// The atomic unit before `offset`, when it is a hidden marker entry or a
+    /// widget.
+    ///
+    /// The unit comes from a display map built with `Reveal::NONE`: the caret
+    /// reveal turns a widget or a marker into editable text, but deleting it
+    /// still removes the whole construct (the policy is "markers and widgets
+    /// are atomic for deletion, editable for insertion"). Costs one block map
+    /// per call, not the document.
+    fn unit_before(&self, offset: usize) -> Option<Range<usize>> {
+        let probe = offset.checked_sub(1)?;
+        let block = self.block_containing(probe)?;
+        let range = self.layout.blocks()[block].source.clone();
+        if probe < range.start || probe >= range.end {
+            return None;
+        }
+        let map = DisplayMap::build(&self.index, block, Reveal::NONE);
+        let entry = &map.entries()[map.entry_at_source(probe)?];
+        match &entry.kind {
+            DisplayKind::Hidden | DisplayKind::Widget { .. } => {
+                if entry.source.end == offset {
+                    Some(entry.source.clone())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The atomic unit after `offset`, when it is a hidden marker entry or a
+    /// widget (same unrevealed-map policy as [`unit_before`](Self::unit_before)).
+    fn unit_after(&self, offset: usize) -> Option<Range<usize>> {
+        if offset >= self.doc_end() {
+            return None;
+        }
+        let block = self.block_containing(offset)?;
+        let range = self.layout.blocks()[block].source.clone();
+        if offset < range.start || offset >= range.end {
+            return None;
+        }
+        let map = DisplayMap::build(&self.index, block, Reveal::NONE);
+        let entry = &map.entries()[map.entry_at_source(offset)?];
+        match &entry.kind {
+            DisplayKind::Hidden | DisplayKind::Widget { .. } => {
+                if offset <= entry.source.start {
+                    Some(entry.source.clone())
+                } else if offset < entry.source.end {
+                    Some(offset..entry.source.end)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The char (or CRLF pair) before `offset`.
+    fn prev_char_range(&self, offset: usize) -> Range<usize> {
+        if offset == 0 {
+            return 0..0;
+        }
+        let mut start = self.prev_char_offset(offset);
+        if self.char_at(start) == Some('\n') && start > 0 {
+            let before = self.prev_char_offset(start);
+            if self.char_at(before) == Some('\r') {
+                start = before;
+            }
+        }
+        start..offset
+    }
+
+    /// The char (or CRLF pair) after `offset`.
+    fn next_char_range(&self, offset: usize) -> Range<usize> {
+        let end = self.doc_end();
+        if offset >= end {
+            return offset..offset;
+        }
+        let first = self.char_at(offset).map_or(0, char::len_utf8);
+        let mut stop = offset + first;
+        if self.char_at(offset) == Some('\r') && self.char_at(stop) == Some('\n') {
+            stop += 1;
+        }
+        offset..stop
+    }
+
+    /// Delete the selection or the unit before the caret.
+    fn backspace(&mut self, outcome: &mut EditOutcome) {
+        if !self.selection.is_collapsed() {
+            let range = self.selection.range();
+            self.replace_source(range, "", GroupKind::None, outcome);
+            return;
+        }
+        if self.caret.offset == 0 {
+            return;
+        }
+        let range = self
+            .unit_before(self.caret.offset)
+            .unwrap_or_else(|| self.prev_char_range(self.caret.offset));
+        self.replace_source(range, "", GroupKind::Backspace, outcome);
+    }
+
+    /// Delete the selection or the unit after the caret.
+    fn delete_forward(&mut self, outcome: &mut EditOutcome) {
+        if !self.selection.is_collapsed() {
+            let range = self.selection.range();
+            self.replace_source(range, "", GroupKind::None, outcome);
+            return;
+        }
+        let range = self
+            .unit_after(self.caret.offset)
+            .unwrap_or_else(|| self.next_char_range(self.caret.offset));
+        if range.is_empty() {
+            return;
+        }
+        // Delete keeps the caret at the start of the removed unit, which is
+        // where `replace_source` leaves it.
+        self.replace_source(range, "", GroupKind::Delete, outcome);
+    }
+
+    /// Whether the caret is inside a code block.
+    fn in_code_block(&self) -> bool {
+        self.block_containing(self.caret.offset)
+            .is_some_and(|block| {
+                matches!(
+                    self.index.blocks()[block].leaf,
+                    BlockKind::FencedCode | BlockKind::IndentedCode
+                )
+            })
+    }
+
+    /// Split at the caret: a blank line between paragraphs, a plain break in
+    /// code.
+    fn enter(&mut self, outcome: &mut EditOutcome) {
+        let range = if self.selection.is_collapsed() {
+            self.caret.offset..self.caret.offset
+        } else {
+            self.selection.range()
+        };
+        let text = if self.in_code_block() { "\n" } else { "\n\n" };
+        self.replace_source(range, text, GroupKind::None, outcome);
+    }
+
+    /// Join the caret's visual line with the next one.
+    fn join(&mut self, outcome: &mut EditOutcome) {
+        if !self.selection.is_collapsed() {
+            let range = self.selection.range();
+            self.replace_source(range, "", GroupKind::None, outcome);
+            return;
+        }
+        let Some(line_index) = self.layout.line_at_source(self.caret.offset) else {
+            return;
+        };
+        let line = self.layout.line(line_index).expect("line exists");
+        let range = self.next_char_range(line.content_source.end);
+        if range.is_empty() {
+            return;
+        }
+        let buffer = self.index.text_buffer();
+        let text = buffer.slice(buffer.byte_to_char(range.start)..buffer.byte_to_char(range.end));
+        if !text.chars().all(|ch| matches!(ch, '\n' | '\r')) {
+            return;
+        }
+        self.replace_source(range, "", GroupKind::None, outcome);
+    }
+
+    /// Delete the word before or after the caret (or the selection).
+    fn delete_word(&mut self, forward: bool, outcome: &mut EditOutcome) {
+        if !self.selection.is_collapsed() {
+            let range = self.selection.range();
+            self.replace_source(range, "", GroupKind::None, outcome);
+            return;
+        }
+        let offset = self.caret.offset;
+        let range = if forward {
+            offset..self.word_right(offset)
+        } else {
+            self.word_left(offset)..offset
+        };
+        if range.start < range.end {
+            self.replace_source(range, "", GroupKind::None, outcome);
+        }
+    }
+
+    /// Insert four spaces at the start of the caret's source line.
+    ///
+    /// Only the caret's line is indented (a multi-line selection is a later
+    /// unit); the caret ends after the inserted indent.
+    fn indent(&mut self, outcome: &mut EditOutcome) {
+        let at = self.line_edge(self.caret, true, false).offset;
+        self.replace_source(at..at, "    ", GroupKind::None, outcome);
+    }
+
+    /// Remove up to four leading spaces from the caret's source line.
+    ///
+    /// The caret ends at the line's content start.
+    fn outdent(&mut self, outcome: &mut EditOutcome) {
+        let at = self.line_edge(self.caret, true, false).offset;
+        let mut count = 0;
+        while count < 4 && self.char_at(at + count) == Some(' ') {
+            count += 1;
+        }
+        if count > 0 {
+            self.replace_source(at..at + count, "", GroupKind::None, outcome);
+        }
+    }
+
+    // -- undo / redo -------------------------------------------------------
+
+    /// Undo the newest step.
+    fn undo(&mut self, outcome: &mut EditOutcome) {
+        let Some(step) = self.history.begin_undo() else {
+            return;
+        };
+        for record in step.records.iter().rev() {
+            let inserted = record.inserted.chars().count();
+            self.index
+                .apply_edit(record.start..record.start + inserted, &record.removed);
+            self.last_edits.push(record.undone());
+        }
+        let first = step.records.first().expect("a step has records");
+        self.caret = first.caret_before;
+        self.selection = first.selection_before;
+        self.history.finish_undo(step);
+        self.layout_dirty = true;
+        self.composition = None;
+        self.desired_x = None;
+        outcome.document_changed = true;
+        outcome.selection_changed = true;
+    }
+
+    /// Redo the newest undone step.
+    fn redo(&mut self, outcome: &mut EditOutcome) {
+        let Some(step) = self.history.begin_redo() else {
+            return;
+        };
+        for record in &step.records {
+            let removed = record.removed.chars().count();
+            self.index
+                .apply_edit(record.start..record.start + removed, &record.inserted);
+            self.last_edits.push(record.redone());
+        }
+        let last = step.records.last().expect("a step has records");
+        self.caret = last.caret_after;
+        self.selection = last.selection_after;
+        self.history.finish_redo(step);
+        self.layout_dirty = true;
+        self.composition = None;
+        self.desired_x = None;
+        outcome.document_changed = true;
+        outcome.selection_changed = true;
+    }
+
+    // -- invariants --------------------------------------------------------
+
+    /// Every structural invariant, as human-readable violations (empty when
+    /// the state is consistent).
+    ///
+    /// Checked: caret and selection ends are in bounds and on char
+    /// boundaries; they are legal caret positions of the display map (never
+    /// inside a widget or a surrogate pair); the selection range is ordered;
+    /// the layout covers the same blocks as the index with identical source
+    /// ranges; the scroll offset is inside the document.
+    pub fn invariant_violations(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let end = self.doc_end();
+        for (name, caret) in [
+            ("caret", self.caret),
+            ("anchor", self.selection.anchor),
+            ("head", self.selection.head),
+        ] {
+            if caret.offset > end {
+                out.push(format!(
+                    "{name} offset {} is past the document end {end}",
+                    caret.offset
+                ));
+                continue;
+            }
+            if !self.is_char_boundary(caret.offset) {
+                out.push(format!(
+                    "{name} offset {} is not a char boundary",
+                    caret.offset
+                ));
+                continue;
+            }
+            let Some(block) = self.block_containing(caret.offset) else {
+                continue;
+            };
+            let range = self.layout.blocks()[block].source.clone();
+            if caret.offset < range.start || caret.offset > range.end {
+                continue;
+            }
+            let Some(map) = self.layout.display_map(block) else {
+                continue;
+            };
+            let display = map.source_to_display(caret.offset, caret.affinity);
+            if !map.is_caret_position(display) {
+                out.push(format!(
+                    "{name} offset {} maps to display {display}, not a caret position",
+                    caret.offset
+                ));
+            }
+            if let Some(entry) = map
+                .entry_at_source(caret.offset)
+                .map(|index| &map.entries()[index])
+            {
+                if matches!(entry.kind, DisplayKind::Widget { .. })
+                    && entry.source.start < caret.offset
+                    && caret.offset < entry.source.end
+                {
+                    out.push(format!(
+                        "{name} offset {} is inside widget {:?}",
+                        caret.offset, entry.source
+                    ));
+                }
+            }
+        }
+        let range = self.selection.range();
+        if range.start > range.end {
+            out.push(format!("selection is not ordered: {range:?}"));
+        }
+        if self.caret != self.selection.head {
+            out.push(format!(
+                "caret {:?} is not the selection head {:?}",
+                self.caret, self.selection.head
+            ));
+        }
+        if self.layout.blocks().len() != self.index.blocks().len() {
+            out.push(format!(
+                "layout has {} blocks, index has {}",
+                self.layout.blocks().len(),
+                self.index.blocks().len()
+            ));
+        }
+        for (position, (laid, _indexed)) in self
+            .layout
+            .blocks()
+            .iter()
+            .zip(self.index.blocks())
+            .enumerate()
+        {
+            let expected = self
+                .index
+                .block_byte_range(position)
+                .expect("parallel block exists");
+            if laid.source != expected {
+                out.push(format!(
+                    "block {position} source {:?} differs from index {expected:?}",
+                    laid.source
+                ));
+            }
+        }
+        if !(0.0..=self.max_scroll()).contains(&self.scroll) {
+            out.push(format!(
+                "scroll {} outside [0, {}]",
+                self.scroll,
+                self.max_scroll()
+            ));
+        }
+        let total = self.layout.total_height();
+        if !total.is_finite() || total < 0.0 {
+            out.push(format!("total height {total} is not a finite non-negative"));
+        }
+        out
+    }
+
+    /// Panic when any invariant is violated (test and debug helper).
+    pub fn assert_invariants(&self) {
+        let violations = self.invariant_violations();
+        assert!(
+            violations.is_empty(),
+            "editor state invariants violated: {violations:?}"
+        );
+    }
+}
+
+/// The substring of `text` covering UTF-16 units `start..end`.
+///
+/// Offsets are clamped. A boundary inside a surrogate pair snaps outward to
+/// the pair's edges, which the display map never produces.
+fn utf16_slice(text: &str, start: usize, end: usize) -> String {
+    let mut out = String::new();
+    let mut units = 0usize;
+    for ch in text.chars() {
+        let next = units + ch.len_utf16();
+        if next > start && units < end {
+            out.push(ch);
+        }
+        units = next;
+        if units >= end {
+            break;
+        }
+    }
+    out
+}

@@ -70,6 +70,8 @@ KU-win-012 added the display map: source byte offsets <-> display UTF-16 offsets
 
 KU-win-013 added `kern-layout` M0: a `TextMetrics` abstraction with mock metrics, greedy wrapping into tiled line boxes, a height-summary index for exact scroll mapping, viewport computation, and bidirectional hit testing. Review found an S2 hit-test clamp bug, fractional-height inconsistencies, and empty-line geometry gaps; all were fixed. A full layout build of the 3.8 MB fixture is ~230 ms (27,096 blocks, 56,454 lines), so incremental layout and reusable display maps are the next performance unit. [S12]
 
+KU-win-014 added `kern-view` M0: editor state, caret with affinity, selection, motion/edit/undo commands, and reveal-aware layout. Review found an S2 affinity bug in vertical motion and Home/End, non-atomic widget deletion, and test-independence gaps; all were fixed. Commands still rebuild the full layout (~290-330 ms each, ~3.9 commands/s on 3.8 MB), so incremental layout is the next blocker. [S13]
+
 ## Sources
 [S1] Local: `/tmp/opencode/kbench` benchmark run (Rust 1.94, gcc 13.3, this machine); `/tmp/opencode/md4c`
 [S2] Local: windows/crates/kern-core; .swarm/units/KU-win-001/reconciliation.md
@@ -83,3 +85,4 @@ KU-win-013 added `kern-layout` M0: a `TextMetrics` abstraction with mock metrics
 [S10] Local: windows/crates/kern-core/src/cache.rs; .swarm/units/KU-win-011/reconciliation.md
 [S11] Local: windows/crates/kern-core/src/display.rs; .swarm/units/KU-win-012/reconciliation.md
 [S12] Local: windows/crates/kern-layout; .swarm/units/KU-win-013/reconciliation.md
+[S13] Local: windows/crates/kern-view; .swarm/units/KU-win-014/reconciliation.md

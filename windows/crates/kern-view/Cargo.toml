@@ -1,0 +1,11 @@
+[package]
+name = "kern-view"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Headless editor view model for the Windows Kern editor: caret, selection, motions, edits, undo and reveal-aware layout"
+
+[dependencies]
+kern-core.workspace = true
+kern-layout.workspace = true

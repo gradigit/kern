@@ -33,8 +33,9 @@
 //! # Not here (M0)
 //!
 //! No incremental layout cache, no block indentation, no per-style line
-//! heights, no reveal-aware layout (the display map supports reveal; the view
-//! unit will drive it), no rendering.
+//! heights, no rendering. Reveal-aware layout exists as a build entry point
+//! ([`Layout::build_with_reveal`], [`Layout::build_with_metrics_and_reveal`]);
+//! the reveal policy (which caret reveals what) is the view's job.
 
 #![forbid(unsafe_code)]
 

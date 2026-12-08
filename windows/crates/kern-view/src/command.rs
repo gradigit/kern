@@ -1,0 +1,137 @@
+//! Commands the view model executes and the outcome of one.
+
+use std::ops::Range;
+
+/// One caret motion.
+///
+/// Motions never edit the document; they move the caret (and, through
+/// [`Command::Select`], extend the selection).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Motion {
+    /// One caret stop left: a hidden marker run is crossed in one press and a
+    /// widget or surrogate pair is never entered.
+    Left,
+    /// One caret stop right (see [`Motion::Left`]).
+    Right,
+    /// One visual line up, keeping the desired column where the line allows.
+    Up,
+    /// One visual line down, keeping the desired column.
+    Down,
+    /// Start of the previous word (see the word class in [`crate::EditorState`]).
+    WordLeft,
+    /// Start of the next word.
+    WordRight,
+    /// Start of the current soft-wrapped visual line.
+    LineStart,
+    /// End of the current soft-wrapped visual line.
+    LineEnd,
+    /// Start of the current source line.
+    HardLineStart,
+    /// End of the current source line.
+    HardLineEnd,
+    /// Start of the document.
+    DocumentStart,
+    /// End of the document, as [`Caret::after`](crate::Caret::after): a
+    /// trailing hidden marker stays behind the caret, so typing appends.
+    DocumentEnd,
+    /// One viewport up (a page minus one line of overlap).
+    PageUp,
+    /// One viewport down.
+    PageDown,
+}
+
+/// Which flavor a copy takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CopyFlavor {
+    /// What the reader sees: the visible display text of the selection.
+    ///
+    /// This is the product default for Copy: hidden Markdown markers, hidden
+    /// line breaks and widgets contribute nothing (a widget contributes its
+    /// `U+FFFC` placeholder, as the display map defines it).
+    Plain,
+    /// The Markdown source of the selection ("Copy as Markdown").
+    Markdown,
+}
+
+/// Provisional IME composition over a display range.
+///
+/// The view stores it as policy only: it does not touch the document. A shell
+/// paints [`Composition::text`] over `display_range` and commits it itself
+/// until the IME unit lands; any document edit clears it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Composition {
+    /// Absolute display range (UTF-16 code units) the composition covers.
+    pub display_range: Range<usize>,
+    /// The provisional text.
+    pub text: String,
+}
+
+/// One command applied by [`EditorState::apply`](crate::EditorState::apply).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Command {
+    /// Move the caret; a non-empty selection collapses first.
+    Move(Motion),
+    /// Extend the selection with `motion` (Shift+move).
+    Select(Motion),
+    /// Select the whole document.
+    SelectAll,
+    /// Insert text at the caret, replacing the selection.
+    Insert(String),
+    /// Delete the atomic unit before the caret, or the selection.
+    Backspace,
+    /// Delete the atomic unit after the caret, or the selection.
+    Delete,
+    /// Delete the word before the caret, or the selection.
+    DeleteWordBackward,
+    /// Delete the word after the caret, or the selection.
+    DeleteWordForward,
+    /// Split the block at the caret: a blank line between paragraphs, a plain
+    /// line break inside code blocks (see [`EditorState::apply`]).
+    Enter,
+    /// Join the caret's line with the next one.
+    Join,
+    /// Insert four spaces at the start of the caret's source line.
+    Indent,
+    /// Remove up to four leading spaces from the caret's source line.
+    Outdent,
+    /// Undo one grouped step.
+    Undo,
+    /// Redo one undone step.
+    Redo,
+    /// Seal the open undo run: the next edit starts a new step.
+    SealHistory,
+    /// Scroll by a pixel delta (clamped to the document).
+    Scroll(f32),
+    /// Scroll to an absolute pixel offset (clamped).
+    ScrollTo(f32),
+    /// Change the viewport height in pixels.
+    SetViewportHeight(f32),
+    /// Change the wrap width in pixels and rewrap.
+    SetWidth(f32),
+    /// Store (or clear) the provisional composition.
+    SetComposition(Option<Composition>),
+}
+
+/// What one [`Command`] changed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EditOutcome {
+    /// The document text changed (an edit, or undo/redo).
+    pub document_changed: bool,
+    /// The caret or selection changed.
+    pub selection_changed: bool,
+    /// The layout was rebuilt (the reveal or the document changed).
+    pub layout_rebuilt: bool,
+    /// The scroll offset or the viewport height changed: what is on screen
+    /// moved even when no text did.
+    pub viewport_changed: bool,
+}
+
+impl EditOutcome {
+    /// Whether the shell has to repaint.
+    pub fn needs_repaint(&self) -> bool {
+        self.document_changed
+            || self.selection_changed
+            || self.layout_rebuilt
+            || self.viewport_changed
+    }
+}

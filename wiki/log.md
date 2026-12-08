@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-09] unit | KU-win-014 view model accepted
+- `kern-view` M0: editor state, caret/selection with affinity, motions, edits, undo/redo, reveal-aware layout. S2 affinity bug in vertical motion and Home/End, non-atomic widget deletion, and test-independence gaps fixed after review. Commands still rebuild the full layout (~3.9 cmd/s on 3.8 MB); incremental layout is next. 411 tests.
+
 ## [2026-12-07] unit | KU-win-013 layout engine accepted
 - `kern-layout` M0: mock TextMetrics, wrapping into tiled line boxes, height summary, viewport, hit testing. S2 hit-test clamp bug and fractional-height/empty-line issues fixed after review. Full 3.8 MB build ~230 ms; incremental layout is next. 343 tests.
 

@@ -113,19 +113,49 @@ impl Layout<MockMetrics> {
     pub fn build(index: &BlockIndex, width: f32) -> Self {
         Self::build_with_metrics(index, width, MockMetrics::monospace())
     }
+
+    /// [`build`](Self::build) with the Markdown markers selected by `reveal`
+    /// shown as text.
+    ///
+    /// The editor view uses this to reveal the markers on the caret's line:
+    /// revealed markers are visible text, so they can change wrapping and
+    /// therefore line heights.
+    pub fn build_with_reveal(index: &BlockIndex, width: f32, reveal: Reveal) -> Self {
+        Self::build_with_metrics_and_reveal(index, width, MockMetrics::monospace(), reveal)
+    }
 }
 
 impl<M: TextMetrics> Layout<M> {
     /// Lay out `index` at `width` with `metrics`.
     ///
     /// Every block is decorated with no markers revealed, wrapped to `width`,
-    /// and indexed by [`HeightSummary`].
+    /// and indexed by [`HeightSummary`]. [`build_with_metrics_and_reveal`] is
+    /// the same build with markers shown.
     ///
     /// Width handling: `+inf` disables wrapping (nothing overflows); `NaN` is
     /// treated as `0`; `width <= 0` (including `-inf`) forces one atom per
     /// line, since no atom can fit after the first. A negative or NaN width
     /// never panics.
+    ///
+    /// [`build_with_metrics_and_reveal`]: Self::build_with_metrics_and_reveal
     pub fn build_with_metrics(index: &BlockIndex, width: f32, metrics: M) -> Self {
+        Self::build_with_metrics_and_reveal(index, width, metrics, Reveal::NONE)
+    }
+
+    /// [`build_with_metrics`](Self::build_with_metrics) with `reveal`.
+    ///
+    /// `reveal` selects which Markdown markers are decorated as visible text
+    /// (see [`Reveal`]): the editor passes the caret so the marker on its line
+    /// is editable, and everything else stays hidden. It is passed to every
+    /// block; a block outside the caret's line or construct sees no change.
+    ///
+    /// Width handling is [`build_with_metrics`](Self::build_with_metrics)'s.
+    pub fn build_with_metrics_and_reveal(
+        index: &BlockIndex,
+        width: f32,
+        metrics: M,
+        reveal: Reveal,
+    ) -> Self {
         let width = if width.is_nan() { 0.0 } else { width };
         let line_height = metrics.line_height();
         let ascent = metrics.ascent();
@@ -137,13 +167,8 @@ impl<M: TextMetrics> Layout<M> {
         let mut display_base = 0usize;
 
         for block_index in 0..block_count {
-            let map = DisplayMap::build_cached(
-                &mut cache,
-                index,
-                block_index,
-                Reveal::NONE,
-                display_base,
-            );
+            let map =
+                DisplayMap::build_cached(&mut cache, index, block_index, reveal, display_base);
             let source = index
                 .text_buffer()
                 .slice(index.blocks()[block_index].range.clone());
@@ -410,6 +435,16 @@ impl<M: TextMetrics> Layout<M> {
             lines,
             blocks,
         }
+    }
+
+    /// Block containing `source`, with the offset clamped into that block.
+    ///
+    /// Gaps between blocks (blank lines are not part of any block) clamp to
+    /// the end of the previous block; offsets before the first block clamp to
+    /// its start and offsets after the last block to its end. `None` when the
+    /// document has no blocks.
+    pub fn block_at_source(&self, source: usize) -> Option<usize> {
+        self.block_for_source(source).map(|(block, _)| block)
     }
 
     /// Block containing `source`, with the offset clamped into that block.

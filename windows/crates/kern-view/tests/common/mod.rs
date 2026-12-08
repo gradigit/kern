@@ -1,0 +1,211 @@
+//! Shared helpers for the kern-view integration tests.
+
+#![allow(dead_code)]
+
+use kern_core::rng::SplitMix64;
+use kern_view::{Affinity, Caret, Command, EditorState, Motion};
+
+/// Default wrap width of the tests.
+pub const WIDTH: f32 = 40.0;
+/// Default viewport height of the tests.
+pub const VIEWPORT: f32 = 200.0;
+
+/// Monospace editor over `text` at the default width and viewport.
+pub fn state(text: &str) -> EditorState {
+    EditorState::from_text(text, WIDTH, VIEWPORT)
+}
+
+/// Monospace editor over `text` at an explicit width and viewport.
+pub fn state_with(text: &str, width: f32, viewport: f32) -> EditorState {
+    EditorState::from_text(text, width, viewport)
+}
+
+/// A pseudo-random Markdown document mixing every construct the display map
+/// distinguishes.
+pub fn generate_markdown(rng: &mut SplitMix64) -> String {
+    const FRAGMENTS: &[&str] = &[
+        "plain text ",
+        "**strong** ",
+        "*em* ",
+        "`code` ",
+        "[link](https://example.com) ",
+        "![image](pic.png) ",
+        "é中🙂 ",
+        "tab\there ",
+        "a\r\nb\r\n",
+        "> quote ",
+        "- item ",
+        "# heading ",
+        "[ref]: /url\n",
+        "```\ncode\n```\n",
+        "| a | b |\n|---|---|\n| 1 | 2 |\n",
+        "\n",
+        "word ",
+        "averylongwordwithoutanyspaces ",
+        "trailing   ",
+    ];
+    let mut document = String::new();
+    let fragments = 4 + rng.below(10);
+    for _ in 0..fragments {
+        document.push_str(FRAGMENTS[rng.below(FRAGMENTS.len())]);
+        if rng.below(4) == 0 {
+            document.push('\n');
+        }
+    }
+    document
+}
+
+/// A pseudo-random plain prose document: ASCII letters, digits, spaces and
+/// line breaks only - no Markdown marker, no widget, no astral char - so a
+/// naive reference model can predict every edit exactly.
+pub fn generate_plain_text(rng: &mut SplitMix64) -> String {
+    const WORDS: &[&str] = &[
+        "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa",
+        "lambda", "mu", "nu", "xi", "omicron", "pi", "rho", "sigma", "tau", "upsilon",
+    ];
+    let mut document = String::new();
+    let lines = 2 + rng.below(8);
+    for _ in 0..lines {
+        let words = 1 + rng.below(6);
+        for word in 0..words {
+            if word > 0 {
+                document.push(' ');
+            }
+            document.push_str(WORDS[rng.below(WORDS.len())]);
+        }
+        document.push('\n');
+        if rng.below(3) == 0 {
+            document.push('\n');
+        }
+    }
+    document
+}
+
+/// Every byte offset of the document that is a char boundary.
+pub fn char_boundaries(state: &EditorState) -> Vec<usize> {
+    let text = state.text();
+    text.char_indices()
+        .map(|(offset, _)| offset)
+        .chain(std::iter::once(text.len()))
+        .collect()
+}
+
+/// Assert the state's structural invariants with a readable message.
+pub fn assert_valid(state: &EditorState) {
+    let violations = state.invariant_violations();
+    assert!(
+        violations.is_empty(),
+        "invariants violated: {violations:?}\ntext: {:?}\ncaret: {:?}",
+        state.text(),
+        state.caret()
+    );
+}
+
+/// Assert `caret` is a legal caret of the current layout: a char boundary and
+/// a display-map caret position, never inside a widget.
+pub fn assert_caret_legal(state: &EditorState, caret: Caret) {
+    let text = state.text();
+    assert!(
+        caret.offset <= text.len() && text.is_char_boundary(caret.offset),
+        "caret {:?} is not a char boundary of {:?}",
+        caret,
+        text
+    );
+    let Some(block) = state.block_at_source(caret.offset) else {
+        return;
+    };
+    let map = state
+        .layout()
+        .display_map(block)
+        .expect("block has a display map");
+    let range = map.block();
+    if caret.offset < range.start || caret.offset > range.end {
+        return; // a gap between blocks
+    }
+    let display = map.source_to_display(caret.offset, caret.affinity);
+    assert!(
+        map.is_caret_position(display),
+        "caret {:?} maps to display {display}, not a caret position of {:?}",
+        caret,
+        text
+    );
+    if let Some(entry) = map
+        .entry_at_source(caret.offset)
+        .map(|index| &map.entries()[index])
+    {
+        assert!(
+            !(matches!(entry.kind, kern_core::DisplayKind::Widget { .. })
+                && entry.source.start < caret.offset
+                && caret.offset < entry.source.end),
+            "caret {:?} is inside widget {:?}",
+            caret,
+            entry.source
+        );
+    }
+}
+
+/// Every motion, for matrix tests.
+pub const MOTIONS: &[Motion] = &[
+    Motion::Left,
+    Motion::Right,
+    Motion::Up,
+    Motion::Down,
+    Motion::WordLeft,
+    Motion::WordRight,
+    Motion::LineStart,
+    Motion::LineEnd,
+    Motion::HardLineStart,
+    Motion::HardLineEnd,
+    Motion::DocumentStart,
+    Motion::DocumentEnd,
+    Motion::PageUp,
+    Motion::PageDown,
+];
+
+/// A random motion.
+pub fn random_motion(rng: &mut SplitMix64) -> Motion {
+    MOTIONS[rng.below(MOTIONS.len())]
+}
+
+/// A random short insert text, occasionally multi-line or astral.
+pub fn random_insert(rng: &mut SplitMix64) -> String {
+    const CHARS: &[char] = &[
+        'a', 'b', 'z', ' ', '\n', '*', '_', '`', '[', ']', '(', ')', '#', '-', '|', 'é', '中', '🙂',
+    ];
+    match rng.below(40) {
+        0 => "\n\n".to_string(),
+        1 => "\r\n".to_string(),
+        _ => {
+            let len = 1 + rng.below(3);
+            (0..len).map(|_| CHARS[rng.below(CHARS.len())]).collect()
+        }
+    }
+}
+
+/// A random command, biased towards edits when the document is short and
+/// towards deletions when it is large, so a long replay stays bounded.
+pub fn random_command(rng: &mut SplitMix64, state: &EditorState) -> Command {
+    let large = state.byte_len() > 4000;
+    match rng.below(100) {
+        0..=19 => Command::Move(random_motion(rng)),
+        20..=29 => Command::Select(random_motion(rng)),
+        30..=49 if !large => Command::Insert(random_insert(rng)),
+        50..=59 => Command::Backspace,
+        60..=66 => Command::Delete,
+        67..=71 => Command::Enter,
+        72..=75 => Command::Join,
+        76..=84 => Command::Undo,
+        85..=91 => Command::Redo,
+        92..=96 => Command::Scroll(rng.below(200) as f32 - 100.0),
+        _ => Command::ScrollTo(rng.below(4000) as f32),
+    }
+}
+
+/// Affinity of a random edge, for caret construction.
+pub fn random_affinity(rng: &mut SplitMix64) -> Affinity {
+    if rng.below(2) == 0 {
+        Affinity::Before
+    } else {
+        Affinity::After
+    }
+}
