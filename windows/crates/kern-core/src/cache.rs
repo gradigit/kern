@@ -1,30 +1,42 @@
-//! Bounded cache of inline spans.
+//! Bounded cache of inline parses.
 //!
-//! Parsing every block's inlines on every render is wasteful: a block's spans
-//! only change when its content, its position, the document's reference
+//! Parsing every block's inlines on every render is wasteful: a block's parse
+//! only changes when its content, its position, the document's reference
 //! definitions, or the parser itself change. [`InlineCache`] keys entries by
 //! exactly those inputs and reuses the result otherwise, with hit/miss
 //! accounting for the benchmark and tests.
+//!
+//! Each entry stores the full [`InlineParse`] - tree, links and spans - plus
+//! the span list as a shared slice, so [`InlineCache::parse_tree`] hands out
+//! the tree and [`InlineCache::parse`] keeps serving the pre-tree span API
+//! without re-parsing or re-deriving either view.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::block_index::BlockIndex;
-use crate::inline::{parse_inlines_with, InlineSpan};
+use crate::inline::{parse_inline_tree_with, InlineParse, InlineSpan};
 
-/// Version of the inline span algorithm.
+/// Version of the inline parse algorithm.
 ///
-/// Bump this whenever span output changes for the same input, so cached
-/// entries from an older parser can never be reused.
+/// Bump this whenever span or tree output changes for the same input, so
+/// cached entries from an older parser can never be reused.
 pub const INLINE_PARSER_VERSION: u16 = 1;
 
-/// Everything a cached span list depends on.
+/// Everything a cached inline parse depends on.
 ///
 /// `start_byte` is the block's start as a UTF-8 **byte** offset, the same
-/// coordinate system as the cached [`InlineSpan`] ranges. The byte start
-/// depends on the byte lengths of every earlier block, so keying on the char
-/// start would serve stale spans after an edit that keeps the char count but
-/// changes the byte length (`a` -> `Σ`).
+/// coordinate system as the cached ranges. The byte start depends on the byte
+/// lengths of every earlier block, so keying on the char start would serve
+/// stale ranges after an edit that keeps the char count but changes the byte
+/// length (`a` -> `Σ`).
+///
+/// `definitions` is [`DefinitionMap::identity`](crate::DefinitionMap::identity),
+/// not the fingerprint: the cached tree embeds every reference's
+/// [`Definition::epoch`](crate::Definition), which changes on attribution-only
+/// edits (unshadowing an identical duplicate, trailing whitespace) that leave
+/// the resolved destination and title - and therefore the fingerprint - the
+/// same.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct CacheKey {
     block_id: u64,
@@ -34,41 +46,52 @@ struct CacheKey {
     parser: u16,
 }
 
-/// A bounded cache of per-block inline spans.
+/// A bounded cache of per-block inline parses.
 ///
 /// Entries are keyed by the block's identity and content hash, its start
-/// **byte** offset (spans are absolute document byte offsets), the document's
-/// definitions fingerprint, and [`INLINE_PARSER_VERSION`]. A changed block, a
-/// moved block, a changed reference definition, or a parser version bump all
-/// miss; nothing else does.
+/// **byte** offset (tree and span ranges are absolute document byte offsets),
+/// the document's definition identity, and [`INLINE_PARSER_VERSION`]. A
+/// changed block, a moved block, a changed reference definition, or a parser
+/// version bump all miss; nothing else does.
 ///
 /// # Length-changing edits
 ///
 /// An edit that changes the document's length shifts the start offset of every
 /// later block, so those blocks miss even when their content is unchanged.
-/// That is conservative and always correct - the cached spans are absolute and
-/// would otherwise be stale - but it means the hit rate after such an edit is
-/// limited to the untouched prefix. Storing spans block-relative and rebasing
-/// them on hit would recover the suffix; until then the suffix miss is the
-/// documented behavior.
+/// That is conservative and always correct - the cached ranges are absolute
+/// and would otherwise be stale - but it means the hit rate after such an edit
+/// is limited to the untouched prefix. Storing ranges block-relative and
+/// rebasing them on hit would recover the suffix; until then the suffix miss is
+/// the documented behavior.
 ///
 /// # Sharing and lifetimes
 ///
-/// `InlineCache` is `Send + Sync` (it holds a `HashMap<CacheKey,
-/// Arc<[InlineSpan]>>` and counters), but every operation takes `&mut self`, so
-/// one owner uses it at a time and concurrent use needs external locking.
-/// Returned spans are immutable `Arc`s and stay valid after the cache clears or
-/// evicts their entry: `max_entries` bounds cached entries, not live span lists
-/// or their bytes.
+/// `InlineCache` is `Send + Sync` (it holds a `HashMap<CacheKey, CacheEntry>`
+/// and counters), but every operation takes `&mut self`, so one owner uses it
+/// at a time and concurrent use needs external locking. Returned trees and
+/// spans are immutable `Arc`s and stay valid after the cache clears or evicts
+/// their entry: `max_entries` bounds cached entries, not live parses or their
+/// bytes.
 ///
 /// When the cache is full it is cleared rather than evicted one by one -
 /// simple, predictable, and cheap enough until measurements justify LRU.
 #[derive(Debug)]
 pub struct InlineCache {
-    entries: HashMap<CacheKey, Arc<[InlineSpan]>>,
+    entries: HashMap<CacheKey, CacheEntry>,
     max_entries: usize,
     hits: u64,
     misses: u64,
+}
+
+/// One cached block parse: the full tree and its span view.
+///
+/// [`InlineParse::spans`] is duplicated as an `Arc<[InlineSpan]>` so the
+/// pre-tree [`InlineCache::parse`] API can keep returning a shared slice
+/// without cloning on every hit.
+#[derive(Debug)]
+struct CacheEntry {
+    tree: Arc<InlineParse>,
+    spans: Arc<[InlineSpan]>,
 }
 
 impl Default for InlineCache {
@@ -78,7 +101,7 @@ impl Default for InlineCache {
 }
 
 impl InlineCache {
-    /// A cache holding at most `max_entries` span lists (minimum 1).
+    /// A cache holding at most `max_entries` block parses (minimum 1).
     pub fn with_capacity(max_entries: usize) -> Self {
         Self {
             entries: HashMap::new(),
@@ -90,45 +113,70 @@ impl InlineCache {
 
     /// Inline spans of block `block_index`, from the cache when possible.
     ///
-    /// Returns an empty list when the index has no such block.
+    /// Returns an empty list when the index has no such block. This is the
+    /// span view of [`parse_tree`](Self::parse_tree): the same cached entry
+    /// backs both, and the result is byte-identical to
+    /// [`parse_inlines`](crate::parse_inlines).
     pub fn parse(&mut self, index: &BlockIndex, block_index: usize) -> Arc<[InlineSpan]> {
-        let Some(block) = index.blocks().get(block_index) else {
-            return Arc::from(Vec::new());
-        };
+        match self.entry(index, block_index) {
+            Some(entry) => Arc::clone(&entry.spans),
+            None => Arc::from(Vec::new()),
+        }
+    }
+
+    /// Full inline parse of block `block_index`, from the cache when possible.
+    ///
+    /// Returns an empty parse when the index has no such block. A hit returns
+    /// the identical `Arc` (the same allocation), not a copy.
+    pub fn parse_tree(&mut self, index: &BlockIndex, block_index: usize) -> Arc<InlineParse> {
+        match self.entry(index, block_index) {
+            Some(entry) => Arc::clone(&entry.tree),
+            None => Arc::new(InlineParse::default()),
+        }
+    }
+
+    /// Look up block `block_index`'s entry, parsing and inserting it on a miss.
+    fn entry(&mut self, index: &BlockIndex, block_index: usize) -> Option<&CacheEntry> {
+        let block = index.blocks().get(block_index)?;
         let key = CacheKey {
             block_id: block.id,
             content_hash: block.content_hash,
-            // Spans are byte offsets, so the key's start must be one too:
-            // a same-char-count edit can still move every later byte start.
+            // Byte offsets, so the key's start must be one too: a
+            // same-char-count edit can still move every later byte start.
             start_byte: index.text_buffer().char_to_byte(block.range.start),
-            definitions: index.definitions().fingerprint(),
+            // Attribution-aware: the cached tree embeds definition epochs.
+            definitions: index.definitions().identity(),
             parser: INLINE_PARSER_VERSION,
         };
-        if let Some(spans) = self.entries.get(&key) {
+        if self.entries.contains_key(&key) {
             self.hits += 1;
-            return Arc::clone(spans);
+        } else {
+            self.misses += 1;
+            let tree = Arc::new(parse_inline_tree_with(
+                index,
+                block_index,
+                index.definitions(),
+            ));
+            let spans: Arc<[InlineSpan]> = tree.spans.clone().into();
+            if self.entries.len() >= self.max_entries {
+                self.entries.clear();
+            }
+            self.entries.insert(key, CacheEntry { tree, spans });
         }
-        self.misses += 1;
-        let spans: Arc<[InlineSpan]> =
-            parse_inlines_with(index, block_index, index.definitions()).into();
-        if self.entries.len() >= self.max_entries {
-            self.entries.clear();
-        }
-        self.entries.insert(key, Arc::clone(&spans));
-        spans
+        self.entries.get(&key)
     }
 
-    /// Cached span lists currently held.
+    /// Cached block parses currently held.
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
-    /// Whether no span list is cached.
+    /// Whether no block parse is cached.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    /// Maximum number of cached span lists.
+    /// Maximum number of cached block parses.
     pub fn capacity(&self) -> usize {
         self.max_entries
     }
@@ -148,7 +196,8 @@ impl InlineCache {
 mod tests {
     use super::*;
     use crate::block_index::BlockKind;
-    use crate::inline::parse_inlines;
+    use crate::decoration::{decorate_block, decorate_block_cached, Reveal};
+    use crate::inline::{parse_inline_tree, parse_inlines, LinkTarget};
     use crate::rng::SplitMix64;
 
     #[test]
@@ -174,6 +223,121 @@ mod tests {
         assert_eq!(&*first, &parse_inlines(&index, 0)[..]);
         assert_eq!(cache.hits(), 1);
         assert_eq!(cache.misses(), 1);
+    }
+
+    #[test]
+    fn hit_returns_the_identical_tree() {
+        let index = BlockIndex::new("**strong** and *em* and `code`\n");
+        let mut cache = InlineCache::with_capacity(8);
+        let first = cache.parse_tree(&index, 0);
+        let second = cache.parse_tree(&index, 0);
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "a hit must return the same Arc, not a copy"
+        );
+        assert_eq!(*first, parse_inline_tree(&index, 0));
+        assert_eq!(cache.hits(), 1);
+        assert_eq!(cache.misses(), 1);
+    }
+
+    #[test]
+    fn span_api_stays_a_compatible_view_of_the_tree() {
+        let index = BlockIndex::new("[ref]: /u\n\nuse [ref] and *em* `code`\n");
+        let mut cache = InlineCache::with_capacity(8);
+        for block in 0..index.blocks().len() {
+            let tree = cache.parse_tree(&index, block);
+            let spans = cache.parse(&index, block);
+            assert_eq!(&*spans, &parse_inlines(&index, block)[..], "block {block}");
+            assert_eq!(&*spans, &tree.spans[..], "block {block}");
+        }
+        // The span slice is stored with the entry, not re-derived per hit.
+        let first = cache.parse(&index, 0);
+        let second = cache.parse(&index, 0);
+        assert!(Arc::ptr_eq(&first, &second));
+        // Out of range stays an empty list without touching the counters.
+        let (hits, misses) = (cache.hits(), cache.misses());
+        assert!(cache.parse(&index, 99).is_empty());
+        assert_eq!((cache.hits(), cache.misses()), (hits, misses));
+    }
+
+    #[test]
+    fn editing_one_block_invalidates_only_that_block_for_the_tree() {
+        let mut index = BlockIndex::new("para one\n\npara two\n");
+        let mut cache = InlineCache::with_capacity(8);
+        cache.parse_tree(&index, 0);
+        cache.parse_tree(&index, 1);
+        assert_eq!(cache.misses(), 2);
+
+        // Replace the second paragraph's text (same length, so block 0's
+        // byte start does not move).
+        let block = index.blocks()[1].range.clone();
+        index.apply_edit(block, "para TWO");
+
+        cache.parse_tree(&index, 0);
+        assert_eq!(cache.hits(), 1, "untouched block should hit");
+        cache.parse_tree(&index, 1);
+        assert_eq!(cache.misses(), 3, "edited block should miss");
+    }
+
+    #[test]
+    fn changing_a_definition_invalidates_every_tree_entry() {
+        let mut index = BlockIndex::new("[a]: /x\n\nuse [a]\n");
+        let mut cache = InlineCache::with_capacity(8);
+        cache.parse_tree(&index, 0);
+        cache.parse_tree(&index, 1);
+
+        let definition = index.blocks()[0].range.clone();
+        index.apply_edit(definition, "[a]: /y");
+
+        cache.parse_tree(&index, 0);
+        cache.parse_tree(&index, 1);
+        assert_eq!(cache.hits(), 0);
+        assert_eq!(cache.misses(), 4);
+    }
+
+    /// Epoch of the first reference link in `parse`.
+    fn reference_epoch(parse: &InlineParse) -> Option<u64> {
+        parse.links.iter().find_map(|info| match &info.target {
+            LinkTarget::Reference { def_epoch, .. } => *def_epoch,
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn unshadowing_an_identical_definition_invalidates_cached_epochs() {
+        // Two definitions resolve to the same target but have different bytes,
+        // so the first shadows the second. Turning the first into a heading
+        // (same length: no byte start moves) unshadows the second. Resolution
+        // is unchanged - the fingerprint stays equal - but the epoch embedded
+        // in the cached tree moves to the other owning block.
+        let mut index = BlockIndex::new("[a]: /x\n\n[a]: /x \n\nuse [a]\n");
+        let mut cache = InlineCache::with_capacity(8);
+        let first = cache.parse_tree(&index, 2);
+        let epoch_before = reference_epoch(&first).expect("a resolved reference");
+        assert_eq!(
+            Some(epoch_before),
+            index.definitions().epoch("a"),
+            "the cached epoch is the effective definition's"
+        );
+        let fingerprint = index.definitions().fingerprint();
+
+        let range = block_content(&index, 0);
+        index.apply_edit(range, "# a: /x");
+        assert_eq!(
+            index.definitions().fingerprint(),
+            fingerprint,
+            "resolution is unchanged, so a fingerprint-only key would hit"
+        );
+        assert_ne!(
+            index.definitions().epoch("a"),
+            Some(epoch_before),
+            "attribution moved to the second definition"
+        );
+
+        let cached = cache.parse_tree(&index, 2);
+        let uncached = parse_inline_tree(&index, 2);
+        assert_eq!(*cached, uncached, "the cached epoch must not be stale");
+        assert_ne!(reference_epoch(&cached), Some(epoch_before));
     }
 
     #[test]
@@ -353,7 +517,7 @@ mod tests {
                 }
                 index.apply_edit(start..end, &replacement);
             } else if op < 90 {
-                // Add a definition: changes the definitions fingerprint.
+                // Add a definition: changes the definition identity.
                 let at = index.text_buffer().len_chars();
                 index.apply_edit(at..at, &format!("\n\n[added-{step}]: /added\n"));
             } else if let Some(block) = index
@@ -416,5 +580,118 @@ mod tests {
             multi_block_hits > 0,
             "no hit was recorded while the document had several blocks"
         );
+    }
+
+    #[test]
+    fn seeded_interleaving_of_edits_carets_and_cached_decoration() {
+        // Interleave random edits, random carets and both decoration entry
+        // points, and require the cached path to agree with the uncached one
+        // and both to agree with a fresh parse after every step.
+        let mut index = BlockIndex::new(SKELETON);
+        let mut cache = InlineCache::with_capacity(16);
+        let mut rng = SplitMix64::new(0xDEC0_CAFE);
+        let alphabet = ['a', 'b', '*', '[', ']', '(', ')', ' ', '|', 'Σ', '🙂'];
+        let mut tree_checks = 0u64;
+        let mut decoration_checks = 0u64;
+        let mut decoration_misses = 0u64;
+        let mut decorations_with_markers = 0u64;
+
+        for step in 0..160 {
+            let blocks = index.blocks().len();
+            let op = rng.below(100);
+            if op < 50 && blocks > 0 {
+                let block = rng.below(blocks);
+                edit_inside_block(&mut index, block, &mut rng, &alphabet);
+            } else if op < 70 && blocks > 1 {
+                let first = rng.below(blocks - 1);
+                let last = first + 1 + rng.below(blocks - first - 1);
+                let first_range = block_content(&index, first);
+                let last_range = block_content(&index, last);
+                let start = first_range.start + rng.below(first_range.end - first_range.start + 1);
+                let end = last_range.start + rng.below(last_range.end - last_range.start + 1);
+                let replacement: String = (0..rng.below(6))
+                    .map(|_| alphabet[rng.below(alphabet.len())])
+                    .collect();
+                index.apply_edit(start..end, &replacement);
+            } else if op < 85 {
+                let at = index.text_buffer().len_chars();
+                index.apply_edit(at..at, &format!("\n\n[interleaved-{step}]: /x\n"));
+            } else if let Some(block) = index
+                .blocks()
+                .iter()
+                .position(|block| block.leaf == BlockKind::ReferenceDefinition)
+            {
+                let range = index.blocks()[block].range.clone();
+                index.apply_edit(range, "");
+            }
+
+            if index.blocks().is_empty() {
+                index = BlockIndex::new(SKELETON);
+            }
+
+            for block in 0..index.blocks().len() {
+                let caret_chars = index.text_buffer().len_chars();
+                let caret = index.text_buffer().char_to_byte(rng.below(caret_chars + 1));
+                let reveal = if rng.below(3) == 0 {
+                    Reveal::NONE
+                } else {
+                    Reveal::caret(caret)
+                };
+
+                // Randomize which entry point warms the block, so the cached
+                // decoration path records both misses (it runs first) and
+                // hits (the tree already warmed it).
+                let misses_before = cache.misses();
+                let (cached, tree) = if rng.below(2) == 0 {
+                    let cached = decorate_block_cached(&mut cache, &index, block, reveal);
+                    decoration_misses += u64::from(cache.misses() > misses_before);
+                    (cached, cache.parse_tree(&index, block))
+                } else {
+                    let tree = cache.parse_tree(&index, block);
+                    let cached = decorate_block_cached(&mut cache, &index, block, reveal);
+                    decoration_misses += u64::from(cache.misses() > misses_before);
+                    (cached, tree)
+                };
+
+                assert_eq!(
+                    *tree,
+                    parse_inline_tree(&index, block),
+                    "step {step}, block {block}: cached tree differs from a fresh parse"
+                );
+                tree_checks += 1;
+
+                let uncached = decorate_block(&index, block, reveal);
+                assert_eq!(
+                    cached, uncached,
+                    "step {step}, block {block}, caret {caret:?}: cached decoration differs"
+                );
+                decoration_checks += 1;
+                if cached
+                    .iter()
+                    .any(|piece| matches!(&piece.kind, crate::decoration::PieceKind::Hidden { .. }))
+                {
+                    decorations_with_markers += 1;
+                }
+            }
+            assert!(cache.len() <= cache.capacity());
+        }
+
+        assert!(
+            tree_checks >= 300,
+            "the interleaving barely checked trees: {tree_checks}"
+        );
+        assert!(
+            decoration_checks >= 300,
+            "the interleaving barely checked decoration: {decoration_checks}"
+        );
+        assert!(
+            decoration_misses > 0,
+            "the cached decoration path never missed; the miss path is untested"
+        );
+        assert!(
+            decorations_with_markers > 0,
+            "no checked decoration hid a marker; the run is vacuous"
+        );
+        assert!(cache.hits() > 0, "the cached path never hit");
     }
 }

@@ -17,10 +17,14 @@ use std::time::{Duration, Instant};
 
 use kern_core::block_index::{BlockIndex, BlockKind};
 use kern_core::count_events;
+use kern_core::decorate_block;
+use kern_core::decorate_block_cached;
+use kern_core::parse_inline_tree_with;
 use kern_core::parse_inlines_with;
 use kern_core::rng::SplitMix64;
 use kern_core::DefinitionMap;
 use kern_core::InlineCache;
+use kern_core::Reveal;
 use ropey::Rope;
 
 pub const EDITS: usize = 2000;
@@ -126,6 +130,30 @@ fn inline_sample_blocks(index: &BlockIndex) -> Vec<usize> {
     sample
 }
 
+/// `(block, reveal)` pairs for the decoration metrics: every sampled block
+/// with two carets - none and a construct edge - so marker reveal is measured,
+/// not just the no-caret state. Which two carets a block gets alternates by
+/// **sample position**, not by the block's document index, so the choice is
+/// not coupled to document structure.
+fn decorate_sample(
+    index: &BlockIndex,
+    blocks: impl IntoIterator<Item = usize>,
+) -> Vec<(usize, Reveal)> {
+    let mut sample = Vec::new();
+    for (position, block) in blocks.into_iter().enumerate() {
+        let Some(range) = index.block_byte_range(block) else {
+            continue;
+        };
+        let reveals = if position % 2 == 0 {
+            [Reveal::NONE, Reveal::caret(range.start)]
+        } else {
+            [Reveal::caret(range.end), Reveal::NONE]
+        };
+        sample.extend(reveals.into_iter().map(|reveal| (block, reveal)));
+    }
+    sample
+}
+
 /// Minimum time one sample spends executing its operation.
 ///
 /// 200 ms is long enough that a single scheduler hiccup is diluted across
@@ -147,7 +175,10 @@ pub enum Metric {
     RopeBuild,
     Parse,
     InlineParse,
+    InlineTreeParse,
     InlineCacheHit,
+    DecorationUncached,
+    DecorationCacheHit,
     IncrementalReparse,
     EditRope,
     EditFlatString,
@@ -156,11 +187,14 @@ pub enum Metric {
 
 impl Metric {
     /// Every metric, in execution order.
-    pub const ALL: [Metric; 8] = [
+    pub const ALL: [Metric; 11] = [
         Self::RopeBuild,
         Self::Parse,
         Self::InlineParse,
+        Self::InlineTreeParse,
         Self::InlineCacheHit,
+        Self::DecorationUncached,
+        Self::DecorationCacheHit,
         Self::IncrementalReparse,
         Self::EditRope,
         Self::EditFlatString,
@@ -173,7 +207,10 @@ impl Metric {
             Self::RopeBuild => "rope_build_ms",
             Self::Parse => "parse_ms",
             Self::InlineParse => "inline_parse_ms",
+            Self::InlineTreeParse => "inline_tree_parse_ms",
             Self::InlineCacheHit => "inline_cache_hit_ms",
+            Self::DecorationUncached => "decoration_uncached_ms",
+            Self::DecorationCacheHit => "decoration_cache_hit_ms",
             Self::IncrementalReparse => "incremental_reparse_ms",
             Self::EditRope => "edit_rope_ms",
             Self::EditFlatString => "edit_flat_string_incl_utf8_index_ms",
@@ -212,10 +249,14 @@ pub struct Workload {
     reparse_edit: (Range<usize>, &'static str),
     /// Stratified block indices measured by `inline_parse_ms`.
     inline_blocks: Vec<usize>,
+    /// `(block, reveal)` pairs measured by the decoration metrics.
+    decorate_blocks: Vec<(usize, Reveal)>,
     /// The fixed reference-link section and its definitions, measured
     /// together with the stratified sample.
     reference_index: BlockIndex,
     reference_definitions: DefinitionMap,
+    /// `(block, reveal)` pairs of the reference section.
+    reference_decorate_blocks: Vec<(usize, Reveal)>,
     pub doc_bytes: usize,
     pub doc_chars: usize,
     pub doc_lines: usize,
@@ -236,8 +277,11 @@ impl Workload {
         let definitions = DefinitionMap::from_index(&reparse_index);
         let reparse_edit = mid_document_paragraph_edit(&reparse_index);
         let inline_blocks = inline_sample_blocks(&reparse_index);
+        let decorate_blocks = decorate_sample(&reparse_index, inline_blocks.iter().copied());
         let reference_index = BlockIndex::new(REFERENCE_SECTION);
         let reference_definitions = DefinitionMap::from_index(&reference_index);
+        let reference_decorate_blocks =
+            decorate_sample(&reference_index, 0..reference_index.blocks().len());
         Self {
             text,
             edits,
@@ -245,8 +289,10 @@ impl Workload {
             definitions,
             reparse_edit,
             inline_blocks,
+            decorate_blocks,
             reference_index,
             reference_definitions,
+            reference_decorate_blocks,
             doc_bytes,
             doc_chars,
             doc_lines,
@@ -314,6 +360,32 @@ impl Workload {
             repetitions,
         });
 
+        // The same sweep with the tree fold: `InlineCache::parse` runs this on
+        // a cold miss now that entries hold the full `InlineParse`, so the
+        // ratio to `inline_parse_ms` is the cold-`parse` regression.
+        let (duration, repetitions) = timed_batch(|| {
+            let started = Instant::now();
+            let mut node_count = 0usize;
+            for &block_index in inline_blocks {
+                node_count += parse_inline_tree_with(&self.reparse_index, block_index, definitions)
+                    .nodes
+                    .len();
+            }
+            for block_index in 0..reference_index.blocks().len() {
+                node_count +=
+                    parse_inline_tree_with(reference_index, block_index, reference_definitions)
+                        .nodes
+                        .len();
+            }
+            black_box(node_count);
+            started.elapsed()
+        })?;
+        samples.push(Sample {
+            metric: Metric::InlineTreeParse,
+            duration,
+            repetitions,
+        });
+
         // The same sweep through a warmed `InlineCache`: every lookup in the
         // timed region must be a hit, so this is the re-render cost.
         //
@@ -356,6 +428,73 @@ impl Workload {
         }
         samples.push(Sample {
             metric: Metric::InlineCacheHit,
+            duration,
+            repetitions,
+        });
+
+        // Full per-block decoration, uncached: inline parse + block marker
+        // claims + overlay for the same sampled blocks and reveals the cached
+        // sweep uses below. This is the baseline the cache is measured against.
+        let decorate_blocks = &self.decorate_blocks;
+        let reference_decorate_blocks = &self.reference_decorate_blocks;
+        let (duration, repetitions) = timed_batch(|| {
+            let started = Instant::now();
+            let mut piece_count = 0usize;
+            for &(block_index, reveal) in decorate_blocks {
+                piece_count += decorate_block(&self.reparse_index, block_index, reveal).len();
+            }
+            for &(block_index, reveal) in reference_decorate_blocks {
+                piece_count += decorate_block(reference_index, block_index, reveal).len();
+            }
+            black_box(piece_count);
+            started.elapsed()
+        })?;
+        samples.push(Sample {
+            metric: Metric::DecorationUncached,
+            duration,
+            repetitions,
+        });
+
+        // The same decoration sweep through a warmed `InlineCache`: the inline
+        // parse (the expensive part) comes from the cache, so only the
+        // decoration walk and the block claims remain. Population happens
+        // inside the repetition but outside the timer, and the timed sweep
+        // must record zero misses.
+        let mut timed_decoration_misses = 0u64;
+        let (duration, repetitions) = timed_batch(|| {
+            let mut cache =
+                InlineCache::with_capacity(decorate_blocks.len() + reference_decorate_blocks.len());
+            for &(block_index, _) in decorate_blocks {
+                cache.parse_tree(&self.reparse_index, block_index);
+            }
+            for &(block_index, _) in reference_decorate_blocks {
+                cache.parse_tree(reference_index, block_index);
+            }
+            let misses_before = cache.misses();
+            let started = Instant::now();
+            let mut piece_count = 0usize;
+            for &(block_index, reveal) in decorate_blocks {
+                piece_count +=
+                    decorate_block_cached(&mut cache, &self.reparse_index, block_index, reveal)
+                        .len();
+            }
+            for &(block_index, reveal) in reference_decorate_blocks {
+                piece_count +=
+                    decorate_block_cached(&mut cache, reference_index, block_index, reveal).len();
+            }
+            black_box(piece_count);
+            let elapsed = started.elapsed();
+            timed_decoration_misses += cache.misses() - misses_before;
+            elapsed
+        })?;
+        if timed_decoration_misses != 0 {
+            return Err(format!(
+                "decoration_cache_hit_ms recorded {timed_decoration_misses} cache misses in its \
+                 timed sweep; the metric must measure hits only"
+            ));
+        }
+        samples.push(Sample {
+            metric: Metric::DecorationCacheHit,
             duration,
             repetitions,
         });
@@ -605,7 +744,10 @@ mod tests {
                 "rope_build_ms",
                 "parse_ms",
                 "inline_parse_ms",
+                "inline_tree_parse_ms",
                 "inline_cache_hit_ms",
+                "decoration_uncached_ms",
+                "decoration_cache_hit_ms",
                 "incremental_reparse_ms",
                 "edit_rope_ms",
                 "edit_flat_string_incl_utf8_index_ms",
@@ -716,6 +858,25 @@ mod tests {
         workload
             .run_once()
             .expect("the inline cache hit sweep must not miss");
+    }
+
+    #[test]
+    fn decoration_cache_hit_sweep_records_no_misses() {
+        // Same contract for the decoration metric: the warmed sweep must only
+        // hit, and both decoration metrics must measure the same blocks.
+        let workload = Workload::new(
+            "hello *world*\n\nsecond `code`\n\n> quote **strong**\n".to_string(),
+            10,
+            EDIT_SEED,
+        );
+        assert_eq!(
+            workload.decorate_blocks.len(),
+            workload.inline_blocks.len() * 2,
+            "decoration samples two carets per block of the span sweep"
+        );
+        workload
+            .run_once()
+            .expect("the decoration cache hit sweep must not miss");
     }
 
     #[test]

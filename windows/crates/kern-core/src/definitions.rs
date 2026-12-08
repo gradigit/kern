@@ -113,6 +113,9 @@ pub struct DefinitionMap {
     /// nothing: spans are positional, labels are lookup).
     spans: Vec<Range<usize>>,
     fingerprint: u64,
+    /// Hash of `(label, epoch)` pairs; unlike `fingerprint` this covers
+    /// attribution (see [`DefinitionMap::identity`]).
+    identity: u64,
 }
 
 impl Default for DefinitionMap {
@@ -128,6 +131,7 @@ impl DefinitionMap {
             definitions: BTreeMap::new(),
             spans: Vec::new(),
             fingerprint: fnv1a64(&[]),
+            identity: fnv1a64(&[]),
         }
     }
 
@@ -190,6 +194,7 @@ impl DefinitionMap {
             definitions.entry(UniCase::new(label)).or_insert(definition);
         }
         let fingerprint = map_fingerprint(&definitions);
+        let identity = map_identity(&definitions);
         let mut spans: Vec<Range<usize>> = definitions
             .values()
             .map(|definition| definition.span.clone())
@@ -199,6 +204,7 @@ impl DefinitionMap {
             definitions,
             spans,
             fingerprint,
+            identity,
         }
     }
 
@@ -257,6 +263,23 @@ impl DefinitionMap {
     pub fn fingerprint(&self) -> u64 {
         self.fingerprint
     }
+
+    /// A hash of every effective definition's `(label, epoch)` pair.
+    ///
+    /// This is the *attribution-aware* identity of the map. Unlike
+    /// [`fingerprint`](Self::fingerprint), which hashes only label,
+    /// destination and title, epochs also cover the owning block's id and
+    /// content hash (see [`Definition::epoch`]). An attribution-only edit -
+    /// unshadowing an identical duplicate, moving a definition between
+    /// blocks, changing trailing whitespace of its owning block - leaves the
+    /// resolved destination and title untouched but changes this value.
+    ///
+    /// Any cache that stores a parse embedding [`Definition::epoch`] must key
+    /// on this, not the fingerprint: a fingerprint-only key would serve a
+    /// stale epoch after such an edit.
+    pub fn identity(&self) -> u64 {
+        self.identity
+    }
 }
 
 /// The block whose char range contains `byte_start`, and its index.
@@ -305,6 +328,22 @@ fn map_fingerprint(definitions: &BTreeMap<UniCase<String>, Definition>) -> u64 {
         bytes.extend_from_slice(definition.destination.as_bytes());
         bytes.push(0);
         push_title(&mut bytes, definition.title.as_deref());
+    }
+    fnv1a64(&bytes)
+}
+
+/// Attribution-aware hash of every effective definition: `(label, epoch)`.
+///
+/// Epochs already cover label, destination, title, owning block id and content
+/// hash, so this is a superset of [`map_fingerprint`] for maps built from an
+/// index. Kept separate because the fingerprint stays construction-independent
+/// (`from_text` == `from_index`) while this deliberately does not.
+fn map_identity(definitions: &BTreeMap<UniCase<String>, Definition>) -> u64 {
+    let mut bytes = Vec::new();
+    for (label, definition) in definitions {
+        bytes.extend_from_slice(label.as_ref().as_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(&definition.epoch.to_le_bytes());
     }
     fnv1a64(&bytes)
 }
@@ -410,6 +449,40 @@ mod tests {
         assert_eq!(base.epoch("a"), shadowed.epoch("a"));
         let unshadowed = map("[a]: /second\n");
         assert_ne!(shadowed.epoch("a"), unshadowed.epoch("a"));
+    }
+
+    #[test]
+    fn identity_covers_attribution_that_fingerprint_ignores() {
+        let mut index = BlockIndex::new("[a]: /x\n\n[a]: /x \n\nuse [a]\n");
+        let before = DefinitionMap::from_index(&index);
+        // Same-length edit: the first definition becomes a heading, so the
+        // identical second definition takes over. Resolution does not change.
+        let mut range = index.blocks()[0].range.clone();
+        while range.end > range.start
+            && matches!(
+                index.text_buffer().char_at(range.end - 1),
+                Some('\n' | '\r')
+            )
+        {
+            range.end -= 1;
+        }
+        index.apply_edit(range, "# a: /x");
+        let after = DefinitionMap::from_index(&index);
+        assert_eq!(
+            before.get("a").map(|d| (&d.destination, &d.title)),
+            after.get("a").map(|d| (&d.destination, &d.title)),
+            "the same target resolves"
+        );
+        assert_eq!(
+            before.fingerprint(),
+            after.fingerprint(),
+            "resolution identity is unchanged"
+        );
+        assert_ne!(
+            before.identity(),
+            after.identity(),
+            "attribution moved to the other definition"
+        );
     }
 
     #[test]

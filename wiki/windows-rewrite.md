@@ -64,6 +64,8 @@ KU-win-009 added block-level decoration: `HiddenBlock` roles for heading hashes,
 
 KU-win-010 added the external conformance lane: all 1,322 pinned CommonMark/GFM spec examples run through the block index and decoration with bidirectional marker assertions, document-coverage checks, and 77 reviewed golden entries; it exposed and fixed two real block-scanner bugs (setext lazy continuation; list markers more than 3 columns past content start). A scoped `cargo-mutants` gate covers inline/decoration/cache; a bounded `cache.rs` run caught 16/16 viable mutants. [S9]
 
+KU-win-011 made the inline cache store the full `InlineParse` (tree, links, spans) and added `decorate_block_cached`. A warm decoration sweep costs ~2x less than an uncached one (1.1 ms vs 2.3 ms for the sampled blocks); a cold tree parse is ~1.35x a span-only parse. Review found a stale `def_epoch` identity gap, fixed by keying on `DefinitionMap::identity()` (which covers attribution the fingerprint ignores). [S10]
+
 ## Sources
 [S1] Local: `/tmp/opencode/kbench` benchmark run (Rust 1.94, gcc 13.3, this machine); `/tmp/opencode/md4c`
 [S2] Local: windows/crates/kern-core; .swarm/units/KU-win-001/reconciliation.md
@@ -74,3 +76,4 @@ KU-win-010 added the external conformance lane: all 1,322 pinned CommonMark/GFM 
 [S7] Local: windows/crates/kern-core/src/decoration.rs; .swarm/units/KU-win-008/reconciliation.md
 [S8] Local: windows/crates/kern-core/src/decoration.rs; .swarm/units/KU-win-009/reconciliation.md
 [S9] Local: windows/crates/kern-core/tests/spec_conformance.rs; windows/mutants.toml; .swarm/units/KU-win-010/reconciliation.md
+[S10] Local: windows/crates/kern-core/src/cache.rs; .swarm/units/KU-win-011/reconciliation.md

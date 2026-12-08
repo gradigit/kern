@@ -20,7 +20,8 @@ use std::path::{Path, PathBuf};
 use kern_core::decoration::{DecorationPiece, PieceKind};
 use kern_core::rng::SplitMix64;
 use kern_core::{
-    decorate, parse_inline_tree, parse_inline_tree_in_block, BlockIndex, InlineParse, StyleSet,
+    decorate, decorate_block, decorate_block_cached, parse_inline_tree, parse_inline_tree_in_block,
+    BlockIndex, InlineCache, InlineParse, Reveal, StyleSet,
 };
 use pulldown_cmark::{Event, Options, Parser};
 
@@ -414,6 +415,56 @@ fn seeded_generated_documents_tile_every_block() {
     assert!(
         blocks_with_nodes > 500,
         "generated documents produced too few inline nodes ({blocks_with_nodes})"
+    );
+}
+
+/// The cached block entry point must be indistinguishable from the uncached
+/// one - same pieces, same order, same kinds - for every block and sampled
+/// caret of the fixture and of seeded generated documents.
+#[test]
+fn cached_decoration_matches_uncached_on_fixture_and_generated_documents() {
+    let fixture = std::fs::read_to_string(fixture_path()).expect("read fixture");
+    let mut rng = SplitMix64::new(0xCAFE_0DEC);
+    let mut documents = vec![fixture];
+    for _ in 0..40 {
+        documents.push(generate_document(&mut rng));
+    }
+
+    let mut blocks = 0usize;
+    let mut cached_decorations = 0usize;
+    let mut hits = 0u64;
+    let mut misses = 0u64;
+    for document in &documents {
+        let index = BlockIndex::new(document);
+        let mut cache = InlineCache::with_capacity(index.blocks().len().max(1));
+        for block_index in 0..index.blocks().len() {
+            let block_range = block_byte_range(&index, block_index);
+            for caret in carets(document, &block_range, &mut rng) {
+                let reveal = caret.map(Reveal::caret).unwrap_or(Reveal::NONE);
+                let cached = decorate_block_cached(&mut cache, &index, block_index, reveal);
+                let uncached = decorate_block(&index, block_index, reveal);
+                assert_eq!(
+                    cached, uncached,
+                    "block {block_index} of {document:?} at caret {caret:?}"
+                );
+                cached_decorations += 1;
+            }
+            blocks += 1;
+        }
+        hits += cache.hits();
+        misses += cache.misses();
+        assert!(cache.len() <= cache.capacity());
+    }
+
+    assert!(blocks > 200, "too few blocks compared ({blocks})");
+    assert_eq!(
+        cached_decorations,
+        blocks * 5,
+        "every block is decorated for the sampled carets"
+    );
+    assert!(
+        hits > misses,
+        "the cached path barely hit ({hits} hits, {misses} misses); the comparison would be vacuous"
     );
 }
 

@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-07] unit | KU-win-011 cached decoration accepted
+- Inline cache now stores the full `InlineParse`; `decorate_block_cached` is ~2x cheaper than uncached on a warm sweep. Stale `def_epoch` identity gap found by review and fixed with `DefinitionMap::identity()`. 263 tests.
+
 ## [2026-12-07] unit | KU-win-010 conformance + mutation gate accepted
 - Spec-conformance lane over all 1,322 CommonMark/GFM examples with bidirectional marker oracles, document coverage, and 77 goldens; it found and fixed two block-scanner bugs. Scoped cargo-mutants gate (580 mutants), bounded cache.rs run 16/16. 254 tests.
 

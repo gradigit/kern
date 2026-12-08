@@ -76,8 +76,11 @@
 //!
 //! # Deferred
 //!
-//! No decoration cache exists: decoration is a linear walk over an already
-//! cached parse and changes with the caret.
+//! The piece list is not cached: decoration is a linear walk over an already
+//! cached parse and changes with the caret. [`decorate_block_cached`] reuses
+//! [`InlineCache`] for the inline parse, so repeated decoration of unchanged
+//! blocks avoids re-parsing; the walk itself is cheap until measured
+//! otherwise.
 
 use std::ops::{BitOr, Range};
 
@@ -87,6 +90,7 @@ use crate::block_index::{
     ContainerKind,
 };
 use crate::buffer::TextBuffer;
+use crate::cache::InlineCache;
 use crate::inline::{parse_inline_tree, InlineKind, InlineNode, InlineParse, LinkTarget};
 
 /// Bit set of inline styles that apply to one text piece.
@@ -295,12 +299,51 @@ pub fn decorate_block(
     if block_range.is_empty() {
         return Vec::new();
     }
+    let parse = parse_inline_tree(index, block_index);
+    decorate_block_with_parse(index, block_index, &parse, block_range, reveal)
+}
+
+/// [`decorate_block`] reusing an [`InlineCache`] for the block's inline parse.
+///
+/// The cached parse is keyed by block identity, content, start offset,
+/// definitions fingerprint and parser version (see [`InlineCache`]), so
+/// decorating unchanged blocks repeatedly - a renderer walking the viewport,
+/// or the same block at several carets - parses each block at most once. The
+/// output is identical to [`decorate_block`] by construction: both run the
+/// same decoration over the same [`InlineParse`].
+///
+/// Block-level claims are not cached (they are caret-independent but cheap
+/// relative to parsing); only the inline parse is reused.
+pub fn decorate_block_cached(
+    cache: &mut InlineCache,
+    index: &BlockIndex,
+    block_index: usize,
+    reveal: Reveal,
+) -> Vec<DecorationPiece> {
+    let Some(block_range) = index.block_byte_range(block_index) else {
+        return Vec::new();
+    };
+    if block_range.is_empty() {
+        return Vec::new();
+    }
+    let parse = cache.parse_tree(index, block_index);
+    decorate_block_with_parse(index, block_index, &parse, block_range, reveal)
+}
+
+/// Shared body of the block decoration entry points: overlay block syntax on
+/// the inline decoration of `parse`.
+fn decorate_block_with_parse(
+    index: &BlockIndex,
+    block_index: usize,
+    parse: &InlineParse,
+    block_range: Range<usize>,
+    reveal: Reveal,
+) -> Vec<DecorationPiece> {
     let buffer = index.text_buffer();
     let caret_line = reveal
         .caret
         .map(|caret| buffer.char_to_line(buffer.byte_to_char(caret)));
-    let parse = parse_inline_tree(index, block_index);
-    let inline = decorate(&parse, block_range.clone(), reveal.caret);
+    let inline = decorate(parse, block_range.clone(), reveal.caret);
     let claims = block_claims(index, block_index, &block_range);
     let claims = subtract_widgets(claims, &inline);
     let mut pieces = Vec::with_capacity(inline.len() + claims.len());
