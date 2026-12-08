@@ -32,8 +32,10 @@
 //! exercise it with seeded random edits.
 
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use crate::buffer::TextBuffer;
+use crate::definitions::DefinitionMap;
 
 /// Kind of a block in the index.
 ///
@@ -126,6 +128,9 @@ pub struct BlockIndex {
     /// container path, parallel to `blocks`.
     convergeable: Vec<bool>,
     next_id: u64,
+    /// Document-scoped reference definitions, built on first use and dropped
+    /// by every edit. `None` until [`BlockIndex::definitions`] is called.
+    definitions: OnceLock<DefinitionMap>,
 }
 
 impl BlockIndex {
@@ -139,6 +144,7 @@ impl BlockIndex {
             blocks,
             convergeable,
             next_id,
+            definitions: OnceLock::new(),
         }
     }
 
@@ -157,6 +163,17 @@ impl BlockIndex {
     /// The text buffer the index was built over.
     pub fn text_buffer(&self) -> &TextBuffer {
         &self.buffer
+    }
+
+    /// The document-scoped reference definitions of this index.
+    ///
+    /// Built on first call and cached until the next
+    /// [`apply_edit`](Self::apply_edit), so walking every block of a document
+    /// with [`parse_inlines`](crate::parse_inlines) pays for one map build per
+    /// document instead of one per block.
+    pub fn definitions(&self) -> &DefinitionMap {
+        self.definitions
+            .get_or_init(|| DefinitionMap::from_index(self))
     }
 
     /// Fully rescan the current text and return the blocks.
@@ -324,6 +341,8 @@ impl BlockIndex {
             self.blocks.push(block);
         }
         self.convergeable.extend(suffix_convergeable);
+        // The document changed: any cached definition map is stale.
+        self.definitions.take();
     }
 }
 
@@ -340,6 +359,21 @@ enum Leaf {
     Table,
     Html(HtmlEnd),
     IndentedCode,
+    ReferenceDefinition(RefDefState),
+}
+
+/// Continuation state of an open reference-definition block.
+///
+/// A definition may continue past its first line: a title can start on the
+/// line after the destination (and a title can span lines), so the block stays
+/// open while the next line can still belong to the definition - the same
+/// extent `pulldown-cmark` gives the definition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefDefState {
+    /// The destination was parsed; a title may still follow on a later line.
+    AfterDestination,
+    /// A title opened with this closing delimiter and has not closed yet.
+    Title(u8),
 }
 
 /// How an HTML block terminates.
@@ -502,7 +536,13 @@ impl<'a> Scanner<'a> {
 
     fn can_continue_lazily(&self, text: &str, pos: usize) -> bool {
         let rest = text.get(pos..).unwrap_or("");
-        self.state.leaf == Leaf::Paragraph && !is_blank(rest) && !starts_new_block(rest, true)
+        // A reference definition is paragraph-like for lazy continuation: its
+        // title can continue without the container marker, as in pulldown.
+        matches!(
+            self.state.leaf,
+            Leaf::Paragraph | Leaf::ReferenceDefinition(_)
+        ) && !is_blank(rest)
+            && !starts_new_block(rest, true)
     }
 
     fn process(&mut self, line: usize) {
@@ -645,13 +685,38 @@ impl<'a> Scanner<'a> {
                 self.state.leaf = Leaf::None;
             }
             Leaf::Table => {
-                if !is_blank(content) && content.contains('|') && !starts_new_block(content, false)
-                {
+                // pulldown keeps a table open over any non-blank line that is
+                // not a block start - a pipe-less line is just a one-cell row.
+                if !is_blank(content) && !starts_new_block(content, false) {
                     self.append_line(end);
                     return;
                 }
                 self.close_current();
                 self.state.leaf = Leaf::None;
+            }
+            Leaf::ReferenceDefinition(state) => {
+                let line = if is_blank(content) {
+                    RefDefLine::Stop
+                } else {
+                    refdef_line(state, content)
+                };
+                match line {
+                    RefDefLine::Continue(next) => {
+                        self.append_line(end);
+                        self.state.leaf = Leaf::ReferenceDefinition(next);
+                        return;
+                    }
+                    RefDefLine::Finish => {
+                        self.append_line(end);
+                        self.close_current();
+                        self.state.leaf = Leaf::None;
+                        return;
+                    }
+                    RefDefLine::Stop => {
+                        self.close_current();
+                        self.state.leaf = Leaf::None;
+                    }
+                }
             }
             _ => {}
         }
@@ -782,7 +847,15 @@ impl<'a> Scanner<'a> {
                 self.state.leaf = Leaf::None;
                 self.start_block(BlockKind::ReferenceDefinition, start, end);
                 self.append_line(end);
-                self.close_current();
+                // The definition may continue on later lines (title on the
+                // next line, multi-line title), so keep the block open while
+                // pulldown would still consider those lines part of it.
+                match refdef_first_line(after_destination(body).unwrap_or("")) {
+                    RefDefLine::Continue(next) => {
+                        self.state.leaf = Leaf::ReferenceDefinition(next);
+                    }
+                    RefDefLine::Finish | RefDefLine::Stop => self.close_current(),
+                }
                 return;
             }
             if self.state.leaf == Leaf::Paragraph
@@ -859,8 +932,9 @@ fn full_scan(buffer: &TextBuffer) -> (Vec<Block>, Vec<bool>) {
 /// Chosen for the per-block content hash: one multiply and xor per byte, no
 /// table, no allocation beyond the caller's slice, and good avalanche for
 /// short inputs. It is a hash, not a checksum: a 64-bit collision is possible
-/// with probability 2^-64 per compared pair.
-fn fnv1a64(bytes: &[u8]) -> u64 {
+/// with probability 2^-64 per compared pair. Shared with the definition map's
+/// epochs and fingerprint.
+pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
     const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut hash = OFFSET_BASIS;
@@ -1060,17 +1134,172 @@ fn is_task_marker(text: &str) -> bool {
     ) && matches!(bytes.get(3), None | Some(b' ' | b'\t'))
 }
 
+/// What one line contributes to an open reference-definition block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefDefLine {
+    /// The line belongs to the definition and it continues.
+    Continue(RefDefState),
+    /// The line belongs to the definition and ends it.
+    Finish,
+    /// The line starts a new block; the definition ended before it.
+    Stop,
+}
+
+/// Whether `text` starts a link reference definition (`[label]: dest`).
+///
+/// This follows pulldown-cmark's grammar for the label and the destination: a
+/// label has no unescaped `[`, is closed by `]`, is followed by `:`, and a
+/// destination must follow (an empty destination is only valid as `<>`).
 fn is_reference_definition(text: &str) -> bool {
-    if !text.starts_with('[') {
-        return false;
+    after_destination(text).is_some()
+}
+
+/// The text after a definition's `[label]: destination`, or `None` when
+/// `text` does not start a link reference definition.
+fn after_destination(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    if bytes.first() != Some(&b'[') {
+        return None;
     }
-    let Some(close) = text.find("]:") else {
-        return false;
-    };
-    if close <= 1 {
-        return false;
+    let mut i = 1;
+    let mut codepoints = 0usize;
+    loop {
+        match *bytes.get(i)? {
+            b'\\' => {
+                bytes.get(i + 1)?;
+                i += 2;
+                codepoints += 2;
+            }
+            b'[' => return None,
+            b']' => break,
+            _ => {
+                i += 1;
+                codepoints += 1;
+            }
+        }
+        if codepoints > 999 {
+            return None;
+        }
     }
-    !text[close + 2..].trim_start().is_empty()
+    if codepoints == 0 || bytes.get(i + 1) != Some(&b':') {
+        return None;
+    }
+    // A label must contain at least one non-whitespace character.
+    if text[1..i]
+        .chars()
+        .all(|ch| matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c'))
+    {
+        return None;
+    }
+    scan_destination(&text[i + 2..])
+}
+
+/// The text after a link destination parsed from `text`, or `None` when no
+/// valid destination starts it.
+fn scan_destination(text: &str) -> Option<&str> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while matches!(bytes.get(i), Some(b' ' | b'\t')) {
+        i += 1;
+    }
+    match *bytes.get(i)? {
+        b'<' => {
+            i += 1;
+            loop {
+                match *bytes.get(i)? {
+                    b'>' => return Some(&text[i + 1..]),
+                    b'<' | b'\n' | b'\r' => return None,
+                    b'\\' => i += 2,
+                    _ => i += 1,
+                }
+            }
+        }
+        _ => {
+            let start = i;
+            let mut parens = 0isize;
+            while let Some(&byte) = bytes.get(i) {
+                match byte {
+                    b' ' | b'\t' | b'\n' | b'\r' => break,
+                    b'\\' => {
+                        i += 2;
+                        continue;
+                    }
+                    b'(' => parens += 1,
+                    b')' => {
+                        parens -= 1;
+                        if parens < 0 {
+                            return None;
+                        }
+                    }
+                    byte if byte < 0x20 => return None,
+                    _ => {}
+                }
+                i += 1;
+            }
+            (i > start && parens == 0).then(|| &text[i..])
+        }
+    }
+}
+
+/// State after the first line of a definition: open a title if the line has
+/// one, otherwise wait for a possible title on the next line.
+fn refdef_first_line(after_destination: &str) -> RefDefLine {
+    let rest = after_destination.trim_start_matches([' ', '\t']);
+    match rest.as_bytes().first() {
+        Some(&open @ (b'"' | b'\'' | b'(')) => {
+            let close = if open == b'(' { b')' } else { open };
+            if title_closes(&rest[1..], close) {
+                RefDefLine::Finish
+            } else {
+                RefDefLine::Continue(RefDefState::Title(close))
+            }
+        }
+        _ => RefDefLine::Continue(RefDefState::AfterDestination),
+    }
+}
+
+/// What `content` (a line after its containers) contributes to a definition
+/// in `state`.
+fn refdef_line(state: RefDefState, content: &str) -> RefDefLine {
+    match state {
+        RefDefState::AfterDestination => {
+            let rest = content.trim_start_matches([' ', '\t']);
+            match rest.as_bytes().first() {
+                Some(&open @ (b'"' | b'\'' | b'(')) => {
+                    let close = if open == b'(' { b')' } else { open };
+                    if title_closes(&rest[1..], close) {
+                        RefDefLine::Finish
+                    } else {
+                        RefDefLine::Continue(RefDefState::Title(close))
+                    }
+                }
+                _ => RefDefLine::Stop,
+            }
+        }
+        RefDefState::Title(close) => {
+            if title_closes(content, close) {
+                RefDefLine::Finish
+            } else if starts_new_block(content, false) {
+                RefDefLine::Stop
+            } else {
+                RefDefLine::Continue(RefDefState::Title(close))
+            }
+        }
+    }
+}
+
+/// Whether `text` contains `close` outside a backslash escape.
+fn title_closes(text: &str, close: u8) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while let Some(&byte) = bytes.get(i) {
+        match byte {
+            b'\\' => i += 2,
+            _ if byte == close => return true,
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 fn html_start(text: &str) -> Option<HtmlStart> {
@@ -1529,6 +1758,74 @@ mod tests {
     fn reference_definitions_are_their_own_blocks() {
         let index = index("[foo]: /url\n\n[bar]: /other \"title\"\n");
         assert_eq!(kinds(&index), vec![BlockKind::ReferenceDefinition; 2]);
+    }
+
+    #[test]
+    fn reference_definitions_include_their_continuation_lines() {
+        // A title on the next line belongs to the definition block.
+        let parsed = index("[foo]: /url\n  \"title\"\n\n[bar]: /b\n");
+        assert_eq!(kinds(&parsed), vec![BlockKind::ReferenceDefinition; 2]);
+        assert_eq!(
+            sources(&parsed),
+            vec!["[foo]: /url\n  \"title\"\n", "[bar]: /b\n"]
+        );
+
+        // A multi-line title too.
+        let multiline = index("[foo]: /url\n  \"multi\n  line\"\n\npara\n");
+        assert_eq!(
+            kinds(&multiline),
+            vec![BlockKind::ReferenceDefinition, BlockKind::Paragraph]
+        );
+        assert_eq!(sources(&multiline)[0], "[foo]: /url\n  \"multi\n  line\"\n");
+
+        // A definition right after a title continuation starts a new block.
+        let chained = index("[foo]: /url\n  \"title\"\n[bar]: /b\n");
+        assert_eq!(kinds(&chained), vec![BlockKind::ReferenceDefinition; 2]);
+    }
+
+    #[test]
+    fn reference_definition_stops_at_the_next_block() {
+        let index = index("[foo]: /url\n  \"title\"\n# heading\n");
+        assert_eq!(
+            kinds(&index),
+            vec![BlockKind::ReferenceDefinition, BlockKind::AtxHeading(1)]
+        );
+        assert_eq!(sources(&index)[0], "[foo]: /url\n  \"title\"\n");
+    }
+
+    #[test]
+    fn tables_include_pipe_less_continuation_rows() {
+        // pulldown keeps a table open over a pipe-less line, including one
+        // that would otherwise look like a definition.
+        let parsed = index("| a |\n|---|\nno pipe\n[a]: /url\n");
+        assert_eq!(kinds(&parsed), vec![BlockKind::Table]);
+        assert_eq!(sources(&parsed), vec!["| a |\n|---|\nno pipe\n[a]: /url\n"]);
+
+        // A real block start still ends it.
+        let interrupted = index("| a |\n|---|\nrow\n# heading\n");
+        assert_eq!(
+            kinds(&interrupted),
+            vec![BlockKind::Table, BlockKind::AtxHeading(1)]
+        );
+    }
+
+    #[test]
+    fn bracketed_text_before_a_colon_is_not_a_definition() {
+        // `[b] [c]:` is a paragraph, not a definition, so the next line stays
+        // in the same paragraph (as in pulldown).
+        let parsed = index("[b] [c]: /x\n[a]: /second\n");
+        assert_eq!(kinds(&parsed), vec![BlockKind::Paragraph]);
+
+        // A destination is required.
+        let no_destination = index("[a]:\n");
+        assert_eq!(kinds(&no_destination), vec![BlockKind::Paragraph]);
+
+        // But a plain token is a valid destination.
+        let quoted_destination = index("[a]: \"title\"\n");
+        assert_eq!(
+            kinds(&quoted_destination),
+            vec![BlockKind::ReferenceDefinition]
+        );
     }
 
     #[test]

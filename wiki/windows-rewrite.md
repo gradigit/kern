@@ -54,8 +54,11 @@ KU-win-004 added a block index and incremental Markdown reparser: a line-oriente
 
 KU-win-005 extended the block model with a leaf kind, content hash, and container path, and added inline spans (emphasis, strong, code, links, images, autolinks, strikethrough, escapes) in document byte offsets. After the block-index refactor, incremental reparse measured ~0.051 ms, about 0.2% of a 27-31 ms full parse (~500-590x depending on the run; full-parse noise dominates). Known deferred gaps: cross-block reference links and ancestor-preserving span metadata. [S4]
 
+KU-win-006 added document-scoped reference definitions and cross-block resolution for full, collapsed, shortcut, and image references. Label matching uses `unicase` (the same comparison as pulldown-cmark) over ASCII-whitespace-normalized labels; the definition map is cached on the block index and invalidated by edits. Adversarial review found two S2 block-boundary bugs (definition continuation lines, table continuation rows) that were fixed with regression tests; a whole-document sweep now costs ~1.1x a shared-map parse instead of 36-137x. [S5]
+
 ## Sources
 [S1] Local: `/tmp/opencode/kbench` benchmark run (Rust 1.94, gcc 13.3, this machine); `/tmp/opencode/md4c`
 [S2] Local: windows/crates/kern-core; .swarm/units/KU-win-001/reconciliation.md
 [S3] Local: windows/crates/kern-core/src/block_index.rs; .swarm/units/KU-win-004/reconciliation.md
 [S4] Local: windows/crates/kern-core/src/inline.rs; .swarm/units/KU-win-005/reconciliation.md
+[S5] Local: windows/crates/kern-core/src/definitions.rs; .swarm/units/KU-win-006/reconciliation.md

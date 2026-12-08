@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-07] unit | KU-win-006 reference definitions accepted
+- Document-scoped definition map + cross-block reference links, `unicase` label matching, cached map in the block index. Two S2 block-boundary bugs and a quadratic sweep path were fixed after review; 175 tests.
+
 ## [2026-12-07] unit | KU-win-005 inline spans accepted
 - Block model v2 (leaf kind, content hash, container path) + inline spans with a tiling oracle. Blocking autolink frame bug found by review, fixed and re-verified. Deferred: cross-block reference links, ancestor-aware spans. Incremental reparse now ~0.051 ms (~0.2% of a full parse).
 

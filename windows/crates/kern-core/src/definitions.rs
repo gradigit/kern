@@ -1,0 +1,396 @@
+//! Document-scoped Markdown link reference definitions.
+//!
+//! A link reference definition (`[label]: destination "title"`) is
+//! document-global: `[foo]` in one block resolves against `[foo]: /url` in any
+//! other block, before or after the use. [`DefinitionMap`] is that document-wide
+//! table: every definition is collected once, keyed by the
+//! [normalized](normalize_label) label, and the first definition of a label
+//! wins (CommonMark's matching rule).
+//!
+//! The table is built from a whole-document `pulldown-cmark` parse, so
+//! multi-line definitions (`[foo]:\n  /url`) and definitions inside
+//! blockquotes or list items are recognized exactly as the parser that resolves
+//! them recognizes them. Each entry is attributed to the [`Block`] containing
+//! the definition's first byte (a multi-line definition can therefore be
+//! attributed to the paragraph block holding its first line), and carries an
+//! [`epoch`] that changes whenever the effective definition for its label
+//! changes - the key an inline-span cache uses to invalidate blocks that
+//! depend on a definition.
+//!
+//! [`epoch`]: Definition::epoch
+
+use std::collections::BTreeMap;
+
+use pulldown_cmark::Parser;
+use unicase::UniCase;
+
+use crate::block_index::{fnv1a64, Block, BlockIndex};
+use crate::parser::GFM_OPTIONS;
+
+/// Normalize a link label for matching, per CommonMark: trim and collapse
+/// ASCII whitespace runs to one space.
+///
+/// The whitespace class is exactly what `pulldown-cmark` collapses - ASCII
+/// space, tab, line endings and form feed - so a non-breaking space is label
+/// content, not a separator. Case-insensitive comparison is done by
+/// [`UniCase`], the same crate and comparison `pulldown-cmark` uses, so this
+/// function preserves case.
+pub fn normalize_label(label: &str) -> String {
+    let mut normalized = String::with_capacity(label.len());
+    let mut pending_space = false;
+    for ch in label.chars() {
+        if is_label_whitespace(ch) {
+            pending_space = !normalized.is_empty();
+        } else {
+            if pending_space {
+                normalized.push(' ');
+                pending_space = false;
+            }
+            normalized.push(ch);
+        }
+    }
+    normalized
+}
+
+/// ASCII whitespace as CommonMark (and pulldown-cmark) treats it in labels.
+fn is_label_whitespace(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c')
+}
+
+/// One link reference definition, resolved document-wide.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Definition {
+    /// Link destination, exactly as written (angle brackets and escapes
+    /// already processed by the parser).
+    pub destination: String,
+    /// Optional title, exactly as written (delimiters stripped).
+    pub title: Option<String>,
+    /// Index into [`BlockIndex::blocks`] of the block containing the
+    /// definition's first byte, when the map was built from an index.
+    ///
+    /// This is the block whose `content_hash` feeds [`epoch`](Self::epoch); it
+    /// is not necessarily a [`ReferenceDefinition`](crate::BlockKind::ReferenceDefinition)
+    /// block (a definition whose label line is not classified as one still
+    /// belongs to its paragraph block).
+    pub block_index: Option<usize>,
+    /// [`Block::id`] of that block, when known.
+    pub block_id: Option<u64>,
+    /// Content-derived version of this definition.
+    ///
+    /// It hashes the normalized label, destination, title and the owning
+    /// block's id and content hash, so it changes whenever anything observable
+    /// about the effective definition changes - an edit to the definition, to
+    /// its owning block, the removal of an earlier duplicate that makes
+    /// another definition effective (even an identical one, whose block id
+    /// differs), and `title: None` vs `title: Some("")` - and stays the same
+    /// when unrelated text changes. It is a version tag, not a counter:
+    /// compare epochs for equality, do not order them. Epochs are comparable
+    /// between maps built the same way (both
+    /// [`from_index`](DefinitionMap::from_index)); [`fingerprint`](DefinitionMap::fingerprint)
+    /// is the construction-independent identity of the definitions.
+    pub epoch: u64,
+}
+
+/// Every link reference definition of a document, by normalized label.
+///
+/// Built once per document with [`DefinitionMap::from_index`] (or
+/// [`DefinitionMap::from_text`]) and shared by every inline parse that needs
+/// cross-block reference resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefinitionMap {
+    definitions: BTreeMap<UniCase<String>, Definition>,
+    fingerprint: u64,
+}
+
+impl Default for DefinitionMap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DefinitionMap {
+    /// An empty map (no references resolve).
+    pub fn new() -> Self {
+        Self {
+            definitions: BTreeMap::new(),
+            fingerprint: fnv1a64(&[]),
+        }
+    }
+
+    /// Collect definitions from `text` without block attribution.
+    pub fn from_text(text: &str) -> Self {
+        Self::build(text, None)
+    }
+
+    /// Collect definitions from `index`, attributing each to its block.
+    pub fn from_index(index: &BlockIndex) -> Self {
+        let text = index.text_buffer().to_string();
+        Self::build(&text, Some(index))
+    }
+
+    fn build(text: &str, index: Option<&BlockIndex>) -> Self {
+        let parser = Parser::new_ext(text, GFM_OPTIONS);
+        // `RefDefs` is a HashMap with randomized iteration order. Collect first
+        // and process in document order so that when two pulldown labels fold
+        // to the same key, the first definition in the document wins
+        // deterministically (CommonMark's rule).
+        let mut collected: Vec<(usize, String, Definition)> = parser
+            .reference_definitions()
+            .iter()
+            .map(|(label, definition)| {
+                let label = normalize_label(label);
+                let owner = index.and_then(|index| block_at(index, definition.span.start));
+                let (block_index, block_id, block_hash) = match owner {
+                    Some((block_index, block)) => {
+                        (Some(block_index), Some(block.id), block.content_hash)
+                    }
+                    None => (None, None, 0),
+                };
+                let epoch = definition_epoch(
+                    &label,
+                    definition.dest.as_ref(),
+                    definition.title.as_deref(),
+                    block_id.unwrap_or(0),
+                    block_hash,
+                );
+                (
+                    definition.span.start,
+                    label,
+                    Definition {
+                        destination: definition.dest.to_string(),
+                        title: definition.title.as_ref().map(|title| title.to_string()),
+                        block_index,
+                        block_id,
+                        epoch,
+                    },
+                )
+            })
+            .collect();
+        collected.sort_by_key(|(span_start, _, _)| *span_start);
+
+        let mut definitions: BTreeMap<UniCase<String>, Definition> = BTreeMap::new();
+        for (_, label, definition) in collected {
+            // CommonMark: the first definition of a label wins. Insertion is in
+            // document order, so precedence is deterministic.
+            definitions.entry(UniCase::new(label)).or_insert(definition);
+        }
+        let fingerprint = map_fingerprint(&definitions);
+        Self {
+            definitions,
+            fingerprint,
+        }
+    }
+
+    /// The definition for `label`, normalized before lookup.
+    pub fn get(&self, label: &str) -> Option<&Definition> {
+        self.definitions.get(&UniCase::new(normalize_label(label)))
+    }
+
+    /// Epoch of `label`'s definition, if any (see [`Definition::epoch`]).
+    pub fn epoch(&self, label: &str) -> Option<u64> {
+        self.get(label).map(|definition| definition.epoch)
+    }
+
+    /// Number of distinct labels defined.
+    pub fn len(&self) -> usize {
+        self.definitions.len()
+    }
+
+    /// Whether no label is defined.
+    pub fn is_empty(&self) -> bool {
+        self.definitions.is_empty()
+    }
+
+    /// Entries in normalized-label order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &Definition)> {
+        self.definitions
+            .iter()
+            .map(|(label, definition)| (label.as_ref(), definition))
+    }
+
+    /// A hash of every effective definition (label, destination, title).
+    ///
+    /// The fingerprint is the *resolution identity* of the map: two maps with
+    /// the same fingerprint resolve every label to the same destination and
+    /// title (modulo a 64-bit FNV collision), so a span cache keyed on
+    /// `(block content hash, fingerprint)` invalidates every dependent block
+    /// when any definition is added, removed or changed. Block attribution and
+    /// the identity of shadowed duplicates are deliberately not part of it -
+    /// they do not change what resolves - so it is independent of how the map
+    /// was built ([`from_text`](Self::from_text) or
+    /// [`from_index`](Self::from_index)). [`Definition::epoch`] additionally
+    /// distinguishes attribution.
+    pub fn fingerprint(&self) -> u64 {
+        self.fingerprint
+    }
+}
+
+/// The block whose char range contains `byte_start`, and its index.
+fn block_at(index: &BlockIndex, byte_start: usize) -> Option<(usize, &Block)> {
+    let char_start = index.text_buffer().byte_to_char(byte_start);
+    let blocks = index.blocks();
+    let block_index = blocks
+        .partition_point(|block| block.range.start <= char_start)
+        .checked_sub(1)?;
+    let block = &blocks[block_index];
+    (char_start < block.range.end).then_some((block_index, block))
+}
+
+/// Content-derived epoch of one definition (see [`Definition::epoch`]).
+///
+/// The encoding separates every field: `None` and `Some("")` titles differ by
+/// an explicit marker byte, and the block id distinguishes two identical
+/// definitions at different positions (so unshadowing a duplicate changes the
+/// epoch even when its text is identical).
+fn definition_epoch(
+    label: &str,
+    destination: &str,
+    title: Option<&str>,
+    block_id: u64,
+    block_hash: u64,
+) -> u64 {
+    let mut bytes = Vec::with_capacity(
+        label.len() + destination.len() + title.map_or(0, str::len) + 2 * size_of::<u64>() + 4,
+    );
+    bytes.extend_from_slice(label.as_bytes());
+    bytes.push(0);
+    bytes.extend_from_slice(destination.as_bytes());
+    bytes.push(0);
+    push_title(&mut bytes, title);
+    bytes.extend_from_slice(&block_id.to_le_bytes());
+    bytes.extend_from_slice(&block_hash.to_le_bytes());
+    fnv1a64(&bytes)
+}
+
+/// Hash of every effective definition, in normalized-label order.
+fn map_fingerprint(definitions: &BTreeMap<UniCase<String>, Definition>) -> u64 {
+    let mut bytes = Vec::new();
+    for (label, definition) in definitions {
+        bytes.extend_from_slice(label.as_ref().as_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(definition.destination.as_bytes());
+        bytes.push(0);
+        push_title(&mut bytes, definition.title.as_deref());
+    }
+    fnv1a64(&bytes)
+}
+
+/// Encode a title so that absent and empty titles hash differently.
+fn push_title(bytes: &mut Vec<u8>, title: Option<&str>) {
+    match title {
+        Some(title) => {
+            bytes.push(1);
+            bytes.extend_from_slice(title.as_bytes());
+        }
+        None => bytes.push(0),
+    }
+    bytes.push(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map(text: &str) -> DefinitionMap {
+        DefinitionMap::from_text(text)
+    }
+
+    #[test]
+    fn normalize_label_trims_and_collapses_ascii_whitespace() {
+        // Case is preserved; matching is case-insensitive at lookup time.
+        assert_eq!(normalize_label("  Foo\t Bar  "), "Foo Bar");
+        assert_eq!(normalize_label("A\n B"), "A B");
+        assert_eq!(normalize_label("A\r\nB"), "A B");
+        assert_eq!(normalize_label(""), "");
+        assert_eq!(normalize_label("single"), "single");
+        // Only ASCII whitespace collapses: NBSP and em-space are content.
+        assert_eq!(normalize_label("a\u{a0}b"), "a\u{a0}b");
+        assert_eq!(normalize_label("a\u{2003}b"), "a\u{2003}b");
+    }
+
+    #[test]
+    fn label_matching_matches_pulldown() {
+        // ASCII case is ignored.
+        assert_eq!(map("[Foo]: /url\n").get("fOO").unwrap().destination, "/url");
+        // Unicode case folding matches pulldown: sigma variants and sharp s.
+        assert!(map("[Σ]: /url\n").get("σ").is_some());
+        assert!(map("[Σ]: /url\n").get("ς").is_some());
+        assert!(map("[ß]: /url\n").get("SS").is_some());
+        assert!(map("[ẞ]: /url\n").get("ß").is_some());
+        // Non-breaking space is content, not a separator.
+        assert!(map("[a b]: /url\n").get("a\u{a0}b").is_none());
+        assert!(map("[a\u{a0}b]: /url\n").get("a b").is_none());
+    }
+
+    #[test]
+    fn collects_definitions_and_first_wins() {
+        let definitions = map("[a]: /first \"t\"\n\n[A]: /second\n\n[b]: /b\n");
+        assert_eq!(definitions.len(), 2);
+        assert_eq!(definitions.get("a").unwrap().destination, "/first");
+        assert_eq!(definitions.get("A").unwrap().title.as_deref(), Some("t"));
+        assert_eq!(definitions.get("b").unwrap().title, None);
+        assert!(!definitions.is_empty());
+    }
+
+    #[test]
+    fn multiline_definitions_are_collected() {
+        let definitions = map("[a]: /url\n  \"title\"\n\n[b]:\n  /other\n");
+        assert_eq!(definitions.get("a").unwrap().destination, "/url");
+        assert_eq!(
+            definitions.get("a").unwrap().title.as_deref(),
+            Some("title")
+        );
+        assert_eq!(definitions.get("b").unwrap().destination, "/other");
+    }
+
+    #[test]
+    fn index_attributes_definitions_to_their_block() {
+        let index = BlockIndex::new("[a]: /url\n\npara [a]\n");
+        let definitions = DefinitionMap::from_index(&index);
+        let definition = definitions.get("a").unwrap();
+        assert_eq!(definition.block_index, Some(0));
+        assert_eq!(definition.block_id, Some(index.blocks()[0].id));
+    }
+
+    #[test]
+    fn container_definitions_are_document_scoped() {
+        let index = BlockIndex::new("> [q]: /quote\n\n[q]\n");
+        let definitions = DefinitionMap::from_index(&index);
+        let definition = definitions.get("q").unwrap();
+        assert_eq!(definition.destination, "/quote");
+        assert_eq!(definition.block_index, Some(0));
+    }
+
+    #[test]
+    fn fingerprint_and_epochs_track_definition_content() {
+        let base = map("[a]: /url\n\n[a]\n");
+        // Uses and unrelated text do not affect the definitions.
+        assert_eq!(base.fingerprint(), map("[a]: /url\n\ntext\n").fingerprint());
+        assert_eq!(base.epoch("a"), map("[a]: /url\n").epoch("a"));
+        // Destination changes do.
+        let changed = map("[a]: /other\n");
+        assert_ne!(base.fingerprint(), changed.fingerprint());
+        assert_ne!(base.epoch("a"), changed.epoch("a"));
+        // An earlier duplicate becoming effective changes the epoch.
+        let shadowed = map("[a]: /url\n[a]: /second\n");
+        assert_eq!(base.epoch("a"), shadowed.epoch("a"));
+        let unshadowed = map("[a]: /second\n");
+        assert_ne!(shadowed.epoch("a"), unshadowed.epoch("a"));
+    }
+
+    #[test]
+    fn missing_labels_have_no_entry() {
+        let definitions = map("[a]: /url\n");
+        assert!(definitions.get("b").is_none());
+        assert_eq!(definitions.epoch("b"), None);
+        assert_eq!(DefinitionMap::new().fingerprint(), map("").fingerprint());
+        assert!(DefinitionMap::new().is_empty());
+    }
+
+    #[test]
+    fn iter_is_in_normalized_label_order() {
+        let definitions = map("[B]: /b\n\n[a]: /a\n");
+        let labels: Vec<&str> = definitions.iter().map(|(label, _)| label).collect();
+        assert_eq!(labels, vec!["a", "B"]);
+    }
+}

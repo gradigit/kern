@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 
 use kern_core::block_index::{BlockIndex, BlockKind};
 use kern_core::count_events;
-use kern_core::parse_inlines;
+use kern_core::parse_inlines_with;
 use kern_core::rng::SplitMix64;
+use kern_core::DefinitionMap;
 use ropey::Rope;
 
 pub const EDITS: usize = 2000;
@@ -27,6 +28,32 @@ pub const EDIT_SEED: u64 = 0xB0FF_5EED;
 /// "visible-ish" block count, spread across block families (see
 /// [`inline_sample_blocks`]).
 pub const INLINE_BLOCKS: usize = 200;
+
+/// A small reference-link section measured together with the stratified
+/// fixture sample.
+///
+/// The benchmark fixture contains no reference links, so without this section
+/// `inline_parse_ms` would never exercise document-scoped definition
+/// resolution (full, collapsed, shortcut and image references, a definition
+/// inside a container, and a missing reference that must stay plain text).
+///
+/// This changes what `inline_parse_ms` measures compared to KU-win-005 (the
+/// fixture sample plus this section); with no stored baseline its absolute
+/// value is not comparable across units. The definition maps are built outside
+/// the timed region - `inline_parse_ms` measures resolution, and the
+/// O(document) map build is cached per revision by `BlockIndex::definitions`.
+const REFERENCE_SECTION: &str = "\
+[bench-ref]: https://example.com/bench \"Bench\"
+[bench-img]: bench.png
+
+See [the bench docs][bench-ref], [bench-ref][], [bench-ref] and
+![bench logo][bench-img] plus a [missing][nowhere] reference.
+
+> [quoted-ref]: /quoted
+> quoted [bench-ref] and [quoted-ref] and ![logo][BENCH-IMG]
+
+- listed [bench-ref]
+";
 
 /// Block families the inline sample is stratified across.
 const INLINE_FAMILIES: usize = 7;
@@ -173,11 +200,18 @@ pub struct Workload {
     edits: Vec<Edit>,
     /// Base index for the incremental-reparse metric.
     reparse_index: BlockIndex,
+    /// Document-scoped definitions of `reparse_index`, shared by every
+    /// sampled inline parse.
+    definitions: DefinitionMap,
     /// The single mid-document paragraph edit measured by
     /// `incremental_reparse_ms`.
     reparse_edit: (Range<usize>, &'static str),
     /// Stratified block indices measured by `inline_parse_ms`.
     inline_blocks: Vec<usize>,
+    /// The fixed reference-link section and its definitions, measured
+    /// together with the stratified sample.
+    reference_index: BlockIndex,
+    reference_definitions: DefinitionMap,
     pub doc_bytes: usize,
     pub doc_chars: usize,
     pub doc_lines: usize,
@@ -195,14 +229,20 @@ impl Workload {
         let edits = generate_edits(doc_chars, edit_count, seed);
         let equivalence = check_equivalence(&text, &edits);
         let reparse_index = BlockIndex::new(&text);
+        let definitions = DefinitionMap::from_index(&reparse_index);
         let reparse_edit = mid_document_paragraph_edit(&reparse_index);
         let inline_blocks = inline_sample_blocks(&reparse_index);
+        let reference_index = BlockIndex::new(REFERENCE_SECTION);
+        let reference_definitions = DefinitionMap::from_index(&reference_index);
         Self {
             text,
             edits,
             reparse_index,
+            definitions,
             reparse_edit,
             inline_blocks,
+            reference_index,
+            reference_definitions,
             doc_bytes,
             doc_chars,
             doc_lines,
@@ -241,16 +281,25 @@ impl Workload {
             repetitions,
         });
 
-        // Inline spans for the stratified sample of INLINE_BLOCKS blocks: the
-        // per-block work a renderer does for visible-ish content. The index is
-        // shared with the incremental-reparse metric and is built outside the
+        // Inline spans for the stratified sample of INLINE_BLOCKS blocks plus
+        // the fixed reference-link section: the per-block work a renderer does
+        // for visible-ish content, including document-scoped reference
+        // resolution. The indexes and definition maps are built outside the
         // timer; only the per-block inline parse is measured.
         let inline_blocks = &self.inline_blocks;
+        let definitions = &self.definitions;
+        let reference_index = &self.reference_index;
+        let reference_definitions = &self.reference_definitions;
         let (duration, repetitions) = timed_batch(|| {
             let started = Instant::now();
             let mut span_count = 0usize;
             for &block_index in inline_blocks {
-                span_count += parse_inlines(&self.reparse_index, block_index).len();
+                span_count +=
+                    parse_inlines_with(&self.reparse_index, block_index, definitions).len();
+            }
+            for block_index in 0..reference_index.blocks().len() {
+                span_count +=
+                    parse_inlines_with(reference_index, block_index, reference_definitions).len();
             }
             black_box(span_count);
             started.elapsed()
@@ -549,6 +598,47 @@ mod tests {
         assert_eq!(sample.len(), INLINE_BLOCKS);
         // Not the first N blocks: the sample reaches the end of the document.
         assert!(sample.last().is_some_and(|&last| last > INLINE_BLOCKS));
+    }
+
+    #[test]
+    fn reference_section_exercises_reference_resolution() {
+        let index = BlockIndex::new(REFERENCE_SECTION);
+        let definitions = DefinitionMap::from_index(&index);
+        assert_eq!(definitions.len(), 3, "{definitions:?}");
+        assert!(definitions.get("bench-ref").is_some());
+        assert!(definitions.get("BENCH-IMG").is_some());
+        // The quoted definition is document-scoped from inside its container.
+        assert!(definitions.get("quoted-ref").is_some());
+        assert_eq!(
+            definitions.get("quoted-ref").unwrap().destination,
+            "/quoted"
+        );
+
+        let spans: Vec<kern_core::InlineSpan> = (0..index.blocks().len())
+            .flat_map(|block| parse_inlines_with(&index, block, &definitions))
+            .collect();
+        let links = spans
+            .iter()
+            .filter(|span| span.kind == kern_core::InlineKind::Link)
+            .count();
+        let images = spans
+            .iter()
+            .filter(|span| span.kind == kern_core::InlineKind::Image)
+            .count();
+        assert_eq!(links, 6, "{spans:?}");
+        assert_eq!(images, 2, "{spans:?}");
+
+        // The undefined reference stays plain text: no span touches it.
+        let missing = REFERENCE_SECTION
+            .find("[missing][nowhere]")
+            .expect("in section");
+        let missing = missing..missing + "[missing][nowhere]".len();
+        assert!(
+            spans
+                .iter()
+                .all(|span| span.range.end <= missing.start || missing.end <= span.range.start),
+            "{spans:?}"
+        );
     }
 
     #[test]

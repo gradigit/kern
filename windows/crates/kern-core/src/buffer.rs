@@ -171,6 +171,12 @@ impl TextBuffer {
         self.rope.char_to_byte(char_idx.min(self.len_chars()))
     }
 
+    /// Char offset of UTF-8 byte `byte_idx` (clamped), the inverse of
+    /// [`char_to_byte`](Self::char_to_byte).
+    pub fn byte_to_char(&self, byte_idx: usize) -> usize {
+        self.rope.byte_to_char(byte_idx.min(self.len_bytes()))
+    }
+
     /// UTF-16 code unit offset of char `char_idx` (clamped).
     pub fn char_to_utf16(&self, char_idx: usize) -> usize {
         self.rope.char_to_utf16_cu(char_idx.min(self.len_chars()))
@@ -343,6 +349,15 @@ mod tests {
         assert_eq!(buffer.char_to_byte(5), 11);
         // Clamps instead of panicking.
         assert_eq!(buffer.char_to_byte(99), buffer.len_bytes());
+
+        // byte_to_char is its inverse at every char boundary.
+        for char_idx in 0..=buffer.len_chars() {
+            let byte = buffer.char_to_byte(char_idx);
+            assert_eq!(buffer.byte_to_char(byte), char_idx);
+        }
+        // Bytes inside a multibyte char map to the char containing them.
+        assert_eq!(buffer.byte_to_char(2), 1); // inside 'é' (bytes 1..3)
+        assert_eq!(buffer.byte_to_char(99), buffer.len_chars());
     }
 
     #[test]

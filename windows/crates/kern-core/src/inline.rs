@@ -23,12 +23,26 @@
 //! Ranges are absolute UTF-8 **byte** offsets into the document indexed by
 //! the [`BlockIndex`] (not offsets into the block), so `&document[span.range]`
 //! is always the source of that span.
+//!
+//! # Reference links
+//!
+//! Link reference definitions are document-global, so a block parsed in
+//! isolation cannot resolve `[foo]` against `[foo]: /url` in another block.
+//! [`parse_inlines`] therefore resolves against the document's
+//! [`DefinitionMap`](crate::DefinitionMap) (cached on the [`BlockIndex`]) and
+//! hands the labels the block could not resolve to pulldown-cmark's
+//! broken-link callback: full (`[foo][bar]`), collapsed (`[foo][]`), shortcut
+//! (`[foo]`) and image (`![alt][ref]`) references become ordinary
+//! [`InlineKind::Link`] / [`InlineKind::Image`] spans over the whole reference
+//! construct, and a label with no definition produces no span. Callers that
+//! already hold a map can share it with [`parse_inlines_with`].
 
 use std::ops::Range;
 
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{BrokenLink, BrokenLinkCallback, CowStr, Event, Parser, Tag, TagEnd};
 
 use crate::block_index::BlockIndex;
+use crate::definitions::DefinitionMap;
 use crate::parser::GFM_OPTIONS;
 
 /// Kind of inline construct a span belongs to.
@@ -40,9 +54,11 @@ pub enum InlineKind {
     Strong,
     /// Code span, backticks included.
     Code,
-    /// Inline link `[label](dest "title")`.
+    /// Link, inline `[label](dest "title")` or reference `[label][ref]` /
+    /// `[label][]` / `[label]`.
     Link,
-    /// Image `![alt](src "title")`.
+    /// Image, inline `![alt](src "title")` or reference `![alt][ref]` /
+    /// `![alt][]` / `![alt]`.
     Image,
     /// Autolink `<https://example.com>` or `<user@example.com>`.
     Autolink,
@@ -78,20 +94,47 @@ impl InlineSpan {
 /// Returns an empty vector when the index has no such block. `block_index`
 /// addresses [`BlockIndex::blocks`] (the block's position in document order);
 /// spans are returned in document byte offsets.
+///
+/// The document's reference definitions come from
+/// [`BlockIndex::definitions`], which builds them once per document revision:
+/// walking every block costs one map build, not one per block.
 pub fn parse_inlines(index: &BlockIndex, block_index: usize) -> Vec<InlineSpan> {
+    parse_inlines_with(index, block_index, index.definitions())
+}
+
+/// [`parse_inlines`] with a prebuilt definition map.
+///
+/// `definitions` must have been built from the same document as `index`
+/// (see [`DefinitionMap::from_index`]); a stale map resolves against old
+/// labels, which is exactly what [`Definition::epoch`](crate::Definition::epoch)
+/// lets a cache detect.
+pub fn parse_inlines_with(
+    index: &BlockIndex,
+    block_index: usize,
+    definitions: &DefinitionMap,
+) -> Vec<InlineSpan> {
     let Some(block) = index.blocks().get(block_index) else {
         return Vec::new();
     };
     let buffer = index.text_buffer();
     let source = buffer.slice(block.range.clone());
     let start_byte = buffer.char_to_byte(block.range.start);
-    parse_inlines_in_block(&source, start_byte)
+    parse_inlines_in_block_with(&source, start_byte, definitions)
 }
 
 impl BlockIndex {
     /// Convenience for [`parse_inlines`] on this index.
     pub fn parse_inlines(&self, block_index: usize) -> Vec<InlineSpan> {
         parse_inlines(self, block_index)
+    }
+
+    /// Convenience for [`parse_inlines_with`] on this index.
+    pub fn parse_inlines_with(
+        &self,
+        block_index: usize,
+        definitions: &DefinitionMap,
+    ) -> Vec<InlineSpan> {
+        parse_inlines_with(self, block_index, definitions)
     }
 }
 
@@ -101,8 +144,39 @@ impl BlockIndex {
 /// Ranges are shifted by `start_byte`, so the result is already in document
 /// coordinates. This is the block-independent half of [`parse_inlines`],
 /// exposed for callers that hold a slice of the document rather than a
-/// [`BlockIndex`].
+/// [`BlockIndex`]. Reference definitions are unknown here, so reference links
+/// stay unresolved; use [`parse_inlines_in_block_with`] to supply them.
 pub fn parse_inlines_in_block(source: &str, start_byte: usize) -> Vec<InlineSpan> {
+    fold_events(source, Parser::new_ext(source, GFM_OPTIONS), start_byte)
+}
+
+/// [`parse_inlines_in_block`] resolving reference links against `definitions`.
+pub fn parse_inlines_in_block_with(
+    source: &str,
+    start_byte: usize,
+    definitions: &DefinitionMap,
+) -> Vec<InlineSpan> {
+    let callback = |link: BrokenLink<'_>| -> Option<(CowStr<'_>, CowStr<'_>)> {
+        definitions.get(link.reference.as_ref()).map(|definition| {
+            (
+                CowStr::from(definition.destination.clone()),
+                CowStr::from(definition.title.clone().unwrap_or_default()),
+            )
+        })
+    };
+    fold_events(
+        source,
+        Parser::new_with_broken_link_callback(source, GFM_OPTIONS, Some(callback)),
+        start_byte,
+    )
+}
+
+/// Fold the events of `parser` into [`InlineSpan`]s (see the module docs).
+fn fold_events<'a, F: BrokenLinkCallback<'a>>(
+    source: &str,
+    parser: Parser<'a, F>,
+    start_byte: usize,
+) -> Vec<InlineSpan> {
     let mut frames: Vec<Frame> = Vec::new();
     let mut roots: Vec<usize> = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
@@ -111,7 +185,7 @@ pub fn parse_inlines_in_block(source: &str, start_byte: usize) -> Vec<InlineSpan
     // Start offsets of the open code/HTML blocks, closed by their `End`.
     let mut raw_blocks: Vec<usize> = Vec::new();
 
-    for (event, range) in Parser::new_ext(source, GFM_OPTIONS).into_offset_iter() {
+    for (event, range) in parser.into_offset_iter() {
         match event {
             Event::Start(tag) => match tag {
                 Tag::CodeBlock(_) | Tag::HtmlBlock => raw_blocks.push(range.start),

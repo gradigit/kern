@@ -9,3 +9,4 @@ description = "Portable text-buffer and Markdown parsing core for the Windows Ke
 [dependencies]
 ropey.workspace = true
 pulldown-cmark.workspace = true
+unicase = "2.10"
