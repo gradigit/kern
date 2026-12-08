@@ -314,9 +314,17 @@ impl Workload {
             repetitions,
         });
 
-        // The same sweep through a warmed `InlineCache`: every lookup is a hit,
-        // so this is the re-render cost. Populating the cache happens outside
-        // the timer of each repetition.
+        // The same sweep through a warmed `InlineCache`: every lookup in the
+        // timed region must be a hit, so this is the re-render cost.
+        //
+        // Population (parsing every sampled block into the cache) happens
+        // inside the repetition but outside the timer: each repetition pays
+        // the full cold parse cost in wall time, while the sample measures
+        // only the hit path. The cache is sized to exactly the number of
+        // entries populated, and the misses recorded during the timed sweep
+        // are checked afterwards so a capacity or key regression cannot turn
+        // this metric into a mixed hit/miss number.
+        let mut timed_sweep_misses = 0u64;
         let (duration, repetitions) = timed_batch(|| {
             let mut cache =
                 InlineCache::with_capacity(inline_blocks.len() + reference_index.blocks().len());
@@ -326,6 +334,7 @@ impl Workload {
             for block_index in 0..reference_index.blocks().len() {
                 cache.parse(reference_index, block_index);
             }
+            let misses_before = cache.misses();
             let started = Instant::now();
             let mut span_count = 0usize;
             for &block_index in inline_blocks {
@@ -335,8 +344,16 @@ impl Workload {
                 span_count += cache.parse(reference_index, block_index).len();
             }
             black_box(span_count);
-            started.elapsed()
+            let elapsed = started.elapsed();
+            timed_sweep_misses += cache.misses() - misses_before;
+            elapsed
         })?;
+        if timed_sweep_misses != 0 {
+            return Err(format!(
+                "inline_cache_hit_ms recorded {timed_sweep_misses} cache misses in its timed \
+                 sweep; the metric must measure hits only"
+            ));
+        }
         samples.push(Sample {
             metric: Metric::InlineCacheHit,
             duration,
@@ -685,6 +702,20 @@ mod tests {
             assert!(!sample.duration.is_zero());
             assert!(sample.repetitions >= 1);
         }
+    }
+
+    #[test]
+    fn inline_cache_hit_sweep_records_no_misses() {
+        // `run_once` errors when the timed cache sweep records a miss, so this
+        // pins that the metric really measures the hit path.
+        let workload = Workload::new(
+            "hello *world*\n\nsecond `code`\n".to_string(),
+            10,
+            EDIT_SEED,
+        );
+        workload
+            .run_once()
+            .expect("the inline cache hit sweep must not miss");
     }
 
     #[test]

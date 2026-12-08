@@ -25,4 +25,4 @@ Goal: a Windows-native WYSIWYG Markdown editor that is the fastest WYSIWYG Markd
 | KU-win-004 | Block index + incremental Markdown reparser with an incremental == full invariant | accepted (5da14ad) |
 | KU-win-005 | Block model v2 (leaf kind, content hash) + inline spans with tiling oracle | accepted (f89612c) |
 | KU-win-006 | Document-scoped reference definitions + cross-block reference links | accepted (42e648b) |
-| KU-win-007 | Bounded inline span cache keyed by block hash + definitions fingerprint | provisional (review pending) |
+| KU-win-007 | Bounded inline span cache keyed by block hash + definitions fingerprint | accepted |
