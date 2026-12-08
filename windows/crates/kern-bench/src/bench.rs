@@ -23,6 +23,7 @@ use kern_core::parse_inline_tree_with;
 use kern_core::parse_inlines_with;
 use kern_core::rng::SplitMix64;
 use kern_core::DefinitionMap;
+use kern_core::DisplayMap;
 use kern_core::InlineCache;
 use kern_core::Reveal;
 use ropey::Rope;
@@ -179,6 +180,7 @@ pub enum Metric {
     InlineCacheHit,
     DecorationUncached,
     DecorationCacheHit,
+    DisplayMap,
     IncrementalReparse,
     EditRope,
     EditFlatString,
@@ -187,7 +189,7 @@ pub enum Metric {
 
 impl Metric {
     /// Every metric, in execution order.
-    pub const ALL: [Metric; 11] = [
+    pub const ALL: [Metric; 12] = [
         Self::RopeBuild,
         Self::Parse,
         Self::InlineParse,
@@ -195,6 +197,7 @@ impl Metric {
         Self::InlineCacheHit,
         Self::DecorationUncached,
         Self::DecorationCacheHit,
+        Self::DisplayMap,
         Self::IncrementalReparse,
         Self::EditRope,
         Self::EditFlatString,
@@ -211,6 +214,7 @@ impl Metric {
             Self::InlineCacheHit => "inline_cache_hit_ms",
             Self::DecorationUncached => "decoration_uncached_ms",
             Self::DecorationCacheHit => "decoration_cache_hit_ms",
+            Self::DisplayMap => "display_map_ms",
             Self::IncrementalReparse => "incremental_reparse_ms",
             Self::EditRope => "edit_rope_ms",
             Self::EditFlatString => "edit_flat_string_incl_utf8_index_ms",
@@ -499,6 +503,53 @@ impl Workload {
             repetitions,
         });
 
+        // Display maps over the same sampled blocks and reveals, through a
+        // warmed `InlineCache` (the KU-win-011 cached-decoration path). The
+        // cache is populated inside the repetition but outside the timer, and
+        // the timed sweep must record zero misses; the measured part is the
+        // cached decoration walk plus the display build (entry walk, line table
+        // and the two coordinate spaces).
+        let display_sample: Vec<(&BlockIndex, usize, Reveal)> = decorate_blocks
+            .iter()
+            .map(|&(block_index, reveal)| (&self.reparse_index, block_index, reveal))
+            .chain(
+                reference_decorate_blocks
+                    .iter()
+                    .map(|&(block_index, reveal)| (reference_index, block_index, reveal)),
+            )
+            .collect();
+        let mut timed_display_misses = 0u64;
+        let (duration, repetitions) = timed_batch(|| {
+            let mut cache = InlineCache::with_capacity(display_sample.len());
+            for &(index, block_index, _) in &display_sample {
+                cache.parse_tree(index, block_index);
+            }
+            let misses_before = cache.misses();
+            let started = Instant::now();
+            let mut display_units = 0usize;
+            let mut base = 0usize;
+            for &(index, block_index, reveal) in &display_sample {
+                let map = DisplayMap::build_cached(&mut cache, index, block_index, reveal, base);
+                display_units += map.display_len();
+                base = map.display().end;
+            }
+            black_box(display_units);
+            let elapsed = started.elapsed();
+            timed_display_misses += cache.misses() - misses_before;
+            elapsed
+        })?;
+        if timed_display_misses != 0 {
+            return Err(format!(
+                "display_map_ms recorded {timed_display_misses} cache misses in its timed \
+                 sweep; the metric must measure the cached path"
+            ));
+        }
+        samples.push(Sample {
+            metric: Metric::DisplayMap,
+            duration,
+            repetitions,
+        });
+
         // One paragraph edit through the incremental block index: the
         // paragraph nearest the document midpoint. The base index is cloned
         // outside the timed region, so the sample is just the edit +
@@ -748,6 +799,7 @@ mod tests {
                 "inline_cache_hit_ms",
                 "decoration_uncached_ms",
                 "decoration_cache_hit_ms",
+                "display_map_ms",
                 "incremental_reparse_ms",
                 "edit_rope_ms",
                 "edit_flat_string_incl_utf8_index_ms",

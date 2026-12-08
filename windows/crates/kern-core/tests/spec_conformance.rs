@@ -45,6 +45,7 @@ use std::path::{Path, PathBuf};
 use kern_core::decoration::{
     decorate_block, BlockMarkerRole, DecorationPiece, PieceKind, Reveal, WidgetKind,
 };
+use kern_core::display::{Affinity, DisplayKind, DisplayMap, LineBreak};
 use kern_core::{parse_inline_tree, BlockIndex, BlockKind, ContainerKind, InlineParse};
 use pulldown_cmark::{Event, Options, Parser};
 use serde_json::{json, Value};
@@ -85,6 +86,60 @@ struct SpecExample {
     markdown: String,
 }
 
+/// Aggregate counts for the display-map half of the report.
+#[derive(Debug, Default, Clone, Copy)]
+struct DisplayStats {
+    maps: usize,
+    entries: usize,
+    text_entries: usize,
+    hidden_entries: usize,
+    widget_entries: usize,
+    break_entries: usize,
+    hidden_breaks: usize,
+    lines: usize,
+    units: usize,
+    max_units: usize,
+    astral_text_entries: usize,
+}
+
+impl DisplayStats {
+    fn add(&mut self, other: DisplayStats) {
+        self.maps += other.maps;
+        self.entries += other.entries;
+        self.text_entries += other.text_entries;
+        self.hidden_entries += other.hidden_entries;
+        self.widget_entries += other.widget_entries;
+        self.break_entries += other.break_entries;
+        self.hidden_breaks += other.hidden_breaks;
+        self.lines += other.lines;
+        self.units += other.units;
+        self.max_units = self.max_units.max(other.max_units);
+        self.astral_text_entries += other.astral_text_entries;
+    }
+}
+
+impl fmt::Display for DisplayStats {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "maps={} entries={} text_entries={} hidden_entries={} widget_entries={} \
+             break_entries={} hidden_breaks={} lines={} units={} max_units={} \
+             astral_text_entries={}",
+            self.maps,
+            self.entries,
+            self.text_entries,
+            self.hidden_entries,
+            self.widget_entries,
+            self.break_entries,
+            self.hidden_breaks,
+            self.lines,
+            self.units,
+            self.max_units,
+            self.astral_text_entries,
+        )
+    }
+}
+
 /// Aggregate counts for the report. Only the no-caret decoration is counted
 /// in the piece counters; `caret_runs` counts every decoration checked.
 #[derive(Debug, Default, Clone, Copy)]
@@ -101,6 +156,7 @@ struct Stats {
     hidden_block_bytes: usize,
     widgets: usize,
     definition_spans: usize,
+    display: DisplayStats,
 }
 
 impl Stats {
@@ -117,6 +173,7 @@ impl Stats {
         self.hidden_block_bytes += other.hidden_block_bytes;
         self.widgets += other.widgets;
         self.definition_spans += other.definition_spans;
+        self.display.add(other.display);
     }
 }
 
@@ -307,6 +364,371 @@ fn is_hidden(piece: &DecorationPiece) -> bool {
         piece.kind,
         PieceKind::Hidden { .. } | PieceKind::HiddenBlock { .. }
     )
+}
+
+/// Number of UTF-16 code units in `text`.
+fn utf16_len(text: &str) -> usize {
+    text.chars().map(char::len_utf16).sum()
+}
+
+/// The display offset of the pair start when `offset` falls inside a surrogate
+/// pair (two UTF-16 units of one source char).
+fn mid_surrogate(source: &str, map: &DisplayMap, offset: usize) -> Option<usize> {
+    for entry in map.entries() {
+        if !(entry.display.start < offset && offset < entry.display.end) {
+            continue;
+        }
+        if !matches!(
+            entry.kind,
+            DisplayKind::Text { .. } | DisplayKind::LineBreak
+        ) {
+            continue;
+        }
+        let target = offset - entry.display.start;
+        let mut accumulated = 0usize;
+        for (_, ch) in source[entry.source.clone()].char_indices() {
+            if accumulated + ch.len_utf16() > target {
+                return Some(entry.display.start + accumulated);
+            }
+            accumulated += ch.len_utf16();
+            if accumulated == target {
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// Check the display map of one decorated block and return its counts.
+///
+/// - entries tile the block source and display ranges in order with the
+///   documented widths (`Text` = UTF-16 length, `Hidden` = 0, `Widget` = 1,
+///   `LineBreak` = 0 or the UTF-16 length of its source);
+/// - lines tile the block around every newline outside a widget, the content
+///   is nested and the break kind matches the source;
+/// - the forward map is monotone, the inverse is ordered, and source
+///   positions outside hidden/widget interiors round trip; every display
+///   offset round trips except the second half of a surrogate pair, which
+///   clamps to the pair start.
+fn check_display_map(
+    source: &str,
+    block_range: &Range<usize>,
+    pieces: &[DecorationPiece],
+) -> Result<DisplayStats, String> {
+    let map = DisplayMap::from_pieces(&source[block_range.clone()], block_range.clone(), pieces, 0);
+    let mut stats = DisplayStats {
+        maps: 1,
+        entries: map.entries().len(),
+        lines: map.lines().len(),
+        units: map.display_len(),
+        max_units: map.display_len(),
+        ..DisplayStats::default()
+    };
+
+    let mut src = block_range.start;
+    let mut disp = map.display().start;
+    for entry in map.entries() {
+        if entry.source.start != src {
+            return Err(format!(
+                "entry {:?} does not continue from {src}",
+                entry.source
+            ));
+        }
+        if entry.source.start >= entry.source.end {
+            return Err(format!("empty source entry {:?}", entry.source));
+        }
+        if entry.source.end > block_range.end {
+            return Err(format!("entry {:?} outside {block_range:?}", entry.source));
+        }
+        if !source.is_char_boundary(entry.source.start)
+            || !source.is_char_boundary(entry.source.end)
+        {
+            return Err(format!("entry {:?} splits a char", entry.source));
+        }
+        if entry.display.start != disp {
+            return Err(format!(
+                "entry {:?} display {:?} does not continue from {disp}",
+                entry.source, entry.display
+            ));
+        }
+        if entry.display.end < entry.display.start {
+            return Err(format!("inverted display range {:?}", entry.display));
+        }
+        let width = entry.display.end - entry.display.start;
+        let slice = &source[entry.source.clone()];
+        match &entry.kind {
+            DisplayKind::Text { .. } => {
+                stats.text_entries += 1;
+                if slice.chars().any(|ch| ch.len_utf16() == 2) {
+                    stats.astral_text_entries += 1;
+                }
+                if width != utf16_len(slice) {
+                    return Err(format!(
+                        "text entry {:?} has width {width}, not its UTF-16 length {}",
+                        entry.source,
+                        utf16_len(slice)
+                    ));
+                }
+            }
+            DisplayKind::Hidden => {
+                stats.hidden_entries += 1;
+                if width != 0 {
+                    return Err(format!("hidden entry {:?} has width {width}", entry.source));
+                }
+            }
+            DisplayKind::Widget { .. } => {
+                stats.widget_entries += 1;
+                if width != 1 {
+                    return Err(format!("widget {:?} has width {width}", entry.source));
+                }
+            }
+            DisplayKind::LineBreak => {
+                stats.break_entries += 1;
+                if width == 0 {
+                    stats.hidden_breaks += 1;
+                }
+                if !slice.ends_with('\n') {
+                    return Err(format!("break entry {:?} has no newline", entry.source));
+                }
+                if width != 0 && width != utf16_len(slice) {
+                    return Err(format!(
+                        "break entry {:?} has width {width}, not 0 or {}",
+                        entry.source,
+                        utf16_len(slice)
+                    ));
+                }
+            }
+        }
+        src = entry.source.end;
+        disp = entry.display.end;
+    }
+    if src != block_range.end {
+        return Err(format!("entries stop at {src}, expected {block_range:?}"));
+    }
+    if disp != map.display().end {
+        return Err(format!(
+            "display stops at {disp}, expected {}",
+            map.display().end
+        ));
+    }
+    // Entries refine the input pieces: each piece is exactly covered by whole
+    // consecutive entries, and a widget is exactly one entry.
+    let mut entry_index = 0usize;
+    for piece in pieces {
+        let mut cursor = piece.range.start;
+        while cursor < piece.range.end {
+            let Some(entry) = map.entries().get(entry_index) else {
+                return Err(format!("entries end inside piece {piece:?}"));
+            };
+            if entry.source.start != cursor {
+                return Err(format!(
+                    "entry {:?} does not continue piece {piece:?}",
+                    entry.source
+                ));
+            }
+            if entry.source.end > piece.range.end {
+                return Err(format!(
+                    "entry {:?} straddles the end of piece {piece:?}",
+                    entry.source
+                ));
+            }
+            match (&piece.kind, &entry.kind) {
+                (PieceKind::Widget { .. }, DisplayKind::Widget { .. }) => {
+                    if entry.source != piece.range {
+                        return Err(format!("widget piece {piece:?} is not one entry"));
+                    }
+                }
+                (PieceKind::Widget { .. }, other) => {
+                    return Err(format!("widget piece became {other:?}"));
+                }
+                (_, DisplayKind::Widget { .. }) => {
+                    return Err(format!(
+                        "non-widget piece {:?} became a widget",
+                        piece.range
+                    ));
+                }
+                (
+                    PieceKind::Hidden { .. } | PieceKind::HiddenBlock { .. },
+                    DisplayKind::Text { .. },
+                ) => {
+                    return Err(format!("hidden piece {:?} produced text", piece.range));
+                }
+                _ => {}
+            }
+            entry_index += 1;
+            cursor = entry.source.end;
+        }
+    }
+    if entry_index != map.entries().len() {
+        return Err(format!(
+            "{} entries outlive the pieces",
+            map.entries().len() - entry_index
+        ));
+    }
+
+    let mut line_src = block_range.start;
+    let mut line_disp = map.display().start;
+    let mut breaks = 0usize;
+    for (i, line) in map.lines().iter().enumerate() {
+        if line.source.start != line_src {
+            return Err(format!(
+                "line {i} starts at {:?}, not {line_src}",
+                line.source
+            ));
+        }
+        if line.display.start != line_disp {
+            return Err(format!(
+                "line {i} display starts at {:?}, not {line_disp}",
+                line.display
+            ));
+        }
+        if line.source.start >= line.source.end {
+            return Err(format!("line {i} is empty"));
+        }
+        if line.content_source.start != line.source.start
+            || line.content_source.end > line.source.end
+        {
+            return Err(format!(
+                "line {i} content {:?} not nested",
+                line.content_source
+            ));
+        }
+        if line.content_display.start != line.display.start
+            || line.content_display.end > line.display.end
+        {
+            return Err(format!(
+                "line {i} content display {:?} not nested",
+                line.content_display
+            ));
+        }
+        let break_source = &source[line.content_source.end..line.source.end];
+        match line.break_kind {
+            LineBreak::None => {
+                if i + 1 != map.lines().len() {
+                    return Err(format!("line {i} has no break but is not last"));
+                }
+                if !break_source.is_empty() {
+                    return Err(format!("last line {i} has break source {break_source:?}"));
+                }
+            }
+            LineBreak::Lf => {
+                if break_source != "\n" {
+                    return Err(format!("line {i} LF break is {break_source:?}"));
+                }
+                breaks += 1;
+            }
+            LineBreak::CrLf => {
+                if break_source != "\r\n" {
+                    return Err(format!("line {i} CRLF break is {break_source:?}"));
+                }
+                breaks += 1;
+            }
+        }
+        line_src = line.source.end;
+        line_disp = line.display.end;
+    }
+    if line_src != block_range.end {
+        return Err(format!(
+            "lines stop at {line_src}, expected {block_range:?}"
+        ));
+    }
+    if line_disp != map.display().end {
+        return Err(format!("line display stops at {line_disp}"));
+    }
+    let tail = usize::from(
+        map.entries()
+            .last()
+            .is_some_and(|entry| !matches!(entry.kind, DisplayKind::LineBreak)),
+    );
+    if map.lines().len() != breaks + tail {
+        return Err(format!(
+            "{} lines for {breaks} breaks and tail {tail}",
+            map.lines().len()
+        ));
+    }
+    for entry in map.entries() {
+        if !matches!(entry.kind, DisplayKind::Widget { .. }) {
+            continue;
+        }
+        for line in map.lines() {
+            if entry.source.start < line.source.start && line.source.start < entry.source.end {
+                return Err(format!(
+                    "line boundary {:?} inside widget {:?}",
+                    line.source, entry.source
+                ));
+            }
+        }
+    }
+
+    let block = map.block();
+    let mut offsets: Vec<usize> = source[block.clone()]
+        .char_indices()
+        .map(|(offset, _)| block.start + offset)
+        .collect();
+    offsets.push(block.end);
+    for offset in offsets {
+        let before = map.source_to_display(offset, Affinity::Before);
+        let after = map.source_to_display(offset, Affinity::After);
+        if before > after {
+            return Err(format!("affinity inverts the forward map at {offset}"));
+        }
+        let entry = map.entry_at_source(offset).map(|i| &map.entries()[i]);
+        let widget_inside = entry.is_some_and(|entry| {
+            matches!(entry.kind, DisplayKind::Widget { .. })
+                && entry.source.start < offset
+                && offset < entry.source.end
+        });
+        if widget_inside {
+            if after != before + 1 {
+                return Err(format!("widget interior {offset} does not jump by one"));
+            }
+            continue;
+        }
+        if before != after {
+            return Err(format!("affinity changed a non-widget offset {offset}"));
+        }
+        let inv_before = map.display_to_source_with(before, Affinity::Before);
+        let inv_after = map.display_to_source_with(before, Affinity::After);
+        if !(inv_before <= offset && offset <= inv_after) {
+            return Err(format!(
+                "source {offset} outside its preimage [{inv_before}, {inv_after}]"
+            ));
+        }
+        let visible = entry.is_some_and(|entry| !entry.display.is_empty());
+        if visible && inv_before != offset && inv_after != offset {
+            return Err(format!(
+                "visible source {offset} does not round trip ([{inv_before}, {inv_after}])"
+            ));
+        }
+    }
+
+    for offset in map.display() {
+        let inv_before = map.display_to_source_with(offset, Affinity::Before);
+        let inv_after = map.display_to_source_with(offset, Affinity::After);
+        if inv_before > inv_after {
+            return Err(format!("preimages are inverted at display {offset}"));
+        }
+        let forward_before = map.source_to_display(inv_before, Affinity::Before);
+        let forward_after = map.source_to_display(inv_after, Affinity::After);
+        match mid_surrogate(source, &map, offset) {
+            Some(pair_start) => {
+                if forward_before != pair_start || forward_after != pair_start {
+                    return Err(format!(
+                        "surrogate clamp at {offset}: {forward_before}, {forward_after}"
+                    ));
+                }
+            }
+            None => {
+                if forward_before != offset || forward_after != offset {
+                    return Err(format!(
+                        "display {offset} does not round trip: {forward_before}, {forward_after}"
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(stats)
 }
 
 /// Every hidden byte must be syntax according to the independent pulldown
@@ -783,6 +1205,13 @@ fn check_example(ex: &SpecExample) -> Result<Stats, Vec<String>> {
                 fail!("block {block_index} caret {caret:?}: {err}");
                 continue;
             }
+            match check_display_map(source, &block_range, &pieces) {
+                Ok(display) => stats.display.add(display),
+                Err(err) => {
+                    fail!("block {block_index} caret {caret:?}: display: {err}");
+                    continue;
+                }
+            }
             match caret {
                 None => {
                     stats.pieces += pieces.len();
@@ -858,8 +1287,10 @@ fn every_spec_example_decorates_without_panicking_or_losing_an_invariant() {
     for (corpus, stats) in &per_corpus {
         total.add(*stats);
         eprintln!("SPEC-CONFORMANCE {corpus} {stats}");
+        eprintln!("SPEC-CONFORMANCE-DISPLAY {corpus} {}", stats.display);
     }
     eprintln!("SPEC-CONFORMANCE total {total}");
+    eprintln!("SPEC-CONFORMANCE-DISPLAY total {}", total.display);
 
     assert!(
         failures.is_empty(),
@@ -872,6 +1303,15 @@ fn every_spec_example_decorates_without_panicking_or_losing_an_invariant() {
     assert!(total.hidden_block_bytes > 0, "no block markers found");
     assert!(total.definition_spans > 0, "no reference definitions found");
     assert!(total.widgets > 0, "no image widgets found");
+    assert!(total.display.maps > 0, "no display maps built");
+    assert!(
+        total.display.widget_entries > 0,
+        "no widget entries in the display maps"
+    );
+    assert!(
+        total.display.hidden_breaks > 0,
+        "no hidden line breaks in the display maps"
+    );
 }
 
 // ---------------------------------------------------------------------------

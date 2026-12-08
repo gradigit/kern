@@ -12,6 +12,7 @@ pub mod buffer;
 pub mod cache;
 pub mod decoration;
 pub mod definitions;
+pub mod display;
 pub mod inline;
 pub mod parser;
 pub mod rng;
@@ -24,6 +25,7 @@ pub use decoration::{
     Reveal, StyleSet, WidgetKind,
 };
 pub use definitions::{normalize_label, Definition, DefinitionMap};
+pub use display::{Affinity, DisplayEntry, DisplayKind, DisplayLine, DisplayMap, LineBreak};
 pub use inline::{
     parse_inline_tree, parse_inline_tree_in_block, parse_inline_tree_in_block_with,
     parse_inline_tree_with, parse_inlines, parse_inlines_in_block, parse_inlines_in_block_with,

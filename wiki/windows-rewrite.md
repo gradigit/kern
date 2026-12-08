@@ -66,6 +66,8 @@ KU-win-010 added the external conformance lane: all 1,322 pinned CommonMark/GFM 
 
 KU-win-011 made the inline cache store the full `InlineParse` (tree, links, spans) and added `decorate_block_cached`. A warm decoration sweep costs ~2x less than an uncached one (1.1 ms vs 2.3 ms for the sampled blocks); a cold tree parse is ~1.35x a span-only parse. Review found a stale `def_epoch` identity gap, fixed by keying on `DefinitionMap::identity()` (which covers attribution the fingerprint ignores). [S10]
 
+KU-win-012 added the display map: source byte offsets <-> display UTF-16 offsets with affinity, atomic widgets, surrogate-safe clamping, line segmentation, range mapping, caret normalization, and a canonical display string. All 1,322 spec examples build maps under invariant checks (8,537 maps, 39,109 entries). A CR/CRLF line bug, overflow at extreme `display_base`, and an oracle that trusted the map were found by review and fixed; `display_map_ms` is ~1.6 ms over the cached decoration path. [S11]
+
 ## Sources
 [S1] Local: `/tmp/opencode/kbench` benchmark run (Rust 1.94, gcc 13.3, this machine); `/tmp/opencode/md4c`
 [S2] Local: windows/crates/kern-core; .swarm/units/KU-win-001/reconciliation.md
@@ -77,3 +79,4 @@ KU-win-011 made the inline cache store the full `InlineParse` (tree, links, span
 [S8] Local: windows/crates/kern-core/src/decoration.rs; .swarm/units/KU-win-009/reconciliation.md
 [S9] Local: windows/crates/kern-core/tests/spec_conformance.rs; windows/mutants.toml; .swarm/units/KU-win-010/reconciliation.md
 [S10] Local: windows/crates/kern-core/src/cache.rs; .swarm/units/KU-win-011/reconciliation.md
+[S11] Local: windows/crates/kern-core/src/display.rs; .swarm/units/KU-win-012/reconciliation.md
