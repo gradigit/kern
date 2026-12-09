@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-09] unit | KU-win-016 definition seam + view integration accepted
+- Caller-supplied definition maps/spans, `DefinitionMap::rebase`, `BlockIndex::last_edit`, and `LayoutEngine` inside `kern-view`. Mixed throughput 3.9 -> 123.8 cmd/s (31.6x); marker-block sync 31-35 -> 6.1 ms. Two S2 multi-line-definition stamp bugs and a constructor revision bug fixed after review. 447 tests.
+
 ## [2026-12-09] unit | KU-win-015 incremental layout accepted
 - `LayoutEngine` reuses block slots by id/content hash/reveal/definitions stamp with block-relative storage and exact height summaries. One-block sync 4.16 ms vs 247.5 ms full build (59.5x); idle 0.07 ms. Three S2s (delta derivation, reveal key, zero-block definitions) fixed after review. Claimed blocks still await a kern-core seam. 426 tests.
 

@@ -129,7 +129,26 @@ impl InlineCache {
     /// Returns an empty parse when the index has no such block. A hit returns
     /// the identical `Arc` (the same allocation), not a copy.
     pub fn parse_tree(&mut self, index: &BlockIndex, block_index: usize) -> Arc<InlineParse> {
-        match self.entry(index, block_index) {
+        self.parse_tree_with(index, block_index, index.definitions())
+    }
+
+    /// [`parse_tree`](Self::parse_tree) resolving references against
+    /// `definitions` instead of [`BlockIndex::definitions`].
+    ///
+    /// `definitions` must describe the same document as `index` (same labels,
+    /// spans in the index's current byte coordinates): a caller that retains a
+    /// map across edits rebases it first
+    /// ([`DefinitionMap::rebase`](crate::DefinitionMap::rebase)). The cache key
+    /// is the passed map's [`identity`](crate::DefinitionMap::identity), so
+    /// mixing this with [`parse_tree`](Self::parse_tree) on one block can
+    /// never false-hit: the keys differ whenever the maps do.
+    pub fn parse_tree_with(
+        &mut self,
+        index: &BlockIndex,
+        block_index: usize,
+        definitions: &crate::DefinitionMap,
+    ) -> Arc<InlineParse> {
+        match self.entry_with(index, block_index, definitions) {
             Some(entry) => Arc::clone(&entry.tree),
             None => Arc::new(InlineParse::default()),
         }
@@ -137,6 +156,16 @@ impl InlineCache {
 
     /// Look up block `block_index`'s entry, parsing and inserting it on a miss.
     fn entry(&mut self, index: &BlockIndex, block_index: usize) -> Option<&CacheEntry> {
+        self.entry_with(index, block_index, index.definitions())
+    }
+
+    /// [`entry`](Self::entry) with an explicit definitions map.
+    fn entry_with(
+        &mut self,
+        index: &BlockIndex,
+        block_index: usize,
+        definitions: &crate::DefinitionMap,
+    ) -> Option<&CacheEntry> {
         let block = index.blocks().get(block_index)?;
         let key = CacheKey {
             block_id: block.id,
@@ -145,18 +174,14 @@ impl InlineCache {
             // same-char-count edit can still move every later byte start.
             start_byte: index.text_buffer().char_to_byte(block.range.start),
             // Attribution-aware: the cached tree embeds definition epochs.
-            definitions: index.definitions().identity(),
+            definitions: definitions.identity(),
             parser: INLINE_PARSER_VERSION,
         };
         if self.entries.contains_key(&key) {
             self.hits += 1;
         } else {
             self.misses += 1;
-            let tree = Arc::new(parse_inline_tree_with(
-                index,
-                block_index,
-                index.definitions(),
-            ));
+            let tree = Arc::new(parse_inline_tree_with(index, block_index, definitions));
             let spans: Arc<[InlineSpan]> = tree.spans.clone().into();
             if self.entries.len() >= self.max_entries {
                 self.entries.clear();
@@ -237,6 +262,23 @@ mod tests {
         );
         assert_eq!(*first, parse_inline_tree(&index, 0));
         assert_eq!(cache.hits(), 1);
+        assert_eq!(cache.misses(), 1);
+    }
+
+    #[test]
+    fn parse_tree_with_keys_on_the_passed_map() {
+        let index = BlockIndex::new("[a]: /url\n\nuse [a] and *em*\n");
+        let mut cache = InlineCache::with_capacity(8);
+        let definitions = index.definitions().clone();
+        let first = cache.parse_tree_with(&index, 1, &definitions);
+        assert_eq!(*first, parse_inline_tree(&index, 1));
+        assert_eq!(cache.misses(), 1);
+        let second = cache.parse_tree_with(&index, 1, &definitions);
+        assert!(Arc::ptr_eq(&first, &second), "a hit returns the same Arc");
+        assert_eq!(cache.hits(), 1);
+        // The index's own entry point builds the same key for the same map.
+        let third = cache.parse_tree(&index, 1);
+        assert!(Arc::ptr_eq(&first, &third));
         assert_eq!(cache.misses(), 1);
     }
 

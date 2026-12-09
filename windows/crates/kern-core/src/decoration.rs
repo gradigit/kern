@@ -91,7 +91,7 @@ use crate::block_index::{
 };
 use crate::buffer::TextBuffer;
 use crate::cache::InlineCache;
-use crate::inline::{parse_inline_tree, InlineKind, InlineNode, InlineParse, LinkTarget};
+use crate::inline::{parse_inline_tree_with, InlineKind, InlineNode, InlineParse, LinkTarget};
 
 /// Bit set of inline styles that apply to one text piece.
 ///
@@ -299,8 +299,16 @@ pub fn decorate_block(
     if block_range.is_empty() {
         return Vec::new();
     }
-    let parse = parse_inline_tree(index, block_index);
-    decorate_block_with_parse(index, block_index, &parse, block_range, reveal)
+    let definitions = index.definitions();
+    let parse = parse_inline_tree_with(index, block_index, definitions);
+    decorate_block_with_parse(
+        index,
+        block_index,
+        &parse,
+        block_range,
+        reveal,
+        definitions.spans(),
+    )
 }
 
 /// [`decorate_block`] reusing an [`InlineCache`] for the block's inline parse.
@@ -326,25 +334,84 @@ pub fn decorate_block_cached(
     if block_range.is_empty() {
         return Vec::new();
     }
-    let parse = cache.parse_tree(index, block_index);
-    decorate_block_with_parse(index, block_index, &parse, block_range, reveal)
+    let definitions = index.definitions();
+    decorate_block_with_definitions(
+        cache,
+        index,
+        block_index,
+        reveal,
+        definitions,
+        definitions.spans(),
+    )
+}
+
+/// [`decorate_block_cached`] with an explicit definitions map and span list.
+///
+/// The inline parse resolves references against `definitions` (see
+/// [`InlineCache::parse_tree_with`]) and the block-level reference-definition
+/// claims hide `definition_spans`. Both must describe the same document as
+/// `index`: `definition_spans` is the position-sorted source spans of
+/// `definitions` in the index's current byte coordinates - normally
+/// `definitions.spans()`, or that list after a
+/// [`DefinitionMap::rebase`](crate::DefinitionMap::rebase) kept it in sync with
+/// an edit. A debug build asserts the two agree, so a caller that rebases the
+/// map but forgets the list (or keeps a stale `Vec`) fails loudly instead of
+/// hiding the wrong ranges.
+///
+/// This is the entry point for a caller that retains a
+/// [`DefinitionMap`](crate::DefinitionMap) across edits: passing the index's
+/// own map is output-identical to [`decorate_block_cached`], while passing a
+/// rebased map avoids forcing [`BlockIndex::definitions`] to rebuild after
+/// every edit.
+pub fn decorate_block_with_definitions(
+    cache: &mut InlineCache,
+    index: &BlockIndex,
+    block_index: usize,
+    reveal: Reveal,
+    definitions: &crate::DefinitionMap,
+    definition_spans: &[Range<usize>],
+) -> Vec<DecorationPiece> {
+    let Some(block_range) = index.block_byte_range(block_index) else {
+        return Vec::new();
+    };
+    if block_range.is_empty() {
+        return Vec::new();
+    }
+    debug_assert_eq!(
+        definition_spans,
+        definitions.spans(),
+        "definition_spans must be the definition map's own span list"
+    );
+    let parse = cache.parse_tree_with(index, block_index, definitions);
+    decorate_block_with_parse(
+        index,
+        block_index,
+        &parse,
+        block_range,
+        reveal,
+        definition_spans,
+    )
 }
 
 /// Shared body of the block decoration entry points: overlay block syntax on
 /// the inline decoration of `parse`.
+///
+/// `definition_spans` is the reference-definition span list of the map `parse`
+/// was built with, in current document coordinates.
 fn decorate_block_with_parse(
     index: &BlockIndex,
     block_index: usize,
     parse: &InlineParse,
     block_range: Range<usize>,
     reveal: Reveal,
+    definition_spans: &[Range<usize>],
 ) -> Vec<DecorationPiece> {
     let buffer = index.text_buffer();
     let caret_line = reveal
         .caret
         .map(|caret| buffer.char_to_line(buffer.byte_to_char(caret)));
     let inline = decorate(parse, block_range.clone(), reveal.caret);
-    let claims = block_claims(index, block_index, &block_range);
+    let claims = block_claims(index, block_index, &block_range, definition_spans);
     let claims = subtract_widgets(claims, &inline);
     let mut pieces = Vec::with_capacity(inline.len() + claims.len());
     overlay(&mut pieces, inline, &claims, caret_line);
@@ -417,7 +484,15 @@ struct LineInfo<'a> {
 }
 
 /// Every block-syntax claim of one block, disjoint and document-ordered.
-fn block_claims(index: &BlockIndex, block_index: usize, block_range: &Range<usize>) -> Vec<Claim> {
+///
+/// `definition_spans` is the reference-definition span list of the map the
+/// block's inline parse used, in current document coordinates.
+fn block_claims(
+    index: &BlockIndex,
+    block_index: usize,
+    block_range: &Range<usize>,
+    definition_spans: &[Range<usize>],
+) -> Vec<Claim> {
     let buffer = index.text_buffer();
     let block = &index.blocks()[block_index];
     let source = buffer.slice(block.range.clone());
@@ -429,7 +504,7 @@ fn block_claims(index: &BlockIndex, block_index: usize, block_range: &Range<usiz
     // block, a paragraph, a container). The spans are position-sorted, so a
     // binary search skips everything before the block and the loop stops at
     // its end - no rope work for non-intersecting spans.
-    let spans = index.definitions().spans();
+    let spans = definition_spans;
     let mut span_index = spans
         .partition_point(|span| span.start < block_range.start)
         .saturating_sub(1);
@@ -1742,5 +1817,49 @@ mod tests {
         let pieces = decorate(&parse, start..end, None);
         assert_eq!(pieces.len(), 1);
         assert!(matches!(pieces[0].kind, PieceKind::Text { styles } if styles.is_empty()));
+    }
+
+    /// The definitions seam is output-identical: passing the index's own map
+    /// and span list to `decorate_block_with_definitions` equals both the
+    /// cached and the uncached entry point, for every block and reveal.
+    #[test]
+    fn decorate_with_definitions_is_output_identical() {
+        let text = "# heading [a]\n\n[a]: /url\n\n> quote [a] *em*\n\n\
+                    - item [a]\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```\ncode\n```\n\n\
+                    plain [a] paragraph\n";
+        let index = crate::BlockIndex::new(text);
+        let definitions = index.definitions();
+        let spans = definitions.spans();
+        for block in 0..index.blocks().len() {
+            let byte_range = index.block_byte_range(block).unwrap();
+            let carets = [
+                None,
+                Some(byte_range.start),
+                Some(byte_range.start + (byte_range.end - byte_range.start) / 2),
+                Some(byte_range.end),
+                Some(text.len()),
+            ];
+            for caret in carets {
+                let reveal = Reveal { caret };
+                let mut cache = InlineCache::with_capacity(8);
+                let with = decorate_block_with_definitions(
+                    &mut cache,
+                    &index,
+                    block,
+                    reveal,
+                    definitions,
+                    spans,
+                );
+                let cached = decorate_block_cached(
+                    &mut InlineCache::with_capacity(8),
+                    &index,
+                    block,
+                    reveal,
+                );
+                let uncached = decorate_block(&index, block, reveal);
+                assert_eq!(with, cached, "block {block} caret {caret:?}");
+                assert_eq!(with, uncached, "block {block} caret {caret:?}");
+            }
+        }
     }
 }

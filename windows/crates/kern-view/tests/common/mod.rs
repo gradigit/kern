@@ -114,9 +114,9 @@ pub fn assert_caret_legal(state: &EditorState, caret: Caret) {
     let Some(block) = state.block_at_source(caret.offset) else {
         return;
     };
-    let map = state
-        .layout()
-        .display_map(block)
+    let layout = state.layout();
+    let map = layout
+        .block_display_map(block)
         .expect("block has a display map");
     let range = map.block();
     if caret.offset < range.start || caret.offset > range.end {
@@ -133,13 +133,14 @@ pub fn assert_caret_legal(state: &EditorState, caret: Caret) {
         .entry_at_source(caret.offset)
         .map(|index| &map.entries()[index])
     {
+        // Entries are block-relative; the caret is absolute.
+        let source = range.start + entry.source.start..range.start + entry.source.end;
         assert!(
             !(matches!(entry.kind, kern_core::DisplayKind::Widget { .. })
-                && entry.source.start < caret.offset
-                && caret.offset < entry.source.end),
-            "caret {:?} is inside widget {:?}",
-            caret,
-            entry.source
+                && source.start < caret.offset
+                && caret.offset < source.end),
+            "caret {:?} is inside widget {source:?}",
+            caret
         );
     }
 }
@@ -199,6 +200,47 @@ pub fn random_command(rng: &mut SplitMix64, state: &EditorState) -> Command {
         92..=96 => Command::Scroll(rng.below(200) as f32 - 100.0),
         _ => Command::ScrollTo(rng.below(4000) as f32),
     }
+}
+
+/// Assert the state's layout equals a fresh build at the same width and
+/// reveal, block for block and line for line.
+pub fn assert_layout_is_fresh(state: &kern_view::EditorState) {
+    use kern_view::{BlockIndex, Layout, Reveal};
+    let index = BlockIndex::new(&state.text());
+    let fresh =
+        Layout::build_with_reveal(&index, state.width(), Reveal::caret(state.caret().offset));
+    let view = state.layout();
+    assert_eq!(fresh.block_count(), view.block_count(), "block count");
+    assert_eq!(fresh.line_count(), view.line_count(), "line count");
+    assert_eq!(fresh.display(), view.display(), "display range");
+    assert_eq!(fresh.total_height(), view.total_height(), "total height");
+    for block in 0..fresh.block_count() {
+        assert_eq!(
+            view.block(block).unwrap(),
+            fresh.blocks()[block],
+            "block {block}"
+        );
+        assert_eq!(
+            view.block_source_range(block).unwrap(),
+            fresh.blocks()[block].source,
+            "block {block} source"
+        );
+    }
+    for line in 0..fresh.line_count() {
+        assert_eq!(view.line(line).unwrap(), fresh.lines()[line], "line {line}");
+    }
+}
+
+/// [`generate_markdown`] plus multi-line link labels, whose definition spans
+/// cross block boundaries (the shape that under-invalidated the old `]:`-based
+/// definitions stamp).
+pub fn generate_markdown_with_multiline_definitions(rng: &mut SplitMix64) -> String {
+    let mut document = generate_markdown(rng);
+    document.push_str("[a\nup\n]: /two\n\n");
+    if rng.below(2) == 0 {
+        document.push_str("see [a up] ");
+    }
+    document
 }
 
 /// Affinity of a random edge, for caret construction.

@@ -86,7 +86,7 @@ pub enum Command {
     /// Delete the word after the caret, or the selection.
     DeleteWordForward,
     /// Split the block at the caret: a blank line between paragraphs, a plain
-    /// line break inside code blocks (see [`EditorState::apply`]).
+    /// line break inside code blocks (see [`EditorState::apply`](crate::EditorState::apply)).
     Enter,
     /// Join the caret's line with the next one.
     Join,
@@ -119,7 +119,9 @@ pub struct EditOutcome {
     pub document_changed: bool,
     /// The caret or selection changed.
     pub selection_changed: bool,
-    /// The layout was rebuilt (the reveal or the document changed).
+    /// The layout did work (the reveal or the document changed). Kept name
+    /// from the full-rebuild model: it is `true` exactly when the incremental
+    /// sync was not a no-op.
     pub layout_rebuilt: bool,
     /// The scroll offset or the viewport height changed: what is on screen
     /// moved even when no text did.

@@ -4,11 +4,11 @@
 //! [fixture-path]`. The fixture defaults to
 //! `test-fixtures/native-editor-benchmark.md` of this repository.
 //!
-//! Every motion or edit changes the caret offset, and the layout is rebuilt
-//! whenever the revealed caret changes (the whole document is laid out again
-//! in M0 - there is no incremental layout yet). A scroll command does no
-//! layout work. The classes below measure that split honestly; the mixed
-//! stream is the headline commands/second number.
+//! The view runs on the incremental `LayoutEngine`: a caret move or edit syncs
+//! only the affected blocks instead of laying out the whole document. The
+//! classes below measure that honestly, `definition-rebuilds` counts the runs
+//! whose edit forced a full `DefinitionMap` rebuild, and the mixed stream is
+//! the headline commands/second number.
 
 use std::fs;
 use std::path::PathBuf;
@@ -33,30 +33,39 @@ fn p50(samples: &mut [f64]) -> f64 {
     samples[samples.len() / 2]
 }
 
-/// Run `command` `runs` times, returning per-run milliseconds and how many
-/// runs rebuilt the layout.
+/// Run `command` `runs` times, returning per-run milliseconds, how many runs
+/// rebuilt the layout, and how many runs had to rebuild the document's
+/// definition map.
+///
+/// An edit always clears the index's definition cache, so for a run that
+/// changed the document `cached_definitions().is_some()` afterwards means the
+/// map was rebuilt during that run. Counting the state (not the empty->full
+/// transition) keeps a rebuild visible when the cache was already warm.
 fn measure(
     state: &mut EditorState,
     runs: usize,
     command: impl Fn(usize) -> Command,
-) -> (Vec<f64>, usize) {
+) -> (Vec<f64>, usize, usize) {
     let mut samples = Vec::with_capacity(runs);
     let mut rebuilds = 0;
+    let mut definition_rebuilds = 0;
     for run in 0..runs {
         let start = Instant::now();
         let outcome = state.apply(command(run));
         samples.push(start.elapsed().as_secs_f64() * 1000.0);
         rebuilds += usize::from(outcome.layout_rebuilt);
+        definition_rebuilds +=
+            usize::from(outcome.document_changed && state.index().cached_definitions().is_some());
     }
-    (samples, rebuilds)
+    (samples, rebuilds, definition_rebuilds)
 }
 
-fn print_class(name: &str, mut samples: Vec<f64>, rebuilds: usize) {
+fn print_class(name: &str, mut samples: Vec<f64>, rebuilds: usize, definition_rebuilds: usize) {
     let median = p50(&mut samples);
     let min = samples.first().copied().unwrap_or(0.0);
     let max = samples.last().copied().unwrap_or(0.0);
     println!(
-        "{name:<16} p50 {median:9.3} ms  min {min:9.3}  max {max:9.3}  rebuilds {rebuilds}/{}",
+        "{name:<16} p50 {median:9.3} ms  min {min:9.3}  max {max:9.3}  rebuilds {rebuilds}/{}  definition-rebuilds {definition_rebuilds}",
         samples.len()
     );
 }
@@ -120,22 +129,25 @@ fn main() {
     state.set_caret(kern_view::Caret::before(middle_offset));
     state.apply(Command::Scroll(0.0));
 
-    let (samples, rebuilds) = measure(&mut state, 1000, |run| {
+    let (samples, rebuilds, definition_rebuilds) = measure(&mut state, 1000, |run| {
         Command::Scroll(if run % 2 == 0 { 1.0 } else { -1.0 })
     });
-    print_class("scroll", samples, rebuilds);
+    print_class("scroll", samples, rebuilds, definition_rebuilds);
 
-    let (samples, rebuilds) = measure(&mut state, 10, |_| Command::Move(Motion::Right));
-    print_class("move-right", samples, rebuilds);
+    let (samples, rebuilds, definition_rebuilds) =
+        measure(&mut state, 10, |_| Command::Move(Motion::Right));
+    print_class("move-right", samples, rebuilds, definition_rebuilds);
 
-    let (samples, rebuilds) = measure(&mut state, 10, |_| Command::Move(Motion::Down));
-    print_class("move-down", samples, rebuilds);
+    let (samples, rebuilds, definition_rebuilds) =
+        measure(&mut state, 10, |_| Command::Move(Motion::Down));
+    print_class("move-down", samples, rebuilds, definition_rebuilds);
 
-    let (samples, rebuilds) = measure(&mut state, 10, |_| Command::Insert("x".to_string()));
-    print_class("insert", samples, rebuilds);
+    let (samples, rebuilds, definition_rebuilds) =
+        measure(&mut state, 10, |_| Command::Insert("x".to_string()));
+    print_class("insert", samples, rebuilds, definition_rebuilds);
 
-    let (samples, rebuilds) = measure(&mut state, 10, |_| Command::Backspace);
-    print_class("backspace", samples, rebuilds);
+    let (samples, rebuilds, definition_rebuilds) = measure(&mut state, 10, |_| Command::Backspace);
+    print_class("backspace", samples, rebuilds, definition_rebuilds);
 
     // Charge the history with distinct steps (each scroll seals the run), then
     // measure undo.
@@ -143,8 +155,8 @@ fn main() {
         state.apply(Command::Insert("u".to_string()));
         state.apply(Command::Scroll(0.0));
     }
-    let (samples, rebuilds) = measure(&mut state, 10, |_| Command::Undo);
-    print_class("undo", samples, rebuilds);
+    let (samples, rebuilds, definition_rebuilds) = measure(&mut state, 10, |_| Command::Undo);
+    print_class("undo", samples, rebuilds, definition_rebuilds);
 
     // Mixed stream: motions, edits, undo/redo and scrolls in a fixed pattern.
     let mixed: Vec<Command> = (0..30)

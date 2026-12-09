@@ -280,6 +280,86 @@ impl DefinitionMap {
     pub fn identity(&self) -> u64 {
         self.identity
     }
+
+    /// Shift every stored span past an edit, so a retained map stays usable
+    /// without a full rebuild.
+    ///
+    /// `range` is the edited byte range in this map's (pre-edit) coordinates -
+    /// [`BlockIndex::last_edit`](crate::BlockIndex::last_edit)'s `byte_range` -
+    /// and `delta` the net byte change
+    /// ([`Edit::delta`](crate::block_index::Edit::delta)). Every span starting
+    /// at or after `range.end` shifts by `delta`; spans ending at or before
+    /// `range.start` are untouched.
+    ///
+    /// Returns `false` when the edit may have changed a definition itself: a
+    /// stored span touches `range` (the interval is compared closed on both
+    /// ends, because text inserted exactly at a span boundary can extend or
+    /// destroy the definition), or a shifted offset would overflow. The
+    /// caller must then rebuild the map from the edited index
+    /// ([`from_index`](Self::from_index)).
+    ///
+    /// On `true` every *existing* definition is preserved: labels,
+    /// destinations and titles are exact and [`spans`](Self::spans) are
+    /// shifted to the current coordinates, with these documented limits:
+    ///
+    /// - [`epoch`](Definition::epoch) and [`identity`](Self::identity) keep
+    ///   their **build-time** values; they are not recomputed. An edit inside
+    ///   the owning block but outside the span leaves them stale relative to a
+    ///   fresh build (the epoch hashes the owning block's id and content
+    ///   hash). They stay safe as cache keys because resolution is unchanged,
+    ///   and the layout engine rebuilds whenever that block's content
+    ///   changes.
+    /// - An edit outside every span can still add or remove a definition (a
+    ///   new `[label]: /url` typed into ordinary text, a paragraph split that
+    ///   turns a line into one, a fence that swallows one). Rebase does not
+    ///   re-parse, so it cannot see that; a caller that needs a complete map
+    ///   must invalidate on edits that may restructure the document (the
+    ///   layout engine's definition-context fold does exactly that).
+    /// - [`Definition::block_index`]/[`Definition::block_id`] are build-time
+    ///   attribution and keep the values they had when the map was built
+    ///   (they are diagnostic; resolution uses the label only).
+    pub fn rebase(&mut self, range: Range<usize>, delta: isize) -> bool {
+        // A span touching the edit may have been added, removed or changed:
+        // only a rebuild can know the new definition.
+        if self
+            .spans
+            .iter()
+            .any(|span| span.start <= range.end && range.start <= span.end)
+        {
+            return false;
+        }
+        if delta == 0 {
+            return true;
+        }
+        let shift = |offset: usize| -> Option<usize> {
+            if offset < range.end {
+                Some(offset)
+            } else {
+                offset.checked_add_signed(delta)
+            }
+        };
+        // Validate everything before mutating anything: a partial shift would
+        // leave the map inconsistent.
+        if self
+            .spans
+            .iter()
+            .any(|span| shift(span.start).is_none() || shift(span.end).is_none())
+            || self.definitions.values().any(|definition| {
+                shift(definition.span.start).is_none() || shift(definition.span.end).is_none()
+            })
+        {
+            return false;
+        }
+        for span in &mut self.spans {
+            span.start = shift(span.start).expect("validated above");
+            span.end = shift(span.end).expect("validated above");
+        }
+        for definition in self.definitions.values_mut() {
+            definition.span.start = shift(definition.span.start).expect("validated above");
+            definition.span.end = shift(definition.span.end).expect("validated above");
+        }
+        true
+    }
 }
 
 /// The block whose char range contains `byte_start`, and its index.
@@ -514,5 +594,204 @@ mod tests {
                 .iter()
                 .any(|(_, definition)| definition.span == span));
         }
+    }
+
+    /// Assert `map` equals a fresh build of `index` on what rebase preserves:
+    /// spans, labels, destinations, titles and the fingerprint.
+    ///
+    /// Epochs and identity are deliberately not compared: rebase keeps their
+    /// build-time values, so an edit inside the owning block but outside the
+    /// span can leave them stale even though resolution is unchanged (see
+    /// [`DefinitionMap::rebase`]).
+    fn assert_matches_fresh(map: &DefinitionMap, index: &BlockIndex, context: &str) {
+        let fresh = DefinitionMap::from_index(index);
+        assert_eq!(map.spans(), fresh.spans(), "{context}: spans");
+        assert_eq!(map.len(), fresh.len(), "{context}: len");
+        assert_eq!(
+            map.fingerprint(),
+            fresh.fingerprint(),
+            "{context}: fingerprint"
+        );
+        for (label, expected) in fresh.iter() {
+            let kept = map
+                .get(label)
+                .unwrap_or_else(|| panic!("{context}: label {label:?} disappeared"));
+            assert_eq!(kept.destination, expected.destination, "{context}: {label}");
+            assert_eq!(kept.title, expected.title, "{context}: {label}");
+            assert_eq!(kept.span, expected.span, "{context}: {label}");
+        }
+    }
+
+    /// Apply `range` (char offsets) as `replacement`, rebase, and return whether
+    /// the rebase was accepted.
+    fn edit_and_rebase(
+        index: &mut BlockIndex,
+        map: &mut DefinitionMap,
+        range: Range<usize>,
+        replacement: &str,
+    ) -> bool {
+        index.apply_edit(range, replacement);
+        let edit = index.last_edit().expect("an edit was applied").clone();
+        let delta = edit.delta();
+        map.rebase(edit.byte_range, delta)
+    }
+
+    #[test]
+    fn rebase_across_inserts_and_deletes_before_and_after_definitions() {
+        // Insert before the only definition.
+        let mut index = BlockIndex::new("intro\n\n[a]: /url\n\nuse [a]\n");
+        let mut map = DefinitionMap::from_index(&index);
+        assert!(edit_and_rebase(
+            &mut index,
+            &mut map,
+            0..0,
+            "new first line\n\n"
+        ));
+        assert_matches_fresh(&map, &index, "insert before");
+
+        // Delete before it.
+        let mut index = BlockIndex::new("intro\n\n[a]: /url\n\nuse [a]\n");
+        let mut map = DefinitionMap::from_index(&index);
+        assert!(edit_and_rebase(&mut index, &mut map, 0..5, ""));
+        assert_matches_fresh(&map, &index, "delete before");
+
+        // Insert after it.
+        let mut index = BlockIndex::new("[a]: /url\n\nuse [a]\n");
+        let mut map = DefinitionMap::from_index(&index);
+        let end = index.text_buffer().len_chars();
+        assert!(edit_and_rebase(&mut index, &mut map, end..end, "\ntail\n"));
+        assert_matches_fresh(&map, &index, "insert after");
+
+        // Delete after it.
+        let mut index = BlockIndex::new("[a]: /url\n\nuse [a]\n\ntail\n");
+        let mut map = DefinitionMap::from_index(&index);
+        let start = index.blocks().last().unwrap().range.start;
+        let end = index.text_buffer().len_chars();
+        assert!(edit_and_rebase(&mut index, &mut map, start..end, ""));
+        assert_matches_fresh(&map, &index, "delete after");
+    }
+
+    #[test]
+    fn rebase_refuses_edits_inside_a_definition() {
+        // Insert inside the destination.
+        let mut index = BlockIndex::new("[a]: /url\n\nuse [a]\n");
+        let mut map = DefinitionMap::from_index(&index);
+        assert!(!edit_and_rebase(&mut index, &mut map, 7..7, "x"));
+        // The refused map must be rebuilt by the caller.
+        assert_matches_fresh(&DefinitionMap::from_index(&index), &index, "rebuilt");
+
+        // Delete inside the label.
+        let mut index = BlockIndex::new("[a]: /url\n\nuse [a]\n");
+        let mut map = DefinitionMap::from_index(&index);
+        assert!(!edit_and_rebase(&mut index, &mut map, 1..2, ""));
+
+        // Replace the whole definition.
+        let mut index = BlockIndex::new("[a]: /url\n\nuse [a]\n");
+        let mut map = DefinitionMap::from_index(&index);
+        assert!(!edit_and_rebase(&mut index, &mut map, 0..10, "[b]: /b"));
+    }
+
+    #[test]
+    fn rebase_handles_multiline_definitions() {
+        let text = "intro\n\n[a]: /url\n  \"title\"\n\nuse [a]\n\n[b]:\n  /other\n";
+        // An edit before every definition shifts the multi-line spans whole.
+        let mut index = BlockIndex::new(text);
+        let mut map = DefinitionMap::from_index(&index);
+        assert!(edit_and_rebase(
+            &mut index,
+            &mut map,
+            0..0,
+            "prefix Σ line\n\n"
+        ));
+        assert_matches_fresh(&map, &index, "multiline shift");
+
+        // An edit inside the title continuation is refused: the definition is
+        // multi-line, so the span covers a range the edit start is inside.
+        let mut index = BlockIndex::new(text);
+        let mut map = DefinitionMap::from_index(&index);
+        let title = text.find("title").unwrap();
+        let at = index.text_buffer().byte_to_char(title);
+        assert!(!edit_and_rebase(&mut index, &mut map, at..at + 1, "T"));
+    }
+
+    #[test]
+    fn rebase_refuses_edits_exactly_at_span_boundaries() {
+        // Text inserted exactly at a span boundary can extend or destroy the
+        // definition ("[a]: /url" + "x" at the end makes the destination
+        // "/urlx"; inserted at the start it can stop being a definition), so
+        // the boundary is conservatively part of the edit envelope.
+        let text = "[a]: /url\n\nuse [a]\n";
+        let span = DefinitionMap::from_index(&BlockIndex::new(text))
+            .spans()
+            .to_vec();
+        for at in [span[0].start, span[0].end] {
+            let mut index = BlockIndex::new(text);
+            let mut map = DefinitionMap::from_index(&index);
+            let at = index.text_buffer().byte_to_char(at);
+            assert!(
+                !edit_and_rebase(&mut index, &mut map, at..at, "x"),
+                "an insert at byte {at} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn rebase_keeps_resolution_valid_under_random_edits() {
+        use crate::rng::SplitMix64;
+        let skeleton = "first paragraph\n\n[a]: /url\n\nmiddle [a] text\n\n\
+                        > [b]:\n>   /quoted \"t\"\n\nlast [b] paragraph\n";
+        let mut rng = SplitMix64::new(0xDEF_B00C);
+        let mut accepted = 0u64;
+        for seed in 0..20u64 {
+            let mut index = BlockIndex::new(skeleton);
+            let mut map = DefinitionMap::from_index(&index);
+            for step in 0..30 {
+                let len = index.text_buffer().len_chars();
+                let start = rng.below(len + 1);
+                let end = start + rng.below((len - start).min(8) + 1);
+                let inserted: String = (0..rng.below(6))
+                    .map(|_| ['a', 'x', ' ', '\n', 'Σ', '[', ']', ':'][rng.below(8)])
+                    .collect();
+                let rebased = edit_and_rebase(&mut index, &mut map, start..end, &inserted);
+                if rebased {
+                    accepted += 1;
+                    // The shifted spans stay ordered, in bounds and disjoint.
+                    let bytes = index.text_buffer().len_bytes();
+                    let mut previous_end = 0;
+                    for span in map.spans() {
+                        assert!(span.start < span.end, "empty span {span:?}");
+                        assert!(span.end <= bytes, "{span:?} out of bounds of {bytes}");
+                        assert!(previous_end <= span.start, "{span:?} overlaps");
+                        previous_end = span.end;
+                    }
+                    // For every definition both maps still know, resolution is
+                    // unchanged: a shift never edits the definition text, and
+                    // an edit that could have is refused.
+                    let fresh = DefinitionMap::from_index(&index);
+                    for (label, kept) in map.iter() {
+                        if let Some(expected) = fresh.get(label) {
+                            assert_eq!(
+                                kept.destination, expected.destination,
+                                "seed {seed} step {step}: {label} destination"
+                            );
+                            assert_eq!(
+                                kept.title, expected.title,
+                                "seed {seed} step {step}: {label} title"
+                            );
+                            assert_eq!(
+                                kept.span, expected.span,
+                                "seed {seed} step {step}: {label} span"
+                            );
+                        }
+                    }
+                } else {
+                    map = DefinitionMap::from_index(&index);
+                }
+            }
+        }
+        assert!(
+            accepted > 100,
+            "barely exercised the accepted path: {accepted}"
+        );
     }
 }

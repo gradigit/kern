@@ -74,6 +74,8 @@ KU-win-014 added `kern-view` M0: editor state, caret with affinity, selection, m
 
 KU-win-015 added `LayoutEngine`, an incremental layout layer that reuses block slots by id, content hash, reveal key, and definitions stamp, with block-relative storage and exact height-summary updates. A one-block sync is ~4.2 ms vs a ~247 ms full build (59.5x, gate 20x); idle sync is 0.07 ms. Review found three S2s (edit-delta derivation, absolute reveal key, zero-block definition refresh) which were fixed and re-verified. Blocks carrying block-level claims still pay a definition-map rebuild until a `kern-core` seam lands. [S14]
 
+KU-win-016 added the `kern-core` definition seam (caller-supplied map/spans, `DefinitionMap::rebase`, `BlockIndex::last_edit`) and moved `kern-view` onto `LayoutEngine::sync` with a retained rebased map. Mixed command throughput rose from 3.9 to ~124 commands/s (31.6x) and marker-block sync fell from 31-35 ms to 6.1 ms. Review found two S2s around multi-line definitions crossing block boundaries, plus a constructor revision bug; all were fixed and re-verified against fuzz harnesses. Remaining keystroke cost is dominated by `apply_edit` (~16.5 ms). [S15]
+
 ## Sources
 [S1] Local: `/tmp/opencode/kbench` benchmark run (Rust 1.94, gcc 13.3, this machine); `/tmp/opencode/md4c`
 [S2] Local: windows/crates/kern-core; .swarm/units/KU-win-001/reconciliation.md
@@ -89,3 +91,4 @@ KU-win-015 added `LayoutEngine`, an incremental layout layer that reuses block s
 [S12] Local: windows/crates/kern-layout; .swarm/units/KU-win-013/reconciliation.md
 [S13] Local: windows/crates/kern-view; .swarm/units/KU-win-014/reconciliation.md
 [S14] Local: windows/crates/kern-layout/src/engine.rs; .swarm/units/KU-win-015/reconciliation.md
+[S15] Local: windows/crates/kern-core/src/definitions.rs; windows/crates/kern-view/src/state.rs; .swarm/units/KU-win-016/reconciliation.md

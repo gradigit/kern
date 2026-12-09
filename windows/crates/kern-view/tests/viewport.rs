@@ -107,7 +107,12 @@ fn viewport_lists_the_visible_lines() {
     assert_eq!(viewport.top, 200.0);
     assert_eq!(viewport.height, 100.0);
     assert!(!viewport.lines.is_empty());
-    for line in &state.layout().lines()[viewport.lines.clone()] {
+    for line in state
+        .layout()
+        .lines()
+        .skip(viewport.lines.start)
+        .take(viewport.lines.len())
+    {
         assert!(line.bottom() > viewport.top);
         assert!(line.y < viewport.top + viewport.height);
     }

@@ -3,8 +3,10 @@
 
 use std::ops::Range;
 
-use kern_core::{Affinity, BlockIndex, BlockKind, DisplayKind, DisplayMap, Reveal};
-use kern_layout::{Layout, MockMetrics, Point, Rect, TextMetrics, Viewport};
+use kern_core::{
+    Affinity, BlockIndex, BlockKind, DefinitionMap, DisplayKind, DisplayMap, InlineCache, Reveal,
+};
+use kern_layout::{LayoutEngine, LayoutView, MockMetrics, Point, Rect, TextMetrics, Viewport};
 
 use crate::caret::{Caret, Selection};
 use crate::command::{Command, Composition, CopyFlavor, EditOutcome, Motion};
@@ -21,14 +23,22 @@ use crate::history::{AppliedEdit, EditRecord, GroupKind, History};
 ///
 /// # Layout synchronization
 ///
-/// The layout is reveal-aware: it is built with [`Reveal::caret`] at the
-/// caret, so the markers on the caret's line are visible and its height
-/// accounts for them. After every command the layout is rebuilt when the
-/// document changed or the caret offset changed - inline markers reveal per
-/// node range, so even two offsets on one line can decorate differently. A
+/// The layout is reveal-aware: the incremental [`LayoutEngine`] is synced with
+/// [`Reveal::caret`] at the caret, so the markers on the caret's line are
+/// visible and its height accounts for them. After every command the engine is
+/// synced when the document changed or the caret offset changed - inline
+/// markers reveal per node range, so even two offsets on one line can
+/// decorate differently - and only the affected blocks are measured again. A
 /// command that does not move the caret (scrolling, viewport resize) does no
-/// layout work. This is the documented M0 cost: one full layout build per
-/// caret move or edit, which incremental layout in a later unit removes.
+/// layout work; a width change rewraps every block but reuses their display
+/// maps.
+///
+/// The engine decorates with a [`DefinitionMap`] retained across edits: after
+/// every primitive edit the map is rebased by the edit envelope
+/// ([`BlockIndex::last_edit`](kern_core::BlockIndex::last_edit)) instead of
+/// being rebuilt by a full-document parse. An edit that may have changed a
+/// definition leaves the map stale, and the next sync rebuilds it (the
+/// engine's definitions stamp decides exactly that).
 ///
 /// # Word class
 ///
@@ -58,12 +68,12 @@ use crate::history::{AppliedEdit, EditRecord, GroupKind, History};
 /// at the end of the previous block's last line (the layout clamps it), and
 /// every command treats it as belonging to that line: `Join` deletes the break
 /// before it, `Enter` uses that block's code policy, `Indent` edits its first
-/// line. `DocumentStart`/`DocumentEnd` and external [`set_caret`] calls can
+/// line. `DocumentStart`/`DocumentEnd` and external [`set_caret`](Self::set_caret) calls can
 /// place the caret in a gap; horizontal motion leads out of one.
 #[derive(Debug)]
 pub struct EditorState<M: TextMetrics = MockMetrics> {
     index: BlockIndex,
-    layout: Layout<M>,
+    engine: LayoutEngine<M>,
     width: f32,
     caret: Caret,
     selection: Selection,
@@ -79,9 +89,15 @@ pub struct EditorState<M: TextMetrics = MockMetrics> {
     revealed_caret: usize,
     /// The layout no longer matches the document or the width.
     ///
-    /// The layout contract is: it is always the full build at
+    /// The layout contract is: the engine has been synced at
     /// `(index, width, Reveal::caret(revealed_caret))`.
     layout_dirty: bool,
+    /// Retained definition map, kept in the document's current byte
+    /// coordinates by [`EditorState::note_edit`].
+    definitions: DefinitionMap,
+    /// Whether `definitions` is valid for the current index. Cleared when an
+    /// edit cannot be rebased exactly; the next use rebuilds it.
+    definitions_valid: bool,
     /// Primitive edits the last command applied, in order.
     last_edits: Vec<AppliedEdit>,
     /// Provisional IME composition (policy stub; cleared by any edit).
@@ -110,16 +126,17 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let caret = Caret::before(index.blocks().first().map_or(0, |block| {
             index.text_buffer().char_to_byte(block.range.start)
         }));
-        let layout = Layout::build_with_metrics_and_reveal(
-            &index,
-            width,
-            metrics,
-            Reveal::caret(caret.offset),
-        );
+        let mut engine = LayoutEngine::new(&index, width, metrics);
+        // The engine builds the definition map only when the document can hold
+        // one (a `]:` marker exists); an empty map is provably correct
+        // otherwise, so the view never forces the parse the engine skipped.
+        let definitions = index.cached_definitions().cloned().unwrap_or_default();
+        // `LayoutEngine::new` lays out unrevealed; reveal the initial caret.
+        engine.sync_with_definitions(&index, width, Reveal::caret(caret.offset), &definitions);
         let revealed_caret = caret.offset;
         Self {
             index,
-            layout,
+            engine,
             width,
             caret,
             selection: Selection::caret(caret),
@@ -129,6 +146,8 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             history: History::new(),
             revealed_caret,
             layout_dirty: false,
+            definitions,
+            definitions_valid: true,
             last_edits: Vec::new(),
             composition: None,
         }
@@ -142,13 +161,13 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     }
 
     /// The current layout (revealed at the caret).
-    pub fn layout(&self) -> &Layout<M> {
-        &self.layout
+    pub fn layout(&self) -> LayoutView<'_, M> {
+        self.engine.layout()
     }
 
     /// The metrics the layout was measured with.
     pub fn metrics(&self) -> &M {
-        self.layout.metrics()
+        self.engine.metrics()
     }
 
     /// The caret (the selection head).
@@ -225,12 +244,13 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             return String::new();
         }
         let mut out = String::new();
-        for block in self.layout.blocks() {
+        let layout = self.engine.layout();
+        for block in layout.blocks() {
             let clipped = block.source.start.max(range.start)..block.source.end.min(range.end);
             if clipped.start >= clipped.end {
                 continue;
             }
-            let Some(map) = self.layout.display_map(block.block) else {
+            let Some(map) = layout.block_display_map(block.block) else {
                 continue;
             };
             let display = map.source_range_to_display(clipped, Affinity::After);
@@ -275,13 +295,16 @@ impl<M: TextMetrics + Clone> EditorState<M> {
 
     /// The caret rectangle in the current layout.
     pub fn caret_rect(&self) -> Option<Rect> {
-        self.layout
+        self.engine
+            .layout()
             .caret_rect_with(self.caret.offset, self.caret.affinity)
     }
 
     /// The visible viewport at the current scroll offset.
     pub fn viewport(&self) -> Viewport {
-        self.layout.viewport(self.scroll, self.viewport_height)
+        self.engine
+            .layout()
+            .viewport(self.scroll, self.viewport_height)
     }
 
     /// The block containing `source`, clamped like the layout: offsets in a
@@ -439,23 +462,64 @@ impl<M: TextMetrics + Clone> EditorState<M> {
 
     // -- layout synchronization -------------------------------------------
 
-    /// Rebuild the layout with the caret revealed.
+    /// Keep the retained definitions map in the document's current
+    /// coordinates after one primitive edit.
+    ///
+    /// The map is rebased by the edit envelope; when the edit may have
+    /// changed a definition itself (it carries definition syntax, or a `[`
+    /// opener, or restructures lines) it is marked invalid and the next use
+    /// rebuilds it from the index.
+    fn note_edit(&mut self) {
+        if !self.definitions_valid {
+            return;
+        }
+        let Some(edit) = self.index.last_edit() else {
+            self.definitions_valid = false;
+            return;
+        };
+        // A syntactically meaningful edit can add, remove or change a
+        // definition without touching an existing span; rebase cannot see
+        // that.
+        let marks_definition_syntax = |text: &str| {
+            text.contains("]:") || text.contains('[') || text.contains(']') || text.contains(':')
+        };
+        if marks_definition_syntax(&edit.removed)
+            || marks_definition_syntax(&edit.inserted)
+            || edit.changes_line_structure()
+        {
+            self.definitions_valid = false;
+            return;
+        }
+        let delta = edit.delta();
+        self.definitions_valid = self.definitions.rebase(edit.byte_range.clone(), delta);
+    }
+
+    /// Sync the layout with the caret revealed.
     fn rebuild_layout(&mut self, outcome: &mut EditOutcome) {
-        let metrics = self.layout.metrics().clone();
+        if !self.definitions_valid {
+            self.definitions = self.index.definitions().clone();
+            self.definitions_valid = true;
+        }
         let scroll_before = self.scroll;
-        self.layout = Layout::build_with_metrics_and_reveal(
+        let stats = self.engine.sync_with_definitions(
             &self.index,
             self.width,
-            metrics,
             Reveal::caret(self.caret.offset),
+            &self.definitions,
         );
+        if stats.definitions_changed {
+            // The engine rebuilt the map from the index; take its copy.
+            self.definitions = self.index.definitions().clone();
+        }
         self.revealed_caret = self.caret.offset;
         self.layout_dirty = false;
         self.clamp_scroll();
         if self.scroll != scroll_before {
             outcome.viewport_changed = true;
         }
-        outcome.layout_rebuilt = true;
+        // `layout_rebuilt` keeps its name for the shell; it now means "layout
+        // work happened", which is exactly a non-empty sync.
+        outcome.layout_rebuilt = !stats.is_empty();
     }
 
     /// Rebuild when the layout no longer matches the document, the width or
@@ -500,9 +564,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     }
 
     /// The block whose source range contains `source`, clamped to the nearest
-    /// block (see [`Layout::block_at_source`]).
+    /// block (see [`Layout`](kern_layout::Layout::block_at_source)).
     fn block_containing(&self, source: usize) -> Option<usize> {
-        self.layout.block_at_source(source)
+        self.engine.layout().block_at_source(source)
     }
 
     /// The index block containing `source`, clamped like the layout.
@@ -525,9 +589,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
 
     /// Start of the block after `block`, if any.
     fn next_block_start(&self, block: usize) -> Option<usize> {
-        self.layout
-            .blocks()
-            .get(block + 1)
+        self.engine
+            .layout()
+            .block(block + 1)
             .map(|next| next.source.start)
     }
 
@@ -538,8 +602,12 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// layout assigns a shared boundary to the later block), so the move has
     /// to stop one caret position earlier.
     fn last_stop_before(&self, block: usize) -> Caret {
-        let Some(map) = self.layout.display_map(block) else {
-            return Caret::before(self.layout.blocks()[block].source.start);
+        let layout = self.engine.layout();
+        let Some(map) = layout.block_display_map(block) else {
+            let start = layout
+                .block_source_range(block)
+                .map_or(0, |range| range.start);
+            return Caret::before(start);
         };
         let mut display = map.display().end;
         while display > map.display().start {
@@ -556,14 +624,14 @@ impl<M: TextMetrics + Clone> EditorState<M> {
 
     /// x of the caret in the current layout.
     fn caret_x(&self, caret: Caret) -> f32 {
-        self.layout
-            .caret_rect_with(caret.offset, caret.affinity)
-            .map_or(0.0, |rect| rect.x)
+        self.rect_of(caret).map_or(0.0, |rect| rect.x)
     }
 
     /// The caret rectangle for a position in the current layout.
     fn rect_of(&self, caret: Caret) -> Option<Rect> {
-        self.layout.caret_rect_with(caret.offset, caret.affinity)
+        self.engine
+            .layout()
+            .caret_rect_with(caret.offset, caret.affinity)
     }
 
     /// The visual line the caret is painted on.
@@ -571,10 +639,10 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// This is the layout's own ownership rule (a source offset shared by two
     /// lines belongs to the line the caret is drawn on, which depends on the
     /// affinity), derived from the painted rectangle so it can never drift
-    /// from [`Layout::caret_rect_with`].
+    /// from [`LayoutView::caret_rect_with`].
     fn painted_line(&self, caret: Caret) -> Option<usize> {
         let rect = self.rect_of(caret)?;
-        self.layout.summary().line_at_y(rect.y)
+        self.engine.layout().line_at_y(rect.y)
     }
 
     /// The caret at `source` with the affinity that paints on `line`,
@@ -609,6 +677,44 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         Caret::new(map.display_to_source_with(display, affinity), affinity)
     }
 
+    /// [`normalize_in_map`](Self::normalize_in_map) over a rebased block map.
+    fn normalize_in_block_map(
+        map: &kern_layout::BlockMap<'_>,
+        offset: usize,
+        affinity: Affinity,
+    ) -> Caret {
+        let display = map.normalize_caret_position(map.source_to_display(offset, affinity));
+        Caret::new(map.display_to_source_with(display, affinity), affinity)
+    }
+
+    /// Display map of `block` at `reveal`, from the retained definitions map
+    /// when it is valid.
+    ///
+    /// Falls back to the index's own (rebuilt) map when the retained one is
+    /// stale, so a keystroke never pays a full definition parse on the common
+    /// path.
+    fn block_map(&self, block: usize, reveal: Reveal) -> Option<DisplayMap> {
+        let block_range = self.index.block_byte_range(block)?;
+        let source = self
+            .index
+            .text_buffer()
+            .slice(self.index.blocks()[block].range.clone());
+        let pieces = if self.definitions_valid {
+            let mut cache = InlineCache::with_capacity(1);
+            kern_core::decorate_block_with_definitions(
+                &mut cache,
+                &self.index,
+                block,
+                reveal,
+                &self.definitions,
+                self.definitions.spans(),
+            )
+        } else {
+            kern_core::decorate_block(&self.index, block, reveal)
+        };
+        Some(DisplayMap::from_pieces(&source, block_range, &pieces, 0))
+    }
+
     /// Snap a caret to a legal position: char boundary, outside widgets, never
     /// between the units of a surrogate pair or CRLF break.
     fn normalize_caret(&self, caret: Caret) -> Caret {
@@ -618,14 +724,17 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let Some(block) = self.block_containing(offset) else {
             return Caret::new(offset, caret.affinity);
         };
-        let range = self.layout.blocks()[block].source.clone();
+        let layout = self.engine.layout();
+        let Some(range) = layout.block_source_range(block) else {
+            return Caret::new(offset, caret.affinity);
+        };
         if offset < range.start || offset > range.end {
             return Caret::new(offset, caret.affinity);
         }
-        let Some(map) = self.layout.display_map(block) else {
+        let Some(map) = layout.block_display_map(block) else {
             return Caret::new(offset, caret.affinity);
         };
-        Self::normalize_in_map(map, offset, caret.affinity)
+        Self::normalize_in_block_map(&map, offset, caret.affinity)
     }
 
     /// [`normalize_caret`](Self::normalize_caret) right after an edit, when the
@@ -644,7 +753,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         if offset < range.start || offset > range.end {
             return Caret::new(offset, caret.affinity);
         }
-        let map = DisplayMap::build(&self.index, block, Reveal::caret(offset));
+        let Some(map) = self.block_map(block, Reveal::caret(offset)) else {
+            return Caret::new(offset, caret.affinity);
+        };
         Self::normalize_in_map(&map, offset, caret.affinity)
     }
 
@@ -652,7 +763,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
 
     /// Largest scroll offset: the document minus one viewport.
     fn max_scroll(&self) -> f32 {
-        (self.layout.total_height() - self.viewport_height).max(0.0)
+        (self.engine.total_height() - self.viewport_height).max(0.0)
     }
 
     /// Clamp the scroll offset into `[0, total - viewport]`.
@@ -690,7 +801,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let Some(block) = self.block_containing(caret.offset) else {
             return Caret::new(end, Affinity::Before);
         };
-        let range = self.layout.blocks()[block].source.clone();
+        let Some(range) = self.engine.layout().block_source_range(block) else {
+            return Caret::new(end, Affinity::Before);
+        };
         if caret.offset < range.start {
             return Caret::new(range.start, Affinity::Before);
         }
@@ -701,7 +814,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             );
         }
         if caret.offset == range.end {
-            if let Some(map) = self.layout.display_map(block) {
+            if let Some(map) = self.engine.layout().block_display_map(block) {
                 let after = map.display_to_source_with(map.display().end, Affinity::After);
                 if after > caret.offset {
                     return Caret::new(after, Affinity::After);
@@ -712,7 +825,8 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 Affinity::Before,
             );
         }
-        let Some(map) = self.layout.display_map(block) else {
+        let layout = self.engine.layout();
+        let Some(map) = layout.block_display_map(block) else {
             return Caret::new(range.end, Affinity::After);
         };
         let display =
@@ -745,7 +859,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let Some(block) = self.block_containing(caret.offset) else {
             return Caret::new(0, Affinity::Before);
         };
-        let range = self.layout.blocks()[block].source.clone();
+        let Some(range) = self.engine.layout().block_source_range(block) else {
+            return Caret::new(0, Affinity::Before);
+        };
         if caret.offset > range.end {
             return Caret::new(range.end, Affinity::After);
         }
@@ -753,7 +869,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             if block > 0 {
                 return self.last_stop_before(block - 1);
             }
-            if let Some(map) = self.layout.display_map(block) {
+            if let Some(map) = self.engine.layout().block_display_map(block) {
                 let before = map.display_to_source_with(map.display().start, Affinity::Before);
                 if before < caret.offset {
                     return Caret::new(before, Affinity::Before);
@@ -761,7 +877,8 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             }
             return Caret::new(0, Affinity::Before);
         }
-        let Some(map) = self.layout.display_map(block) else {
+        let layout = self.engine.layout();
+        let Some(map) = layout.block_display_map(block) else {
             return Caret::new(range.start, Affinity::Before);
         };
         let display =
@@ -799,7 +916,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             return Caret::before(if down { self.doc_end() } else { 0 });
         };
         let target = if down {
-            if line_index + 1 >= self.layout.line_count() {
+            if line_index + 1 >= self.engine.line_count() {
                 return Caret::after(self.doc_end());
             }
             line_index + 1
@@ -809,9 +926,17 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             }
             line_index - 1
         };
-        let line = self.layout.line(target).expect("target line exists");
+        let line = self
+            .engine
+            .layout()
+            .line(target)
+            .expect("target line exists");
         let point = Point::new(desired, line.y + line.height / 2.0);
-        let Some(source) = self.layout.offset_at_point_with(point, Affinity::Before) else {
+        let Some(source) = self
+            .engine
+            .layout()
+            .offset_at_point_with(point, Affinity::Before)
+        else {
             return caret;
         };
         self.caret_on_line(
@@ -830,7 +955,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let Some(rect) = self.rect_of(caret) else {
             return Caret::before(if down { self.doc_end() } else { 0 });
         };
-        let line_height = self.layout.metrics().line_height().max(1.0);
+        let line_height = self.engine.metrics().line_height().max(1.0);
         let page = (self.viewport_height - line_height).max(line_height);
         let desired = self.desired_x.unwrap_or(rect.x);
         let y = if down {
@@ -839,10 +964,14 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             (rect.y - page).max(0.0)
         };
         let point = Point::new(desired, y + line_height / 2.0);
-        let Some(source) = self.layout.offset_at_point_with(point, Affinity::Before) else {
+        let Some(source) = self
+            .engine
+            .layout()
+            .offset_at_point_with(point, Affinity::Before)
+        else {
             return caret;
         };
-        let Some(line) = self.layout.summary().line_at_y(y) else {
+        let Some(line) = self.engine.layout().line_at_y(y) else {
             return Caret::new(source, Affinity::Before);
         };
         self.caret_on_line(
@@ -891,7 +1020,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// by source containment (the later line at a shared boundary).
     fn caret_at_source(&self, source: usize) -> Caret {
         let normalized = self.normalize_caret(Caret::before(source));
-        match self.layout.line_at_source(normalized.offset) {
+        match self.engine.layout().line_at_source(normalized.offset) {
             Some(line) => self.caret_on_line(normalized.offset, line, Affinity::After),
             None => normalized,
         }
@@ -913,11 +1042,12 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             Affinity::Before
         };
         if hard {
-            let Some(line_index) = self.layout.line_at_source(caret.offset) else {
+            let layout = self.engine.layout();
+            let Some(line_index) = layout.line_at_source(caret.offset) else {
                 return Caret::before(fallback);
             };
-            let block = self.layout.line(line_index).expect("line exists").block;
-            let Some(map) = self.layout.display_map(block) else {
+            let block = layout.line(line_index).expect("line exists").block;
+            let Some(map) = layout.block_display_map(block) else {
                 return Caret::before(fallback);
             };
             let Some(display_line) = map
@@ -936,8 +1066,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let Some(painted) = self.painted_line(caret) else {
             return Caret::before(fallback);
         };
-        let line = self.layout.line(painted).expect("painted line exists");
-        let Some(map) = self.layout.display_map(line.block) else {
+        let layout = self.engine.layout();
+        let line = layout.line(painted).expect("painted line exists");
+        let Some(map) = layout.block_display_map(line.block) else {
             return Caret::before(fallback);
         };
         let display = if end {
@@ -1052,6 +1183,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let caret_before = self.caret;
         let selection_before = self.selection;
         self.index.apply_edit(char_range.clone(), replacement);
+        self.note_edit();
         self.composition = None;
 
         let inserted = replacement.chars().count();
@@ -1117,11 +1249,11 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     fn unit_before(&self, offset: usize) -> Option<Range<usize>> {
         let probe = offset.checked_sub(1)?;
         let block = self.block_containing(probe)?;
-        let range = self.layout.blocks()[block].source.clone();
+        let range = self.engine.layout().block_source_range(block)?;
         if probe < range.start || probe >= range.end {
             return None;
         }
-        let map = DisplayMap::build(&self.index, block, Reveal::NONE);
+        let map = self.block_map(block, Reveal::NONE)?;
         let entry = &map.entries()[map.entry_at_source(probe)?];
         match &entry.kind {
             DisplayKind::Hidden | DisplayKind::Widget { .. } => {
@@ -1142,11 +1274,11 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             return None;
         }
         let block = self.block_containing(offset)?;
-        let range = self.layout.blocks()[block].source.clone();
+        let range = self.engine.layout().block_source_range(block)?;
         if offset < range.start || offset >= range.end {
             return None;
         }
-        let map = DisplayMap::build(&self.index, block, Reveal::NONE);
+        let map = self.block_map(block, Reveal::NONE)?;
         let entry = &map.entries()[map.entry_at_source(offset)?];
         match &entry.kind {
             DisplayKind::Hidden | DisplayKind::Widget { .. } => {
@@ -1255,10 +1387,10 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             self.replace_source(range, "", GroupKind::None, outcome);
             return;
         }
-        let Some(line_index) = self.layout.line_at_source(self.caret.offset) else {
+        let Some(line_index) = self.engine.layout().line_at_source(self.caret.offset) else {
             return;
         };
-        let line = self.layout.line(line_index).expect("line exists");
+        let line = self.engine.layout().line(line_index).expect("line exists");
         let range = self.next_char_range(line.content_source.end);
         if range.is_empty() {
             return;
@@ -1323,6 +1455,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             let inserted = record.inserted.chars().count();
             self.index
                 .apply_edit(record.start..record.start + inserted, &record.removed);
+            self.note_edit();
             self.last_edits.push(record.undone());
         }
         let first = step.records.first().expect("a step has records");
@@ -1345,6 +1478,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             let removed = record.removed.chars().count();
             self.index
                 .apply_edit(record.start..record.start + removed, &record.inserted);
+            self.note_edit();
             self.last_edits.push(record.redone());
         }
         let last = step.records.last().expect("a step has records");
@@ -1393,13 +1527,14 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             let Some(block) = self.block_containing(caret.offset) else {
                 continue;
             };
-            let range = self.layout.blocks()[block].source.clone();
+            let layout = self.engine.layout();
+            let Some(map) = layout.block_display_map(block) else {
+                continue;
+            };
+            let range = map.block();
             if caret.offset < range.start || caret.offset > range.end {
                 continue;
             }
-            let Some(map) = self.layout.display_map(block) else {
-                continue;
-            };
             let display = map.source_to_display(caret.offset, caret.affinity);
             if !map.is_caret_position(display) {
                 out.push(format!(
@@ -1411,13 +1546,15 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 .entry_at_source(caret.offset)
                 .map(|index| &map.entries()[index])
             {
+                // Entries are block-relative; the caret is absolute.
+                let source = range.start + entry.source.start..range.start + entry.source.end;
                 if matches!(entry.kind, DisplayKind::Widget { .. })
-                    && entry.source.start < caret.offset
-                    && caret.offset < entry.source.end
+                    && source.start < caret.offset
+                    && caret.offset < source.end
                 {
                     out.push(format!(
-                        "{name} offset {} is inside widget {:?}",
-                        caret.offset, entry.source
+                        "{name} offset {} is inside widget {source:?}",
+                        caret.offset
                     ));
                 }
             }
@@ -1432,17 +1569,17 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 self.caret, self.selection.head
             ));
         }
-        if self.layout.blocks().len() != self.index.blocks().len() {
+        if self.engine.block_count() != self.index.blocks().len() {
             out.push(format!(
                 "layout has {} blocks, index has {}",
-                self.layout.blocks().len(),
+                self.engine.block_count(),
                 self.index.blocks().len()
             ));
         }
         for (position, (laid, _indexed)) in self
-            .layout
+            .engine
+            .layout()
             .blocks()
-            .iter()
             .zip(self.index.blocks())
             .enumerate()
         {
@@ -1464,7 +1601,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 self.max_scroll()
             ));
         }
-        let total = self.layout.total_height();
+        let total = self.engine.total_height();
         if !total.is_finite() || total < 0.0 {
             out.push(format!("total height {total} is not a finite non-negative"));
         }

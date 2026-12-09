@@ -45,13 +45,26 @@
 //! An engine belongs to one evolving document. [`LayoutEngine::sync`] must be
 //! called with that document's index after edits, never with an unrelated one:
 //! block ids restart per document and reuse is keyed by them.
+//!
+//! # Definitions
+//!
+//! Decoration needs the document's link reference definitions (to resolve
+//! references) and their source spans (to hide them). The engine retains a
+//! [`DefinitionMap`] across syncs and refreshes it only when its definitions
+//! stamp changes - a definition was added, removed, moved or edited - so an
+//! ordinary keystroke never pays the full-document definition parse. On other
+//! edits the retained map is shifted by the edit envelope
+//! ([`BlockIndex::last_edit`]) with [`DefinitionMap::rebase`]. A caller that
+//! owns the map itself can hand it in with
+//! [`LayoutEngine::sync_with_definitions`]; the stamp still decides whether it
+//! is accepted or rebuilt.
 
 use std::collections::HashMap;
 use std::ops::Range;
 
 use kern_core::{
-    decorate, decorate_block, parse_inline_tree_with, Affinity, BlockIndex, BlockKind, Container,
-    DecorationPiece, DefinitionMap, DisplayEntry, DisplayLine, DisplayMap, Reveal,
+    decorate, decorate_block_with_definitions, Affinity, BlockIndex, BlockKind, Container,
+    DecorationPiece, DefinitionMap, DisplayEntry, DisplayLine, DisplayMap, InlineCache, Reveal,
 };
 
 use crate::geometry::{Point, Rect};
@@ -74,27 +87,54 @@ fn fold_u64(hash: u64, value: u64) -> u64 {
     fnv1a64(hash, &value.to_le_bytes())
 }
 
-/// Conservative fingerprint of a document's reference definitions.
+/// Fingerprint of a document's reference definitions.
 ///
-/// Folds `(block id, content hash)` over every block whose source text may
-/// hold a reference definition, in document order. "May hold" is the marker
-/// `]:`: every definition has a label closed by `]` immediately followed by
-/// the colon, but the block index does not isolate definitions - a definition
-/// can live inside a paragraph block whose leaf is [`BlockKind::Paragraph`],
-/// so the block kind is not a sound test. The marker is necessary, not
-/// sufficient: a block containing `]:` for other reasons is folded too and
-/// over-invalidates, never under-invalidates.
+/// Derived from the definition map itself - its attribution-aware
+/// [`DefinitionMap::identity`] and its resolution
+/// [`DefinitionMap::fingerprint`] - not from a per-block text heuristic. Two
+/// states with equal stamps resolve every label the same way and hide the
+/// same constructs (modulo a 64-bit collision). Span positions are not part
+/// of it: a shift moves spans and blocks together and layout slots key on the
+/// per-block relative span overlap instead.
 ///
-/// Any edit that adds, removes, moves or changes a definition changes the
-/// stamp; an edit that touches no such block leaves it alone. It never forces
-/// the cached [`DefinitionMap`](kern_core::DefinitionMap) - no full definition
-/// parse - so it is cheap enough to compute on every sync. Like any 64-bit
-/// hash it can collide (2^-64 per pair), and that would under-invalidate.
+/// This builds the index's definition map (cached per document revision), so
+/// it is meant for tests, benchmarks and diagnostics; [`LayoutEngine`]
+/// computes the same value from its retained map with
+/// [`definitions_map_stamp`].
 pub fn definitions_stamp(index: &BlockIndex) -> u64 {
+    definitions_map_stamp(index.definitions())
+}
+
+/// [`definitions_stamp`] of an already-built definition map.
+///
+/// Covers the map's attribution-aware identity and its resolution
+/// fingerprint - everything semantic. Span *positions* are deliberately not
+/// hashed here: an edit shifts every later span and block together, so a
+/// position-sensitive global stamp would invalidate every slot on every
+/// keystroke. Positional staleness is handled per block by the engine's
+/// relative span-overlap key instead.
+pub fn definitions_map_stamp(definitions: &DefinitionMap) -> u64 {
+    let mut hash = FNV_OFFSET;
+    hash = fold_u64(hash, definitions.identity());
+    hash = fold_u64(hash, definitions.fingerprint());
+    hash
+}
+
+/// Conservative fold of the block context that can hold a definition.
+///
+/// Folds `(block id, content hash)` over every block whose source text
+/// contains `]:` (a definition's closing marker) or `[` (a label opener), in
+/// document order. This is the engine's *refresh trigger* for the retained
+/// map, not the identity of the definitions: the markers are necessary but not
+/// sufficient (a definition can live in a paragraph block, so block kind is
+/// not a sound test), and the fold cannot prove that no definition appeared.
+/// It only decides when to rebuild the map; [`definitions_map_stamp`] is what
+/// slots compare.
+fn definition_context_stamp(index: &BlockIndex) -> u64 {
     let mut hash = FNV_OFFSET;
     for block in index.blocks() {
         let text = index.text_buffer().slice(block.range.clone());
-        if may_contain_definition(&text) {
+        if may_affect_definitions(&text) {
             hash = fold_u64(hash, block.id);
             hash = fold_u64(hash, block.content_hash);
         }
@@ -102,10 +142,49 @@ pub fn definitions_stamp(index: &BlockIndex) -> u64 {
     hash
 }
 
-/// Whether `text` may hold a reference definition: it contains the `]:`
-/// marker every definition has. Conservative by design.
-fn may_contain_definition(text: &str) -> bool {
-    text.contains("]:")
+/// Whether `text` may take part in a reference definition: it contains the
+/// `]:` marker every definition has, or it has an unmatched `[` label opener
+/// (more `[` than `]`) that can pair with a closer in a later block.
+///
+/// A multi-line label opens in one block and closes in another, so a
+/// balanced `[x]` in this block (an inline link or a reference use) is not
+/// enough to make the block definition-relevant - folding every `[` block
+/// would rebuild the map on every keystroke inside ordinary links.
+fn may_affect_definitions(text: &str) -> bool {
+    if text.contains("]:") {
+        return true;
+    }
+    let mut depth: usize = 0;
+    for byte in text.bytes() {
+        match byte {
+            b'[' => depth += 1,
+            b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    depth > 0
+}
+
+/// Hash of the definition spans intersecting `block`, relative to the block
+/// start.
+///
+/// Relative offsets make the value invariant under an edit that shifts the
+/// block and the spans together (any edit before both), while a definition
+/// added, removed or moved relative to the block changes it. Hashing absolute
+/// positions instead would invalidate every slot after a definition on every
+/// keystroke.
+fn definition_overlap(spans: &[Range<usize>], block: &Range<usize>) -> u64 {
+    let mut hash = FNV_OFFSET;
+    let mut position = spans.partition_point(|span| span.end <= block.start);
+    while let Some(span) = spans.get(position) {
+        if span.start >= block.end {
+            break;
+        }
+        hash = fold_u64(hash, (span.start as isize - block.start as isize) as u64);
+        hash = fold_u64(hash, (span.end as isize - block.start as isize) as u64);
+        position += 1;
+    }
+    hash
 }
 
 /// What a slot's decoration depends on for reveal: the caret's position
@@ -178,6 +257,9 @@ struct BlockSlot {
     /// Context-derived metadata decoration consumes, part of the reuse key.
     leaf: BlockKind,
     containers: Vec<Container>,
+    /// Relative-position hash of the definition spans intersecting the block
+    /// (see [`definition_overlap`]), part of the reuse key.
+    definition_overlap: u64,
     /// Absolute byte range of the block, from the index at sync time.
     source: Range<usize>,
     /// Absolute char range of the block (the index's addressing), kept so a
@@ -191,9 +273,10 @@ struct BlockSlot {
     lines: Vec<SlotLine>,
     /// Exact `f64` sum of the original line heights.
     height: f64,
-    /// The block's text contains the definition marker `]:` (see
-    /// [`definitions_stamp`]); cached so a sync only rescans changed blocks.
-    may_contain_definition: bool,
+    /// The block's text may take part in a reference definition (it contains
+    /// `]:` or `[`, see [`may_affect_definitions`]); cached so a sync only
+    /// rescans changed blocks.
+    affects_definitions: bool,
     /// Rebuild generation: bumped whenever the slot is re-laid out, stable
     /// when reused. Two snapshots can compare it to prove identity.
     generation: u64,
@@ -390,9 +473,19 @@ pub struct LayoutEngine<M: TextMetrics = MockMetrics> {
     /// document display length.
     display_starts: Vec<usize>,
     definitions_stamp: u64,
+    /// Context fold the retained map was last reconciled against (see
+    /// [`definition_context_stamp`]).
+    definitions_context: u64,
     /// Retained definitions map: refreshed only when the stamp changes, so a
     /// rebuild never forces a full definition parse.
     definitions: DefinitionMap,
+    /// Retained inline-parse cache: undo restores identical keys, so it turns
+    /// undo/redo rebuilds into hits, and a rebuild of the same block at
+    /// several reveals parses once.
+    inline_cache: InlineCache,
+    /// `BlockIndex::revision` at the last sync, for the O(1) idle early-out
+    /// and the single-edit rebase.
+    last_revision: u64,
     /// Text lengths at the last sync, for char/byte edit deltas.
     text_chars: usize,
     text_bytes: usize,
@@ -432,7 +525,15 @@ impl<M: TextMetrics> LayoutEngine<M> {
     /// Equivalent to an empty engine followed by one
     /// [`sync`](Self::sync) with [`Reveal::NONE`].
     pub fn new(index: &BlockIndex, width: f32, metrics: M) -> Self {
-        let definitions_stamp = definitions_stamp(index);
+        let definitions_context = definition_context_stamp(index);
+        // No `]:` marker anywhere proves there is no definition: skip the
+        // full-document definition parse.
+        let definitions = if definitions_context == FNV_OFFSET {
+            DefinitionMap::new()
+        } else {
+            index.definitions().clone()
+        };
+        let definitions_stamp = definitions_map_stamp(&definitions);
         let mut engine = Self {
             metrics,
             width: f32::NAN,
@@ -441,13 +542,12 @@ impl<M: TextMetrics> LayoutEngine<M> {
             line_starts: vec![0],
             display_starts: vec![0],
             definitions_stamp,
-            // No `]:` marker anywhere proves there is no definition: skip the
-            // full-document definition parse.
-            definitions: if definitions_stamp == FNV_OFFSET {
-                DefinitionMap::new()
-            } else {
-                index.definitions().clone()
-            },
+            definitions_context,
+            definitions,
+            inline_cache: InlineCache::default(),
+            // The retained map is already current for this index: the first
+            // sync must not treat the prior edit as un-reconciled.
+            last_revision: index.revision(),
             text_chars: 0,
             text_bytes: 0,
             last_reveal: Reveal::NONE,
@@ -561,16 +661,83 @@ impl<M: TextMetrics> LayoutEngine<M> {
     /// everything else is re-laid out. Returns the deterministic counters of
     /// the work done.
     pub fn sync(&mut self, index: &BlockIndex, width: f32, reveal: Reveal) -> SyncStats {
+        self.sync_inner(index, width, reveal, None)
+    }
+
+    /// [`sync`](Self::sync) against a caller-maintained definitions map.
+    ///
+    /// `definitions` must be valid for `index`: the same document, with every
+    /// span in the index's current byte coordinates. A caller that retains the
+    /// map across edits rebases it after each one
+    /// ([`DefinitionMap::rebase`]) and passes it here, so a block edit never
+    /// forces [`BlockIndex::definitions`] to rebuild the whole map.
+    ///
+    /// The engine still detects definition changes with its definition
+    /// context fold: when that changed (a definition may have been added,
+    /// removed or edited), `definitions` is ignored and the map is rebuilt
+    /// from the index - the one case where a rebuild is required. Otherwise
+    /// `definitions` replaces the engine's retained map when the two differ
+    /// (positions included), and the sync proceeds with it.
+    pub fn sync_with_definitions(
+        &mut self,
+        index: &BlockIndex,
+        width: f32,
+        reveal: Reveal,
+        definitions: &DefinitionMap,
+    ) -> SyncStats {
+        self.sync_inner(index, width, reveal, Some(definitions))
+    }
+
+    fn sync_inner(
+        &mut self,
+        index: &BlockIndex,
+        width: f32,
+        reveal: Reveal,
+        external_definitions: Option<&DefinitionMap>,
+    ) -> SyncStats {
         let width = if width.is_nan() { 0.0 } else { width };
         let text_chars = index.text_buffer().len_chars();
         let text_bytes = index.text_buffer().len_bytes();
         let new_blocks = index.blocks();
         let new_len = new_blocks.len();
 
+        // A caller-supplied map that differs from the retained one must be
+        // reconciled even when nothing else changed, so it defeats both
+        // early-outs below. Full equality, not the position-free stamp: a
+        // rebased map has the same identity but shifted spans, and the spans
+        // are what the per-block overlap key is computed from.
+        let external_is_current =
+            external_definitions.map_or(true, |external| *external == self.definitions);
+
+        // O(1) idle early-out: `revision` changes only on `apply_edit`, so an
+        // unchanged revision with the same request and text sizes means the
+        // slots already match the index. (Text sizes catch a swapped-in
+        // document that differs in size; the lineage contract covers the
+        // rest - see the module docs.)
+        if external_is_current
+            && width == self.width
+            && reveal == self.last_reveal
+            && index.revision() == self.last_revision
+            && text_chars == self.text_chars
+            && text_bytes == self.text_bytes
+            && new_len == self.slots.len()
+        {
+            let lines = self.line_count();
+            return SyncStats {
+                blocks_total: new_len,
+                blocks_reused: new_len,
+                lines_before: lines,
+                lines_after: lines,
+                lines_reused: lines,
+                ..SyncStats::default()
+            };
+        }
+
         // Idle early-out: same request, same text sizes and every block
         // unchanged in place. The scan is O(n) but allocation- and
         // measurement-free, unlike the full path below.
-        if width == self.width
+        if external_is_current
+            && width == self.width
             && reveal == self.last_reveal
             && text_chars == self.text_chars
             && text_bytes == self.text_bytes
@@ -681,10 +848,10 @@ impl<M: TextMetrics> LayoutEngine<M> {
             }
         }
 
-        // Definitions stamp: fold (id, content hash) over every block that may
+        // Definition context: fold (id, content hash) over every block that may
         // hold a definition. The marker flag is kept on the slot while content
         // is unchanged and recomputed from the text only for changed blocks.
-        let mut definitions_stamp = FNV_OFFSET;
+        let mut context_stamp = FNV_OFFSET;
         let mut definition_flags = std::mem::take(&mut self.scratch_flags);
         definition_flags.clear();
         for position in 0..new_len {
@@ -693,31 +860,64 @@ impl<M: TextMetrics> LayoutEngine<M> {
                 .and_then(|old_position| old_slots[old_position].as_ref())
             {
                 Some(slot) if slot.id == block.id && slot.content_hash == block.content_hash => {
-                    slot.may_contain_definition
+                    slot.affects_definitions
                 }
-                _ => may_contain_definition(&index.text_buffer().slice(block.range.clone())),
+                _ => may_affect_definitions(&index.text_buffer().slice(block.range.clone())),
             };
             if flag {
-                definitions_stamp = fold_u64(definitions_stamp, block.id);
-                definitions_stamp = fold_u64(definitions_stamp, block.content_hash);
+                context_stamp = fold_u64(context_stamp, block.id);
+                context_stamp = fold_u64(context_stamp, block.content_hash);
             }
             definition_flags.push(flag);
         }
-        stats.definitions_changed = definitions_stamp != self.definitions_stamp;
-        if stats.definitions_changed {
-            // Rare (a definition edit) or the first sync after the document
-            // regrew from empty: refresh the retained map.
-            self.definitions = if definitions_stamp == FNV_OFFSET {
+        if context_stamp != self.definitions_context {
+            // The definition context changed: rebuild the retained map (and
+            // with it the stamp slots key on).
+            self.definitions = if context_stamp == FNV_OFFSET {
                 DefinitionMap::new()
             } else {
                 index.definitions().clone()
             };
+        } else if let Some(external) = external_definitions {
+            // The caller keeps this map rebased against the document; mirror
+            // it (only when it differs) so a later plain sync starts from the
+            // same state.
+            if *external != self.definitions {
+                self.definitions = external.clone();
+            }
+        } else if index.revision() != self.last_revision {
+            // Plain sync after an edit: keep the retained map in current
+            // coordinates. Only one edit with a known, non-structural envelope
+            // can be rebased exactly; several edits or an edit carrying a line
+            // break may have restructured blocks anywhere, so refresh.
+            let rebased = index.revision() == self.last_revision.wrapping_add(1)
+                && index.last_edit().is_some_and(|edit| {
+                    if edit.changes_line_structure() {
+                        return false;
+                    }
+                    let delta = edit.delta();
+                    self.definitions.rebase(edit.byte_range.clone(), delta)
+                });
+            if !rebased {
+                self.definitions = if context_stamp == FNV_OFFSET {
+                    DefinitionMap::new()
+                } else {
+                    index.definitions().clone()
+                };
+            }
         }
+        self.definitions_context = context_stamp;
+        let definitions_stamp = definitions_map_stamp(&self.definitions);
+        stats.definitions_changed = definitions_stamp != self.definitions_stamp;
         self.definitions_stamp = definitions_stamp;
+        self.last_revision = index.revision();
 
         let mut heights = std::mem::take(&mut self.scratch_heights);
         heights.clear();
         let mut next_generation = self.next_generation;
+        // Spans of the map this sync decorates with. The per-block overlap key
+        // is relative to each block, so a uniform shift does not invalidate.
+        let definition_spans = self.definitions.spans();
 
         for position in 0..new_len {
             let block = &new_blocks[position];
@@ -768,6 +968,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
             // An unaffected block decorates identically under any reveal; pass
             // the raw caret only where it can matter.
             let effective_reveal = if key.is_some() { reveal } else { Reveal::NONE };
+            let overlap = definition_overlap(definition_spans, &source);
 
             let mut slot = match old {
                 Some(mut old_slot) => {
@@ -775,6 +976,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                         && old_slot.content_hash == block.content_hash
                         && old_slot.reveal_key == key
                         && old_slot.definitions_stamp == definitions_stamp
+                        && old_slot.definition_overlap == overlap
                         && old_slot.leaf == block.leaf
                         && old_slot.containers.as_slice() == block.container_path();
                     if key_matches && !stats.width_changed {
@@ -806,6 +1008,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                         stats.blocks_rebuilt += 1;
                         stats.lines_removed += old_slot.lines.len();
                         build_slot(
+                            &mut self.inline_cache,
                             index,
                             position,
                             &source,
@@ -813,6 +1016,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                             key,
                             definitions_stamp,
                             definition_flags[position],
+                            overlap,
                             &self.definitions,
                             &self.metrics,
                             width,
@@ -824,6 +1028,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                 None => {
                     stats.blocks_inserted += 1;
                     build_slot(
+                        &mut self.inline_cache,
                         index,
                         position,
                         &source,
@@ -831,6 +1036,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                         key,
                         definitions_stamp,
                         definition_flags[position],
+                        overlap,
                         &self.definitions,
                         &self.metrics,
                         width,
@@ -845,6 +1051,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
             slot.char_range = block.range.clone();
             slot.reveal_key = key;
             slot.definitions_stamp = definitions_stamp;
+            slot.definition_overlap = overlap;
             heights.push(slot.height);
             new_slots.push(slot);
         }
@@ -957,12 +1164,20 @@ fn slot_lines<M: TextMetrics>(
 ///
 /// When it has none, `decorate_block` equals `decorate` on the inline parse:
 /// there is no container prefix to hide, no leaf marker (heading, fence,
-/// table, thematic break) and no reference-definition span can intersect the
-/// block. The `]:` marker is the conservative definition test (see
-/// [`definitions_stamp`]); the leaf list mirrors the block-claim match in
-/// `kern_core::decoration`.
-fn has_no_block_claims(index: &BlockIndex, block_index: usize, text: &str) -> bool {
+/// table, thematic break) and no reference-definition span intersects the
+/// block. The span test is positional, not a `]:` text heuristic: a
+/// multi-line label can start in this block while its `]:` is in a later one.
+/// The leaf list mirrors the block-claim match in `kern_core::decoration`.
+fn has_no_block_claims(
+    index: &BlockIndex,
+    block_index: usize,
+    block_range: &Range<usize>,
+    definition_spans: &[Range<usize>],
+) -> bool {
     let block = &index.blocks()[block_index];
+    let intersects_definition = definition_spans
+        .iter()
+        .any(|span| span.start < block_range.end && span.end > block_range.start);
     block.container_path().is_empty()
         && !matches!(
             block.leaf,
@@ -972,19 +1187,21 @@ fn has_no_block_claims(index: &BlockIndex, block_index: usize, text: &str) -> bo
                 | BlockKind::Table
                 | BlockKind::ThematicBreak
         )
-        && !may_contain_definition(text)
+        && !intersects_definition
 }
 
 /// Build one slot from scratch (display map plus lines) and count it.
 #[allow(clippy::too_many_arguments)]
 fn build_slot<M: TextMetrics>(
+    cache: &mut InlineCache,
     index: &BlockIndex,
     position: usize,
     source: &Range<usize>,
     reveal: Reveal,
     reveal_key: Option<RevealKey>,
     definitions_stamp: u64,
-    may_contain_definition: bool,
+    affects_definitions: bool,
+    definition_overlap: u64,
     definitions: &DefinitionMap,
     metrics: &M,
     width: f32,
@@ -993,7 +1210,7 @@ fn build_slot<M: TextMetrics>(
 ) -> BlockSlot {
     let block = &index.blocks()[position];
     let text = index.text_buffer().slice(block.range.clone());
-    let map = block_map(index, position, &text, definitions, reveal);
+    let map = block_map(cache, index, position, &text, definitions, reveal);
     let lines = slot_lines(
         &map,
         &text,
@@ -1012,12 +1229,13 @@ fn build_slot<M: TextMetrics>(
         definitions_stamp,
         leaf: block.leaf,
         containers: block.container_path().to_vec(),
+        definition_overlap,
         source: source.clone(),
         char_range: block.range.clone(),
         text,
         map,
         height: slot_height(&lines),
-        may_contain_definition,
+        affects_definitions,
         lines,
         generation,
     }
@@ -1031,6 +1249,7 @@ fn build_slot<M: TextMetrics>(
 /// decoration itself runs at absolute document ranges and the resulting
 /// pieces are shifted into the block.
 fn block_map(
+    cache: &mut InlineCache,
     index: &BlockIndex,
     position: usize,
     text: &str,
@@ -1040,14 +1259,24 @@ fn block_map(
     let block_range = index
         .block_byte_range(position)
         .expect("an indexed block has a byte range");
-    let pieces = if has_no_block_claims(index, position, text) {
+    let pieces = if has_no_block_claims(index, position, &block_range, definitions.spans()) {
         // The decoration of a block with no block-level claims is exactly its
         // inline decoration, so the retained definitions map can be used
         // without forcing `BlockIndex::definitions` to rebuild after an edit.
-        let parse = parse_inline_tree_with(index, position, definitions);
+        let parse = cache.parse_tree_with(index, position, definitions);
         decorate(&parse, block_range.clone(), reveal.caret)
     } else {
-        decorate_block(index, position, reveal)
+        // Block-level claims (container prefixes, leaf markers, definition
+        // spans) with the retained map: no `BlockIndex::definitions` rebuild
+        // on the edit path.
+        decorate_block_with_definitions(
+            cache,
+            index,
+            position,
+            reveal,
+            definitions,
+            definitions.spans(),
+        )
     };
     let block_start = block_range.start;
     let shifted: Vec<DecorationPiece> = pieces
@@ -1094,6 +1323,11 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
     /// Total height in pixels.
     pub fn total_height(&self) -> f32 {
         self.engine.heights.total() as f32
+    }
+
+    /// The metrics the layout was measured with.
+    pub fn metrics(&self) -> &M {
+        &self.engine.metrics
     }
 
     /// The document's absolute display range (UTF-16 units).
@@ -1160,8 +1394,8 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         }
     }
 
-    /// Line containing `y`, with [`HeightSummary::line_at_y`]'s clamping
-    /// ([`HeightSummary::line_at_y`]: below zero is the first line, at or past
+    /// Line containing `y`, with [`HeightSummary::line_at_y`](crate::HeightSummary::line_at_y)'s clamping
+    /// ([`HeightSummary::line_at_y`](crate::HeightSummary::line_at_y): below zero is the first line, at or past
     /// the total the last one, zero-height lines are skipped).
     pub fn line_at_y(&self, y: f32) -> Option<usize> {
         let count = self.line_count();
@@ -1578,9 +1812,46 @@ impl BlockMap<'_> {
         self.map.entries()
     }
 
+    /// Index of the display entry containing absolute source `source` (the
+    /// last entry for the block end), or `None` for an empty block.
+    pub fn entry_at_source(&self, source: usize) -> Option<usize> {
+        self.map.entry_at_source(self.local_source(source))
+    }
+
+    /// Display line containing absolute source `source`.
+    pub fn line_of_source(&self, source: usize) -> Option<usize> {
+        self.map.line_of_source(self.local_source(source))
+    }
+
+    /// Absolute display range of absolute source `range`.
+    ///
+    /// The start takes the smallest preimage and the end takes
+    /// `end_affinity`, exactly like
+    /// [`DisplayMap::source_range_to_display`](kern_core::DisplayMap::source_range_to_display).
+    pub fn source_range_to_display(
+        &self,
+        range: Range<usize>,
+        end_affinity: Affinity,
+    ) -> Range<usize> {
+        let local = self.local_source(range.start)..self.local_source(range.end);
+        let display = self.map.source_range_to_display(local, end_affinity);
+        self.display.start + display.start..self.display.start + display.end
+    }
+
+    /// The visible text of the block as the display map defines it.
+    pub fn display_text(&self) -> String {
+        self.map.display_text()
+    }
+
     fn local_display(&self, display: usize) -> usize {
         display
             .saturating_sub(self.display.start)
             .min(self.map.display_len())
+    }
+
+    fn local_source(&self, source: usize) -> usize {
+        source
+            .saturating_sub(self.source.start)
+            .min(self.source.len())
     }
 }

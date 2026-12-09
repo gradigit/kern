@@ -168,7 +168,6 @@ fn left_and_right_round_trip_on_plain_text() {
             let in_block = state
                 .layout()
                 .blocks()
-                .iter()
                 .any(|block| block.source.start < offset && offset < block.source.end);
             if !in_block {
                 continue;
@@ -211,14 +210,17 @@ fn one_press_crosses_a_hidden_marker_run() {
         let Some(block) = state.block_at_source(caret.offset) else {
             continue;
         };
-        let map = state.layout().display_map(block).unwrap();
+        let layout = state.layout();
+        let map = layout.block_display_map(block).unwrap();
+        let base = map.block().start;
         if caret.offset < map.block().start || caret.offset > map.block().end {
             continue;
         }
         for entry in map.entries() {
             if matches!(entry.kind, kern_core::DisplayKind::Hidden) {
                 assert!(
-                    !(entry.source.start < caret.offset && caret.offset < entry.source.end),
+                    !(base + entry.source.start < caret.offset
+                        && caret.offset < base + entry.source.end),
                     "right stopped inside hidden run {:?} at {caret:?}",
                     entry.source
                 );
@@ -245,7 +247,9 @@ fn widgets_are_atomic() {
         let Some(block) = state.block_at_source(caret.offset) else {
             continue;
         };
-        let map = state.layout().display_map(block).unwrap();
+        let layout = state.layout();
+        let map = layout.block_display_map(block).unwrap();
+        let base = map.block().start;
         for entry in map.entries() {
             if matches!(entry.kind, kern_core::DisplayKind::Widget { .. }) {
                 saw_widget = true;
@@ -255,7 +259,8 @@ fn widgets_are_atomic() {
                     "a widget is one display unit"
                 );
                 assert!(
-                    !(entry.source.start < caret.offset && caret.offset < entry.source.end),
+                    !(base + entry.source.start < caret.offset
+                        && caret.offset < base + entry.source.end),
                     "caret {caret:?} is inside widget {:?}",
                     entry.source
                 );
@@ -303,7 +308,7 @@ fn home_and_end_soft_versus_hard() {
     // visual line, hard ones at the source line.
     let text = "aaa bbb ccc ddd eee fff\nsecond\n";
     let mut state = state_with(text, 40.0, 100.0);
-    let first_block_lines = state.layout().blocks()[0].lines.clone();
+    let first_block_lines = state.layout().block(0).unwrap().lines;
     assert!(
         first_block_lines.end - first_block_lines.start > 1,
         "the first block wraps"
@@ -400,7 +405,8 @@ fn affinity_round_trips_through_hidden_runs() {
     let text = "*em*\n";
     let mut state = state(text);
     state.set_caret(Caret::before(text.len())); // away from the emphasis
-    let map = state.layout().display_map(0).unwrap();
+    let layout = state.layout();
+    let map = layout.block_display_map(0).unwrap();
     let display = map.source_to_display(0, Affinity::Before);
     let before = map.display_to_source_with(display, Affinity::Before);
     let after = map.display_to_source_with(display, Affinity::After);
@@ -420,7 +426,7 @@ fn affinity_splits_a_soft_wrap() {
     // A long line wraps at width 40 (5 monospace chars per visual line).
     let text = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
     let state = state_with(text, 40.0, 100.0);
-    let line = &state.layout().lines()[0];
+    let line = state.layout().line(0).unwrap();
     assert_eq!(line.block, 0);
     let boundary = line.source.end;
     assert!(boundary < text.len(), "the first visual line wraps");
@@ -500,7 +506,7 @@ fn repeated_down_visits_distinct_lines() {
         if y > previous_y {
             visited += 1;
             assert!(
-                y - previous_y <= state.layout().lines()[0].height + 0.01,
+                y - previous_y <= state.layout().line(0).unwrap().height + 0.01,
                 "Down skipped a line: {previous_y} -> {y}"
             );
         }
@@ -514,10 +520,7 @@ fn home_and_end_paint_on_their_own_line() {
     // F-AR-002, the four measured cases. Line 0 is 0..5, line 1 5..10,
     // line 2 10..15, line 3 15..20 on a 32-char wrapped line.
     let mut state = wrapped_line();
-    let line_y = |state: &EditorState, line: usize| {
-        let lines = &state.layout().lines();
-        lines[line].y
-    };
+    let line_y = |state: &EditorState, line: usize| state.layout().line(line).unwrap().y;
 
     // Home@line1
     state.set_caret(Caret::before(7));

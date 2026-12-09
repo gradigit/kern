@@ -5,7 +5,7 @@
 mod common;
 
 use common::index;
-use kern_core::{rng::SplitMix64, Affinity, BlockIndex, Reveal};
+use kern_core::{rng::SplitMix64, Affinity, BlockIndex, DefinitionMap, Reveal};
 use kern_layout::{
     definitions_stamp, CountingMetrics, Layout, LayoutEngine, LayoutView, MockMetrics,
 };
@@ -84,8 +84,8 @@ fn random_caret(rng: &mut SplitMix64, index: &BlockIndex) -> usize {
 /// Assert the engine's materialized view equals a fresh layout on every
 /// observable: blocks, lines (ranges, widths, y, heights), total height,
 /// summary mappings at random offsets and viewports.
-fn assert_view_matches(
-    view: &LayoutView<'_, MockMetrics>,
+fn assert_view_matches<M: kern_layout::TextMetrics>(
+    view: &LayoutView<'_, M>,
     oracle: &Layout,
     rng: &mut SplitMix64,
     context: &str,
@@ -444,6 +444,204 @@ fn definition_changes_invalidate_every_slot() {
     assert!(!stats.definitions_changed, "{stats:?}");
     assert_eq!(stats.blocks_rebuilt, 1, "{stats:?}");
     assert_eq!(stats.blocks_reused, count - 1);
+}
+
+/// A claimed-block edit (heading, quote, definition-marker block) must not force
+/// a full `DefinitionMap` rebuild: the engine decorates with the retained,
+/// rebased map. Proven by the index's definitions cache staying empty after the
+/// sync, plus measurement counters for the layout work.
+#[test]
+fn claimed_block_edit_does_not_rebuild_the_definition_map() {
+    let document = "[foo]: /url \"title\"\n\n# heading with [foo]\n\n\
+                    > quote [foo] text\n\nplain [foo] paragraph\n";
+    let mut index = index(document);
+    let metrics = CountingMetrics::new(MockMetrics::monospace());
+    let mut engine = LayoutEngine::new(&index, 120.0, metrics);
+    let count = engine.block_count();
+    // The engine's construction may have forced the map; snapshot it, then edit.
+    let mut definitions = index.definitions().clone();
+    let reused_stamp = engine.definitions_stamp();
+
+    // Edit the heading (a block with leaf-marker claims and a reference use).
+    let heading = index.blocks()[1].clone();
+    let heading_chars = heading.range.end - heading.range.start;
+    let at = heading.range.start + 2;
+    index.apply_edit(at..at, "X");
+    assert!(
+        index.cached_definitions().is_none(),
+        "an edit drops the index's definition cache"
+    );
+    let edit = index.last_edit().expect("an edit").clone();
+    let delta = edit.delta();
+    assert!(
+        definitions.rebase(edit.byte_range, delta),
+        "a heading edit touches no definition span"
+    );
+
+    engine.metrics().reset();
+    let stats = engine.sync_with_definitions(&index, 120.0, Reveal::NONE, &definitions);
+    let measured = engine.metrics().counts();
+    assert!(!stats.definitions_changed, "{stats:?}");
+    assert_eq!(engine.definitions_stamp(), reused_stamp);
+    assert_eq!(stats.blocks_rebuilt, 1, "{stats:?}");
+    assert_eq!(stats.blocks_reused, count - 1, "{stats:?}");
+    assert!(
+        index.cached_definitions().is_none(),
+        "the claimed-block sync rebuilt the whole definition map"
+    );
+    assert!(measured.chars > 0, "the edited block was measured");
+    assert!(
+        measured.chars <= 2 * (heading_chars as u64 + 1),
+        "measured {} chars for a {heading_chars}-char heading",
+        measured.chars
+    );
+
+    // And the retained map is still exact: the engine equals a fresh build.
+    let mut rng = SplitMix64::new(0x05EE_D016);
+    let oracle = Layout::build(&index, 120.0);
+    assert_view_matches(&engine.layout(), &oracle, &mut rng, "claimed edit");
+
+    // A control: an edit that changes a definition does rebuild the map.
+    let definition = index.blocks()[0].clone();
+    let text = index.text_buffer().slice(definition.range.clone());
+    let destination = text.find("/url").unwrap();
+    let start = definition.range.start + text[..destination].chars().count();
+    index.apply_edit(start..start + 4, "/other");
+    assert!(index.cached_definitions().is_none());
+    let stats = engine.sync_with_definitions(&index, 120.0, Reveal::NONE, &definitions);
+    assert!(stats.definitions_changed, "{stats:?}");
+    assert!(
+        index.cached_definitions().is_some(),
+        "a definition change must rebuild the map"
+    );
+}
+
+/// F-AR-001: a multi-line label can start in one block and end in another. An
+/// edit in the start block changes the definition without changing any
+/// `]:`-bearing block, so the map-derived stamp - not a `]:` text fold - must
+/// force every slot that could be stale to rebuild.
+#[test]
+fn multiline_label_edit_invalidates_the_retained_map() {
+    let document = "[a\nup\n]: /two\n\nrest text here\n";
+    let mut index = index(document);
+    let mut engine = LayoutEngine::new(&index, 80.0, MockMetrics::monospace());
+    let stamp_before = engine.definitions_stamp();
+    assert_eq!(index.definitions().spans().len(), 1);
+
+    // Insert one byte at offset 0: the definition's span starts there, so
+    // `[a` no longer opens a definition.
+    index.apply_edit(0..0, "x");
+    assert!(index.definitions().spans().is_empty());
+    let stats = engine.sync(&index, 80.0, Reveal::NONE);
+    assert!(stats.definitions_changed, "{stats:?}");
+    assert_ne!(engine.definitions_stamp(), stamp_before);
+
+    let mut rng = SplitMix64::new(0x16);
+    let oracle = Layout::build(&index, 80.0);
+    assert_view_matches(&engine.layout(), &oracle, &mut rng, "multiline label edit");
+}
+
+/// F-AR-002: a block intersected by a definition span that starts before it
+/// must not be treated as claim-free just because its own text has no `]:`.
+#[test]
+fn crossing_definition_span_is_not_mistaken_for_plain_text() {
+    for document in [
+        "[a\nup\n]: /two\n\nrest text here\n",
+        "[d#\nup\n]: /two\n",
+        "> [q\n> up\n]: /two\n",
+    ] {
+        let index = index(document);
+        assert!(
+            !index.definitions().spans().is_empty(),
+            "the fixture has a definition"
+        );
+        let engine = LayoutEngine::new(&index, 80.0, MockMetrics::monospace());
+        let mut rng = SplitMix64::new(0xD1F);
+        let oracle = Layout::build(&index, 80.0);
+        assert_view_matches(&engine.layout(), &oracle, &mut rng, document);
+    }
+}
+
+/// F-AR-005 / F-RR-002: an engine constructed from an index that already has an
+/// edit must not re-apply that edit's delta to its freshly built map.
+#[test]
+fn engine_constructed_from_an_edited_index_matches_a_fresh_layout() {
+    let mut index = index("intro\n\n[a]: /url\n\nuse [a]\n");
+    index.apply_edit(0..0, "X\n\n");
+    assert_eq!(index.revision(), 1);
+    let engine = LayoutEngine::new(&index, 100.0, MockMetrics::monospace());
+    let mut rng = SplitMix64::new(0x17);
+    let oracle = Layout::build(&index, 100.0);
+    assert_view_matches(
+        &engine.layout(),
+        &oracle,
+        &mut rng,
+        "constructor after edit",
+    );
+}
+
+/// F-TR-004: several edits between two syncs take the conservative fallback
+/// (refresh the map) and stay differential-equal.
+#[test]
+fn multiple_edits_between_syncs_stay_correct() {
+    let mut index = index("intro line\n\n[a]: /url\n\n# heading [a]\n\nlast paragraph\n");
+    let mut engine = LayoutEngine::new(&index, 80.0, MockMetrics::monospace());
+    index.apply_edit(0..0, "intro Σ\n\n");
+    index.apply_edit(0..0, "more\n\n");
+    let stats = engine.sync(&index, 80.0, Reveal::NONE);
+    // Two edits since the last sync: the engine cannot rebase by the last
+    // envelope only, so it refreshes the retained map from the index (the
+    // cache is filled again - a rebase would have left it empty). The map is
+    // semantically identical, so the stamp (identity + fingerprint) does not
+    // change and unchanged blocks are still reused.
+    assert!(
+        index.cached_definitions().is_some(),
+        "the multi-edit fallback refreshes the retained map"
+    );
+    assert!(!stats.definitions_changed, "{stats:?}");
+    let mut rng = SplitMix64::new(0x18);
+    let oracle = Layout::build(&index, 80.0);
+    assert_view_matches(&engine.layout(), &oracle, &mut rng, "multi-edit sync");
+
+    // The same through the external-map path, with the caller's map rebased
+    // per edit (the view's protocol).
+    let mut index = BlockIndex::new("intro line\n\n[a]: /url\n\n# heading [a]\n\nlast paragraph\n");
+    let mut engine = LayoutEngine::new(&index, 80.0, MockMetrics::monospace());
+    let mut definitions = index.definitions().clone();
+    for text in ["intro Σ\n\n", "more\n\n"] {
+        index.apply_edit(0..0, text);
+        let edit = index.last_edit().unwrap().clone();
+        let delta = edit.delta();
+        assert!(definitions.rebase(edit.byte_range, delta));
+    }
+    engine.sync_with_definitions(&index, 80.0, Reveal::NONE, &definitions);
+    let oracle = Layout::build(&index, 80.0);
+    assert_view_matches(&engine.layout(), &oracle, &mut rng, "multi-edit external");
+}
+
+/// F-AR-004: a caller-supplied map is reconciled even when the O(1) idle
+/// early-out would otherwise fire (no edit, same width and reveal).
+#[test]
+fn sync_with_definitions_reconciles_an_external_map_when_idle() {
+    let index = index("[a]: /url\n\n# heading [a]\n");
+    let mut engine = LayoutEngine::new(&index, 100.0, MockMetrics::monospace());
+    let before = engine.definitions_stamp();
+
+    // A different map with no intervening edit must not be silently dropped.
+    let stats = engine.sync_with_definitions(&index, 100.0, Reveal::NONE, &DefinitionMap::new());
+    assert!(stats.definitions_changed, "{stats:?}");
+    assert_ne!(engine.definitions_stamp(), before);
+
+    // Handing the correct map back recovers the exact layout.
+    let stats = engine.sync_with_definitions(&index, 100.0, Reveal::NONE, index.definitions());
+    assert!(stats.definitions_changed, "{stats:?}");
+    let mut rng = SplitMix64::new(0x19);
+    let oracle = Layout::build(&index, 100.0);
+    assert_view_matches(&engine.layout(), &oracle, &mut rng, "external recovery");
+
+    // And an identical map is a true no-op.
+    let stats = engine.sync_with_definitions(&index, 100.0, Reveal::NONE, index.definitions());
+    assert!(stats.is_empty(), "{stats:?}");
 }
 
 #[test]

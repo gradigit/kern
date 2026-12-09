@@ -119,6 +119,43 @@ impl Block {
     }
 }
 
+/// One edit applied to a [`BlockIndex`], as recorded by
+/// [`BlockIndex::apply_edit`].
+///
+/// The ranges are in the coordinates of the document **before** the edit:
+/// `byte_range` is the coordinate system of [`DefinitionMap`] spans, so a
+/// retained map can be rebased with
+/// [`DefinitionMap::rebase`](crate::DefinitionMap::rebase) after every edit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edit {
+    /// The replaced range in pre-edit char offsets (the clamped
+    /// [`BlockIndex::apply_edit`] input).
+    pub char_range: Range<usize>,
+    /// The replaced range in pre-edit byte offsets.
+    pub byte_range: Range<usize>,
+    /// The text the edit removed.
+    pub removed: String,
+    /// The text the edit inserted.
+    pub inserted: String,
+}
+
+impl Edit {
+    /// Net byte change: `inserted.len() - removed.len()`, as `isize`.
+    pub fn delta(&self) -> isize {
+        self.inserted.len() as isize - self.removed.len() as isize
+    }
+
+    /// Whether the edit inserted or removed a line break.
+    ///
+    /// A line-break edit can restructure blocks arbitrarily far from the edit
+    /// (a paragraph split, a fence opening, a list starting), so retained
+    /// positional data must be re-derived, not rebased, after one.
+    pub fn changes_line_structure(&self) -> bool {
+        let is_break = |ch: char| ch == '\n' || ch == '\r';
+        self.removed.chars().any(is_break) || self.inserted.chars().any(is_break)
+    }
+}
+
 /// A block index over a [`TextBuffer`] with incremental reparsing.
 #[derive(Debug, Clone)]
 pub struct BlockIndex {
@@ -131,6 +168,10 @@ pub struct BlockIndex {
     /// Document-scoped reference definitions, built on first use and dropped
     /// by every edit. `None` until [`BlockIndex::definitions`] is called.
     definitions: OnceLock<DefinitionMap>,
+    /// Monotonic edit counter, bumped by every [`BlockIndex::apply_edit`].
+    revision: u64,
+    /// The most recent edit, or `None` before the first one.
+    last_edit: Option<Edit>,
 }
 
 impl BlockIndex {
@@ -145,6 +186,8 @@ impl BlockIndex {
             convergeable,
             next_id,
             definitions: OnceLock::new(),
+            revision: 0,
+            last_edit: None,
         }
     }
 
@@ -186,6 +229,33 @@ impl BlockIndex {
     pub fn definitions(&self) -> &DefinitionMap {
         self.definitions
             .get_or_init(|| DefinitionMap::from_index(self))
+    }
+
+    /// The cached definition map, if [`definitions`](Self::definitions) was
+    /// called since the last edit.
+    ///
+    /// A work-proof probe: after an edit the cache is empty, so a test can
+    /// assert that a code path did **not** force a full definition parse by
+    /// observing `None`.
+    pub fn cached_definitions(&self) -> Option<&DefinitionMap> {
+        self.definitions.get()
+    }
+
+    /// Monotonic edit counter: incremented by every
+    /// [`apply_edit`](Self::apply_edit), never reset.
+    ///
+    /// Two snapshots with equal revisions and equal text have equal blocks; a
+    /// consumer can use it to detect "no edit since the last sync" in O(1).
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// The most recent edit applied to this index, in pre-edit coordinates.
+    ///
+    /// `None` before the first edit. Used to rebase retained position data
+    /// (see [`Edit`]).
+    pub fn last_edit(&self) -> Option<&Edit> {
+        self.last_edit.as_ref()
     }
 
     /// Fully rescan the current text and return the blocks.
@@ -250,6 +320,8 @@ impl BlockIndex {
         let removed = end - start;
         let inserted = replacement.chars().count();
         let delta = inserted as isize - removed as isize;
+        let removed_text = self.buffer.slice(start..end);
+        let byte_range = self.buffer.char_to_byte(start)..self.buffer.char_to_byte(end);
 
         // Reparse from the block containing the edit start, expanded
         // backwards to a boundary no edit at or after it can affect. A block
@@ -355,6 +427,13 @@ impl BlockIndex {
         self.convergeable.extend(suffix_convergeable);
         // The document changed: any cached definition map is stale.
         self.definitions.take();
+        self.revision += 1;
+        self.last_edit = Some(Edit {
+            char_range: start..end,
+            byte_range,
+            removed: removed_text,
+            inserted: replacement.to_string(),
+        });
     }
 }
 
@@ -1854,6 +1933,47 @@ mod tests {
     fn reference_definitions_are_their_own_blocks() {
         let index = index("[foo]: /url\n\n[bar]: /other \"title\"\n");
         assert_eq!(kinds(&index), vec![BlockKind::ReferenceDefinition; 2]);
+    }
+
+    #[test]
+    fn last_edit_describes_the_applied_edit_in_old_coordinates() {
+        let mut index = index("alpha\n\nβeta [x]\n");
+        assert_eq!(index.revision(), 0);
+        assert!(index.last_edit().is_none());
+
+        // Replace "βeta" (chars 7..11; β is 2 bytes, so bytes 7..12) with "Z".
+        index.apply_edit(7..11, "Z");
+        let revision = index.revision();
+        let edit = index.last_edit().expect("an edit was recorded").clone();
+        assert_eq!(revision, 1);
+        assert_eq!(edit.char_range, 7..11);
+        assert_eq!(edit.byte_range, 7..12);
+        assert_eq!(edit.removed, "βeta");
+        assert_eq!(edit.inserted, "Z");
+        assert_eq!(edit.delta(), -4);
+
+        // A second edit replaces the record.
+        index.apply_edit(0..0, "Σ");
+        let edit = index.last_edit().expect("an edit was recorded");
+        assert_eq!(edit.char_range, 0..0);
+        assert_eq!(edit.byte_range, 0..0);
+        assert_eq!(edit.removed, "");
+        assert_eq!(edit.inserted, "Σ");
+        assert_eq!(edit.delta(), 2);
+        assert_eq!(index.revision(), 2);
+    }
+
+    #[test]
+    fn cached_definitions_probe_tracks_the_once_lock() {
+        let mut index = index("[a]: /url\n\nuse [a]\n");
+        assert!(index.cached_definitions().is_none());
+        assert_eq!(index.definitions().len(), 1);
+        assert!(index.cached_definitions().is_some());
+        // Any edit drops the cache; reading it again rebuilds.
+        index.apply_edit(0..0, "intro\n\n");
+        assert!(index.cached_definitions().is_none());
+        assert_eq!(index.definitions().len(), 1);
+        assert!(index.cached_definitions().is_some());
     }
 
     #[test]

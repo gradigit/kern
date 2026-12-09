@@ -1,9 +1,10 @@
 //! Headless editor view model for the Windows Kern editor.
 //!
-//! [`EditorState`] owns the document ([`BlockIndex`](kern_core::BlockIndex)),
-//! its reveal-aware [`Layout`](kern_layout::Layout), the caret and selection,
-//! the scroll offset and the undo history, and executes [`Command`]s:
-//! motions, selection extension, edits, undo/redo and scrolling.
+//! [`EditorState`] owns the document ([`BlockIndex`]),
+//! its reveal-aware incremental layout ([`LayoutEngine`],
+//! read through [`LayoutView`]), the caret and
+//! selection, the scroll offset and the undo history, and executes
+//! [`Command`]s: motions, selection extension, edits, undo/redo and scrolling.
 //!
 //! Everything here is UI-independent and deterministic, so the whole editing
 //! semantics can be tested on any platform from scripted command traces
@@ -17,11 +18,13 @@
 //!
 //! # Reveal
 //!
-//! The layout is rebuilt with [`Reveal::caret`](kern_core::Reveal::caret) at
-//! the caret, so the Markdown markers on the caret's line render as text and
-//! their height is accounted for. A command that does not change the caret
-//! offset or the document does no layout work; any caret offset change or edit
-//! rebuilds the whole layout (incremental layout is a later unit).
+//! The layout is synced with [`Reveal::caret`] at the
+//! caret, so the Markdown markers on the caret's line render as text and
+//! their height is accounted for. A command that changes neither the caret
+//! offset, the document, nor the wrap width does no layout work; a caret
+//! offset change, an edit or a width change syncs the engine, which
+//! re-measures only the affected blocks (a width change rewraps every block
+//! but reuses their display maps).
 
 #![forbid(unsafe_code)]
 
@@ -36,4 +39,6 @@ pub use history::{AppliedEdit, History};
 pub use state::EditorState;
 
 pub use kern_core::{Affinity, BlockIndex, Reveal};
-pub use kern_layout::{Layout, MockMetrics, Point, Rect, TextMetrics, Viewport};
+pub use kern_layout::{
+    Layout, LayoutEngine, LayoutView, MockMetrics, Point, Rect, TextMetrics, Viewport,
+};

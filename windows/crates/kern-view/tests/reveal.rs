@@ -9,24 +9,24 @@ use kern_view::{BlockIndex, Caret, Layout, Reveal};
 fn block_display_len(state: &kern_view::EditorState, block: usize) -> usize {
     state
         .layout()
-        .display_map(block)
+        .block_display_map(block)
         .expect("block has a display map")
         .display_len()
 }
 
 fn block_line_count(state: &kern_view::EditorState, block: usize) -> usize {
-    let lines = state.layout().blocks()[block].lines.clone();
+    let lines = state.layout().block(block).expect("block exists").lines;
     lines.end - lines.start
 }
 
 fn block_height(state: &kern_view::EditorState, block: usize) -> f32 {
-    state.layout().blocks()[block].height
+    state.layout().block(block).expect("block exists").height
 }
 
 fn hidden_entries(state: &kern_view::EditorState, block: usize) -> usize {
     state
         .layout()
-        .display_map(block)
+        .block_display_map(block)
         .expect("block has a display map")
         .entries()
         .iter()
@@ -95,12 +95,14 @@ fn quote_markers_reveal_per_line() {
     // Caret on the second line (the `b`).
     let b = text.find('b').unwrap();
     state.set_caret(Caret::before(b));
-    let map = state.layout().display_map(0).expect("a display map");
+    let layout = state.layout();
+    let map = layout.block_display_map(0).expect("a display map");
+    let base = map.block().start;
     let hidden: Vec<std::ops::Range<usize>> = map
         .entries()
         .iter()
         .filter(|entry| matches!(entry.kind, kern_core::DisplayKind::Hidden))
-        .map(|entry| entry.source.clone())
+        .map(|entry| base + entry.source.start..base + entry.source.end)
         .collect();
     let line_starts: Vec<usize> = text
         .match_indices('\n')

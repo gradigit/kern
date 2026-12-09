@@ -47,7 +47,8 @@ mod metrics;
 mod summary;
 
 pub use engine::{
-    definitions_stamp, AnchorPosition, BlockMap, LayoutAnchor, LayoutEngine, LayoutView, SyncStats,
+    definitions_map_stamp, definitions_stamp, AnchorPosition, BlockMap, LayoutAnchor, LayoutEngine,
+    LayoutView, SyncStats,
 };
 pub use geometry::{Point, Rect};
 pub use layout::{BlockLayout, Layout, LineBox, Viewport};

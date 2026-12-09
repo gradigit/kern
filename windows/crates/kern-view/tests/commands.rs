@@ -136,6 +136,125 @@ fn document_end_is_after_a_trailing_hidden_marker() {
 }
 
 #[test]
+fn retained_definitions_follow_edits_above_them() {
+    // A retained definition map rebased by an edit before the definition must
+    // hide the definition at its new position, not the old one.
+    let text = "intro\n\n[a]: /url\n\nuse [a] here\n";
+    let mut state = state(text);
+    state.set_caret(Caret::before(0));
+    state.apply(Command::Insert("a new first line\n".to_string()));
+    common::assert_layout_is_fresh(&state);
+    let definition = state
+        .index()
+        .blocks()
+        .iter()
+        .position(|block| block.leaf == kern_core::BlockKind::ReferenceDefinition)
+        .expect("the fixture keeps a definition block");
+    let range = state.index().block_byte_range(definition).unwrap();
+    let layout = state.layout();
+    let map = layout.block_display_map(definition).expect("a display map");
+    assert_eq!(map.block(), range);
+    assert_eq!(
+        map.display().start,
+        map.display().end,
+        "a definition-only block is fully hidden"
+    );
+
+    // Editing exactly at the definition's boundary gives up the rebase and
+    // still produces the same layout.
+    let at = range.start;
+    state.set_caret(Caret::before(at));
+    state.apply(Command::Insert("x".to_string()));
+    common::assert_layout_is_fresh(&state);
+    assert_valid(&state);
+}
+
+#[test]
+fn claimed_block_edit_does_not_rebuild_the_definition_map() {
+    // A heading is a block with block-level claims (its `#` markers), and the
+    // document has a definition: editing the heading must stay on the retained
+    // definitions map instead of rebuilding it with a full-document parse.
+    let mut state = state("[a]: /url\n\n# heading [a]\n\n> quote [a]\n");
+    // The construction warmed the definitions cache.
+    assert!(state.index().cached_definitions().is_some());
+    let heading = state.index().block_byte_range(1).unwrap().start;
+    state.set_caret(Caret::before(heading + 5));
+    state.apply(Command::Insert("X".to_string()));
+    assert!(
+        state.text().contains("# heaXding [a]"),
+        "text after insert: {:?} (caret {:?})",
+        state.text(),
+        state.caret()
+    );
+    assert!(
+        state.index().cached_definitions().is_none(),
+        "a claimed-block edit rebuilt the whole definition map"
+    );
+    assert_valid(&state);
+
+    // The retained map still resolves references: the quote's `[a]` link is
+    // decorated from it.
+    let quote = state.index().blocks()[2].range.start;
+    state.set_caret(Caret::before(quote + 2));
+    state.apply(Command::Move(Motion::Right));
+    assert_valid(&state);
+
+    // Control: an edit inside the definition does rebuild the map, so the
+    // probe above is not vacuous.
+    let definition = state
+        .index()
+        .blocks()
+        .iter()
+        .position(|block| block.leaf == kern_core::BlockKind::ReferenceDefinition)
+        .expect("a definition block");
+    let at = state.index().block_byte_range(definition).unwrap().start + 2;
+    state.set_caret(Caret::before(at));
+    state.apply(Command::Insert("y".to_string()));
+    assert!(
+        state.index().cached_definitions().is_some(),
+        "a definition edit must rebuild the map"
+    );
+}
+
+/// F-TR-006: opening a document with no definition marker must not force the
+/// full-document definition parse the engine's fast path skips.
+#[test]
+fn opening_a_marker_free_document_does_not_build_definitions() {
+    let state = state("plain text with no definition marker\n");
+    assert!(
+        state.index().cached_definitions().is_none(),
+        "the view built a definition map for a marker-free document"
+    );
+    assert_valid(&state);
+}
+
+/// F-AR-001 through the view: an edit that kills a multi-line definition must
+/// stop hiding it (the definitions stamp derives from the map, not a `]:`
+/// per-block heuristic).
+#[test]
+fn an_edit_that_kills_a_multiline_definition_stops_hiding_it() {
+    let mut state = state("[a\nup\n]: /two\n\nrest text here\n");
+    assert_eq!(state.index().definitions().spans().len(), 1);
+    state.set_caret(Caret::before(0));
+    state.apply(Command::Insert("x".to_string()));
+    assert!(state.index().definitions().spans().is_empty());
+    common::assert_layout_is_fresh(&state);
+    assert_valid(&state);
+}
+
+/// F-AR-005 / F-RR-002: a state built from an index that already has an edit
+/// matches a fresh layout (the engine must not re-apply the prior edit).
+#[test]
+fn state_constructed_from_an_edited_index_matches_a_fresh_layout() {
+    let mut index = kern_view::BlockIndex::new("intro\n\n[a]: /url\n\nuse [a]\n");
+    index.apply_edit(0..0, "X\n\n");
+    let state =
+        kern_view::EditorState::new(index, 40.0, 200.0, kern_view::MockMetrics::monospace());
+    common::assert_layout_is_fresh(&state);
+    assert_valid(&state);
+}
+
+#[test]
 fn a_gap_caret_acts_on_the_line_it_is_painted_on() {
     // A caret on a blank line is painted at the end of the previous block's
     // last line, and Join/Enter follow that painting.

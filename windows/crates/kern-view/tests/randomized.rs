@@ -4,9 +4,12 @@
 
 mod common;
 
-use common::{assert_caret_legal, assert_valid, generate_markdown, random_command, state_with};
+use common::{
+    assert_caret_legal, assert_layout_is_fresh, assert_valid, generate_markdown,
+    generate_markdown_with_multiline_definitions, random_command, state_with,
+};
 use kern_core::rng::SplitMix64;
-use kern_view::{AppliedEdit, BlockIndex, Caret, Command, Layout, Reveal};
+use kern_view::{AppliedEdit, Caret, Command};
 
 /// Apply the state's primitive edits of one command to the reference model.
 ///
@@ -36,26 +39,6 @@ fn replay(model: &mut String, edits: &[AppliedEdit], context: &str) {
         );
         model.replace_range(range, &edit.inserted);
     }
-}
-
-/// The state's layout equals a fresh build at the same width and reveal,
-/// line box for line box.
-fn assert_layout_is_fresh(state: &kern_view::EditorState) {
-    let index = BlockIndex::new(&state.text());
-    let fresh =
-        Layout::build_with_reveal(&index, state.width(), Reveal::caret(state.caret().offset));
-    assert_eq!(
-        fresh.block_count(),
-        state.layout().block_count(),
-        "block count"
-    );
-    assert_eq!(fresh.blocks(), state.layout().blocks(), "block layout");
-    assert_eq!(fresh.lines(), state.layout().lines(), "line boxes");
-    assert_eq!(
-        fresh.total_height(),
-        state.layout().total_height(),
-        "total height"
-    );
 }
 
 #[test]
@@ -94,9 +77,7 @@ fn seeded_random_command_replay_keeps_invariants() {
                 "scroll is never negative: {}",
                 state.scroll()
             );
-            if step % 10 == 0 {
-                assert_layout_is_fresh(&state);
-            }
+            assert_layout_is_fresh(&state);
         }
         let final_text = state.text();
         assert_eq!(model, final_text, "seed {seed}: the model tracks the end");
@@ -126,6 +107,25 @@ fn seeded_random_command_replay_keeps_invariants() {
             "seed {seed}: redo restores the end"
         );
         assert_caret_legal(&state, state.caret());
+    }
+}
+
+/// Same replay as the invariant test, on documents whose multi-line labels
+/// make definition spans cross block boundaries - the class that
+/// under-invalidated the old `]:`-based definitions stamp.
+#[test]
+fn seeded_replay_with_multiline_definitions_matches_a_fresh_layout() {
+    let mut rng = SplitMix64::new(0x4D1F_0016);
+    for _seed in 0..4u64 {
+        let document = generate_markdown_with_multiline_definitions(&mut rng);
+        let mut state = state_with(&document, 37.0, 160.0);
+        for _ in 0..120 {
+            let command = random_command(&mut rng, &state);
+            state.apply(command);
+            assert_valid(&state);
+            assert_caret_legal(&state, state.caret());
+            assert_layout_is_fresh(&state);
+        }
     }
 }
 

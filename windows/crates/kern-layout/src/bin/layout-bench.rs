@@ -45,12 +45,12 @@ fn p50(samples: &mut [f64]) -> f64 {
 }
 
 /// Whether a block has no block-level decoration claims (no container
-/// prefix, no leaf marker, no `]:` marker). Mirrors the engine's own test; such
-/// a block is laid out from the retained definitions map, without a full
-/// `DefinitionMap` rebuild after an edit.
+/// prefix, no leaf marker, no intersecting definition span). Mirrors the
+/// engine's own test; such a block is laid out from the retained definitions
+/// map without going through the block-claim overlay.
 fn claim_free(index: &BlockIndex, block: usize) -> bool {
+    let range = index.block_byte_range(block).unwrap();
     let block = &index.blocks()[block];
-    let text = index.text_buffer().slice(block.range.clone());
     block.container_path().is_empty()
         && !matches!(
             block.leaf,
@@ -60,7 +60,11 @@ fn claim_free(index: &BlockIndex, block: usize) -> bool {
                 | BlockKind::Table
                 | BlockKind::ThematicBreak
         )
-        && !text.contains("]:")
+        && !index
+            .definitions()
+            .spans()
+            .iter()
+            .any(|span| span.start < range.end && span.end > range.start)
 }
 
 /// First block at or after `wanted` (wrapping) that is claim-free
