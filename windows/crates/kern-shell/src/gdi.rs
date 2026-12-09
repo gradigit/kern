@@ -237,6 +237,19 @@ impl TextMetrics for GdiMetrics {
     fn ascent(&self) -> f32 {
         self.ascent
     }
+
+    fn fingerprint(&self) -> Option<u64> {
+        // The font allocation identity plus the measured geometry: two
+        // metrics over different fonts can measure non-ASCII differently
+        // even with the same average width.
+        let mut hash = Rc::as_ptr(&self.font) as usize as u64;
+        for bits in [self.line_height, self.ascent, self.char_width] {
+            hash = hash
+                .wrapping_mul(0x0000_0100_0000_01b3)
+                .wrapping_add(u64::from(bits.to_bits()));
+        }
+        Some(hash)
+    }
 }
 
 /// Colors of the M0 theme.
@@ -289,6 +302,7 @@ impl Theme {
     pub fn style_color(&self, style: Style) -> COLORREF {
         match style {
             Style::Widget => self.widget,
+            Style::Composition => self.text,
             Style::Text { marker: true, .. } => self.marker,
             Style::Text { link: true, .. } => self.link,
             Style::Text { code: true, .. } => self.code,
@@ -337,6 +351,8 @@ impl Painter for GdiPainter<'_> {
             let hit_brush = CreateSolidBrush(self.theme.find_hit);
             let active_hit_brush = CreateSolidBrush(self.theme.find_active);
             let selection_brush = CreateSolidBrush(self.theme.selection);
+            // The composition underline uses the text color.
+            let composition_brush = CreateSolidBrush(self.theme.text);
             for line in &plan.lines {
                 let y = line.y.round() as i32;
                 // Inactive find matches sit under the selection.
@@ -378,7 +394,7 @@ impl Painter for GdiPainter<'_> {
                     };
                     FillRect(self.dc, &rect, active_hit_brush);
                 }
-                for run in &line.runs {
+                for run in line.runs.iter().chain(line.composition.iter()) {
                     let font = self.font.handle_for(run.style);
                     if font != selected {
                         SelectObject(self.dc, font);
@@ -393,6 +409,18 @@ impl Painter for GdiPainter<'_> {
                         units.as_ptr(),
                         units.len() as i32,
                     );
+                    if run.style == Style::Composition {
+                        // Underline just below the baseline: the composition is
+                        // an overlay, so it is drawn, not inserted.
+                        let underline_y = y + line.baseline.round() as i32 + 1;
+                        let rect = RECT {
+                            left: run.x.round() as i32,
+                            top: underline_y,
+                            right: (run.x + run.width).round() as i32,
+                            bottom: underline_y + 1,
+                        };
+                        FillRect(self.dc, &rect, composition_brush);
+                    }
                 }
                 if let Some(caret) = line.caret.filter(|_| line.caret_visible) {
                     let brush = CreateSolidBrush(self.theme.caret);
@@ -409,6 +437,7 @@ impl Painter for GdiPainter<'_> {
             DeleteObject(hit_brush);
             DeleteObject(active_hit_brush);
             DeleteObject(selection_brush);
+            DeleteObject(composition_brush);
             if let Some(strip) = &plan.find {
                 let background = CreateSolidBrush(self.theme.find_bar);
                 let rect = RECT {

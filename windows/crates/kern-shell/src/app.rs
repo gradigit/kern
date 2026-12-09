@@ -45,8 +45,9 @@ use std::path::{Path, PathBuf};
 
 use kern_core::DisplayKind;
 use kern_view::{
-    keymap, Affinity, BlockIndex, Caret, Command, CopyFlavor, EditOutcome, EditorState, FindQuery,
-    FindState, Key, KeyEvent, Modifiers, Point, Selection, TextMetrics, DEFAULT_MATCH_CAP,
+    keymap, Affinity, BlockIndex, Caret, Command, Composition, CopyFlavor, EditOutcome,
+    EditorState, FindQuery, FindState, Key, KeyEvent, Modifiers, Point, Selection, TextMetrics,
+    DEFAULT_MATCH_CAP,
 };
 
 use crate::encoding::{
@@ -65,6 +66,13 @@ pub enum Event {
     /// endings normalized to LF, not a key. Pasted clipboard text is
     /// [`Event::Clipboard`], which normalizes the same way.
     Text(String),
+    /// An IME composition transition (the host's `WM_IME_*`).
+    Composition(CompositionEvent),
+    /// The window moved to a monitor with a different DPI (the host's
+    /// `WM_DPICHANGED`). The host has already re-created its font and handed
+    /// the new metrics to [`App::set_metrics`]; this records the scale and
+    /// repaints.
+    DpiChanged(u32),
     /// The client area changed size.
     Resize {
         /// Client width in pixels.
@@ -136,6 +144,25 @@ pub enum Event {
     /// Quit now, discarding unsaved edits (the answer once the user has
     /// confirmed).
     Quit,
+}
+
+/// One IME composition transition, translated from the host's `WM_IME_*`.
+///
+/// The provisional string lives in the view's composition state and is never
+/// part of the document; only [`Commit`](Self::Commit) inserts text, once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompositionEvent {
+    /// Composition started (`WM_IME_STARTCOMPOSITION`): anchor at the current
+    /// selection (or caret).
+    Start,
+    /// The provisional string changed (`GCS_COMPSTR`).
+    Update(String),
+    /// The IME committed `text` (`GCS_RESULTSTR`): insert it once over the
+    /// anchored range and clear the composition.
+    Commit(String),
+    /// The IME cancelled (`WM_IME_ENDCOMPOSITION` without a result): drop the
+    /// provisional string, the document is untouched.
+    Cancel,
 }
 
 /// One mouse event in client coordinates (window pixels, origin top-left).
@@ -402,6 +429,8 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
     /// Whether the window has keyboard focus: the caret is painted only then.
     /// The app starts focused; the host reports focus changes.
     focused: bool,
+    /// The window DPI last reported by the host (96 until it says otherwise).
+    dpi: u32,
     /// The selection anchor a drag extends from; set by a mouse press.
     drag_anchor: Option<kern_view::Caret>,
     /// The scrollbar metrics last reported to the host, so an effect carries
@@ -462,6 +491,7 @@ impl<M: TextMetrics + Clone> App<M> {
             saved_text: text.to_string(),
             close_after_save: false,
             focused: true,
+            dpi: 96,
             drag_anchor: None,
             reported_scroll,
             find: None,
@@ -674,6 +704,31 @@ impl<M: TextMetrics + Clone> App<M> {
         scroll_metrics(&self.state)
     }
 
+    /// The window DPI last reported by the host.
+    pub fn dpi(&self) -> u32 {
+        self.dpi
+    }
+
+    /// Replace the text metrics after a DPI change and re-lay out.
+    ///
+    /// The host re-creates its font for the new DPI and hands the new metrics
+    /// here; the document, the caret, the selection and the history are
+    /// untouched. The find strip's height follows the new line height, so its
+    /// editor viewport is re-applied when the bar is open.
+    pub fn set_metrics(&mut self, metrics: M) -> EditOutcome {
+        let mut outcome = self.state.set_metrics(metrics);
+        if let Some(find) = &self.find {
+            let strip = self.strip_height(find.replace_visible);
+            let editor_height = find.editor_height;
+            let resize = self
+                .state
+                .apply(Command::SetViewportHeight((editor_height - strip).max(0.0)));
+            outcome.layout_rebuilt |= resize.layout_rebuilt;
+            outcome.viewport_changed |= resize.viewport_changed;
+        }
+        outcome
+    }
+
     // -- event handling ----------------------------------------------------
 
     /// Handle one event and return the effects the host must apply.
@@ -694,6 +749,15 @@ impl<M: TextMetrics + Clone> App<M> {
                         .apply(Command::Insert(normalize_line_endings(&text)));
                     self.note_outcome(outcome, &mut effects);
                 }
+            }
+            Event::Composition(composition) => {
+                self.handle_composition(composition, &mut effects);
+            }
+            Event::DpiChanged(dpi) => {
+                // The host owns the font and already re-laid out through
+                // `set_metrics`; the app records the scale and repaints.
+                self.dpi = dpi;
+                effects.push(Effect::Repaint);
             }
             Event::Resize { width, height } => {
                 // Each dimension is applied independently: a zero height hides
@@ -971,6 +1035,56 @@ impl<M: TextMetrics + Clone> App<M> {
         if outcome.needs_repaint() {
             effects.push(Effect::Repaint);
         }
+    }
+
+    /// One IME composition transition.
+    ///
+    /// The provisional string lives in the view and never enters the document;
+    /// only a commit inserts text, once, over the range anchored when the
+    /// composition started (so a selection made before it is replaced even if
+    /// the selection moved since).
+    fn handle_composition(&mut self, event: CompositionEvent, effects: &mut Vec<Effect>) {
+        if self.find_focused() {
+            // The find fields are plain strings, not the editor: a composition
+            // over them is out of scope (the child EDIT control is a later
+            // unit), so any editor composition is ended - including on Cancel,
+            // which used to leave it alive - and the repaint is reported.
+            let outcome = self.state.cancel_composition();
+            self.note_outcome(outcome, effects);
+            return;
+        }
+        let outcome = match event {
+            CompositionEvent::Start => {
+                let range = self.state.selection().range();
+                self.state.set_composition(Some(Composition {
+                    range,
+                    text: String::new(),
+                }))
+            }
+            CompositionEvent::Update(text) => {
+                let text = normalize_line_endings(&text);
+                if self.state.composition().is_some() {
+                    self.state.update_composition(&text)
+                } else {
+                    // No start message (some IMEs skip it): begin at the
+                    // selection with this first string.
+                    let range = self.state.selection().range();
+                    self.state
+                        .set_composition(Some(Composition { range, text }))
+                }
+            }
+            CompositionEvent::Commit(text) => {
+                let text = normalize_line_endings(&text);
+                if self.state.composition().is_some() {
+                    self.state.commit_composition_with(&text)
+                } else {
+                    // The result string is trusted text even without a start.
+                    self.state.apply(Command::Insert(text))
+                }
+            }
+            CompositionEvent::Cancel => self.state.cancel_composition(),
+        };
+        self.note_outcome(outcome, effects);
     }
 
     // -- mouse, clipboard, focus and scrollbar ------------------------------
@@ -1577,7 +1691,8 @@ impl<M: TextMetrics + Clone> App<M> {
             .viewport_changed
     }
 
-    /// Track focus: losing it seals the undo run and drops the drag anchor.
+    /// Track focus: losing it seals the undo run, ends a live composition and
+    /// drops the drag anchor.
     fn handle_focus(&mut self, focused: bool, effects: &mut Vec<Effect>) {
         if self.focused == focused {
             return;
@@ -1585,6 +1700,9 @@ impl<M: TextMetrics + Clone> App<M> {
         self.focused = focused;
         if !focused {
             self.state.seal_history();
+            // The IME usually cancels first; a composition that outlives focus
+            // would keep swallowing characters and commit at a stale anchor.
+            self.state.cancel_composition();
             self.drag_anchor = None;
         }
         effects.push(Effect::Repaint);
@@ -1707,6 +1825,7 @@ impl<M: TextMetrics + Clone> App<M> {
         // selection does not cover has no entry).
         let selections = self.state.selection_lines(viewport.lines.clone());
         let hits = self.hit_spans(viewport.lines.clone());
+        let composition = self.state.composition_paint();
         let mut next_selection = 0;
         let mut lines = Vec::new();
         for (offset, index) in viewport.lines.clone().enumerate() {
@@ -1740,6 +1859,15 @@ impl<M: TextMetrics + Clone> App<M> {
                 ),
                 hits: hits.get(offset).cloned().unwrap_or_default(),
                 selection,
+                composition: composition
+                    .as_ref()
+                    .filter(|piece| piece.line == index)
+                    .map(|piece| TextRun {
+                        x: line.x + piece.x,
+                        width: piece.width,
+                        text: piece.text.clone(),
+                        style: Style::Composition,
+                    }),
                 caret_visible: caret.is_some(),
                 caret,
             });
@@ -1757,6 +1885,14 @@ impl<M: TextMetrics + Clone> App<M> {
                 runs: Vec::new(),
                 hits: Vec::new(),
                 selection: Vec::new(),
+                // The view synthesizes the composition piece for the empty
+                // document (line 0, x 0), exactly like the caret.
+                composition: composition.as_ref().map(|piece| TextRun {
+                    x: piece.x,
+                    width: piece.width,
+                    text: piece.text.clone(),
+                    style: Style::Composition,
+                }),
                 caret_visible: caret.is_some(),
                 caret,
             });

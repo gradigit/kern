@@ -88,6 +88,8 @@ KU-win-021 added the find bar: smart-case matching, next/previous with wrap, hit
 
 KU-win-022 added replace and replace-all: a replacement field in the find strip, exact-range replace-one, and non-cascading replace-all as a single undoable edit. Review found replace-one could corrupt widgets/CRLF because it edited the normalized selection, and undo drifted the selection; both were fixed with an exact `ReplaceRange` edit and recorded selections. [S21]
 
+KU-win-023 added IME composition and a DPI metrics seam: a source-anchored composition overlay (set/update/commit/cancel, underlined paint, never part of the document), a headless IME message state machine for `WM_CHAR`/`WM_IME_CHAR`, and `set_metrics` through the layout engine and editor state with caret preservation. Review found composition invisible on an empty document and possible IME double-insert; both were fixed. Real IME message order still needs a Windows host with a CJK IME. [S22]
+
 ## Sources
 [S1] Local: `/tmp/opencode/kbench` benchmark run (Rust 1.94, gcc 13.3, this machine); `/tmp/opencode/md4c`
 [S2] Local: windows/crates/kern-core; .swarm/units/KU-win-001/reconciliation.md
@@ -110,3 +112,4 @@ KU-win-022 added replace and replace-all: a replacement field in the find strip,
 [S19] Local: windows/crates/kern-shell/src/encoding.rs; .swarm/units/KU-win-020/reconciliation.md
 [S20] Local: windows/crates/kern-view/src/find.rs; .swarm/units/KU-win-021/reconciliation.md
 [S21] Local: windows/crates/kern-view/src/{find,state,command}.rs; .swarm/units/KU-win-022/reconciliation.md
+[S22] Local: windows/crates/kern-view/src/state.rs; windows/crates/kern-shell/src/ime.rs; .swarm/units/KU-win-023/reconciliation.md

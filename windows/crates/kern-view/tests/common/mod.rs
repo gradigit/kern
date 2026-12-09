@@ -231,6 +231,66 @@ pub fn assert_layout_is_fresh(state: &kern_view::EditorState) {
     }
 }
 
+/// [`assert_layout_is_fresh`] with the state's own metrics instead of the
+/// default monospace ones (for metrics-change tests).
+pub fn assert_layout_is_fresh_with_metrics<M: kern_view::TextMetrics + Clone>(
+    state: &kern_view::EditorState<M>,
+) {
+    use kern_view::{BlockIndex, Layout, Reveal};
+    let index = BlockIndex::new(&state.text());
+    let fresh = Layout::build_with_metrics_and_reveal(
+        &index,
+        state.width(),
+        state.metrics().clone(),
+        Reveal::caret(state.caret().offset),
+    );
+    let view = state.layout();
+    assert_eq!(fresh.block_count(), view.block_count(), "block count");
+    assert_eq!(fresh.line_count(), view.line_count(), "line count");
+    assert_eq!(fresh.display(), view.display(), "display range");
+    assert_eq!(fresh.total_height(), view.total_height(), "total height");
+    for block in 0..fresh.block_count() {
+        assert_eq!(
+            view.block(block).unwrap(),
+            fresh.blocks()[block],
+            "block {block}"
+        );
+    }
+    for line in 0..fresh.line_count() {
+        assert_eq!(view.line(line).unwrap(), fresh.lines()[line], "line {line}");
+    }
+}
+
+/// Apply the state's primitive edits of one command to the reference model.
+///
+/// The edits' ranges are char offsets (the block index's addressing), the
+/// model is a `String` indexed by bytes: convert through the model itself.
+pub fn replay_edits(model: &mut String, edits: &[kern_view::AppliedEdit], context: &str) {
+    for edit in edits {
+        let to_byte = |char_offset: usize| {
+            model
+                .char_indices()
+                .map(|(byte, _)| byte)
+                .chain(std::iter::once(model.len()))
+                .nth(char_offset)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{context}: char offset {char_offset} is past the model end {}",
+                        model.len()
+                    )
+                })
+        };
+        let range = to_byte(edit.range.start)..to_byte(edit.range.end);
+        assert_eq!(
+            &model[range.clone()],
+            edit.removed.as_str(),
+            "{context}: the reference model disagrees about the removed text at {:?}",
+            edit.range
+        );
+        model.replace_range(range, &edit.inserted);
+    }
+}
+
 /// [`generate_markdown`] plus multi-line link labels, whose definition spans
 /// cross block boundaries (the shape that under-invalidated the old `]:`-based
 /// definitions stamp).

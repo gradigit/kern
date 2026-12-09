@@ -98,26 +98,29 @@ fn selection_covering_a_hidden_run_uses_its_ends_affinity() {
 fn composition_is_stored_and_cleared_by_edits() {
     let mut state = state("ab");
     state.set_caret(Caret::before(1));
-    state.apply(Command::SetComposition(Some(Composition {
-        display_range: 1..1,
+    let outcome = state.apply(Command::SetComposition(Some(Composition {
+        range: 1..1,
         text: "に".to_string(),
     })));
+    assert!(outcome.composition_changed && outcome.needs_repaint());
     assert_eq!(state.composition().unwrap().text, "に");
 
     // A motion keeps it, an edit clears it.
     state.apply(Command::Move(Motion::Left));
     assert!(state.composition().is_some());
-    state.apply(Command::Insert("x".to_string()));
+    let outcome = state.apply(Command::Insert("x".to_string()));
     assert!(
         state.composition().is_none(),
         "an edit clears the composition"
     );
+    assert!(outcome.composition_changed);
 
     state.apply(Command::SetComposition(Some(Composition {
-        display_range: 0..0,
+        range: 0..0,
         text: "か".to_string(),
     })));
-    state.apply(Command::SetComposition(None));
+    let outcome = state.apply(Command::SetComposition(None));
+    assert!(outcome.composition_changed);
     assert!(state.composition().is_none(), "the shell can clear it");
 }
 

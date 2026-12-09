@@ -58,6 +58,9 @@ pub enum Style {
     },
     /// A widget placeholder (`U+FFFC`).
     Widget,
+    /// Provisional IME composition text: drawn like text, underlined. It is
+    /// an overlay, never part of the document.
+    Composition,
 }
 
 impl Style {
@@ -142,6 +145,9 @@ pub struct LinePaint {
     pub hits: Vec<HitSpan>,
     /// Selection highlight spans in window pixels, drawn under the text.
     pub selection: Vec<SelectionSpan>,
+    /// The provisional IME composition run on this line, if any: drawn over
+    /// the text with an underline. It is an overlay, never a document edit.
+    pub composition: Option<TextRun>,
     /// The caret rectangle, when the caret paints on this line and the window
     /// is focused.
     pub caret: Option<Rect>,
@@ -274,7 +280,7 @@ mod tests {
                 .filter(|(on, _)| *on)
                 .map(|(_, name)| *name)
                 .collect(),
-                Style::Widget => Vec::new(),
+                Style::Widget | Style::Composition => Vec::new(),
             };
             assert_eq!(set, [style], "bit {style}");
         }

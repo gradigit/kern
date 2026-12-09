@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-10] unit | KU-win-023 IME + DPI accepted
+- Composition overlay (never in the document), headless IME message state machine, DPI metrics seam with caret preservation. Empty-document composition and IME double-insert risk fixed after review. 700 tests; real IME order needs a Windows host.
+
 ## [2026-12-10] unit | KU-win-022 replace accepted
 - Replace/replace-all with a replacement field, exact-range replace-one, and non-cascading replace-all as one undo step. Widget/CRLF corruption in replace-one and undo selection drift fixed after review. 653 tests.
 

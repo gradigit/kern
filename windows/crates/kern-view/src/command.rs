@@ -55,15 +55,17 @@ pub enum CopyFlavor {
     Markdown,
 }
 
-/// Provisional IME composition over a display range.
+/// Provisional IME composition over a source range.
 ///
-/// The view stores it as policy only: it does not touch the document. A shell
-/// paints [`Composition::text`] over `display_range` and commits it itself
-/// until the IME unit lands; any document edit clears it.
+/// The view stores it as policy only: it never touches the document.
+/// [`crate::EditorState::composition_paint`] exposes the underlined piece a
+/// shell paints, and the IME's final string is inserted once by
+/// [`Command::CommitComposition`]; any document edit clears it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Composition {
-    /// Absolute display range (UTF-16 code units) the composition covers.
-    pub display_range: Range<usize>,
+    /// Source byte range the composition replaces when committed: the
+    /// selection at the time the composition started, or the caret.
+    pub range: Range<usize>,
     /// The provisional text.
     pub text: String,
 }
@@ -146,6 +148,15 @@ pub enum Command {
     SetWidth(f32),
     /// Store (or clear) the provisional composition.
     SetComposition(Option<Composition>),
+    /// Replace the provisional composition's text, keeping its anchored
+    /// range (a no-op without a composition).
+    UpdateComposition(String),
+    /// Commit the provisional composition: insert the given final IME string
+    /// (or the composition's own text when `None`) over its anchored range as
+    /// one undoable edit and clear it. A no-op without a composition.
+    CommitComposition(Option<String>),
+    /// Drop the provisional composition without touching the document.
+    CancelComposition,
 }
 
 /// What one [`Command`] changed.
@@ -162,6 +173,9 @@ pub struct EditOutcome {
     /// The scroll offset or the viewport height changed: what is on screen
     /// moved even when no text did.
     pub viewport_changed: bool,
+    /// The provisional IME composition was set, updated, committed or
+    /// cancelled (or dropped by an edit): the host repaints the composition.
+    pub composition_changed: bool,
 }
 
 impl EditOutcome {
@@ -171,5 +185,6 @@ impl EditOutcome {
             || self.selection_changed
             || self.layout_rebuilt
             || self.viewport_changed
+            || self.composition_changed
     }
 }

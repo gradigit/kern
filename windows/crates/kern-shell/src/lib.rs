@@ -16,6 +16,7 @@
 pub mod app;
 pub mod encoding;
 pub mod file;
+pub mod ime;
 pub mod paint;
 
 #[cfg(windows)]
@@ -24,14 +25,15 @@ pub mod gdi;
 pub mod win32;
 
 pub use app::{
-    shell_shortcut, App, CloseChoice, Discard, Effect, Event, FindBar, FindField, MouseEvent,
-    MouseKind, ScrollBarEvent, ScrollMetrics, ShellAction,
+    shell_shortcut, App, CloseChoice, CompositionEvent, Discard, Effect, Event, FindBar, FindField,
+    MouseEvent, MouseKind, ScrollBarEvent, ScrollMetrics, ShellAction,
 };
 pub use encoding::{
     decode, decode_file, detect_line_ending, encode, encode_with_encoding, DecodedFile, Encoding,
     FileMeta, LineEnding,
 };
 pub use file::{write_atomic, write_atomic_bytes};
+pub use ime::{ImeMessage, ImeState, ImeTransition};
 pub use paint::{
     Color, FindStrip, HitSpan, LinePaint, PaintPlan, Painter, SelectionSpan, Style, TextRun,
 };

@@ -12,7 +12,7 @@ use std::ptr;
 
 use kern_view::{keymap, Key, KeyEvent, Modifiers, TextMetrics};
 
-use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
     DeleteObject, EndPaint, FillRect, InvalidateRect, SelectObject, UpdateWindow, HDC, PAINTSTRUCT,
@@ -32,7 +32,11 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
 };
 use windows_sys::Win32::UI::Controls::SetScrollInfo;
 use windows_sys::Win32::UI::HiDpi::{
-    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows_sys::Win32::UI::Input::Ime::{
+    ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow, CFS_POINT,
+    COMPOSITIONFORM, GCS_COMPSTR, GCS_RESULTSTR, HIMC,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_A, VK_BACK, VK_C, VK_CONTROL,
@@ -42,23 +46,26 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
     GetScrollInfo, GetWindowLongPtrW, IsWindow, LoadCursorW, MessageBoxW, PostQuitMessage,
-    RegisterClassW, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, CS_DBLCLKS,
-    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_IBEAM, IDNO, IDYES, MB_ICONERROR,
-    MB_ICONWARNING, MB_OK, MB_YESNO, MB_YESNOCANCEL, MSG, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP,
-    SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_PAGE,
-    SIF_POS, SIF_RANGE, SIF_TRACKPOS, SIZE_MINIMIZED, SW_SHOW, WHEEL_DELTA, WM_CHAR, WM_CLOSE,
-    WM_COPY, WM_CREATE, WM_CUT, WM_DESTROY, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
-    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_PASTE, WM_QUERYENDSESSION, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN,
-    WM_VSCROLL, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VSCROLL,
+    RegisterClassW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
+    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_IBEAM, IDNO, IDYES,
+    MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO, MB_YESNOCANCEL, MSG, SB_BOTTOM, SB_LINEDOWN,
+    SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT,
+    SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE, SIF_TRACKPOS, SIZE_MINIMIZED, SWP_NOACTIVATE,
+    SWP_NOZORDER, SW_SHOW, WHEEL_DELTA, WM_CHAR, WM_CLOSE, WM_COPY, WM_CREATE, WM_CUT, WM_DESTROY,
+    WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_IME_CHAR,
+    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_PASTE, WM_QUERYENDSESSION, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_VSCROLL, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW, WS_VSCROLL,
 };
 
 use crate::app::{
-    shell_shortcut, App, CloseChoice, Discard, Effect, Event, MouseEvent, MouseKind,
-    ScrollBarEvent, ScrollMetrics,
+    shell_shortcut, App, CloseChoice, CompositionEvent, Discard, Effect, Event, MouseEvent,
+    MouseKind, ScrollBarEvent, ScrollMetrics,
 };
 use crate::file::write_atomic_bytes;
 use crate::gdi::{wide, GdiFont, GdiMetrics, GdiPainter, Theme};
+use crate::ime::{ImeMessage, ImeState, ImeTransition};
 use crate::paint::Painter;
 
 /// Everything the window procedure owns.
@@ -66,6 +73,8 @@ struct Host {
     app: App<GdiMetrics>,
     font: GdiFont,
     theme: Theme,
+    /// The IME message state: which character messages are IME echoes.
+    ime: ImeState,
     /// High surrogate of an astral character split across two `WM_CHAR`s.
     surrogate: Option<u16>,
     /// Inside a modal resize/move loop: resizes are coalesced until it ends.
@@ -209,6 +218,14 @@ unsafe extern "system" fn wndproc(
             DefWindowProcW(hwnd, message, wparam, lparam)
         }
         WM_CHAR => {
+            // IME-originated characters arrive through the composition and
+            // its commit: the echo after a result string is suppressed by the
+            // message state, not by the view's (already cleared) composition.
+            if with_host(hwnd, |host| host.ime.handle(ImeMessage::Char))
+                == Some(ImeTransition::SuppressChar)
+            {
+                return 0;
+            }
             let unit = wparam as u16;
             let ch = with_host(hwnd, |host| {
                 if (0xD800..0xDC00).contains(&unit) {
@@ -233,6 +250,88 @@ unsafe extern "system" fn wndproc(
                 };
                 dispatch(hwnd, Event::Key(event));
             }
+            0
+        }
+        WM_IME_STARTCOMPOSITION => {
+            with_host(hwnd, |host| host.ime.handle(ImeMessage::StartComposition));
+            dispatch(hwnd, Event::Composition(CompositionEvent::Start));
+            position_composition_window(hwnd);
+            0
+        }
+        WM_IME_COMPOSITION => {
+            // lparam carries the GCS_* flags; the message state decides which
+            // one is acted on (the result string wins over the provisional).
+            let flags = lparam as u32;
+            let transition = with_host(hwnd, |host| {
+                host.ime.handle(ImeMessage::Composition {
+                    update: flags & GCS_COMPSTR != 0,
+                    commit: flags & GCS_RESULTSTR != 0,
+                })
+            });
+            match transition {
+                Some(ImeTransition::Commit) => {
+                    if let Some(text) = ime_composition_string(hwnd, GCS_RESULTSTR) {
+                        dispatch(hwnd, Event::Composition(CompositionEvent::Commit(text)));
+                    }
+                }
+                Some(ImeTransition::Update) => {
+                    if let Some(text) = ime_composition_string(hwnd, GCS_COMPSTR) {
+                        dispatch(hwnd, Event::Composition(CompositionEvent::Update(text)));
+                    }
+                }
+                _ => {}
+            }
+            position_composition_window(hwnd);
+            0
+        }
+        WM_IME_ENDCOMPOSITION => {
+            // A composition that ends without a result string was cancelled;
+            // after a commit this clears an already-empty state. It also ends
+            // the character suppression window.
+            let transition = with_host(hwnd, |host| host.ime.handle(ImeMessage::EndComposition));
+            if transition == Some(ImeTransition::Cancel) {
+                dispatch(hwnd, Event::Composition(CompositionEvent::Cancel));
+            }
+            0
+        }
+        WM_IME_CHAR => {
+            // The IME's text already went through the composition/commit
+            // path: never let the default procedure turn this into a second
+            // `WM_CHAR`.
+            if with_host(hwnd, |host| host.ime.handle(ImeMessage::ImeChar))
+                == Some(ImeTransition::SuppressChar)
+            {
+                0
+            } else {
+                DefWindowProcW(hwnd, message, wparam, lparam)
+            }
+        }
+        WM_DPICHANGED => {
+            // wparam: the new DPI (x in the low word, y in the high word).
+            // lparam: the suggested window rectangle at the new scale, owned
+            // by the message.
+            let dpi = (wparam & 0xFFFF) as u32;
+            let suggested = &*(lparam as *const RECT);
+            SetWindowPos(
+                hwnd,
+                ptr::null_mut(),
+                suggested.left,
+                suggested.top,
+                suggested.right - suggested.left,
+                suggested.bottom - suggested.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            // The font is DPI-scaled: recreate it at the new DPI and hand the
+            // new metrics to the app, which re-lays out and re-clamps.
+            if let Some(font) = GdiFont::new(hwnd) {
+                with_host(hwnd, |host| {
+                    host.font = font;
+                    let metrics = host.font.metrics();
+                    host.app.set_metrics(metrics);
+                });
+            }
+            dispatch(hwnd, Event::DpiChanged(dpi));
+            InvalidateRect(hwnd, ptr::null(), 0);
             0
         }
         WM_MOUSEWHEEL => {
@@ -475,6 +574,7 @@ unsafe fn create_host(hwnd: HWND) -> bool {
         app,
         font,
         theme: Theme::default(),
+        ime: ImeState::default(),
         surrogate: None,
         in_size_move: false,
         pending_resize: None,
@@ -484,6 +584,8 @@ unsafe fn create_host(hwnd: HWND) -> bool {
     SetWindowTextW(hwnd, title.as_ptr());
     // The scrollbar starts where the app is; later changes arrive as effects.
     apply_scroll_info(hwnd, scroll);
+    // The initial monitor's DPI is not delivered as a `WM_DPICHANGED`.
+    dispatch(hwnd, Event::DpiChanged(GetDpiForWindow(hwnd)));
     true
 }
 
@@ -796,6 +898,80 @@ fn modifiers() -> Modifiers {
             alt: GetKeyState(VK_MENU as i32) < 0,
         }
     }
+}
+
+/// Read one composition string (`kind`: `GCS_COMPSTR` or `GCS_RESULTSTR`).
+///
+/// `None` when the window has no IME context or the query fails; an empty
+/// string is returned as `Some("")` because an empty result is still a
+/// meaningful commit (the view treats it as a cancel).
+///
+/// # Safety
+///
+/// `hwnd` must be a live window.
+unsafe fn ime_composition_string(hwnd: HWND, kind: u32) -> Option<String> {
+    let context = ImmGetContext(hwnd);
+    if context.is_null() {
+        return None;
+    }
+    let text = read_composition_string(context, kind);
+    ImmReleaseContext(hwnd, context);
+    text
+}
+
+/// [`ime_composition_string`] on an already-acquired context.
+///
+/// # Safety
+///
+/// `context` must be a live input context.
+unsafe fn read_composition_string(context: HIMC, kind: u32) -> Option<String> {
+    // A NULL buffer asks for the byte length only.
+    let bytes = ImmGetCompositionStringW(context, kind, ptr::null_mut(), 0);
+    if bytes < 0 {
+        return None;
+    }
+    let mut units = vec![0u16; bytes as usize / std::mem::size_of::<u16>()];
+    if bytes > 0 {
+        let copied =
+            ImmGetCompositionStringW(context, kind, units.as_mut_ptr().cast(), bytes as u32);
+        if copied < 0 {
+            return None;
+        }
+        units.truncate(copied as usize / std::mem::size_of::<u16>());
+    }
+    Some(String::from_utf16_lossy(&units))
+}
+
+/// Move the IME composition/candidate window to the caret.
+///
+/// # Safety
+///
+/// `hwnd` must be a live window.
+unsafe fn position_composition_window(hwnd: HWND) {
+    let context = ImmGetContext(hwnd);
+    if context.is_null() {
+        return;
+    }
+    let caret = with_host(hwnd, |host| host.app.state().caret_rect()).flatten();
+    let (x, y) = match caret {
+        Some(rect) => {
+            // Client coordinates: the layout is in document space.
+            let scroll = with_host(hwnd, |host| host.app.state().scroll()).unwrap_or(0.0);
+            (rect.x, rect.y - scroll)
+        }
+        // Empty document: the synthetic caret line sits at the origin.
+        None => (0.0, 0.0),
+    };
+    let form = COMPOSITIONFORM {
+        dwStyle: CFS_POINT,
+        ptCurrentPos: POINT {
+            x: x.round() as i32,
+            y: y.round() as i32,
+        },
+        rcArea: RECT::default(),
+    };
+    ImmSetCompositionWindow(context, &form);
+    ImmReleaseContext(hwnd, context);
 }
 
 /// Translate a virtual-key code into a [`Key`], when it is a key the keymap can

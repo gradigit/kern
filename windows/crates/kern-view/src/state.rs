@@ -101,7 +101,9 @@ pub struct EditorState<M: TextMetrics = MockMetrics> {
     definitions_valid: bool,
     /// Primitive edits the last command applied, in order.
     last_edits: Vec<AppliedEdit>,
-    /// Provisional IME composition (policy stub; cleared by any edit).
+    /// Provisional IME composition: a source-anchored overlay that is never
+    /// part of the document. Cleared by document edits and undo/redo; kept by
+    /// motions, selection changes and metrics changes.
     composition: Option<Composition>,
 }
 
@@ -120,6 +122,24 @@ pub struct LineSelection {
     pub x: f32,
     /// Width of the highlight in pixels.
     pub width: f32,
+}
+
+/// One painted piece of the provisional IME composition.
+///
+/// The shell draws [`text`](Self::text) at [`x`](Self::x) (line-relative) with
+/// an underline; it is an overlay, never a document edit. The geometry is
+/// derived from the composition anchor in the current layout, so a wrap or
+/// metrics change moves it without the composition itself changing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompositionPaint {
+    /// Flat visual line index the text is painted on.
+    pub line: usize,
+    /// Left edge in pixels from the line's left edge.
+    pub x: f32,
+    /// Advance width of the text in pixels.
+    pub width: f32,
+    /// The provisional text (its first line: an IME composes one line).
+    pub text: String,
 }
 
 impl EditorState<MockMetrics> {
@@ -307,6 +327,94 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         self.composition.as_ref()
     }
 
+    /// The composition as one underlined paint piece, if there is one.
+    ///
+    /// The anchor is the composition's source start. Its line is the one that
+    /// contains that offset (the same rule insertion follows: a shared
+    /// boundary belongs to the later line, an offset inside a line break to
+    /// the line it ends), resolved without a y lookup, which would skip
+    /// zero-height lines. The affinity is then chosen so the caret paints on
+    /// that line, and `x` is clamped into it. An empty composition paints
+    /// nothing. An IME composes a single line, so only the text before its
+    /// first line break is painted, while a commit inserts the whole string.
+    ///
+    /// On an empty document the layout has no lines; the piece then describes
+    /// the shell's synthetic caret line (line 0, x 0) so the first composition
+    /// in a new file is visible.
+    pub fn composition_paint(&self) -> Option<CompositionPaint> {
+        let composition = self.composition.as_ref()?;
+        let text: String = composition
+            .text
+            .chars()
+            .take_while(|ch| !matches!(ch, '\n' | '\r'))
+            .collect();
+        if text.is_empty() {
+            return None;
+        }
+        let anchor = composition.range.start.min(self.doc_end());
+        let layout = self.engine.layout();
+        let (line, x) = if layout.line_count() == 0 {
+            // Empty document: the shell paints one synthetic caret line.
+            (0, 0.0)
+        } else {
+            let line_index = layout.line_at_source(anchor)?;
+            let caret = self.caret_on_line(anchor, line_index, Affinity::After);
+            let rect = layout.caret_rect_with(caret.offset, caret.affinity)?;
+            let line = layout.line(line_index)?;
+            (line_index, (rect.x - line.x).clamp(0.0, line.width))
+        };
+        let metrics = self.engine.metrics();
+        // Tabs advance relative to the pen, so the pen starts at the run's x.
+        let mut pen = x;
+        let mut width = 0.0;
+        for ch in text.chars() {
+            let advance = if ch == '\t' {
+                metrics.tab_advance(pen)
+            } else {
+                metrics.advance(ch)
+            };
+            pen += advance;
+            width += advance;
+        }
+        Some(CompositionPaint {
+            line,
+            x,
+            width,
+            text,
+        })
+    }
+
+    /// Start, replace or clear the provisional composition.
+    ///
+    /// The range is clamped to the document and to char boundaries; an empty
+    /// text with an empty range is a legal "not yet typed" composition.
+    pub fn set_composition(&mut self, composition: Option<Composition>) -> EditOutcome {
+        self.apply(Command::SetComposition(composition))
+    }
+
+    /// Replace the provisional text, keeping the anchored range (a no-op
+    /// without a composition).
+    pub fn update_composition(&mut self, text: &str) -> EditOutcome {
+        self.apply(Command::UpdateComposition(text.to_string()))
+    }
+
+    /// Insert the provisional text over its anchored range as one undoable
+    /// edit and clear the composition.
+    pub fn commit_composition(&mut self) -> EditOutcome {
+        self.apply(Command::CommitComposition(None))
+    }
+
+    /// [`commit_composition`](Self::commit_composition) with the IME's final
+    /// string (which can differ from the last provisional text).
+    pub fn commit_composition_with(&mut self, text: &str) -> EditOutcome {
+        self.apply(Command::CommitComposition(Some(text.to_string())))
+    }
+
+    /// Drop the provisional composition without touching the document.
+    pub fn cancel_composition(&mut self) -> EditOutcome {
+        self.apply(Command::CancelComposition)
+    }
+
     /// The primitive edits the last command applied, in order.
     ///
     /// Empty for a command that changed no text. A test can replay a command
@@ -405,6 +513,49 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         self.apply(Command::SetWidth(width));
     }
 
+    /// Replace the text metrics (a DPI change) and re-lay out the document.
+    ///
+    /// The document is untouched: every block is re-measured with the new
+    /// metrics, the caret keeps its source offset unless the new geometry
+    /// makes it illegal (it is re-normalized like any external setter), the
+    /// selection ends are clamped the same way, and the scroll offset is
+    /// re-clamped with the caret brought back into view.
+    pub fn set_metrics(&mut self, metrics: M) -> EditOutcome {
+        let mut outcome = EditOutcome::default();
+        self.engine.set_metrics(metrics);
+        // The document did not change, so the retained definitions stay
+        // valid; the engine's metrics flag defeats its idle early-outs (an
+        // identical metrics fingerprint makes it a no-op instead).
+        self.rebuild_layout(&mut outcome);
+        // Metrics do not change the display map, so caret and anchor stay
+        // legal; normalizing is defensive (a stored position can still be a
+        // non-fixed point) and any move is reported, never silent.
+        let caret = self.normalize_caret_fixed(self.caret);
+        let caret_moved = caret != self.caret;
+        if caret_moved {
+            self.caret = caret;
+            outcome.selection_changed = true;
+        }
+        self.selection.head = self.caret;
+        let anchor = self.normalize_caret_fixed(self.selection.anchor);
+        if anchor != self.selection.anchor {
+            self.selection.anchor = anchor;
+            outcome.selection_changed = true;
+        }
+        self.desired_x = None;
+        // The caret may have moved to a different reveal: settle the layout
+        // at its final position so the state stays "fresh" for the next read.
+        if caret_moved {
+            self.sync_layout(&mut outcome);
+        }
+        let scroll_before = self.scroll;
+        self.follow_caret();
+        if self.scroll != scroll_before {
+            outcome.viewport_changed = true;
+        }
+        outcome
+    }
+
     // -- command interpreter ----------------------------------------------
 
     /// Apply one command and return what it changed.
@@ -449,6 +600,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 | Command::Outdent
                 | Command::ReplaceRange { .. }
                 | Command::ReplaceAll { .. }
+                | Command::CommitComposition(_)
                 | Command::Undo
                 | Command::Redo
                 | Command::SetWidth(_)
@@ -512,8 +664,13 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 self.layout_dirty = true;
             }
             Command::SetComposition(composition) => {
-                self.composition = composition;
+                self.set_composition_in(composition, &mut outcome)
             }
+            Command::UpdateComposition(text) => self.update_composition_in(&text, &mut outcome),
+            Command::CommitComposition(text) => {
+                self.commit_composition_in(text.as_deref(), &mut outcome)
+            }
+            Command::CancelComposition => self.cancel_composition_in(&mut outcome),
         }
         if !edit {
             self.history.seal();
@@ -832,6 +989,24 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             return Caret::new(offset, caret.affinity);
         };
         Self::normalize_in_block_map(&map, offset, caret.affinity)
+    }
+
+    /// Normalize to a fixed point.
+    ///
+    /// [`normalize_caret`](Self::normalize_caret) is not idempotent at hidden
+    /// runs (one pass can land on a position a second pass moves again), so
+    /// callers that re-validate a stored position iterate a bounded number of
+    /// times instead of trusting a single pass.
+    fn normalize_caret_fixed(&self, caret: Caret) -> Caret {
+        let mut current = caret;
+        for _ in 0..4 {
+            let next = self.normalize_caret(current);
+            if next == current {
+                break;
+            }
+            current = next;
+        }
+        current
     }
 
     /// [`normalize_caret`](Self::normalize_caret) right after an edit, when the
@@ -1492,6 +1667,83 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         (end == offset).then_some(start..end)
     }
 
+    // -- composition -------------------------------------------------------
+
+    /// Clamp a composition range into the document and normalize both ends to
+    /// legal caret positions.
+    ///
+    /// A raw source range could split a CRLF pair or sit inside an atomic
+    /// widget; an IME anchor never should. Normalization snaps such ends to
+    /// the nearest caret position and re-orders the result.
+    fn normalize_composition_range(&self, range: Range<usize>) -> Range<usize> {
+        let end = self.doc_end();
+        let buffer = self.index.text_buffer();
+        let start = range.start.min(end);
+        let stop = range.end.min(end).max(start);
+        let start = buffer.char_to_byte(buffer.byte_to_char(start));
+        let stop = buffer.char_to_byte(buffer.byte_to_char(stop));
+        let start = self.normalize_caret(Caret::before(start)).offset;
+        let stop = self.normalize_caret(Caret::before(stop)).offset;
+        start.min(stop)..start.max(stop)
+    }
+
+    /// Store (or clear) the composition, reporting whether the painted
+    /// composition changed.
+    fn set_composition_in(&mut self, composition: Option<Composition>, outcome: &mut EditOutcome) {
+        let next = composition.map(|mut composition| {
+            composition.range = self.normalize_composition_range(composition.range);
+            composition
+        });
+        if next != self.composition {
+            outcome.composition_changed = true;
+        }
+        self.composition = next;
+    }
+
+    /// Replace the composition text, if there is a composition.
+    fn update_composition_in(&mut self, text: &str, outcome: &mut EditOutcome) {
+        if let Some(composition) = &mut self.composition {
+            if composition.text != text {
+                composition.text.clear();
+                composition.text.push_str(text);
+                outcome.composition_changed = true;
+            }
+        }
+    }
+
+    /// Insert the final IME string (or the provisional one) over the
+    /// composition range and clear the composition.
+    fn commit_composition_in(&mut self, final_text: Option<&str>, outcome: &mut EditOutcome) {
+        let Some(composition) = self.composition.take() else {
+            return;
+        };
+        // The anchor can have become illegal since it was set (a motion
+        // changes what is revealed): re-normalize against the current layout.
+        let range = self.normalize_composition_range(composition.range);
+        let text = final_text.unwrap_or(&composition.text);
+        if text.is_empty() && !range.is_empty() {
+            // An empty result carries no text: treat it as a cancel instead
+            // of silently deleting the anchored selection.
+            outcome.composition_changed = true;
+            return;
+        }
+        if !range.is_empty() || !text.is_empty() {
+            self.replace_source(range, text, GroupKind::None, outcome);
+        }
+        // `replace_source` already cleared it, but an identity commit (the
+        // document already holds the text) returns early: commit clears the
+        // composition either way.
+        self.composition = None;
+        outcome.composition_changed = true;
+    }
+
+    /// Drop the composition without touching the document.
+    fn cancel_composition_in(&mut self, outcome: &mut EditOutcome) {
+        if self.composition.take().is_some() {
+            outcome.composition_changed = true;
+        }
+    }
+
     // -- edits -------------------------------------------------------------
 
     /// Replace source `range` with `replacement`, recording one history edit.
@@ -1530,6 +1782,12 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             // document stays the same, but the selection is still consumed
             // and the caret lands at the end of what was typed.
             if !char_range.is_empty() {
+                // The edit consumed the anchored range even though the text
+                // did not change: the composition must not survive it and
+                // later overwrite the edit's result.
+                if self.composition.take().is_some() {
+                    outcome.composition_changed = true;
+                }
                 let caret = self.normalize_caret(Caret::before(
                     self.index.text_buffer().char_to_byte(char_range.end),
                 ));
@@ -1544,7 +1802,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let selection_before = self.selection;
         self.index.apply_edit(char_range.clone(), replacement);
         self.note_edit();
-        self.composition = None;
+        if self.composition.take().is_some() {
+            outcome.composition_changed = true;
+        }
 
         let inserted = replacement.chars().count();
         let raw_caret = match park {
@@ -1876,7 +2136,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         self.selection = first.selection_before;
         self.history.finish_undo(step);
         self.layout_dirty = true;
-        self.composition = None;
+        if self.composition.take().is_some() {
+            outcome.composition_changed = true;
+        }
         self.desired_x = None;
         outcome.document_changed = true;
         outcome.selection_changed = true;
@@ -1899,7 +2161,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         self.selection = last.selection_after;
         self.history.finish_redo(step);
         self.layout_dirty = true;
-        self.composition = None;
+        if self.composition.take().is_some() {
+            outcome.composition_changed = true;
+        }
         self.desired_x = None;
         outcome.document_changed = true;
         outcome.selection_changed = true;

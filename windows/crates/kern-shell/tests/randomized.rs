@@ -16,7 +16,8 @@ mod common;
 use common::{app_with, markdown_document, plain_document, scratch};
 use kern_core::rng::SplitMix64;
 use kern_shell::{
-    App, CloseChoice, Effect, Event, MouseEvent, MouseKind, ScrollBarEvent, ShellAction,
+    App, CloseChoice, CompositionEvent, Effect, Event, MouseEvent, MouseKind, ScrollBarEvent,
+    ShellAction,
 };
 use kern_view::{Key, KeyEvent, MockMetrics, Modifiers};
 
@@ -237,7 +238,7 @@ fn random_event(rng: &mut SplitMix64, save_path: &std::path::Path) -> Event {
         alt: rng.below(6) == 0,
     };
     // One more than the highest arm: `below` is exclusive.
-    match rng.below(37) {
+    match rng.below(42) {
         0..=7 => {
             let mut text = String::new();
             for _ in 0..(1 + rng.below(3)) {
@@ -301,7 +302,12 @@ fn random_event(rng: &mut SplitMix64, save_path: &std::path::Path) -> Event {
             1 => Event::Cut,
             _ => Event::Paste,
         },
-        // Exhaustiveness fallback for `usize`; `below(37)` covers 0..=36.
+        37 => Event::Composition(CompositionEvent::Start),
+        38 => Event::Composition(CompositionEvent::Update("にほ".to_string())),
+        39 => Event::Composition(CompositionEvent::Commit("か".to_string())),
+        40 => Event::Composition(CompositionEvent::Cancel),
+        41 => Event::DpiChanged([96, 120, 144, 192][rng.below(4)]),
+        // Exhaustiveness fallback for `usize`; `below(42)` covers 0..=41.
         _ => Event::Key(KeyEvent {
             key: Key::Char('z'),
             modifiers: Modifiers::CTRL,
@@ -331,6 +337,11 @@ fn seeded_event_soup_keeps_invariants_and_paint_plan() {
                             && had_selection)
                 }
                 Event::Text(_) => true,
+                // Every composition arm runs exactly one view command - even
+                // Cancel while the find bar is focused - and `apply` clears
+                // `last_edits`, so the trace is fresh (pinned by the
+                // find-focused cancel test in kern-shell's composition suite).
+                Event::Composition(_) => true,
                 Event::Clipboard(Some(_)) => true,
                 Event::Cut => had_selection,
                 _ => false,

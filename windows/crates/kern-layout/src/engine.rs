@@ -287,6 +287,9 @@ struct BlockSlot {
 pub struct SyncStats {
     /// The requested width differed from the engine's.
     pub width_changed: bool,
+    /// The metrics changed since the last sync ([`LayoutEngine::set_metrics`]):
+    /// every block was re-measured even where its reuse key matched.
+    pub metrics_changed: bool,
     /// The definitions stamp changed (every slot rebuilds).
     pub definitions_changed: bool,
     /// Blocks in the index after the sync.
@@ -322,7 +325,8 @@ pub struct SyncStats {
 
 impl SyncStats {
     /// Whether the sync did no layout work (every slot reused, summary
-    /// untouched). A second sync with an unchanged index and request is empty.
+    /// untouched, no metric/width/definition change). A second sync with an
+    /// unchanged index and request is empty.
     pub fn is_empty(&self) -> bool {
         self.blocks_rebuilt == 0
             && self.blocks_rewrapped == 0
@@ -330,6 +334,9 @@ impl SyncStats {
             && self.blocks_removed == 0
             && self.summary_updates == 0
             && !self.summary_rebuilt
+            && !self.width_changed
+            && !self.metrics_changed
+            && !self.definitions_changed
     }
 
     /// Lines inserted plus lines removed.
@@ -463,6 +470,9 @@ impl BlockHeights {
 /// docs for the reuse contract.
 pub struct LayoutEngine<M: TextMetrics = MockMetrics> {
     metrics: M,
+    /// The metrics changed after the last layout ([`set_metrics`](Self::set_metrics)):
+    /// the next sync re-measures every block even when nothing else changed.
+    metrics_dirty: bool,
     width: f32,
     slots: Vec<BlockSlot>,
     heights: BlockHeights,
@@ -536,6 +546,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
         let definitions_stamp = definitions_map_stamp(&definitions);
         let mut engine = Self {
             metrics,
+            metrics_dirty: false,
             width: f32::NAN,
             slots: Vec::new(),
             heights: BlockHeights::default(),
@@ -564,6 +575,24 @@ impl<M: TextMetrics> LayoutEngine<M> {
     /// The metrics the engine measures with.
     pub fn metrics(&self) -> &M {
         &self.metrics
+    }
+
+    /// Replace the text metrics; the next sync re-measures every block.
+    ///
+    /// The display maps are metric-independent, so the re-layout takes the
+    /// width-change path: every slot keeps its map and is re-wrapped and
+    /// re-measured with the new metrics. When both metrics report the same
+    /// [`fingerprint`](TextMetrics::fingerprint) the call is a cheap no-op:
+    /// the value is replaced and the next sync is idle again.
+    pub fn set_metrics(&mut self, metrics: M) {
+        let identical = match (self.metrics.fingerprint(), metrics.fingerprint()) {
+            (Some(old), Some(new)) => old == new,
+            _ => false,
+        };
+        self.metrics = metrics;
+        if !identical {
+            self.metrics_dirty = true;
+        }
     }
 
     /// The wrap width.
@@ -715,6 +744,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
         // document that differs in size; the lineage contract covers the
         // rest - see the module docs.)
         if external_is_current
+            && !self.metrics_dirty
             && width == self.width
             && reveal == self.last_reveal
             && index.revision() == self.last_revision
@@ -737,6 +767,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
         // unchanged in place. The scan is O(n) but allocation- and
         // measurement-free, unlike the full path below.
         if external_is_current
+            && !self.metrics_dirty
             && width == self.width
             && reveal == self.last_reveal
             && text_chars == self.text_chars
@@ -761,6 +792,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
 
         let mut stats = SyncStats {
             width_changed: width != self.width,
+            metrics_changed: std::mem::take(&mut self.metrics_dirty),
             ..SyncStats::default()
         };
         self.width = width;
@@ -979,7 +1011,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                         && old_slot.definition_overlap == overlap
                         && old_slot.leaf == block.leaf
                         && old_slot.containers.as_slice() == block.container_path();
-                    if key_matches && !stats.width_changed {
+                    if key_matches && !stats.width_changed && !stats.metrics_changed {
                         stats.blocks_reused += 1;
                         stats.lines_reused += old_slot.lines.len();
                         if candidates[position] != Some(position) {
@@ -987,8 +1019,8 @@ impl<M: TextMetrics> LayoutEngine<M> {
                         }
                         old_slot
                     } else if key_matches {
-                        // Width change: the display map does not depend on
-                        // width, only the wrapped lines do.
+                        // Width or metrics change: the display map does not
+                        // depend on either, only the wrapped lines do.
                         stats.blocks_rewrapped += 1;
                         stats.lines_removed += old_slot.lines.len();
                         old_slot.lines = slot_lines(

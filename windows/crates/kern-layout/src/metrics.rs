@@ -40,6 +40,17 @@ pub trait TextMetrics {
         }
         stop - x.rem_euclid(stop)
     }
+
+    /// A value that is equal exactly when two metrics measure identically.
+    ///
+    /// [`LayoutEngine::set_metrics`](crate::LayoutEngine::set_metrics) skips
+    /// the full re-measure when the old and new fingerprints are equal, so an
+    /// implementation may only return `Some` when equal fingerprints really
+    /// promise the same advances, line height and ascent. The default `None`
+    /// means "not comparable" and always re-measures.
+    fn fingerprint(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Which deterministic width table a [`MockMetrics`] uses.
@@ -142,6 +153,23 @@ impl TextMetrics for MockMetrics {
 
     fn ascent(&self) -> f32 {
         self.ascent
+    }
+
+    fn fingerprint(&self) -> Option<u64> {
+        // Every field the two flavours measure from, hashed by bit pattern
+        // (a false mismatch only costs one re-measure; a false match would
+        // be wrong, so only exact fields are folded).
+        let flavor = match self.flavor {
+            MockFlavor::Monospace => 0u64,
+            MockFlavor::Proportional => 1,
+        };
+        let mut hash = flavor;
+        for bits in [self.line_height, self.ascent, self.widget_advance] {
+            hash = hash
+                .wrapping_mul(0x0000_0100_0000_01b3)
+                .wrapping_add(u64::from(bits.to_bits()));
+        }
+        Some(hash)
     }
 }
 
@@ -284,6 +312,11 @@ impl<M: TextMetrics> TextMetrics for CountingMetrics<M> {
     fn tab_advance(&self, x: f32) -> f32 {
         self.record(|counts| counts.tab_advances += 1);
         self.inner.tab_advance(x)
+    }
+
+    fn fingerprint(&self) -> Option<u64> {
+        // Not a measurement: the counter does not record it.
+        self.inner.fingerprint()
     }
 }
 
