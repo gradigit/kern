@@ -214,3 +214,155 @@ fn painter_receives_the_plan() {
     painter.paint(&plan);
     assert_eq!(painter.plans, vec![plan], "the painter gets the frame");
 }
+
+#[test]
+fn selection_spans_match_the_layout() {
+    use kern_shell::{Event, MouseEvent, MouseKind, SelectionSpan};
+    use kern_view::Modifiers;
+
+    let mouse = |kind, x: f32| {
+        Event::Mouse(MouseEvent {
+            kind,
+            x,
+            y: 5.0,
+            modifiers: Modifiers::NONE,
+        })
+    };
+
+    // No selection: no spans, and the caret flag agrees with the caret.
+    let mut app = app_with("alpha beta gamma", 400.0, 120.0);
+    let plan = app.paint_plan();
+    assert!(plan.lines[0].selection.is_empty());
+    for line in &plan.lines {
+        assert_eq!(line.caret_visible, line.caret.is_some());
+    }
+
+    // A drag from column 2 to column 6 (8 px per char).
+    app.handle(mouse(MouseKind::Down, 16.0));
+    app.handle(mouse(MouseKind::Drag, 48.0));
+    let plan = app.paint_plan();
+    assert_eq!(
+        plan.lines[0].selection,
+        vec![SelectionSpan {
+            x: 16.0,
+            width: 32.0
+        }]
+    );
+
+    // A collapsed selection paints nothing again.
+    app.handle(mouse(MouseKind::Down, 16.0));
+    assert!(app.paint_plan().lines[0].selection.is_empty());
+}
+
+#[test]
+fn selection_spans_split_across_soft_wraps() {
+    use kern_shell::SelectionSpan;
+    use kern_view::{Caret, Selection};
+
+    // 8 px per char, width 80: ten chars per visual line.
+    let text = "abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut app = app_with(text, 80.0, 400.0);
+    app.state_mut()
+        .set_selection(Selection::new(Caret::before(5), Caret::before(25)));
+    let plan = app.paint_plan();
+    assert!(plan.lines.len() >= 3);
+    // Start line: from the start x to the line end.
+    assert_eq!(
+        plan.lines[0].selection,
+        vec![SelectionSpan {
+            x: 40.0,
+            width: 40.0
+        }]
+    );
+    // Middle line: full width.
+    assert_eq!(
+        plan.lines[1].selection,
+        vec![SelectionSpan {
+            x: 0.0,
+            width: 80.0
+        }]
+    );
+    // End line: from the left edge to the end x.
+    assert_eq!(
+        plan.lines[2].selection,
+        vec![SelectionSpan {
+            x: 0.0,
+            width: 40.0
+        }]
+    );
+    assert!(plan
+        .lines
+        .get(3)
+        .is_none_or(|line| line.selection.is_empty()));
+
+    // A selection over everything covers each visible line edge to edge.
+    app.state_mut()
+        .set_selection(Selection::new(Caret::before(0), Caret::before(text.len())));
+    let plan = app.paint_plan();
+    for line in &plan.lines {
+        let layout_line = app.state().layout().line(line.line).unwrap();
+        assert_eq!(
+            line.selection,
+            vec![SelectionSpan {
+                x: 0.0,
+                width: layout_line.width
+            }],
+            "line {}",
+            line.line
+        );
+    }
+}
+
+#[test]
+fn selection_spans_are_window_space_and_viewport_clipped() {
+    use kern_shell::SelectionSpan;
+    use kern_view::{Caret, Selection};
+
+    let text = numbered_lines(60);
+    let mut app = app_with(&text, 400.0, 100.0);
+    let end = app.state().byte_len();
+    app.state_mut()
+        .set_selection(Selection::new(Caret::before(0), Caret::before(end)));
+    app.handle(kern_shell::Event::Wheel(210.0));
+    let plan = app.paint_plan();
+    let viewport = app.state().viewport();
+    assert_eq!(plan.lines.len(), viewport.lines.len());
+    for line in &plan.lines {
+        assert!(
+            viewport.lines.contains(&line.line),
+            "only viewport lines paint"
+        );
+        let layout_line = app.state().layout().line(line.line).unwrap();
+        // Fully selected lines: the span is the whole line, in line coordinates
+        // (line x is 0 in M0, and the plan does not shift x by scrolling).
+        assert_eq!(
+            line.selection,
+            vec![SelectionSpan {
+                x: 0.0,
+                width: layout_line.width
+            }]
+        );
+    }
+}
+
+#[test]
+fn a_line_break_selection_paints_nothing_past_the_line() {
+    // F-AR-006: selecting just the break of "abc" must not paint an 8 px
+    // rectangle starting at the line's right edge.
+    use kern_view::{Caret, Selection};
+
+    let mut app = app_with("abc\ndef", 400.0, 400.0);
+    app.state_mut()
+        .set_selection(Selection::new(Caret::before(3), Caret::before(4)));
+    let plan = app.paint_plan();
+    for line in &plan.lines {
+        let layout_line = app.state().layout().line(line.line).unwrap();
+        for span in &line.selection {
+            assert!(
+                span.x + span.width <= layout_line.width + 0.01,
+                "span {span:?} stays inside line width {}",
+                layout_line.width
+            );
+        }
+    }
+}

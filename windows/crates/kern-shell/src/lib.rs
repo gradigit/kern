@@ -22,9 +22,12 @@ pub mod gdi;
 #[cfg(windows)]
 pub mod win32;
 
-pub use app::{shell_shortcut, App, CloseChoice, Discard, Effect, Event, ShellAction};
+pub use app::{
+    shell_shortcut, App, CloseChoice, Discard, Effect, Event, MouseEvent, MouseKind,
+    ScrollBarEvent, ScrollMetrics, ShellAction,
+};
 pub use file::write_atomic;
-pub use paint::{Color, LinePaint, PaintPlan, Painter, Style, TextRun};
+pub use paint::{Color, LinePaint, PaintPlan, Painter, SelectionSpan, Style, TextRun};
 
 /// The text metrics the app measures with on this platform.
 #[cfg(windows)]

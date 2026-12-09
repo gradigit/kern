@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-09] unit | KU-win-019 shell editing accepted
+- Selection painting, mouse selection with autoscroll, clipboard copy/cut/paste, focus caret, native scrollbar. High `select_line` coordinate bug and S2 widget-selection bug fixed after review. 547 tests; Win32 half type-checked only.
+
 ## [2026-12-09] unit | KU-win-018 file lifecycle accepted
 - Dialogs, save-point dirty tracking, close/quit prompts (incl. WM_QUERYENDSESSION), atomic metadata-preserving writes, plus a Windows smoke script and CI workflow. S2 save/close/title races and metadata loss fixed after review. Windows-only paths type-checked, not run. 505 tests.
 

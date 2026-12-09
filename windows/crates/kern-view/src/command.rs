@@ -77,10 +77,15 @@ pub enum Command {
     SelectAll,
     /// Insert text at the caret, replacing the selection.
     Insert(String),
+    /// Insert pasted text at the caret, replacing the selection, as its own
+    /// undo step (never grouped with typing).
+    InsertPaste(String),
     /// Delete the atomic unit before the caret, or the selection.
     Backspace,
     /// Delete the atomic unit after the caret, or the selection.
     Delete,
+    /// Delete the selection as one edit (a no-op when it is collapsed).
+    DeleteSelection,
     /// Delete the word before the caret, or the selection.
     DeleteWordBackward,
     /// Delete the word after the caret, or the selection.

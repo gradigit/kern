@@ -104,6 +104,23 @@ pub struct EditorState<M: TextMetrics = MockMetrics> {
     composition: Option<Composition>,
 }
 
+/// One visual line's slice of a selection, in layout geometry.
+///
+/// Returned by [`EditorState::selection_lines`]: every line the selection
+/// covers appears exactly once, in line order, with the source range it
+/// selects there and the line-relative pixel range to highlight.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LineSelection {
+    /// Flat visual line index in the layout.
+    pub line: usize,
+    /// Selected source range on this line (clipped to the line's source).
+    pub source: Range<usize>,
+    /// Left edge of the highlight in pixels from the line start.
+    pub x: f32,
+    /// Width of the highlight in pixels.
+    pub width: f32,
+}
+
 impl EditorState<MockMetrics> {
     /// Editor over `text` with monospace mock metrics.
     pub fn from_text(text: &str, width: f32, viewport_height: f32) -> Self {
@@ -238,6 +255,10 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// Hidden Markdown markers, hidden line breaks and hidden block syntax
     /// contribute nothing; widgets contribute their `U+FFFC` placeholder, as
     /// the display map defines them. This is the [`CopyFlavor::Plain`] payload.
+    ///
+    /// The decoration is computed unrevealed: the payload is a function of the
+    /// selected range only, never of where the caret happens to reveal
+    /// Markdown or of the selection direction (F-TR-004).
     pub fn selected_display_text(&self) -> String {
         let range = self.selection.range();
         if range.is_empty() {
@@ -250,7 +271,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             if clipped.start >= clipped.end {
                 continue;
             }
-            let Some(map) = layout.block_display_map(block.block) else {
+            let Some(map) = self.block_map(block.block, Reveal::NONE) else {
                 continue;
             };
             let display = map.source_range_to_display(clipped, Affinity::After);
@@ -269,6 +290,15 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             CopyFlavor::Plain => self.selected_display_text(),
             CopyFlavor::Markdown => self.selected_source(),
         }
+    }
+
+    /// The plain-text clipboard payload of the selection (empty when
+    /// collapsed).
+    ///
+    /// The same as [`selected_display_text`](Self::selected_display_text):
+    /// what the reader sees is what the default Copy puts on the clipboard.
+    pub fn selected_text(&self) -> String {
+        self.selected_display_text()
     }
 
     /// The provisional IME composition, if any.
@@ -327,14 +357,28 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     }
 
     /// Place a selection, normalizing both ends.
+    ///
+    /// The head is normalized and installed first so the layout is revealed at
+    /// the final caret, then both ends are normalized again against that
+    /// layout: moving the caret can turn a revealed widget back into an atomic
+    /// one, which can leave the other end inside it (F-AR-005).
     pub fn set_selection(&mut self, selection: Selection) {
-        let anchor = self.normalize_caret(selection.anchor);
-        let head = self.normalize_caret(selection.head);
-        self.selection = Selection::new(anchor, head);
-        self.caret = head;
+        self.caret = self.normalize_caret(selection.head);
+        self.selection = Selection::new(selection.anchor, self.caret);
         self.desired_x = None;
         self.history.seal();
         self.settle();
+        let anchor = self.normalize_caret(self.selection.anchor);
+        let head = self.normalize_caret(self.selection.head);
+        self.selection = Selection::new(anchor, head);
+        self.caret = head;
+        self.settle();
+    }
+
+    /// Place a selection from `anchor` to `head`: the two-caret form of
+    /// [`set_selection`](Self::set_selection).
+    pub fn set_selection_ends(&mut self, anchor: Caret, head: Caret) {
+        self.set_selection(Selection::new(anchor, head));
     }
 
     /// Scroll to `scroll_y`, clamped to the document.
@@ -369,8 +413,10 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let edit = matches!(
             command,
             Command::Insert(_)
+                | Command::InsertPaste(_)
                 | Command::Backspace
                 | Command::Delete
+                | Command::DeleteSelection
                 | Command::DeleteWordBackward
                 | Command::DeleteWordForward
                 | Command::Enter
@@ -384,8 +430,10 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 | Command::Select(_)
                 | Command::SelectAll
                 | Command::Insert(_)
+                | Command::InsertPaste(_)
                 | Command::Backspace
                 | Command::Delete
+                | Command::DeleteSelection
                 | Command::DeleteWordBackward
                 | Command::DeleteWordForward
                 | Command::Enter
@@ -407,8 +455,10 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 outcome.selection_changed = true;
             }
             Command::Insert(text) => self.insert_text(&text, &mut outcome),
+            Command::InsertPaste(text) => self.insert_paste(&text, &mut outcome),
             Command::Backspace => self.backspace(&mut outcome),
             Command::Delete => self.delete_forward(&mut outcome),
+            Command::DeleteSelection => self.delete_selection(&mut outcome),
             Command::DeleteWordBackward => self.delete_word(false, &mut outcome),
             Command::DeleteWordForward => self.delete_word(true, &mut outcome),
             Command::Enter => self.enter(&mut outcome),
@@ -454,6 +504,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             self.history.seal();
         }
         self.sync_layout(&mut outcome);
+        // The reveal moved with the caret: re-check the selection ends against
+        // the final layout before anything else can act on them.
+        self.settle_selection();
         if follow && self.follow_caret() {
             outcome.viewport_changed = true;
         }
@@ -535,6 +588,30 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let mut outcome = EditOutcome::default();
         self.sync_layout(&mut outcome);
         self.follow_caret();
+    }
+
+    /// Re-normalize the selection anchor against the current layout.
+    ///
+    /// Moving the caret changes which Markdown is revealed and with it whether
+    /// a widget is atomic: an anchor that was legal text while the widget was
+    /// revealed can end up strictly inside the hidden widget (F-AR-005). The
+    /// head is the caret, which the reveal is computed at, so it is already
+    /// legal; only the anchor needs re-checking. The anchor's affinity is
+    /// pointed toward the head, so a range that crosses the widget keeps it on
+    /// the selected side instead of collapsing at an arbitrary edge.
+    fn settle_selection(&mut self) {
+        if self.selection.is_collapsed() {
+            return;
+        }
+        let head = self.caret;
+        let anchor = self.selection.anchor;
+        let anchor = if anchor.offset <= head.offset {
+            Caret::new(anchor.offset, Affinity::Before)
+        } else {
+            Caret::new(anchor.offset, Affinity::After)
+        };
+        let anchor = self.normalize_caret(anchor);
+        self.selection = Selection::new(anchor, head);
     }
 
     // -- coordinate helpers ------------------------------------------------
@@ -1056,12 +1133,15 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             else {
                 return Caret::before(fallback);
             };
-            let display = if end {
-                display_line.content_display.end
+            // `DisplayLine` ranges are block-relative, so the edges are built
+            // in source coordinates: mixing a block-relative display offset
+            // into the absolute `display_to_source_with` was F-TR-001.
+            let block_start = map.block().start;
+            return if end {
+                Caret::after(block_start + display_line.content_source.end)
             } else {
-                display_line.content_display.start
+                Caret::before(block_start + display_line.source.start)
             };
-            return Caret::new(map.display_to_source_with(display, preferred), preferred);
         }
         let Some(painted) = self.painted_line(caret) else {
             return Caret::before(fallback);
@@ -1147,6 +1227,232 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         // Viewport follow happens after the layout sync in `apply`.
     }
 
+    // -- selection and word/line ranges ------------------------------------
+
+    /// The word at `offset`: the maximal run of one character class around
+    /// it, or a whole widget.
+    ///
+    /// `offset` is snapped to a char boundary and the result stays inside the
+    /// document. The class is that of the char starting at `offset` (the char
+    /// before it at the document end): a word run (`is_alphanumeric` or `_`,
+    /// the motion class), a whitespace run or a run of anything else - the
+    /// Windows convention for double-click, where clicking whitespace or
+    /// punctuation selects that run. An inline widget is one atomic word: an
+    /// offset at or inside it selects its whole source range, consistently
+    /// whether or not the caret currently reveals it as text.
+    pub fn word_range_at(&self, offset: usize) -> Range<usize> {
+        let end = self.doc_end();
+        let buffer = self.index.text_buffer();
+        let offset = buffer.char_to_byte(buffer.byte_to_char(offset.min(buffer.len_bytes())));
+        if let Some(widget) = self.widget_at(offset) {
+            return widget;
+        }
+        let class = match self.char_at(offset) {
+            Some(ch) => Some(char_class(ch)),
+            // At the document end the run before the caret decides.
+            None if offset > 0 => self.char_at(self.prev_char_offset(offset)).map(char_class),
+            None => None,
+        };
+        let Some(class) = class else {
+            return offset..offset;
+        };
+        let mut start = offset;
+        while start > 0 {
+            let previous = self.prev_char_offset(start);
+            match self.char_at(previous) {
+                Some(ch) if char_class(ch) == class => start = previous,
+                _ => break,
+            }
+        }
+        let mut stop = offset;
+        while stop < end {
+            match self.char_at(stop) {
+                Some(ch) if char_class(ch) == class => stop += ch.len_utf8(),
+                _ => break,
+            }
+        }
+        start..stop.min(end)
+    }
+
+    /// Source range of the widget at `offset`, if any.
+    ///
+    /// An offset inside a widget or exactly on either edge belongs to it. The
+    /// map is unrevealed, so the answer does not depend on the caret's current
+    /// reveal (a widget is one object even while its Markdown is shown).
+    fn widget_at(&self, offset: usize) -> Option<Range<usize>> {
+        let block = self.block_containing(offset)?;
+        let map = self.block_map(block, Reveal::NONE)?;
+        let widget = |probe: usize| -> Option<Range<usize>> {
+            let entry = &map.entries()[map.entry_at_source(probe)?];
+            matches!(entry.kind, DisplayKind::Widget { .. }).then(|| entry.source.clone())
+        };
+        widget(offset)
+            .filter(|source| source.start <= offset && offset <= source.end)
+            .or_else(|| {
+                offset
+                    .checked_sub(1)
+                    .and_then(widget)
+                    .filter(|source| source.end == offset)
+            })
+    }
+
+    /// The source line at `offset`, its line break included (the last line
+    /// without a break ends at the document end).
+    pub fn line_range_at(&self, offset: usize) -> Range<usize> {
+        let caret = self.caret_at_source(offset.min(self.doc_end()));
+        let start = self.line_edge(caret, true, false).offset;
+        let end = self.line_edge(caret, true, true).offset;
+        let end = self.next_char_range(end).end;
+        start..end
+    }
+
+    /// Select the word at `offset` (see [`word_range_at`](Self::word_range_at)).
+    pub fn select_word(&mut self, offset: usize) {
+        let range = self.word_range_at(offset);
+        self.set_selection(Selection::new(
+            Caret::before(range.start),
+            Caret::before(range.end),
+        ));
+    }
+
+    /// Select the source line at `offset` (see
+    /// [`line_range_at`](Self::line_range_at)), the trailing break included.
+    pub fn select_line(&mut self, offset: usize) {
+        let range = self.line_range_at(offset);
+        self.set_selection(Selection::new(
+            Caret::before(range.start),
+            Caret::after(range.end),
+        ));
+    }
+
+    /// The selection sliced per visual line, for the lines in `lines`.
+    ///
+    /// Every line of the half-open range the selection covers appears exactly
+    /// once, in line order: a line where the selection starts is highlighted
+    /// from the selection start's caret x to the line end, a fully covered
+    /// line from 0 to its width, a line where it ends from 0 to the end's
+    /// caret x. Soft-wrap boundaries are owned by exactly one line each (the
+    /// later one for a start, the earlier one for an end), hidden runs paint
+    /// through, and a covered empty line still paints a one-space sliver.
+    /// Widgets are atomic: a widget inside the selection is highlighted whole,
+    /// one merely touched at its edge is not. A collapsed selection returns
+    /// nothing.
+    pub fn selection_lines(&self, lines: Range<usize>) -> Vec<LineSelection> {
+        let range = self.selection.range();
+        if range.is_empty() {
+            return Vec::new();
+        }
+        let layout = self.engine.layout();
+        let count = layout.line_count();
+        let lines = lines.start.min(count)..lines.end.min(count);
+        let mut out = Vec::new();
+        for index in lines {
+            let Some(line) = layout.line(index) else {
+                continue;
+            };
+            let covered = range.start < line.source.end && range.end > line.source.start;
+            // A zero-length line strictly inside the selection has no source
+            // overlap to test, but it is still selected.
+            let empty_inside = line.source.is_empty()
+                && range.start < line.source.start
+                && range.end > line.source.start;
+            if !covered && !empty_inside {
+                continue;
+            }
+            let x0 = if range.start <= line.source.start {
+                0.0
+            } else {
+                // Caret geometry is absolute in the block; `LineSelection.x`
+                // is line-relative (F-TR-003).
+                self.selection_start_x(&layout, &line, range.start) - line.x
+            };
+            let x1 = if range.end >= line.source.end {
+                line.width
+            } else {
+                self.selection_end_x(&layout, &line, range.start, range.end) - line.x
+            };
+            let x0 = x0.clamp(0.0, line.width);
+            let x1 = x1.clamp(0.0, line.width);
+            let (x, width) = if x1 > x0 {
+                (x0, x1 - x0)
+            } else if line.width == 0.0 {
+                // A fully hidden or empty line: a one-space sliver at the left
+                // marks the selection without leaving the line.
+                (0.0, self.metrics().advance(' ').max(1.0))
+            } else {
+                // Only a line break is selected: it has no visible extent, and
+                // painting past the line (F-AR-006) is worse than nothing.
+                continue;
+            };
+            out.push(LineSelection {
+                line: index,
+                source: range.start.max(line.source.start)..range.end.min(line.source.end),
+                x,
+                width,
+            });
+        }
+        out
+    }
+
+    /// x of a selection start on `line`.
+    ///
+    /// At a widget's end the widget is behind the selection, so the caret uses
+    /// its after side (the widget's right edge); anywhere else the before side
+    /// is the smallest preimage and keeps the widget out of the highlight.
+    fn selection_start_x(
+        &self,
+        layout: &LayoutView<'_, M>,
+        line: &kern_layout::LineBox,
+        start: usize,
+    ) -> f32 {
+        let affinity = if self.widget_ending_at(layout, line.block, start).is_some() {
+            Affinity::After
+        } else {
+            Affinity::Before
+        };
+        layout
+            .caret_rect_with(start, affinity)
+            .map_or(0.0, |rect| rect.x)
+    }
+
+    /// x of a selection end on `line`: after a widget the selection covers
+    /// whole, before anything else.
+    fn selection_end_x(
+        &self,
+        layout: &LayoutView<'_, M>,
+        line: &kern_layout::LineBox,
+        start: usize,
+        end: usize,
+    ) -> f32 {
+        let affinity = match self.widget_ending_at(layout, line.block, end) {
+            Some(widget) if start <= widget.start => Affinity::After,
+            _ => Affinity::Before,
+        };
+        layout
+            .caret_rect_with(end, affinity)
+            .map_or(line.width, |rect| rect.x)
+    }
+
+    /// Source range of the widget entry ending exactly at `offset`, if any.
+    fn widget_ending_at(
+        &self,
+        layout: &LayoutView<'_, M>,
+        block: usize,
+        offset: usize,
+    ) -> Option<Range<usize>> {
+        if offset == 0 {
+            return None;
+        }
+        let map = layout.block_display_map(block)?;
+        let entry = &map.entries()[map.entry_at_source(offset - 1)?];
+        if !matches!(entry.kind, DisplayKind::Widget { .. }) {
+            return None;
+        }
+        let start = map.block().start + entry.source.start;
+        let end = map.block().start + entry.source.end;
+        (end == offset).then_some(start..end)
+    }
+
     // -- edits -------------------------------------------------------------
 
     /// Replace source `range` with `replacement`, recording one history edit.
@@ -1219,16 +1525,22 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         Some(start..start + replacement.len())
     }
 
+    /// The range an insertion replaces: the selection, or an empty range at
+    /// the caret.
+    fn insert_range(&self) -> Range<usize> {
+        if self.selection.is_collapsed() {
+            self.caret.offset..self.caret.offset
+        } else {
+            self.selection.range()
+        }
+    }
+
     /// Insert `text`, replacing the selection.
     fn insert_text(&mut self, text: &str, outcome: &mut EditOutcome) {
         if text.is_empty() {
             return;
         }
-        let range = if self.selection.is_collapsed() {
-            self.caret.offset..self.caret.offset
-        } else {
-            self.selection.range()
-        };
+        let range = self.insert_range();
         let single_char = text.chars().count() == 1 && !text.contains('\n');
         let group = if single_char && self.selection.is_collapsed() {
             GroupKind::Insert
@@ -1236,6 +1548,18 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             GroupKind::None
         };
         self.replace_source(range, text, group, outcome);
+    }
+
+    /// Insert pasted `text`, replacing the selection, as its own undo step.
+    ///
+    /// Unlike typing, a paste never extends or starts a grouped run: one paste
+    /// is one undoable edit.
+    fn insert_paste(&mut self, text: &str, outcome: &mut EditOutcome) {
+        if text.is_empty() {
+            return;
+        }
+        let range = self.insert_range();
+        self.replace_source(range, text, GroupKind::None, outcome);
     }
 
     /// The atomic unit before `offset`, when it is a hidden marker entry or a
@@ -1355,6 +1679,15 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         // Delete keeps the caret at the start of the removed unit, which is
         // where `replace_source` leaves it.
         self.replace_source(range, "", GroupKind::Delete, outcome);
+    }
+
+    /// Delete the selection as one undoable edit (no-op when collapsed).
+    fn delete_selection(&mut self, outcome: &mut EditOutcome) {
+        if self.selection.is_collapsed() {
+            return;
+        }
+        let range = self.selection.range();
+        self.replace_source(range, "", GroupKind::None, outcome);
     }
 
     /// Whether the caret is inside a code block.
@@ -1615,6 +1948,18 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             violations.is_empty(),
             "editor state invariants violated: {violations:?}"
         );
+    }
+}
+
+/// The character class word selection treats as one run: word chars (the
+/// motion class), whitespace, everything else.
+fn char_class(ch: char) -> u8 {
+    if ch.is_alphanumeric() || ch == '_' {
+        0
+    } else if ch.is_whitespace() {
+        1
+    } else {
+        2
     }
 }
 

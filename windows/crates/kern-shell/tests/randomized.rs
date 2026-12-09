@@ -15,7 +15,9 @@ mod common;
 
 use common::{app_with, markdown_document, plain_document, scratch};
 use kern_core::rng::SplitMix64;
-use kern_shell::{App, CloseChoice, Event};
+use kern_shell::{
+    App, CloseChoice, Effect, Event, MouseEvent, MouseKind, ScrollBarEvent, ShellAction,
+};
 use kern_view::{Key, KeyEvent, MockMetrics, Modifiers};
 
 /// Replay the primitive edits of one event onto the reference model.
@@ -189,6 +191,26 @@ fn seeded_reference_model_sequence() {
     }
 }
 
+/// One random mouse event.
+fn random_mouse(rng: &mut SplitMix64) -> Event {
+    let kind = match rng.below(5) {
+        0 => MouseKind::Down,
+        1 => MouseKind::Drag,
+        2 => MouseKind::Up,
+        3 => MouseKind::DoubleClick,
+        _ => MouseKind::TripleClick,
+    };
+    Event::Mouse(MouseEvent {
+        kind,
+        x: rng.below(320) as f32,
+        y: rng.below(200) as f32,
+        modifiers: Modifiers {
+            shift: rng.below(3) == 0,
+            ..Modifiers::NONE
+        },
+    })
+}
+
 /// One random event from the full menu.
 fn random_event(rng: &mut SplitMix64, save_path: &std::path::Path) -> Event {
     const KEYS: &[Key] = &[
@@ -215,7 +237,7 @@ fn random_event(rng: &mut SplitMix64, save_path: &std::path::Path) -> Event {
         alt: rng.below(6) == 0,
     };
     // One more than the highest arm: `below` is exclusive.
-    match rng.below(29) {
+    match rng.below(37) {
         0..=7 => {
             let mut text = String::new();
             for _ in 0..(1 + rng.below(3)) {
@@ -228,7 +250,7 @@ fn random_event(rng: &mut SplitMix64, save_path: &std::path::Path) -> Event {
             modifiers,
         }),
         15 => Event::Key(KeyEvent {
-            key: Key::Char(['a', 'z', 'y', 's'][rng.below(4)]),
+            key: Key::Char(['a', 'z', 'y', 's', 'c', 'x', 'v'][rng.below(7)]),
             modifiers,
         }),
         16 => Event::Resize {
@@ -254,7 +276,32 @@ fn random_event(rng: &mut SplitMix64, save_path: &std::path::Path) -> Event {
             1 => CloseChoice::Discard,
             _ => CloseChoice::Cancel,
         }),
-        // Exhaustiveness fallback for `usize`; `below(29)` covers 0..=28.
+        29..=31 => random_mouse(rng),
+        32 => Event::Clipboard(Some(
+            match rng.below(3) {
+                0 => "pasted",
+                1 => "line one\r\nline two",
+                _ => "é中🙂",
+            }
+            .to_string(),
+        )),
+        33 => Event::Clipboard(None),
+        34 => Event::Focus(rng.below(2) == 0),
+        35 => Event::ScrollBar(match rng.below(7) {
+            0 => ScrollBarEvent::LineUp,
+            1 => ScrollBarEvent::LineDown,
+            2 => ScrollBarEvent::PageUp,
+            3 => ScrollBarEvent::PageDown,
+            4 => ScrollBarEvent::Thumb(rng.below(400) as f32),
+            5 => ScrollBarEvent::Top,
+            _ => ScrollBarEvent::Bottom,
+        }),
+        36 => match rng.below(3) {
+            0 => Event::Copy,
+            1 => Event::Cut,
+            _ => Event::Paste,
+        },
+        // Exhaustiveness fallback for `usize`; `below(37)` covers 0..=36.
         _ => Event::Key(KeyEvent {
             key: Key::Char('z'),
             modifiers: Modifiers::CTRL,
@@ -272,13 +319,20 @@ fn seeded_event_soup_keeps_invariants_and_paint_plan() {
         let mut model = app.text();
         for step in 0..200 {
             let event = random_event(&mut rng, &save_path);
+            let had_selection = !app.state().selection().is_collapsed();
             app.handle(event.clone());
             // `last_edits` describes the last *command*: only replay it when
             // this event actually ran one (an unbound key leaves the previous
             // command's trace in place).
             let ran_command = match &event {
-                Event::Key(key) => kern_view::keymap(*key).is_some(),
+                Event::Key(key) => {
+                    kern_view::keymap(*key).is_some()
+                        || (kern_shell::shell_shortcut(*key) == Some(ShellAction::Cut)
+                            && had_selection)
+                }
                 Event::Text(_) => true,
+                Event::Clipboard(Some(_)) => true,
+                Event::Cut => had_selection,
                 _ => false,
             };
             if ran_command {
@@ -307,5 +361,268 @@ fn seeded_event_soup_keeps_invariants_and_paint_plan() {
             assert_eq!(model, app.text(), "seed {seed}: undo model");
         }
         assert_eq!(app.text(), document, "seed {seed}: undo restores the start");
+    }
+}
+
+/// A naive editor model: a char list with an anchor and a head index.
+///
+/// It re-derives selection behavior from first principles (clamp, drain,
+/// splice) instead of calling the view, so agreement after every event is
+/// evidence, not a tautology.
+struct SelectionModel {
+    text: Vec<char>,
+    anchor: usize,
+    head: usize,
+    dragging: bool,
+}
+
+impl SelectionModel {
+    fn new(text: &str) -> Self {
+        Self {
+            text: text.chars().collect(),
+            anchor: 0,
+            head: 0,
+            dragging: false,
+        }
+    }
+
+    fn range(&self) -> std::ops::Range<usize> {
+        self.anchor.min(self.head)..self.anchor.max(self.head)
+    }
+
+    fn collapse(&mut self, at: usize) {
+        self.anchor = at;
+        self.head = at;
+    }
+
+    fn delete_selection(&mut self) {
+        let range = self.range();
+        self.text.drain(range.clone());
+        self.collapse(range.start);
+    }
+
+    fn insert(&mut self, text: &str) {
+        let range = self.range();
+        let inserted: Vec<char> = text.chars().collect();
+        let count = inserted.len();
+        self.text.splice(range.clone(), inserted);
+        self.collapse(range.start + count);
+    }
+
+    fn apply(&mut self, event: &Event, clipboard: &mut String) {
+        match event {
+            Event::Text(text) => self.insert(text),
+            Event::Key(key) => match (key.key, key.modifiers.shift) {
+                (Key::Left, true) => self.head = self.head.saturating_sub(1),
+                (Key::Right, true) => self.head = (self.head + 1).min(self.text.len()),
+                (Key::Left, false) => {
+                    if self.anchor != self.head {
+                        let start = self.range().start;
+                        self.collapse(start);
+                    } else {
+                        self.head = self.head.saturating_sub(1);
+                        self.anchor = self.head;
+                    }
+                }
+                (Key::Right, false) => {
+                    if self.anchor != self.head {
+                        let end = self.range().end;
+                        self.collapse(end);
+                    } else {
+                        self.head = (self.head + 1).min(self.text.len());
+                        self.anchor = self.head;
+                    }
+                }
+                (Key::Home, false) => {
+                    let target = if self.anchor != self.head {
+                        self.range().start
+                    } else {
+                        0
+                    };
+                    self.collapse(target);
+                }
+                (Key::End, false) => {
+                    let target = if self.anchor != self.head {
+                        self.range().end
+                    } else {
+                        self.text.len()
+                    };
+                    self.collapse(target);
+                }
+                (Key::Backspace, _) => {
+                    if self.anchor != self.head {
+                        self.delete_selection();
+                    } else if self.head > 0 {
+                        self.text.remove(self.head - 1);
+                        self.collapse(self.head - 1);
+                    }
+                }
+                (Key::Delete, _) => {
+                    if self.anchor != self.head {
+                        self.delete_selection();
+                    } else if self.head < self.text.len() {
+                        self.text.remove(self.head);
+                    }
+                }
+                _ => panic!("the model sequence never generates {key:?}"),
+            },
+            Event::Copy => {
+                let range = self.range();
+                if !range.is_empty() {
+                    *clipboard = self.text[range].iter().collect();
+                }
+            }
+            Event::Cut => {
+                let range = self.range();
+                if !range.is_empty() {
+                    *clipboard = self.text[range].iter().collect();
+                    self.delete_selection();
+                }
+            }
+            Event::Clipboard(Some(text)) => self.insert(text),
+            Event::Clipboard(None) => {}
+            Event::Mouse(mouse) => {
+                let column = ((mouse.x / MockMetrics::MONOSPACE_ADVANCE).round() as usize)
+                    .min(self.text.len());
+                match mouse.kind {
+                    MouseKind::Down => {
+                        if !mouse.modifiers.shift {
+                            self.collapse(column);
+                        }
+                        self.head = column;
+                        self.dragging = true;
+                    }
+                    MouseKind::Drag => {
+                        if self.dragging {
+                            self.head = column;
+                        }
+                    }
+                    MouseKind::Up => self.dragging = false,
+                    MouseKind::DoubleClick | MouseKind::TripleClick => {}
+                }
+            }
+            _ => panic!("the model sequence never generates {event:?}"),
+        }
+    }
+}
+
+#[test]
+fn seeded_selection_reference_model() {
+    let mut rng = SplitMix64::new(0x5E1EC7);
+    // Markdown-inert characters only: no marker can pair into emphasis or
+    // start a list, so every Left/Right stays exactly one caret stop.
+    const ALPHABET: &[char] = &['a', 'b', 'c', 'x', 'y', 'z', '1', '2'];
+    let limit = 120;
+    for round in 0..3u64 {
+        let document: String = (0..(5 + rng.below(10)))
+            .map(|_| ALPHABET[rng.below(ALPHABET.len())])
+            .collect();
+        // Wide enough that the line never wraps: a click x is exactly a
+        // character column.
+        let mut app = app_with(&document, 2000.0, 120.0);
+        let mut model = SelectionModel::new(&document);
+        let mut clipboard = String::new();
+        // What the host would hold, replayed from the app's clipboard effects.
+        let mut app_clipboard = String::new();
+        for step in 0..300 {
+            // While a mouse button is down the app keeps the press anchor
+            // across edits while the model re-anchors on every edit: the
+            // sequence only drags or releases until the press ends.
+            if model.dragging {
+                let event = Event::Mouse(MouseEvent {
+                    kind: if rng.below(3) == 0 {
+                        MouseKind::Up
+                    } else {
+                        MouseKind::Drag
+                    },
+                    x: rng.below(model.text.len() + 1) as f32 * MockMetrics::MONOSPACE_ADVANCE,
+                    y: 5.0,
+                    modifiers: Modifiers::NONE,
+                });
+                model.apply(&event, &mut clipboard);
+                app.handle(event.clone());
+                continue;
+            }
+            let event = match rng.below(16) {
+                0..=3 if model.text.len() < limit => {
+                    let length = 1 + rng.below(3);
+                    Event::Text(
+                        (0..length)
+                            .map(|_| ALPHABET[rng.below(ALPHABET.len())])
+                            .collect(),
+                    )
+                }
+                0..=3 => Event::Key(KeyEvent::new(Key::Backspace)),
+                4 => Event::Key(KeyEvent::new(Key::Left)),
+                5 => Event::Key(KeyEvent::new(Key::Right)),
+                6 => Event::Key(KeyEvent::new(Key::Left).with(Modifiers::SHIFT)),
+                7 => Event::Key(KeyEvent::new(Key::Right).with(Modifiers::SHIFT)),
+                8 => Event::Key(KeyEvent::new(Key::Home)),
+                9 => Event::Key(KeyEvent::new(Key::End)),
+                10 => Event::Key(KeyEvent::new(Key::Backspace)),
+                11 => Event::Key(KeyEvent::new(Key::Delete)),
+                12 => {
+                    if rng.below(2) == 0 {
+                        Event::Copy
+                    } else {
+                        Event::Cut
+                    }
+                }
+                13 => Event::Clipboard(if clipboard.is_empty() {
+                    None
+                } else {
+                    Some(clipboard.clone())
+                }),
+                14 => Event::Mouse(MouseEvent {
+                    kind: MouseKind::Down,
+                    x: rng.below(model.text.len() + 1) as f32 * MockMetrics::MONOSPACE_ADVANCE,
+                    y: 5.0,
+                    modifiers: if rng.below(3) == 0 {
+                        Modifiers::SHIFT
+                    } else {
+                        Modifiers::NONE
+                    },
+                }),
+                _ => Event::Mouse(MouseEvent {
+                    kind: if rng.below(2) == 0 {
+                        MouseKind::Drag
+                    } else {
+                        MouseKind::Up
+                    },
+                    x: rng.below(model.text.len() + 1) as f32 * MockMetrics::MONOSPACE_ADVANCE,
+                    y: 5.0,
+                    modifiers: Modifiers::NONE,
+                }),
+            };
+            model.apply(&event, &mut clipboard);
+            let effects = app.handle(event.clone());
+            if let Some(text) = effects.iter().find_map(|effect| match effect {
+                Effect::SetClipboard(text) => Some(text),
+                _ => None,
+            }) {
+                app_clipboard = text.clone();
+            }
+            assert_eq!(
+                app_clipboard, clipboard,
+                "round {round} step {step} after {event:?}: clipboard"
+            );
+            let expected: String = model.text.iter().collect();
+            assert_eq!(
+                app.text(),
+                expected,
+                "round {round} step {step} after {event:?}: text"
+            );
+            assert_eq!(
+                app.state().selection().range(),
+                model.range(),
+                "round {round} step {step} after {event:?}: selection (document {:?})",
+                model.text.iter().collect::<String>()
+            );
+            assert_eq!(
+                app.state().caret().offset,
+                model.head,
+                "round {round} step {step} after {event:?}: caret"
+            );
+        }
     }
 }

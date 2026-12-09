@@ -243,6 +243,8 @@ impl TextMetrics for GdiMetrics {
 pub struct Theme {
     /// Window background.
     pub background: COLORREF,
+    /// Selection highlight behind text.
+    pub selection: COLORREF,
     /// Plain text.
     pub text: COLORREF,
     /// Revealed Markdown syntax.
@@ -261,6 +263,7 @@ impl Default for Theme {
     fn default() -> Self {
         Self {
             background: colorref(Color::WHITE),
+            selection: colorref(Color::rgb(0x33, 0x99, 0xFF)),
             text: colorref(Color::rgb(30, 30, 30)),
             marker: colorref(Color::rgb(140, 140, 140)),
             link: colorref(Color::rgb(0, 102, 204)),
@@ -321,8 +324,21 @@ impl Painter for GdiPainter<'_> {
             let previous = SelectObject(self.dc, self.font.handle());
             let mut selected = self.font.handle();
             SetBkMode(self.dc, TRANSPARENT as i32);
+            let selection_brush = CreateSolidBrush(self.theme.selection);
             for line in &plan.lines {
                 let y = line.y.round() as i32;
+                for span in &line.selection {
+                    if span.width <= 0.0 {
+                        continue;
+                    }
+                    let rect = RECT {
+                        left: span.x.round() as i32,
+                        top: y,
+                        right: (span.x + span.width).round() as i32,
+                        bottom: (line.y + line.height).round() as i32,
+                    };
+                    FillRect(self.dc, &rect, selection_brush);
+                }
                 for run in &line.runs {
                     let font = self.font.handle_for(run.style);
                     if font != selected {
@@ -339,7 +355,7 @@ impl Painter for GdiPainter<'_> {
                         units.len() as i32,
                     );
                 }
-                if let Some(caret) = line.caret {
+                if let Some(caret) = line.caret.filter(|_| line.caret_visible) {
                     let brush = CreateSolidBrush(self.theme.caret);
                     let rect = RECT {
                         left: caret.x.round() as i32,
@@ -351,6 +367,7 @@ impl Painter for GdiPainter<'_> {
                     DeleteObject(brush);
                 }
             }
+            DeleteObject(selection_brush);
             SelectObject(self.dc, previous);
         }
     }

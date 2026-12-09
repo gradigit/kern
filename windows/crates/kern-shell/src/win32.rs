@@ -12,37 +12,51 @@ use std::ptr;
 
 use kern_view::{keymap, Key, KeyEvent, Modifiers, TextMetrics};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
     DeleteObject, EndPaint, FillRect, InvalidateRect, SelectObject, UpdateWindow, HDC, PAINTSTRUCT,
     SRCCOPY,
 };
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
+use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::UI::Controls::Dialogs::{
     CommDlgExtendedError, GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST,
     OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
+use windows_sys::Win32::UI::Controls::SetScrollInfo;
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_A, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
-    VK_LEFT, VK_MENU, VK_NEXT, VK_O, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_TAB, VK_UP,
-    VK_Y, VK_Z,
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_A, VK_BACK, VK_C, VK_CONTROL,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_O, VK_PRIOR,
+    VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_TAB, VK_UP, VK_V, VK_X, VK_Y, VK_Z,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, IsWindow, LoadCursorW, MessageBoxW, PostQuitMessage, RegisterClassW,
-    SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    CW_USEDEFAULT, GWLP_USERDATA, IDC_IBEAM, IDNO, IDYES, MB_ICONERROR, MB_ICONWARNING, MB_OK,
-    MB_YESNO, MB_YESNOCANCEL, MSG, SIZE_MINIMIZED, SW_SHOW, WHEEL_DELTA, WM_CHAR, WM_CLOSE,
-    WM_CREATE, WM_DESTROY, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_MOUSEWHEEL, WM_PAINT, WM_QUERYENDSESSION, WM_SIZE, WM_SYSKEYDOWN, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW,
+    GetScrollInfo, GetWindowLongPtrW, IsWindow, LoadCursorW, MessageBoxW, PostQuitMessage,
+    RegisterClassW, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, CS_DBLCLKS,
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_IBEAM, IDNO, IDYES, MB_ICONERROR,
+    MB_ICONWARNING, MB_OK, MB_YESNO, MB_YESNOCANCEL, MSG, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP,
+    SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_PAGE,
+    SIF_POS, SIF_RANGE, SIF_TRACKPOS, SIZE_MINIMIZED, SW_SHOW, WHEEL_DELTA, WM_CHAR, WM_CLOSE,
+    WM_COPY, WM_CREATE, WM_CUT, WM_DESTROY, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_PASTE, WM_QUERYENDSESSION, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN,
+    WM_VSCROLL, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VSCROLL,
 };
 
-use crate::app::{shell_shortcut, App, CloseChoice, Discard, Effect, Event};
+use crate::app::{
+    shell_shortcut, App, CloseChoice, Discard, Effect, Event, MouseEvent, MouseKind,
+    ScrollBarEvent, ScrollMetrics,
+};
 use crate::file::write_atomic;
 use crate::gdi::{wide, GdiFont, GdiMetrics, GdiPainter, Theme};
 use crate::paint::Painter;
@@ -58,6 +72,10 @@ struct Host {
     in_size_move: bool,
     /// Latest size seen during the loop.
     pending_resize: Option<(f32, f32)>,
+    /// Click counter for double/triple click: 1 on a fresh press, incremented
+    /// by each `WM_LBUTTONDBLCLK` (Windows itself applies the double-click
+    /// time and distance thresholds).
+    clicks: u8,
 }
 
 /// Entry point of the Windows binary: create the window and run the loop.
@@ -71,7 +89,7 @@ pub fn run() {
         let class_name = wide("KernShellWindow");
         let cursor = LoadCursorW(ptr::null_mut(), IDC_IBEAM);
         let window_class = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(wndproc),
             cbClsExtra: 0,
             cbWndExtra: 0,
@@ -91,7 +109,7 @@ pub fn run() {
             0,
             class_name.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPEDWINDOW,
+            WS_OVERLAPPEDWINDOW | WS_VSCROLL,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             900,
@@ -225,8 +243,108 @@ unsafe extern "system" fn wndproc(
             }
             0
         }
+        WM_LBUTTONDOWN => {
+            let (x, y) = mouse_position(lparam);
+            SetFocus(hwnd);
+            SetCapture(hwnd);
+            with_host(hwnd, |host| host.clicks = 1);
+            dispatch(
+                hwnd,
+                Event::Mouse(MouseEvent {
+                    kind: MouseKind::Down,
+                    x,
+                    y,
+                    modifiers: modifiers(),
+                }),
+            );
+            0
+        }
+        WM_LBUTTONDBLCLK => {
+            // Windows sends this message for the second click and again for
+            // the third: the counter distinguishes a double from a triple.
+            let (x, y) = mouse_position(lparam);
+            // The first click's button-up released the capture; take it again
+            // so a double-click drag extends the word selection.
+            SetCapture(hwnd);
+            let clicks = with_host(hwnd, |host| {
+                host.clicks = host.clicks.saturating_add(1);
+                host.clicks
+            })
+            .unwrap_or(2);
+            let kind = if clicks >= 3 {
+                MouseKind::TripleClick
+            } else {
+                MouseKind::DoubleClick
+            };
+            dispatch(
+                hwnd,
+                Event::Mouse(MouseEvent {
+                    kind,
+                    x,
+                    y,
+                    modifiers: modifiers(),
+                }),
+            );
+            0
+        }
+        WM_LBUTTONUP => {
+            ReleaseCapture();
+            let (x, y) = mouse_position(lparam);
+            dispatch(
+                hwnd,
+                Event::Mouse(MouseEvent {
+                    kind: MouseKind::Up,
+                    x,
+                    y,
+                    modifiers: modifiers(),
+                }),
+            );
+            0
+        }
+        WM_MOUSEMOVE => {
+            // Drag only while this window holds the capture a press took.
+            if GetCapture() != hwnd {
+                return DefWindowProcW(hwnd, message, wparam, lparam);
+            }
+            let (x, y) = mouse_position(lparam);
+            dispatch(
+                hwnd,
+                Event::Mouse(MouseEvent {
+                    kind: MouseKind::Drag,
+                    x,
+                    y,
+                    modifiers: modifiers(),
+                }),
+            );
+            0
+        }
+        WM_SETFOCUS => {
+            dispatch(hwnd, Event::Focus(true));
+            0
+        }
         WM_KILLFOCUS => {
-            with_host(hwnd, |host| host.app.state_mut().seal_history());
+            if GetCapture() == hwnd {
+                ReleaseCapture();
+            }
+            dispatch(hwnd, Event::Focus(false));
+            0
+        }
+        WM_VSCROLL => {
+            if let Some(request) = scrollbar_request(hwnd, wparam) {
+                dispatch(hwnd, Event::ScrollBar(request));
+            }
+            0
+        }
+        WM_COPY => {
+            dispatch(hwnd, Event::Copy);
+            0
+        }
+        WM_CUT => {
+            dispatch(hwnd, Event::Cut);
+            0
+        }
+        WM_PASTE => {
+            dispatch(hwnd, Event::Paste);
             0
         }
         WM_QUERYENDSESSION => {
@@ -347,6 +465,7 @@ unsafe fn create_host(hwnd: HWND) -> bool {
     let height = (client.bottom - client.top) as f32;
     let app = App::new(metrics, width.max(1.0), height.max(1.0));
     let title = wide(&app.title());
+    let scroll = app.scroll_metrics();
     let host = Box::new(Host {
         app,
         font,
@@ -354,9 +473,12 @@ unsafe fn create_host(hwnd: HWND) -> bool {
         surrogate: None,
         in_size_move: false,
         pending_resize: None,
+        clicks: 0,
     });
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(host) as isize);
     SetWindowTextW(hwnd, title.as_ptr());
+    // The scrollbar starts where the app is; later changes arrive as effects.
+    apply_scroll_info(hwnd, scroll);
     true
 }
 
@@ -410,6 +532,14 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
             Effect::Repaint => {
                 InvalidateRect(hwnd, ptr::null(), 0);
             }
+            Effect::SetClipboard(text) => set_clipboard(hwnd, &text),
+            Effect::RequestClipboard => {
+                // Read before dispatching: the clipboard call may block and
+                // must not run inside a host borrow.
+                let text = clipboard_text(hwnd);
+                dispatch(hwnd, Event::Clipboard(text));
+            }
+            Effect::SetScrollInfo(metrics) => apply_scroll_info(hwnd, metrics),
             Effect::SetTitle(title) => {
                 let title = wide(&title);
                 SetWindowTextW(hwnd, title.as_ptr());
@@ -674,10 +804,184 @@ fn key_from_vk(vk: u16, shortcut: bool) -> Option<Key> {
         VK_TAB => Key::Tab,
         VK_ESCAPE => Key::Escape,
         VK_A if shortcut => Key::Char('a'),
+        VK_C if shortcut => Key::Char('c'),
         VK_O if shortcut => Key::Char('o'),
         VK_S if shortcut => Key::Char('s'),
+        VK_V if shortcut => Key::Char('v'),
+        VK_X if shortcut => Key::Char('x'),
         VK_Y if shortcut => Key::Char('y'),
         VK_Z if shortcut => Key::Char('z'),
         _ => return None,
     })
+}
+
+/// Client coordinates of a mouse message: the two 16-bit halves of `lparam`
+/// are signed.
+fn mouse_position(lparam: LPARAM) -> (f32, f32) {
+    let x = (lparam & 0xFFFF) as u16 as i16 as f32;
+    let y = ((lparam >> 16) & 0xFFFF) as u16 as i16 as f32;
+    (x, y)
+}
+
+/// Attempts to take the clipboard before giving up, for contention with
+/// another app.
+const CLIPBOARD_ATTEMPTS: usize = 5;
+
+/// Open the clipboard, retrying briefly while another app holds it.
+///
+/// # Safety
+///
+/// `hwnd` must be a live window or null.
+unsafe fn open_clipboard(hwnd: HWND) -> bool {
+    for _ in 0..CLIPBOARD_ATTEMPTS {
+        // SAFETY: the caller guarantees the handle; every successful open is
+        // closed by the caller.
+        if unsafe { OpenClipboard(hwnd) } != 0 {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    false
+}
+
+/// Put `text` on the clipboard as `CF_UNICODETEXT`.
+///
+/// The global memory is allocated and filled **before** the clipboard is
+/// opened and emptied, so a failed copy leaves the previous clipboard content
+/// intact (F-AR-011/F-TR-005).
+///
+/// # Safety
+///
+/// `hwnd` must be a live window or null.
+unsafe fn set_clipboard(hwnd: HWND, text: &str) {
+    // SAFETY: the caller guarantees the handle; the global memory is either
+    // handed to the system or freed exactly once.
+    unsafe {
+        let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let handle = GlobalAlloc(GMEM_MOVEABLE, units.len() * std::mem::size_of::<u16>());
+        if handle.is_null() {
+            return;
+        }
+        let pointer = GlobalLock(handle) as *mut u16;
+        if pointer.is_null() {
+            GlobalFree(handle);
+            return;
+        }
+        std::ptr::copy_nonoverlapping(units.as_ptr(), pointer, units.len());
+        GlobalUnlock(handle);
+        if !open_clipboard(hwnd) {
+            // Contention: keep the old clipboard rather than emptying it.
+            GlobalFree(handle);
+            return;
+        }
+        EmptyClipboard();
+        // On success the system owns the memory; on failure it is ours.
+        if SetClipboardData(u32::from(CF_UNICODETEXT), handle).is_null() {
+            GlobalFree(handle);
+        }
+        CloseClipboard();
+    }
+}
+
+/// Read the clipboard's `CF_UNICODETEXT`, `None` when it holds no text.
+///
+/// The scan is bounded by the global memory block: a foreign clipboard owner
+/// controls the buffer, so the NUL terminator is not trusted to exist
+/// (F-AR-010/F-TR-005).
+///
+/// # Safety
+///
+/// `hwnd` must be a live window or null.
+unsafe fn clipboard_text(hwnd: HWND) -> Option<String> {
+    // SAFETY: the caller guarantees the handle; the clipboard is opened and
+    // closed here and the locked memory is unlocked before closing.
+    unsafe {
+        if !open_clipboard(hwnd) {
+            return None;
+        }
+        let handle = GetClipboardData(u32::from(CF_UNICODETEXT));
+        let text = if handle.is_null() {
+            None
+        } else {
+            let pointer = GlobalLock(handle) as *const u16;
+            // Bytes of the block; without a size there is no safe bound.
+            let capacity = GlobalSize(handle) / std::mem::size_of::<u16>();
+            if pointer.is_null() || capacity == 0 {
+                if !pointer.is_null() {
+                    GlobalUnlock(handle);
+                }
+                None
+            } else {
+                let mut len = 0usize;
+                while len < capacity && *pointer.add(len) != 0 {
+                    len += 1;
+                }
+                let text = String::from_utf16_lossy(std::slice::from_raw_parts(pointer, len));
+                GlobalUnlock(handle);
+                Some(text)
+            }
+        };
+        CloseClipboard();
+        text
+    }
+}
+
+/// Translate a `WM_VSCROLL` into a scrollbar request.
+///
+/// # Safety
+///
+/// `hwnd` must be a live window.
+unsafe fn scrollbar_request(hwnd: HWND, wparam: WPARAM) -> Option<ScrollBarEvent> {
+    let code = (wparam & 0xFFFF) as u16 as i32;
+    Some(match code {
+        SB_LINEUP => ScrollBarEvent::LineUp,
+        SB_LINEDOWN => ScrollBarEvent::LineDown,
+        SB_PAGEUP => ScrollBarEvent::PageUp,
+        SB_PAGEDOWN => ScrollBarEvent::PageDown,
+        SB_TOP => ScrollBarEvent::Top,
+        SB_BOTTOM => ScrollBarEvent::Bottom,
+        SB_THUMBTRACK | SB_THUMBPOSITION => {
+            // The 16-bit thumb position in `wparam` is not the pixel offset;
+            // `nTrackPos` is. A failed query must not become "scroll to top"
+            // (F-TR-006): ignore the request instead.
+            let mut info = SCROLLINFO {
+                cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                fMask: SIF_TRACKPOS,
+                ..SCROLLINFO::default()
+            };
+            // SAFETY: `info` is a valid out pointer for this window.
+            let ok = unsafe { GetScrollInfo(hwnd, SB_VERT, &mut info) };
+            if ok == 0 {
+                return None;
+            }
+            ScrollBarEvent::Thumb(info.nTrackPos as f32)
+        }
+        _ => return None,
+    })
+}
+
+/// Apply the app's scrollbar metrics to the window's vertical scrollbar.
+///
+/// # Safety
+///
+/// `hwnd` must be a live window.
+unsafe fn apply_scroll_info(hwnd: HWND, metrics: ScrollMetrics) {
+    // Win32 range semantics: with a page, the thumb's largest position is
+    // `nMax - nPage + 1`. It is built from the app's own maximum scroll
+    // position (`max - page`) so the thumb reaches the document end exactly
+    // instead of leaving a rounding gap (F-TR-007):
+    //   nMax = round(max - page) + nPage - 1
+    let page = metrics.page.round().max(0.0) as i32;
+    let max_scroll = (metrics.max - metrics.page).max(0.0);
+    let info = SCROLLINFO {
+        cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+        fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+        nMin: 0,
+        nMax: (max_scroll.round() as i32).saturating_add(page - 1).max(0),
+        nPage: page.max(0) as u32,
+        nPos: metrics.position.round() as i32,
+        nTrackPos: 0,
+    };
+    // SAFETY: `info` is a valid SCROLLINFO for the call and the window is live.
+    unsafe { SetScrollInfo(hwnd, SB_VERT, &info, 1) };
 }

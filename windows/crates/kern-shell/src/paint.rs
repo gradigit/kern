@@ -97,6 +97,15 @@ pub struct TextRun {
     pub style: Style,
 }
 
+/// One horizontal span of the selection highlight on a line.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SelectionSpan {
+    /// Left edge in window pixels.
+    pub x: f32,
+    /// Width in pixels (never negative).
+    pub width: f32,
+}
+
 /// One visible line of the plan.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LinePaint {
@@ -110,8 +119,14 @@ pub struct LinePaint {
     pub baseline: f32,
     /// Text runs, left to right.
     pub runs: Vec<TextRun>,
-    /// The caret rectangle, when the caret paints on this line.
+    /// Selection highlight spans in window pixels, drawn under the text.
+    pub selection: Vec<SelectionSpan>,
+    /// The caret rectangle, when the caret paints on this line and the window
+    /// is focused.
     pub caret: Option<Rect>,
+    /// Whether the caret is shown on this line: always `caret.is_some()`,
+    /// carried explicitly so a painter can decide without unpacking geometry.
+    pub caret_visible: bool,
 }
 
 /// Everything one frame draws.

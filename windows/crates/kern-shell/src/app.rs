@@ -25,16 +25,31 @@
 //! approved for save happens only once the document is clean, and a Save As
 //! chosen while a write is in flight is queued: the document moves to the new
 //! path only when the write there succeeds.
+//!
+//! # Editing input
+//!
+//! Mouse events arrive in client pixels ([`MouseEvent`]): a click places the
+//! caret, a drag extends from the press, Shift+click extends from the
+//! selection anchor, a double click selects a word and a triple click a line -
+//! hit testing itself is the layout's. Clipboard actions are shell shortcuts:
+//! Copy and Cut put the selection's plain text on the clipboard through
+//! [`Effect::SetClipboard`], Paste asks the host to read it
+//! ([`Effect::RequestClipboard`]) and the returned [`Event::Clipboard`] text is
+//! normalized to LF and inserted. Focus ([`Event::Focus`]) hides the caret and
+//! seals the undo run, and the scrollbar is kept in sync by
+//! [`Effect::SetScrollInfo`] whenever the document height, the viewport or the
+//! scroll offset changes.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use kern_core::DisplayKind;
 use kern_view::{
-    keymap, Affinity, BlockIndex, Command, EditOutcome, EditorState, Key, KeyEvent, TextMetrics,
+    keymap, Affinity, BlockIndex, Command, CopyFlavor, EditOutcome, EditorState, Key, KeyEvent,
+    Modifiers, Point, Selection, TextMetrics,
 };
 
-use crate::paint::{LinePaint, PaintPlan, Style, TextRun};
+use crate::paint::{LinePaint, PaintPlan, SelectionSpan, Style, TextRun};
 use crate::PlatformMetrics;
 
 /// One input to the app, translated from a host message.
@@ -42,7 +57,9 @@ use crate::PlatformMetrics;
 pub enum Event {
     /// A key press (the host's `WM_KEYDOWN`/`WM_SYSKEYDOWN`).
     Key(KeyEvent),
-    /// Trusted text commit (IME, paste, tests): inserted verbatim, not a key.
+    /// Trusted text commit (IME, automation, tests): inserted verbatim, not a
+    /// key. Pasted clipboard text is [`Event::Clipboard`], which normalizes
+    /// line endings first.
     Text(String),
     /// The client area changed size.
     Resize {
@@ -53,6 +70,21 @@ pub enum Event {
     },
     /// A wheel scroll in pixels; positive scrolls down.
     Wheel(f32),
+    /// A mouse event in client coordinates.
+    Mouse(MouseEvent),
+    /// Clipboard text for a paste; `None` when the clipboard holds no text.
+    Clipboard(Option<String>),
+    /// The window gained (`true`) or lost keyboard focus.
+    Focus(bool),
+    /// The vertical scrollbar moved.
+    ScrollBar(ScrollBarEvent),
+    /// Copy the selection (Ctrl+C, `WM_COPY`).
+    Copy,
+    /// Cut the selection (Ctrl+X, `WM_CUT`).
+    Cut,
+    /// Paste from the clipboard (Ctrl+V, `WM_PASTE`): asks the host with
+    /// [`Effect::RequestClipboard`], which answers with [`Event::Clipboard`].
+    Paste,
     /// Save the document: write it, or ask for a path first (Ctrl+S).
     Save,
     /// The host wrote the pending save successfully.
@@ -78,6 +110,71 @@ pub enum Event {
     /// Quit now, discarding unsaved edits (the answer once the user has
     /// confirmed).
     Quit,
+}
+
+/// One mouse event in client coordinates (window pixels, origin top-left).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MouseEvent {
+    /// What happened.
+    pub kind: MouseKind,
+    /// X in client pixels.
+    pub x: f32,
+    /// Y in client pixels.
+    pub y: f32,
+    /// Modifier state at the time of the event.
+    pub modifiers: Modifiers,
+}
+
+/// What a [`MouseEvent`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MouseKind {
+    /// The primary button went down (first click).
+    Down,
+    /// The primary button went up.
+    Up,
+    /// The pointer moved with the primary button held.
+    Drag,
+    /// The second click of a double click.
+    DoubleClick,
+    /// The third click of a triple click.
+    TripleClick,
+}
+
+/// One vertical scrollbar request, the `WM_VSCROLL` codes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ScrollBarEvent {
+    /// One line up.
+    LineUp,
+    /// One line down.
+    LineDown,
+    /// One page up.
+    PageUp,
+    /// One page down.
+    PageDown,
+    /// The thumb was dragged to this pixel offset.
+    Thumb(f32),
+    /// The top of the document.
+    Top,
+    /// The bottom of the document.
+    Bottom,
+}
+
+/// The scrollbar metrics of the current frame, in pixels.
+///
+/// The host turns them into a native scrollbar: `position` is the thumb
+/// position (the scroll offset), `max` the total scrollable extent (the
+/// document height) and `page` the visible extent (the viewport height). The
+/// Win32 host converts with `nPage = round(page)`,
+/// `nMax = round(max - page) + nPage - 1` and `nPos = round(position)`, so the
+/// thumb's largest position is exactly the app's maximum scroll offset.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScrollMetrics {
+    /// Thumb position: the scroll offset.
+    pub position: f32,
+    /// Total extent: the document height.
+    pub max: f32,
+    /// Visible extent: the viewport height.
+    pub page: f32,
 }
 
 /// What the user chose when asked about unsaved work before closing.
@@ -114,6 +211,13 @@ pub enum Effect {
     SetTitle(String),
     /// Show a message to the user.
     ShowError(String),
+    /// Put `text` on the clipboard as plain Unicode text (the host owns the
+    /// OS clipboard).
+    SetClipboard(String),
+    /// Read the clipboard; the host answers with [`Event::Clipboard`].
+    RequestClipboard,
+    /// Update the window's vertical scrollbar.
+    SetScrollInfo(ScrollMetrics),
     /// Ask the user before discarding unsaved work; on yes the host sends
     /// [`Event::OpenDiscarding`].
     ConfirmDiscard(Discard),
@@ -143,6 +247,14 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
     /// Close the window once the pending save is confirmed (the close prompt
     /// answered "save").
     close_after_save: bool,
+    /// Whether the window has keyboard focus: the caret is painted only then.
+    /// The app starts focused; the host reports focus changes.
+    focused: bool,
+    /// The selection anchor a drag extends from; set by a mouse press.
+    drag_anchor: Option<kern_view::Caret>,
+    /// The scrollbar metrics last reported to the host, so an effect carries
+    /// only changes.
+    reported_scroll: Option<ScrollMetrics>,
 }
 
 /// A write the host has not confirmed yet.
@@ -172,6 +284,7 @@ impl<M: TextMetrics + Clone> App<M> {
         let height = sane(height);
         let state = EditorState::new(BlockIndex::new(text), width, height, metrics);
         let reported_title = title_for(None, false);
+        let reported_scroll = Some(scroll_metrics(&state));
         Self {
             state,
             path: None,
@@ -181,6 +294,9 @@ impl<M: TextMetrics + Clone> App<M> {
             pending_save: None,
             saved_text: text.to_string(),
             close_after_save: false,
+            focused: true,
+            drag_anchor: None,
+            reported_scroll,
         }
     }
 
@@ -196,6 +312,9 @@ impl<M: TextMetrics + Clone> App<M> {
         // A constructor returns a complete app: the caller shows the window
         // with this title, so it counts as already reported.
         app.reported_title = app.title();
+        // The host's scrollbar is set up from `scroll_metrics` when the window
+        // is created, so no change effect is pending.
+        app.reported_scroll = Some(scroll_metrics(&app.state));
         Ok(app)
     }
 
@@ -212,7 +331,7 @@ impl<M: TextMetrics + Clone> App<M> {
     /// `text` becomes the save point: the document is clean until edited.
     /// This emits no effects and does not update the host's window title - an
     /// embedder calling it directly must repaint and retitle (the next
-    /// [`App::handle`] also reports the title change).
+    /// [`App::handle`] also reports the title and scrollbar changes).
     pub fn open_text(&mut self, path: PathBuf, text: &str) {
         let width = self.state.width();
         let height = self.state.viewport_height();
@@ -224,6 +343,9 @@ impl<M: TextMetrics + Clone> App<M> {
         self.pending_save = None;
         self.saved_text = text.to_string();
         self.close_after_save = false;
+        // A press pending from the old document must not extend into the new
+        // one (F-AR-012).
+        self.drag_anchor = None;
     }
 
     // -- accessors ---------------------------------------------------------
@@ -269,6 +391,21 @@ impl<M: TextMetrics + Clone> App<M> {
         title_for(self.path.as_deref(), self.dirty)
     }
 
+    /// Whether the window has keyboard focus (the caret paints only then).
+    pub fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    /// The document height in pixels: the scrollable extent.
+    pub fn document_height(&self) -> f32 {
+        self.state.layout().total_height()
+    }
+
+    /// The scrollbar metrics of the current state.
+    pub fn scroll_metrics(&self) -> ScrollMetrics {
+        scroll_metrics(&self.state)
+    }
+
     // -- event handling ----------------------------------------------------
 
     /// Handle one event and return the effects the host must apply.
@@ -300,6 +437,13 @@ impl<M: TextMetrics + Clone> App<M> {
                 let outcome = self.state.apply(Command::Scroll(delta));
                 self.note_outcome(outcome, &mut effects);
             }
+            Event::Mouse(mouse) => self.handle_mouse(mouse, &mut effects),
+            Event::Clipboard(text) => self.handle_clipboard(text, &mut effects),
+            Event::Focus(focused) => self.handle_focus(focused, &mut effects),
+            Event::ScrollBar(request) => self.handle_scrollbar(request, &mut effects),
+            Event::Copy => self.copy(&mut effects),
+            Event::Cut => self.cut(&mut effects),
+            Event::Paste => effects.push(Effect::RequestClipboard),
             Event::Save => self.save(&mut effects),
             Event::Saved => {
                 if let Some(pending) = self.pending_save.take() {
@@ -388,6 +532,14 @@ impl<M: TextMetrics + Clone> App<M> {
             // first, this one can never overwrite them.
             effects.insert(0, Effect::SetTitle(title));
         }
+        // The scrollbar follows the document height, the viewport and the
+        // scroll offset; report only changes so a keystroke does not repaint
+        // the chrome.
+        let metrics = self.scroll_metrics();
+        if self.reported_scroll != Some(metrics) {
+            self.reported_scroll = Some(metrics);
+            effects.push(Effect::SetScrollInfo(metrics));
+        }
         effects
     }
 
@@ -419,6 +571,9 @@ impl<M: TextMetrics + Clone> App<M> {
             Some(ShellAction::Save) => self.save(effects),
             Some(ShellAction::SaveAs) => effects.push(Effect::SaveAsDialog),
             Some(ShellAction::Open) => effects.push(Effect::OpenDialog),
+            Some(ShellAction::Copy) => self.copy(effects),
+            Some(ShellAction::Cut) => self.cut(effects),
+            Some(ShellAction::Paste) => effects.push(Effect::RequestClipboard),
             None => {
                 if let Some(command) = keymap(key) {
                     let outcome = self.state.apply(command);
@@ -437,6 +592,189 @@ impl<M: TextMetrics + Clone> App<M> {
         if outcome.needs_repaint() {
             effects.push(Effect::Repaint);
         }
+    }
+
+    // -- mouse, clipboard, focus and scrollbar ------------------------------
+
+    /// One mouse event: a click places the caret (Shift extends from the
+    /// anchor), a drag extends from the press, a double click selects a word
+    /// and a triple click a line.
+    fn handle_mouse(&mut self, mouse: MouseEvent, effects: &mut Vec<Effect>) {
+        match mouse.kind {
+            MouseKind::Down => {
+                let caret = self.caret_at(mouse.x, mouse.y);
+                if mouse.modifiers.shift {
+                    let anchor = if self.state.selection().is_collapsed() {
+                        self.state.caret()
+                    } else {
+                        self.state.selection().anchor
+                    };
+                    self.state.set_selection(Selection::new(anchor, caret));
+                    self.drag_anchor = Some(anchor);
+                } else {
+                    self.state.set_caret(caret);
+                    self.drag_anchor = Some(caret);
+                }
+                effects.push(Effect::Repaint);
+            }
+            MouseKind::Drag => {
+                let Some(anchor) = self.drag_anchor else {
+                    return;
+                };
+                // A drag past the viewport scrolls by the overshoot so the
+                // selection can reach content the pointer cannot touch.
+                let height = self.state.viewport_height();
+                let overshoot = if mouse.y < 0.0 {
+                    mouse.y
+                } else if mouse.y > height {
+                    mouse.y - height
+                } else {
+                    0.0
+                };
+                if overshoot != 0.0 {
+                    self.state.apply(Command::Scroll(overshoot));
+                }
+                let y = mouse.y.clamp(0.0, height.max(0.0));
+                let head = self.caret_at(mouse.x, y);
+                self.state.set_selection(Selection::new(anchor, head));
+                effects.push(Effect::Repaint);
+            }
+            MouseKind::Up => self.drag_anchor = None,
+            MouseKind::DoubleClick => {
+                let Some(offset) = self.offset_at(mouse.x, mouse.y) else {
+                    return;
+                };
+                self.state.select_word(offset);
+                self.drag_anchor = Some(self.state.selection().head);
+                effects.push(Effect::Repaint);
+            }
+            MouseKind::TripleClick => {
+                let offset = self.line_start_at(mouse.x, mouse.y);
+                self.state.select_line(offset);
+                self.drag_anchor = Some(self.state.selection().head);
+                effects.push(Effect::Repaint);
+            }
+        }
+    }
+
+    /// The source offset nearest to a client point, in layout coordinates.
+    fn offset_at(&self, x: f32, y: f32) -> Option<usize> {
+        let point = Point::new(x, y + self.state.scroll());
+        self.state
+            .layout()
+            .offset_at_point_with(point, Affinity::Before)
+    }
+
+    /// The caret nearest to a client point (or the current caret when the
+    /// layout has no lines).
+    ///
+    /// At a soft-wrap boundary the hit offset is the start of the clicked
+    /// line, where [`Affinity::Before`] would paint the caret at the end of
+    /// the previous line: the affinity is flipped to `After` exactly there
+    /// (F-TR-002).
+    fn caret_at(&self, x: f32, y: f32) -> kern_view::Caret {
+        let point = Point::new(x, y + self.state.scroll());
+        let layout = self.state.layout();
+        let Some(offset) = layout.offset_at_point_with(point, Affinity::Before) else {
+            return self.state.caret();
+        };
+        let at_line_start = layout
+            .line_at_y(point.y)
+            .and_then(|index| layout.line(index))
+            .is_some_and(|line| line.source.start == offset && offset > 0);
+        kern_view::Caret::new(
+            offset,
+            if at_line_start {
+                Affinity::After
+            } else {
+                Affinity::Before
+            },
+        )
+    }
+
+    /// Source start of the visual line under a client point: the unit a
+    /// triple click selects. Falls back to the hit-tested offset.
+    fn line_start_at(&self, x: f32, y: f32) -> usize {
+        let point = Point::new(x, y + self.state.scroll());
+        let layout = self.state.layout();
+        layout
+            .line_at_y(point.y)
+            .and_then(|line| layout.line(line))
+            .map(|line| line.source.start)
+            .or_else(|| self.offset_at(x, y))
+            .unwrap_or(0)
+    }
+
+    /// Put the selection's plain text on the clipboard.
+    ///
+    /// A collapsed selection or an empty payload (a selection of only hidden
+    /// source) is a no-op: it must never wipe the clipboard (F-AR-007).
+    fn copy(&mut self, effects: &mut Vec<Effect>) {
+        let payload = self.state.copy_text(CopyFlavor::Plain);
+        if payload.is_empty() {
+            return;
+        }
+        effects.push(Effect::SetClipboard(payload));
+    }
+
+    /// Copy the selection's plain text, then delete the selection as one
+    /// undoable edit.
+    ///
+    /// Like [`copy`](Self::copy), an empty payload claims no copy; the
+    /// selection is still deleted because Cut was an explicit delete request.
+    fn cut(&mut self, effects: &mut Vec<Effect>) {
+        if self.state.selection().is_collapsed() {
+            return;
+        }
+        let payload = self.state.copy_text(CopyFlavor::Plain);
+        if !payload.is_empty() {
+            effects.push(Effect::SetClipboard(payload));
+        }
+        let outcome = self.state.apply(Command::DeleteSelection);
+        self.note_outcome(outcome, effects);
+    }
+
+    /// Insert pasted text, normalized to the buffer's LF line endings, as its
+    /// own undo step.
+    fn handle_clipboard(&mut self, text: Option<String>, effects: &mut Vec<Effect>) {
+        let Some(text) = text else {
+            return;
+        };
+        let outcome = self
+            .state
+            .apply(Command::InsertPaste(normalize_newlines(&text)));
+        self.note_outcome(outcome, effects);
+    }
+
+    /// Track focus: losing it seals the undo run and drops the drag anchor.
+    fn handle_focus(&mut self, focused: bool, effects: &mut Vec<Effect>) {
+        if self.focused == focused {
+            return;
+        }
+        self.focused = focused;
+        if !focused {
+            self.state.seal_history();
+            self.drag_anchor = None;
+        }
+        effects.push(Effect::Repaint);
+    }
+
+    /// One scrollbar request: lines and pages use the measured line height,
+    /// the thumb jumps to its pixel position, top and bottom clamp.
+    fn handle_scrollbar(&mut self, request: ScrollBarEvent, effects: &mut Vec<Effect>) {
+        let line = self.state.metrics().line_height().max(1.0);
+        let page = (self.state.viewport_height() - line).max(line);
+        let command = match request {
+            ScrollBarEvent::LineUp => Command::Scroll(-line),
+            ScrollBarEvent::LineDown => Command::Scroll(line),
+            ScrollBarEvent::PageUp => Command::Scroll(-page),
+            ScrollBarEvent::PageDown => Command::Scroll(page),
+            ScrollBarEvent::Thumb(position) => Command::ScrollTo(position),
+            ScrollBarEvent::Top => Command::ScrollTo(0.0),
+            ScrollBarEvent::Bottom => Command::ScrollTo(f32::INFINITY),
+        };
+        let outcome = self.state.apply(command);
+        self.note_outcome(outcome, effects);
     }
 
     /// Recompute [`App::is_dirty`] from the save point.
@@ -490,10 +828,16 @@ impl<M: TextMetrics + Clone> App<M> {
         let layout = self.state.layout();
         let viewport = self.state.viewport();
         let top = viewport.top;
+        // Focus decides the caret: a background window shows none.
         let caret = self
             .state
             .caret_rect()
+            .filter(|_| self.focused)
             .map(|rect| kern_view::Rect::new(rect.x, rect.y - top, rect.width, rect.height));
+        // Selection spans for the visible lines, in line order (a line the
+        // selection does not cover has no entry).
+        let selections = self.state.selection_lines(viewport.lines.clone());
+        let mut next_selection = 0;
         let mut lines = Vec::new();
         for index in viewport.lines.clone() {
             let Some(line) = layout.line(index) else {
@@ -502,6 +846,17 @@ impl<M: TextMetrics + Clone> App<M> {
             let y = line.y - top;
             let caret =
                 caret.filter(|caret| caret.y < y + line.height && caret.y + caret.height > y);
+            let mut selection = Vec::new();
+            while let Some(span) = selections.get(next_selection) {
+                if span.line != index {
+                    break;
+                }
+                selection.push(SelectionSpan {
+                    x: line.x + span.x,
+                    width: span.width,
+                });
+                next_selection += 1;
+            }
             lines.push(LinePaint {
                 line: index,
                 y,
@@ -513,18 +868,25 @@ impl<M: TextMetrics + Clone> App<M> {
                     line.content_display.clone(),
                     line.x,
                 ),
+                selection,
+                caret_visible: caret.is_some(),
                 caret,
             });
         }
         if lines.is_empty() && viewport.height > 0.0 && layout.line_count() == 0 {
             let height = self.state.metrics().line_height();
+            let caret = self
+                .focused
+                .then(|| kern_view::Rect::new(0.0, 0.0, 1.0, height));
             lines.push(LinePaint {
                 line: 0,
                 y: 0.0,
                 height,
                 baseline: self.state.metrics().ascent(),
                 runs: Vec::new(),
-                caret: Some(kern_view::Rect::new(0.0, 0.0, 1.0, height)),
+                selection: Vec::new(),
+                caret_visible: caret.is_some(),
+                caret,
             });
         }
         PaintPlan {
@@ -553,6 +915,12 @@ pub enum ShellAction {
     SaveAs,
     /// Open another file (Ctrl+O).
     Open,
+    /// Copy the selection (Ctrl+C).
+    Copy,
+    /// Cut the selection (Ctrl+X).
+    Cut,
+    /// Paste from the clipboard (Ctrl+V).
+    Paste,
 }
 
 /// The shell shortcut a key press is, if any (Ctrl without Alt).
@@ -567,8 +935,25 @@ pub fn shell_shortcut(key: KeyEvent) -> Option<ShellAction> {
         Key::Char('s' | 'S') if key.modifiers.shift => Some(ShellAction::SaveAs),
         Key::Char('s' | 'S') => Some(ShellAction::Save),
         Key::Char('o' | 'O') => Some(ShellAction::Open),
+        Key::Char('c' | 'C') => Some(ShellAction::Copy),
+        Key::Char('x' | 'X') => Some(ShellAction::Cut),
+        Key::Char('v' | 'V') => Some(ShellAction::Paste),
         _ => None,
     }
+}
+
+/// Scrollbar metrics of `state`.
+fn scroll_metrics<M: TextMetrics + Clone>(state: &EditorState<M>) -> ScrollMetrics {
+    ScrollMetrics {
+        position: state.scroll(),
+        max: state.layout().total_height(),
+        page: state.viewport_height(),
+    }
+}
+
+/// The buffer's line endings are LF: a pasted CRLF or CR becomes LF.
+fn normalize_newlines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 /// The title of a document at `path` with the given dirty flag.

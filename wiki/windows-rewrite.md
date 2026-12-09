@@ -80,6 +80,8 @@ KU-win-017 added `kern-shell` M0: a headless app state machine (events -> effect
 
 KU-win-018 completed the file lifecycle: Open/Save As dialogs, save-point dirty tracking, close/quit save-discard-cancel prompts (including WM_QUERYENDSESSION), and atomic writes that preserve permissions and write through symlinks (ReplaceFileW on Windows). It also added a PowerShell smoke script and a windows-latest CI workflow. Review found S2 save/close/title races and metadata loss in the atomic write; all were fixed. Windows-only paths remain type-checked, not run. [S17]
 
+KU-win-019 added shell editing M1: selection model and painting, mouse selection (click/drag/shift/double/triple/wheel with autoscroll), plain-text clipboard copy/cut/paste, focus-driven caret, and a native scrollbar, with the Win32 bindings type-checked for the GNU target. Review found a High `select_line` coordinate bug and an S2 widget-selection bug; both were fixed with regression tests. [S18]
+
 ## Sources
 [S1] Local: `/tmp/opencode/kbench` benchmark run (Rust 1.94, gcc 13.3, this machine); `/tmp/opencode/md4c`
 [S2] Local: windows/crates/kern-core; .swarm/units/KU-win-001/reconciliation.md
@@ -98,3 +100,4 @@ KU-win-018 completed the file lifecycle: Open/Save As dialogs, save-point dirty 
 [S15] Local: windows/crates/kern-core/src/definitions.rs; windows/crates/kern-view/src/state.rs; .swarm/units/KU-win-016/reconciliation.md
 [S16] Local: windows/crates/kern-shell; .swarm/units/KU-win-017/reconciliation.md
 [S17] Local: windows/crates/kern-shell/src/{app,file,win32}.rs; .swarm/units/KU-win-018/reconciliation.md
+[S18] Local: windows/crates/kern-shell/src/{app,paint}.rs; windows/crates/kern-view/src/state.rs; .swarm/units/KU-win-019/reconciliation.md

@@ -67,7 +67,10 @@ impl ReplayHost {
                 Effect::OpenDialog
                 | Effect::ConfirmDiscard(_)
                 | Effect::Repaint
-                | Effect::ShowError(_) => {}
+                | Effect::ShowError(_)
+                | Effect::SetClipboard(_)
+                | Effect::RequestClipboard
+                | Effect::SetScrollInfo(_) => {}
             }
         }
     }
