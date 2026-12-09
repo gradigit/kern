@@ -106,6 +106,17 @@ pub struct SelectionSpan {
     pub width: f32,
 }
 
+/// One horizontal span of a find match on a line, in window pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HitSpan {
+    /// Left edge in window pixels.
+    pub x: f32,
+    /// Width in pixels (never negative).
+    pub width: f32,
+    /// Whether this span belongs to the active match (painted stronger).
+    pub active: bool,
+}
+
 /// One visible line of the plan.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LinePaint {
@@ -119,6 +130,14 @@ pub struct LinePaint {
     pub baseline: f32,
     /// Text runs, left to right.
     pub runs: Vec<TextRun>,
+    /// Find-match highlight spans in window pixels, drawn under the text.
+    /// A match crossing a soft wrap has one span per line; the active match's
+    /// spans carry `active` and are drawn over the selection.
+    ///
+    /// A match that lies only in hidden Markdown has zero display width and
+    /// no span here: it is still counted and selectable, and the selection's
+    /// caret reveal makes it visible on the next frame.
+    pub hits: Vec<HitSpan>,
     /// Selection highlight spans in window pixels, drawn under the text.
     pub selection: Vec<SelectionSpan>,
     /// The caret rectangle, when the caret paints on this line and the window
@@ -129,15 +148,39 @@ pub struct LinePaint {
     pub caret_visible: bool,
 }
 
+/// The find strip drawn inside the client area below the editor.
+///
+/// The editor viewport is shrunk by the strip's height while it is open, so
+/// `y` is the plan's editor height and the strip occupies `y..y + height` of
+/// the client area.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FindStrip {
+    /// Top edge in window pixels: the editor viewport height.
+    pub y: f32,
+    /// Strip height in pixels.
+    pub height: f32,
+    /// The query text, as typed.
+    pub query: String,
+    /// Number of matches (the capped count).
+    pub match_count: usize,
+    /// Whether the match list hit the cap: `match_count` is a lower bound.
+    pub truncated: bool,
+    /// Zero-based index of the active match, if any.
+    pub active: Option<usize>,
+}
+
 /// Everything one frame draws.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaintPlan {
-    /// Client width in pixels.
+    /// Editor width in pixels.
     pub width: f32,
-    /// Client height in pixels.
+    /// Editor viewport height in pixels. The find strip, when present, sits
+    /// directly below it, so the full client height is `height + strip.height`.
     pub height: f32,
     /// Visible lines, top to bottom.
     pub lines: Vec<LinePaint>,
+    /// The find strip, when the find bar is open.
+    pub find: Option<FindStrip>,
 }
 
 impl PaintPlan {

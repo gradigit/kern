@@ -257,6 +257,12 @@ pub struct Theme {
     pub widget: COLORREF,
     /// The caret.
     pub caret: COLORREF,
+    /// Inactive find-match highlights.
+    pub find_hit: COLORREF,
+    /// The active find match.
+    pub find_active: COLORREF,
+    /// The find strip background.
+    pub find_bar: COLORREF,
 }
 
 impl Default for Theme {
@@ -270,6 +276,9 @@ impl Default for Theme {
             code: colorref(Color::rgb(0, 128, 128)),
             widget: colorref(Color::rgb(120, 90, 160)),
             caret: colorref(Color::BLACK),
+            find_hit: colorref(Color::rgb(255, 238, 140)),
+            find_active: colorref(Color::rgb(255, 170, 60)),
+            find_bar: colorref(Color::rgb(242, 242, 242)),
         }
     }
 }
@@ -324,9 +333,24 @@ impl Painter for GdiPainter<'_> {
             let previous = SelectObject(self.dc, self.font.handle());
             let mut selected = self.font.handle();
             SetBkMode(self.dc, TRANSPARENT as i32);
+            let hit_brush = CreateSolidBrush(self.theme.find_hit);
+            let active_hit_brush = CreateSolidBrush(self.theme.find_active);
             let selection_brush = CreateSolidBrush(self.theme.selection);
             for line in &plan.lines {
                 let y = line.y.round() as i32;
+                // Inactive find matches sit under the selection.
+                for hit in line.hits.iter().filter(|hit| !hit.active) {
+                    if hit.width <= 0.0 {
+                        continue;
+                    }
+                    let rect = RECT {
+                        left: hit.x.round() as i32,
+                        top: y,
+                        right: (hit.x + hit.width).round() as i32,
+                        bottom: (line.y + line.height).round() as i32,
+                    };
+                    FillRect(self.dc, &rect, hit_brush);
+                }
                 for span in &line.selection {
                     if span.width <= 0.0 {
                         continue;
@@ -338,6 +362,20 @@ impl Painter for GdiPainter<'_> {
                         bottom: (line.y + line.height).round() as i32,
                     };
                     FillRect(self.dc, &rect, selection_brush);
+                }
+                // The active match is painted over the selection so its
+                // stronger color stays visible (the selection covers it).
+                for hit in line.hits.iter().filter(|hit| hit.active) {
+                    if hit.width <= 0.0 {
+                        continue;
+                    }
+                    let rect = RECT {
+                        left: hit.x.round() as i32,
+                        top: y,
+                        right: (hit.x + hit.width).round() as i32,
+                        bottom: (line.y + line.height).round() as i32,
+                    };
+                    FillRect(self.dc, &rect, active_hit_brush);
                 }
                 for run in &line.runs {
                     let font = self.font.handle_for(run.style);
@@ -367,7 +405,59 @@ impl Painter for GdiPainter<'_> {
                     DeleteObject(brush);
                 }
             }
+            DeleteObject(hit_brush);
+            DeleteObject(active_hit_brush);
             DeleteObject(selection_brush);
+            if let Some(strip) = &plan.find {
+                let background = CreateSolidBrush(self.theme.find_bar);
+                let rect = RECT {
+                    left: 0,
+                    top: strip.y.round() as i32,
+                    right: plan.width.ceil() as i32,
+                    bottom: (strip.y + strip.height).ceil() as i32,
+                };
+                FillRect(self.dc, &rect, background);
+                DeleteObject(background);
+                SelectObject(self.dc, self.font.handle());
+                SetTextColor(self.dc, self.theme.text);
+                let query: String = strip.query.chars().take(80).collect();
+                let label = format!("Find: {query}");
+                let units: Vec<u16> = label.encode_utf16().collect();
+                TextOutW(
+                    self.dc,
+                    8,
+                    strip.y.round() as i32 + 4,
+                    units.as_ptr(),
+                    units.len() as i32,
+                );
+                let count = if strip.truncated {
+                    format!("{}+", strip.match_count)
+                } else {
+                    strip.match_count.to_string()
+                };
+                let status = if strip.query.is_empty() {
+                    String::new()
+                } else if strip.match_count == 0 {
+                    "No results".to_string()
+                } else {
+                    match strip.active {
+                        Some(index) => format!("{}/{}", index + 1, count),
+                        None => format!("{count} matches"),
+                    }
+                };
+                if !status.is_empty() {
+                    let units: Vec<u16> = status.encode_utf16().collect();
+                    let mut size = SIZE::default();
+                    GetTextExtentPoint32W(self.dc, units.as_ptr(), units.len() as i32, &mut size);
+                    TextOutW(
+                        self.dc,
+                        plan.width.ceil() as i32 - size.cx - 8,
+                        strip.y.round() as i32 + 4,
+                        units.as_ptr(),
+                        units.len() as i32,
+                    );
+                }
+            }
             SelectObject(self.dc, previous);
         }
     }

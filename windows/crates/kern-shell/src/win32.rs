@@ -36,8 +36,8 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_A, VK_BACK, VK_C, VK_CONTROL,
-    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_O, VK_PRIOR,
-    VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_TAB, VK_UP, VK_V, VK_X, VK_Y, VK_Z,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_O,
+    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_TAB, VK_UP, VK_V, VK_X, VK_Y, VK_Z,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
@@ -192,11 +192,15 @@ unsafe extern "system" fn wndproc(
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let modifiers = modifiers();
+            // While the find bar is open it owns the keys the editor keymap
+            // does not bind (Escape, Enter, Backspace...), so the app sees
+            // them before DefWindowProc would swallow them.
+            let find_open = with_host(hwnd, |host| host.app.find().is_some()).unwrap_or(false);
             // Letters only reach the keymap as Ctrl shortcuts (without Alt);
             // plain letters must arrive as WM_CHAR text or they insert twice.
             if let Some(key) = key_from_vk(wparam as u16, modifiers.ctrl && !modifiers.alt) {
                 let event = KeyEvent { key, modifiers };
-                if shell_shortcut(event).is_some() || keymap(event).is_some() {
+                if find_open || shell_shortcut(event).is_some() || keymap(event).is_some() {
                     dispatch(hwnd, Event::Key(event));
                     return 0;
                 }
@@ -532,6 +536,11 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
             Effect::Repaint => {
                 InvalidateRect(hwnd, ptr::null(), 0);
             }
+            Effect::SetFindStrip(_) => {
+                // The strip is part of the paint plan; the app already holds
+                // the open/closed state this effect reports.
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
             Effect::SetClipboard(text) => set_clipboard(hwnd, &text),
             Effect::RequestClipboard => {
                 // Read before dispatching: the clipboard call may block and
@@ -810,6 +819,7 @@ fn key_from_vk(vk: u16, shortcut: bool) -> Option<Key> {
         VK_ESCAPE => Key::Escape,
         VK_A if shortcut => Key::Char('a'),
         VK_C if shortcut => Key::Char('c'),
+        VK_F if shortcut => Key::Char('f'),
         VK_O if shortcut => Key::Char('o'),
         VK_S if shortcut => Key::Char('s'),
         VK_V if shortcut => Key::Char('v'),

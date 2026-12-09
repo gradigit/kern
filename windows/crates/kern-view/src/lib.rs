@@ -30,12 +30,14 @@
 
 mod caret;
 mod command;
+mod find;
 mod history;
 mod input;
 mod state;
 
 pub use caret::{Caret, Selection};
 pub use command::{Command, Composition, CopyFlavor, EditOutcome, Motion};
+pub use find::{find_matches, FindQuery, FindState, DEFAULT_MATCH_CAP};
 pub use history::{AppliedEdit, History};
 pub use input::{keymap, Key, KeyEvent, Modifiers};
 pub use state::{EditorState, LineSelection};

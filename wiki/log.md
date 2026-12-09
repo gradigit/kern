@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-10] unit | KU-win-021 find bar accepted
+- Smart-case matching, next/prev wrap, hit painting, viewport strip. Review found the case-insensitive path used ~92 MB per keystroke; a streaming KMP scan cut it to ~0.3-0.5 ms and +384 kB on the 3.8 MB fixture. 608 tests.
+
 ## [2026-12-10] unit | KU-win-020 file fidelity accepted
 - Encoding detection and round-trip (UTF-8/BOM/UTF-16/Latin-1) plus line-ending preservation; unedited files save original bytes; lossy decodes warn before rewrite. Silent-repair-on-save and a false round-trip claim fixed after review. 578 tests.
 

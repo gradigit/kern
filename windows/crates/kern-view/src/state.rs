@@ -1342,6 +1342,25 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         if range.is_empty() {
             return Vec::new();
         }
+        self.range_lines(range, lines)
+    }
+
+    /// The highlight geometry of an arbitrary ordered source `range` sliced
+    /// per visual line, for the lines in `lines`.
+    ///
+    /// The same geometry [`selection_lines`](Self::selection_lines) defines for
+    /// the selection - a range that starts mid-line is highlighted from its
+    /// caret x to the line end, a line it fully covers from 0 to its width, and
+    /// soft wraps tile without a gap - used by find hit spans as well. An
+    /// unordered or empty range is normalized/ignored; ends are clamped to the
+    /// document.
+    pub fn range_lines(&self, range: Range<usize>, lines: Range<usize>) -> Vec<LineSelection> {
+        let range = range.start.min(range.end)..range.start.max(range.end);
+        let end = self.doc_end();
+        let range = range.start.min(end)..range.end.min(end);
+        if range.is_empty() {
+            return Vec::new();
+        }
         let layout = self.engine.layout();
         let count = layout.line_count();
         let lines = lines.start.min(count)..lines.end.min(count);

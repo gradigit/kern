@@ -41,4 +41,5 @@ Goal: a Windows-native WYSIWYG Markdown editor that is the fastest WYSIWYG Markd
 | KU-win-017 | kern-shell M0: Win32 host, GDI painter, keymap, app state machine, file open/save | accepted (f3a93de) |
 | KU-win-018 | File lifecycle M1: dialogs, save-point dirty, close prompts, atomic write, Windows smoke + CI | accepted (60b08a5) |
 | KU-win-019 | Shell editing M1: selection paint, mouse, clipboard, focus/blink, scrollbar | accepted (02d134e) |
-| KU-win-020 | File fidelity M2: encoding detection/round-trip (UTF-8/BOM/UTF-16/Latin-1) + line endings | accepted |
+| KU-win-020 | File fidelity M2: encoding detection/round-trip (UTF-8/BOM/UTF-16/Latin-1) + line endings | accepted (2694a6b) |
+| KU-win-021 | Find bar: smart-case matching, next/prev with wrap, hit paint, viewport strip | accepted |

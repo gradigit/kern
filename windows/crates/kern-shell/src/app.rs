@@ -45,15 +45,15 @@ use std::path::{Path, PathBuf};
 
 use kern_core::DisplayKind;
 use kern_view::{
-    keymap, Affinity, BlockIndex, Command, CopyFlavor, EditOutcome, EditorState, Key, KeyEvent,
-    Modifiers, Point, Selection, TextMetrics,
+    keymap, Affinity, BlockIndex, Caret, Command, CopyFlavor, EditOutcome, EditorState, FindQuery,
+    FindState, Key, KeyEvent, Modifiers, Point, Selection, TextMetrics, DEFAULT_MATCH_CAP,
 };
 
 use crate::encoding::{
     decode_file, detect_line_ending, encode, encode_with_encoding, normalize_line_endings,
     DecodedFile, Encoding, FileMeta,
 };
-use crate::paint::{LinePaint, PaintPlan, SelectionSpan, Style, TextRun};
+use crate::paint::{FindStrip, HitSpan, LinePaint, PaintPlan, SelectionSpan, Style, TextRun};
 use crate::PlatformMetrics;
 
 /// One input to the app, translated from a host message.
@@ -89,6 +89,17 @@ pub enum Event {
     /// Paste from the clipboard (Ctrl+V, `WM_PASTE`): asks the host with
     /// [`Effect::RequestClipboard`], which answers with [`Event::Clipboard`].
     Paste,
+    /// Open the find bar (Ctrl+F) and focus its query field.
+    FindOpen,
+    /// Close the find bar and restore the selection from before it opened
+    /// (Escape).
+    FindClose,
+    /// Replace the find query with this text (the host's edit control changed).
+    FindQueryChanged(String),
+    /// Select the next match, wrapping (Enter).
+    FindNext,
+    /// Select the previous match, wrapping (Shift+Enter).
+    FindPrev,
     /// Save the document: write it, or ask for a path first (Ctrl+S).
     Save,
     /// The host wrote the pending save successfully.
@@ -199,11 +210,78 @@ pub enum Discard {
     Open(PathBuf),
 }
 
+/// The find bar's headless state: query, matches, active match and the
+/// selection to restore when it closes.
+///
+/// The Win32 host has no child edit control in M0: while the bar is focused
+/// every printable key edits the query, so the whole interaction is testable
+/// without a window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FindBar {
+    state: FindState,
+    /// The editor viewport height before the strip shrank it; resizes while
+    /// the bar is open update it.
+    editor_height: f32,
+    /// The selection when the bar opened: Escape restores it while the
+    /// document revision is unchanged.
+    pre_find_selection: Selection,
+    /// The document revision the pre-find selection belongs to.
+    pre_find_revision: u64,
+    /// Whether the query field has keyboard focus (the editor does not).
+    focused: bool,
+    /// Document text cached across keystrokes; refilled only when stale.
+    haystack: String,
+    /// The cached text no longer matches the document.
+    haystack_stale: bool,
+    /// The next next/prev starts from the caret instead of the active index
+    /// (set by a query change).
+    anchor_pending: bool,
+}
+
+impl FindBar {
+    /// The matching and navigation state.
+    pub fn state(&self) -> &FindState {
+        &self.state
+    }
+
+    /// The query text.
+    pub fn query(&self) -> &str {
+        &self.state.query().text
+    }
+
+    /// Number of matches of the current query (capped).
+    pub fn match_count(&self) -> usize {
+        self.state.match_count()
+    }
+
+    /// Whether the match list hit the cap (so the count is a lower bound).
+    pub fn truncated(&self) -> bool {
+        self.state.truncated()
+    }
+
+    /// Zero-based index of the active match, if any.
+    pub fn active_index(&self) -> Option<usize> {
+        self.state.active_index()
+    }
+
+    /// The full editor height, without the strip.
+    pub fn editor_height(&self) -> f32 {
+        self.editor_height
+    }
+
+    /// Whether the query field has keyboard focus.
+    pub fn is_focused(&self) -> bool {
+        self.focused
+    }
+}
+
 /// One thing the host must do after an event.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
     /// Repaint the client area.
     Repaint,
+    /// Show (`true`) or hide (`false`) the find strip; the host repaints.
+    SetFindStrip(bool),
     /// Write the document to the path; the host confirms with
     /// [`Event::Saved`] or [`Event::SaveFailed`].
     Save {
@@ -278,7 +356,12 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
     /// The scrollbar metrics last reported to the host, so an effect carries
     /// only changes.
     reported_scroll: Option<ScrollMetrics>,
+    /// The find bar, when open.
+    find: Option<FindBar>,
 }
+
+/// Vertical padding of the find strip around one line of text.
+const FIND_STRIP_PADDING: f32 = 8.0;
 
 /// A write the host has not confirmed yet.
 struct PendingSave {
@@ -330,6 +413,7 @@ impl<M: TextMetrics + Clone> App<M> {
             focused: true,
             drag_anchor: None,
             reported_scroll,
+            find: None,
         }
     }
 
@@ -396,9 +480,15 @@ impl<M: TextMetrics + Clone> App<M> {
     /// rewriting the file (mixed endings, a repair, a misdetected encoding).
     fn open_decoded(&mut self, path: PathBuf, decoded: DecodedFile, original: Option<Vec<u8>>) {
         let width = self.state.width();
-        let height = self.state.viewport_height();
+        // A find strip shrinks the editor viewport; the new document starts
+        // with the full editor height and the bar closed.
+        let height = self
+            .find
+            .as_ref()
+            .map_or(self.state.viewport_height(), |find| find.editor_height);
         let metrics = self.state.metrics().clone();
         self.state = EditorState::new(BlockIndex::new(&decoded.text), width, height, metrics);
+        self.find = None;
         self.path = Some(path);
         self.dirty = false;
         self.error = None;
@@ -496,6 +586,21 @@ impl<M: TextMetrics + Clone> App<M> {
         self.focused
     }
 
+    /// The find bar, when it is open.
+    pub fn find(&self) -> Option<&FindBar> {
+        self.find.as_ref()
+    }
+
+    /// Whether the find bar is open and its query field has keyboard focus.
+    pub fn find_focused(&self) -> bool {
+        self.find.as_ref().is_some_and(|find| find.focused)
+    }
+
+    /// Height of the find strip in pixels: one line of text plus padding.
+    pub fn find_strip_height(&self) -> f32 {
+        self.state.metrics().line_height() + FIND_STRIP_PADDING
+    }
+
     /// The document height in pixels: the scrollable extent.
     pub fn document_height(&self) -> f32 {
         self.state.layout().total_height()
@@ -511,16 +616,21 @@ impl<M: TextMetrics + Clone> App<M> {
     /// Handle one event and return the effects the host must apply.
     pub fn handle(&mut self, event: Event) -> Vec<Effect> {
         let mut effects = Vec::new();
+        let find_was_open = self.find.is_some();
         match event {
             Event::Key(key) => self.handle_key(key, &mut effects),
             Event::Text(text) => {
-                // The buffer convention is LF: an IME or automation commit
-                // with CRLF/CR must not make a clean document disagree with
-                // the file a save writes.
-                let outcome = self
-                    .state
-                    .apply(Command::Insert(normalize_line_endings(&text)));
-                self.note_outcome(outcome, &mut effects);
+                if self.find_focused() {
+                    self.append_find_text(&text, &mut effects);
+                } else {
+                    // The buffer convention is LF: an IME or automation commit
+                    // with CRLF/CR must not make a clean document disagree with
+                    // the file a save writes.
+                    let outcome = self
+                        .state
+                        .apply(Command::Insert(normalize_line_endings(&text)));
+                    self.note_outcome(outcome, &mut effects);
+                }
             }
             Event::Resize { width, height } => {
                 // Each dimension is applied independently: a zero height hides
@@ -530,8 +640,7 @@ impl<M: TextMetrics + Clone> App<M> {
                     self.state.apply(Command::SetWidth(width));
                     changed = true;
                 }
-                if height.is_finite() && height >= 0.0 && height != self.state.viewport_height() {
-                    self.state.apply(Command::SetViewportHeight(height));
+                if height.is_finite() && height >= 0.0 && self.set_client_height(height) {
                     changed = true;
                 }
                 if changed {
@@ -549,6 +658,11 @@ impl<M: TextMetrics + Clone> App<M> {
             Event::Copy => self.copy(&mut effects),
             Event::Cut => self.cut(&mut effects),
             Event::Paste => effects.push(Effect::RequestClipboard),
+            Event::FindOpen => self.open_find(&mut effects),
+            Event::FindClose => self.close_find(&mut effects),
+            Event::FindQueryChanged(text) => self.set_find_query(text, &mut effects),
+            Event::FindNext => self.find_step(true, &mut effects),
+            Event::FindPrev => self.find_step(false, &mut effects),
             Event::Save => self.save(&mut effects),
             Event::Saved => {
                 if let Some(pending) = self.pending_save.take() {
@@ -636,6 +750,11 @@ impl<M: TextMetrics + Clone> App<M> {
             },
             Event::Quit => effects.push(Effect::Close),
         }
+        // The find strip follows whether the bar is open, whoever opened or
+        // closed it (an event, Escape, or opening another document).
+        if find_was_open != self.find.is_some() {
+            effects.push(Effect::SetFindStrip(self.find.is_some()));
+        }
         let title = self.title();
         if title != self.reported_title {
             self.reported_title = title.clone();
@@ -680,7 +799,18 @@ impl<M: TextMetrics + Clone> App<M> {
 
     /// One key press: the shell's own shortcuts first, then the pure keymap.
     fn handle_key(&mut self, key: KeyEvent, effects: &mut Vec<Effect>) {
+        // Escape closes the bar wherever focus is: it is the bar's cancel, not
+        // an editor key.
+        if self.find.is_some() && key.key == Key::Escape {
+            self.close_find(effects);
+            return;
+        }
+        if self.find_focused() {
+            self.handle_find_key(key, effects);
+            return;
+        }
         match shell_shortcut(key) {
+            Some(ShellAction::Find) => self.open_find(effects),
             Some(ShellAction::Save) => self.save(effects),
             Some(ShellAction::SaveAs) => effects.push(Effect::SaveAsDialog),
             Some(ShellAction::Open) => effects.push(Effect::OpenDialog),
@@ -696,11 +826,63 @@ impl<M: TextMetrics + Clone> App<M> {
         }
     }
 
+    /// One key press while the find query field has focus.
+    ///
+    /// Plain characters and Backspace edit the query, Enter/Shift+Enter walk
+    /// the matches, Escape closes and restores the selection. File shortcuts
+    /// still work; every other key is swallowed so it cannot edit the document
+    /// behind the bar.
+    fn handle_find_key(&mut self, key: KeyEvent, effects: &mut Vec<Effect>) {
+        match shell_shortcut(key) {
+            Some(ShellAction::Find) => {
+                if let Some(find) = &mut self.find {
+                    find.focused = true;
+                }
+                return;
+            }
+            Some(ShellAction::Save) => {
+                self.save(effects);
+                return;
+            }
+            Some(ShellAction::SaveAs) => {
+                effects.push(Effect::SaveAsDialog);
+                return;
+            }
+            Some(ShellAction::Open) => {
+                effects.push(Effect::OpenDialog);
+                return;
+            }
+            Some(ShellAction::Copy | ShellAction::Cut | ShellAction::Paste) => return,
+            None => {}
+        }
+        match key.key {
+            Key::Escape => self.close_find(effects),
+            Key::Enter if key.modifiers.shift => self.find_step(false, effects),
+            Key::Enter => self.find_step(true, effects),
+            Key::Backspace if key.modifiers.ctrl && !key.modifiers.alt => {
+                self.pop_find_word(effects);
+            }
+            Key::Backspace if !key.modifiers.ctrl && !key.modifiers.alt => {
+                self.pop_find_query(effects);
+            }
+            Key::Backspace => {}
+            Key::Char(ch) => {
+                let alt_gr = key.modifiers.ctrl && key.modifiers.alt;
+                let plain = !key.modifiers.ctrl && !key.modifiers.alt;
+                if !ch.is_control() && (plain || alt_gr) {
+                    self.append_find_text(&ch.to_string(), effects);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Re-derive the dirty flag after a document change and request a repaint
     /// when anything moved.
     fn note_outcome(&mut self, outcome: EditOutcome, effects: &mut Vec<Effect>) {
         if outcome.document_changed {
             self.refresh_dirty();
+            self.refresh_find();
         }
         if outcome.needs_repaint() {
             effects.push(Effect::Repaint);
@@ -713,6 +895,27 @@ impl<M: TextMetrics + Clone> App<M> {
     /// anchor), a drag extends from the press, a double click selects a word
     /// and a triple click a line.
     fn handle_mouse(&mut self, mouse: MouseEvent, effects: &mut Vec<Effect>) {
+        if self.find.is_some() {
+            // The strip owns the bottom of the client area: a click there
+            // focuses the query field instead of hitting the document.
+            if mouse.y >= self.state.viewport_height() {
+                if let Some(find) = &mut self.find {
+                    find.focused = true;
+                }
+                if mouse.kind == MouseKind::Up {
+                    self.drag_anchor = None;
+                }
+                effects.push(Effect::Repaint);
+                return;
+            }
+            if mouse.kind == MouseKind::Down {
+                // A click in the editor moves focus back to it; the bar stays
+                // open and Ctrl+F focuses it again.
+                if let Some(find) = &mut self.find {
+                    find.focused = false;
+                }
+            }
+        }
         match mouse.kind {
             MouseKind::Down => {
                 let caret = self.caret_at(mouse.x, mouse.y);
@@ -859,6 +1062,207 @@ impl<M: TextMetrics + Clone> App<M> {
         self.note_outcome(outcome, effects);
     }
 
+    // -- find bar ----------------------------------------------------------
+
+    /// Open the find bar (or refocus it), shrinking the editor viewport by the
+    /// strip height. The selection at this moment is kept for Escape.
+    fn open_find(&mut self, effects: &mut Vec<Effect>) {
+        if let Some(find) = &mut self.find {
+            find.focused = true;
+            effects.push(Effect::Repaint);
+            return;
+        }
+        let pre_find_selection = self.state.selection();
+        let editor_height = self.state.viewport_height();
+        let strip = self.find_strip_height();
+        let outcome = self
+            .state
+            .apply(Command::SetViewportHeight((editor_height - strip).max(0.0)));
+        self.note_outcome(outcome, effects);
+        self.find = Some(FindBar {
+            // An empty query matches nothing, so the document is not
+            // materialized just to open the bar.
+            state: FindState::new(FindQuery::smart_case(""), "", DEFAULT_MATCH_CAP),
+            editor_height,
+            pre_find_selection,
+            pre_find_revision: self.state.index().revision(),
+            focused: true,
+            haystack: String::new(),
+            haystack_stale: true,
+            anchor_pending: true,
+        });
+        effects.push(Effect::Repaint);
+    }
+
+    /// Close the find bar, restore the editor viewport and the selection from
+    /// before it opened.
+    fn close_find(&mut self, effects: &mut Vec<Effect>) {
+        let Some(find) = self.find.take() else {
+            return;
+        };
+        let outcome = self
+            .state
+            .apply(Command::SetViewportHeight(find.editor_height));
+        self.note_outcome(outcome, effects);
+        // The saved selection is only meaningful in the document it was taken
+        // from. After an edit its raw offsets can cover different text, so it
+        // is validated by revision and either restored (then clamped by
+        // `set_selection`) or the current legal selection is kept.
+        let selection = if self.state.index().revision() == find.pre_find_revision {
+            find.pre_find_selection
+        } else {
+            self.state.selection()
+        };
+        self.state.set_selection(selection);
+        effects.push(Effect::Repaint);
+    }
+
+    /// Replace the find query and recompute its matches.
+    ///
+    /// An empty query matches nothing, so it never materializes the document;
+    /// a non-empty one searches the cached haystack, which is refilled only
+    /// after a document edit.
+    fn set_find_query(&mut self, text: String, effects: &mut Vec<Effect>) {
+        if self.find.is_none() {
+            return;
+        }
+        if text.is_empty() {
+            let find = self.find.as_mut().expect("checked above");
+            find.state.set_query_text("", "", DEFAULT_MATCH_CAP);
+            find.anchor_pending = true;
+            effects.push(Effect::Repaint);
+            return;
+        }
+        self.ensure_find_haystack();
+        let find = self.find.as_mut().expect("checked above");
+        find.state
+            .set_query_text(&text, &find.haystack, DEFAULT_MATCH_CAP);
+        find.anchor_pending = true;
+        effects.push(Effect::Repaint);
+    }
+
+    /// Refill the find bar's cached document text when it is stale.
+    ///
+    /// Called only when a non-empty query needs it: an empty query and the
+    /// just-opened bar never pay for a document copy.
+    fn ensure_find_haystack(&mut self) {
+        if self.find.as_ref().is_none_or(|find| !find.haystack_stale) {
+            return;
+        }
+        let document = self.state.text();
+        let find = self.find.as_mut().expect("checked above");
+        find.haystack = document;
+        find.haystack_stale = false;
+    }
+
+    /// Append typed text to the find query (control characters are dropped:
+    /// the query is one line).
+    fn append_find_text(&mut self, text: &str, effects: &mut Vec<Effect>) {
+        let Some(find) = &self.find else {
+            return;
+        };
+        let mut query = find.state.query().text.clone();
+        query.extend(text.chars().filter(|ch| !ch.is_control()));
+        self.set_find_query(query, effects);
+    }
+
+    /// Remove the last character of the find query.
+    fn pop_find_query(&mut self, effects: &mut Vec<Effect>) {
+        let Some(find) = &self.find else {
+            return;
+        };
+        let mut query = find.state.query().text.clone();
+        query.pop();
+        self.set_find_query(query, effects);
+    }
+
+    /// Remove the last word of the find query (Ctrl+Backspace): trailing
+    /// whitespace first, then the word before it.
+    fn pop_find_word(&mut self, effects: &mut Vec<Effect>) {
+        let Some(find) = &self.find else {
+            return;
+        };
+        let mut query = find.state.query().text.clone();
+        while query.chars().last().is_some_and(char::is_whitespace) {
+            query.pop();
+        }
+        while query.chars().last().is_some_and(|ch| !ch.is_whitespace()) {
+            query.pop();
+        }
+        self.set_find_query(query, effects);
+    }
+
+    /// Select the next (`next`) or previous match, wrapping.
+    fn find_step(&mut self, next: bool, effects: &mut Vec<Effect>) {
+        let caret = self.state.caret().offset;
+        let Some(find) = &mut self.find else {
+            return;
+        };
+        let range = if find.anchor_pending {
+            // First step after a query change starts from the caret, not
+            // from match 0 (or from the match the previous query left behind).
+            find.anchor_pending = false;
+            if next {
+                find.state.next_from(caret)
+            } else {
+                find.state.prev_from(caret)
+            }
+        } else if next {
+            find.state.next()
+        } else {
+            find.state.prev()
+        };
+        if let Some(range) = range {
+            self.select_source_range(range);
+            effects.push(Effect::Repaint);
+        }
+    }
+
+    /// Recompute the find matches after the document changed, keeping the
+    /// active match when its exact range still exists.
+    fn refresh_find(&mut self) {
+        let Some(find) = &mut self.find else {
+            return;
+        };
+        // The document changed: the cached text is stale even if the query
+        // is empty and nothing is searched now.
+        find.haystack_stale = true;
+        if find.state.query().is_empty() {
+            return;
+        }
+        self.ensure_find_haystack();
+        let find = self.find.as_mut().expect("checked above");
+        find.state.refresh(&find.haystack, DEFAULT_MATCH_CAP);
+        // A vanished active range restarts navigation at the caret.
+        find.anchor_pending = find.state.active_index().is_none();
+    }
+
+    /// Select a source range: the find bar's match, with the caret at its end.
+    fn select_source_range(&mut self, range: Range<usize>) {
+        self.state.set_selection(Selection::new(
+            Caret::before(range.start),
+            Caret::after(range.end),
+        ));
+    }
+
+    /// Set the full client height, accounting for the find strip when it is
+    /// open; returns whether the editor viewport changed.
+    fn set_client_height(&mut self, height: f32) -> bool {
+        let strip = self.find_strip_height();
+        let find_open = self.find.is_some();
+        if let Some(find) = &mut self.find {
+            find.editor_height = height;
+        }
+        let target = if find_open {
+            (height - strip).max(0.0)
+        } else {
+            height
+        };
+        self.state
+            .apply(Command::SetViewportHeight(target))
+            .viewport_changed
+    }
+
     /// Track focus: losing it seals the undo run and drops the drag anchor.
     fn handle_focus(&mut self, focused: bool, effects: &mut Vec<Effect>) {
         if self.focused == focused {
@@ -988,9 +1392,10 @@ impl<M: TextMetrics + Clone> App<M> {
         // Selection spans for the visible lines, in line order (a line the
         // selection does not cover has no entry).
         let selections = self.state.selection_lines(viewport.lines.clone());
+        let hits = self.hit_spans(viewport.lines.clone());
         let mut next_selection = 0;
         let mut lines = Vec::new();
-        for index in viewport.lines.clone() {
+        for (offset, index) in viewport.lines.clone().enumerate() {
             let Some(line) = layout.line(index) else {
                 continue;
             };
@@ -1019,6 +1424,7 @@ impl<M: TextMetrics + Clone> App<M> {
                     line.content_display.clone(),
                     line.x,
                 ),
+                hits: hits.get(offset).cloned().unwrap_or_default(),
                 selection,
                 caret_visible: caret.is_some(),
                 caret,
@@ -1035,17 +1441,212 @@ impl<M: TextMetrics + Clone> App<M> {
                 height,
                 baseline: self.state.metrics().ascent(),
                 runs: Vec::new(),
+                hits: Vec::new(),
                 selection: Vec::new(),
                 caret_visible: caret.is_some(),
                 caret,
             });
         }
+        let find = self.find.as_ref().map(|find| FindStrip {
+            y: viewport.height,
+            height: self.find_strip_height(),
+            query: find.state.query().text.clone(),
+            match_count: find.state.match_count(),
+            truncated: find.state.truncated(),
+            active: find.state.active_index(),
+        });
         PaintPlan {
             width: self.state.width(),
             height: viewport.height,
             lines,
+            find,
         }
     }
+
+    /// Find-match hit spans per line of `lines`, in line order.
+    ///
+    /// Work is per visible line, not per match x viewport: each line with a
+    /// match builds one display-offset -> x table, then every match
+    /// intersecting it is a binary search on that table. A match crossing a
+    /// soft wrap contributes to each line it covers; a hidden-only match has
+    /// zero display width and contributes no span (it stays counted and
+    /// selectable).
+    fn hit_spans(&self, lines: Range<usize>) -> Vec<Vec<HitSpan>> {
+        let mut hits = vec![Vec::new(); lines.len()];
+        let Some(find) = &self.find else {
+            return hits;
+        };
+        if find.state.matches().is_empty() || lines.is_empty() {
+            return hits;
+        }
+        let layout = self.state.layout();
+        let matches = find.state.matches();
+        let active = find.state.active_index();
+        for (offset, line_index) in lines.clone().enumerate() {
+            let Some(line) = layout.line(line_index) else {
+                continue;
+            };
+            let first = matches.partition_point(|m| m.end <= line.source.start);
+            if first >= matches.len() {
+                continue;
+            }
+            let Some(map) = layout.block_display_map(line.block) else {
+                continue;
+            };
+            let mut stops: Option<LineStops> = None;
+            for (index, m) in matches[first..].iter().enumerate() {
+                if m.start >= line.source.end {
+                    break;
+                }
+                let clipped = m.start.max(line.source.start)..m.end.min(line.source.end);
+                if clipped.is_empty() {
+                    continue;
+                }
+                let stops = stops.get_or_insert_with(|| {
+                    self.line_stops(line.block, line.content_display.clone())
+                        .unwrap_or_default()
+                });
+                let mut display = map.source_range_to_display(clipped.clone(), Affinity::After);
+                // Widgets are atomic, like the selection geometry: a match
+                // that merely starts or ends inside one does not claim its
+                // display width; a fully covered widget is included.
+                let block_start = map.block().start;
+                let display_base = map.display().start;
+                let widget_at = |source: usize| {
+                    let entry = &map.entries()[map.entry_at_source(source)?];
+                    if !matches!(&entry.kind, DisplayKind::Widget { .. }) {
+                        return None;
+                    }
+                    Some((
+                        block_start + entry.source.start..block_start + entry.source.end,
+                        display_base + entry.display.start..display_base + entry.display.end,
+                    ))
+                };
+                if let Some((source, widget)) = widget_at(clipped.start) {
+                    if source.start < clipped.start && clipped.start < source.end {
+                        display.start = display.start.min(widget.start);
+                    }
+                }
+                if let Some((source, widget)) = widget_at(clipped.end.saturating_sub(1)) {
+                    if source.start < clipped.end && clipped.end < source.end {
+                        display.end = display.end.min(widget.start);
+                    }
+                }
+                let start = display
+                    .start
+                    .max(line.content_display.start)
+                    .min(line.content_display.end);
+                let end = display.end.max(start).min(line.content_display.end);
+                let x0 = stops.x_at(start);
+                let x1 = stops.x_at(end);
+                if x1 > x0 {
+                    hits[offset].push(HitSpan {
+                        x: line.x + x0,
+                        width: x1 - x0,
+                        active: active == Some(first + index),
+                    });
+                }
+            }
+        }
+        hits
+    }
+
+    /// One visual line's display-offset -> pen-x table, built in a single walk
+    /// of the line's display entries.
+    ///
+    /// This mirrors the layout's own stop walk (text advances, tab stops,
+    /// widget advance, zero-width hidden runs) without paying caret geometry
+    /// per queried offset.
+    fn line_stops(&self, block: usize, content_display: Range<usize>) -> Option<LineStops> {
+        let layout = self.state.layout();
+        let map = layout.block_display_map(block)?;
+        let buffer = self.state.index().text_buffer();
+        let metrics = self.state.metrics();
+        let display_base = map.display().start;
+        let entries = map.entries();
+        let first = entries
+            .partition_point(|entry| display_base + entry.display.end <= content_display.start);
+        let mut stops = Vec::new();
+        let mut x = 0.0f32;
+        push_stop(&mut stops, content_display.start, 0.0);
+        for entry in &entries[first..] {
+            let entry_display =
+                display_base + entry.display.start..display_base + entry.display.end;
+            if entry_display.start >= content_display.end {
+                break;
+            }
+            let start = entry_display.start.max(content_display.start);
+            let end = entry_display.end.min(content_display.end);
+            if start >= end {
+                continue;
+            }
+            match &entry.kind {
+                DisplayKind::Text { .. } => {
+                    let entry_source = map.block().start + entry.source.start
+                        ..map.block().start + entry.source.end;
+                    let source_start = map
+                        .display_to_source_with(start, Affinity::Before)
+                        .clamp(entry_source.start, entry_source.end);
+                    let source_end = map
+                        .display_to_source_with(end, Affinity::Before)
+                        .clamp(entry_source.start, entry_source.end);
+                    let chars = buffer.byte_to_char(source_start)..buffer.byte_to_char(source_end);
+                    let text = buffer.slice(chars);
+                    let mut display = start;
+                    for ch in text.chars() {
+                        let advance = if ch == '\t' {
+                            metrics.tab_advance(x)
+                        } else {
+                            metrics.advance(ch)
+                        };
+                        x += advance;
+                        display += ch.len_utf16();
+                        push_stop(&mut stops, display, x);
+                    }
+                }
+                DisplayKind::Widget { widget, .. } => {
+                    push_stop(&mut stops, start, x);
+                    x += metrics.widget_advance(widget);
+                    push_stop(&mut stops, end, x);
+                }
+                DisplayKind::Hidden | DisplayKind::LineBreak => {}
+            }
+        }
+        push_stop(&mut stops, content_display.end, x);
+        Some(LineStops { stops })
+    }
+}
+
+/// Per-line caret geometry: sorted `(absolute display offset, line-relative
+/// x)` stops. Duplicate display offsets keep the last x.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct LineStops {
+    stops: Vec<(usize, f32)>,
+}
+
+impl LineStops {
+    /// Pen x at `display`: the stop at or before it (0 before the first).
+    fn x_at(&self, display: usize) -> f32 {
+        match self
+            .stops
+            .binary_search_by_key(&display, |(offset, _)| *offset)
+        {
+            Ok(index) => self.stops[index].1,
+            Err(0) => 0.0,
+            Err(index) => self.stops[index - 1].1,
+        }
+    }
+}
+
+/// Append `(display, x)`, replacing the x of a repeated display offset.
+fn push_stop(stops: &mut Vec<(usize, f32)>, display: usize, x: f32) {
+    if let Some(last) = stops.last_mut() {
+        if last.0 == display {
+            last.1 = x;
+            return;
+        }
+    }
+    stops.push((display, x));
 }
 
 /// A finite, non-negative dimension (`NaN` and infinities become 0).
@@ -1072,6 +1673,8 @@ pub enum ShellAction {
     Cut,
     /// Paste from the clipboard (Ctrl+V).
     Paste,
+    /// Open (or refocus) the find bar (Ctrl+F).
+    Find,
 }
 
 /// The shell shortcut a key press is, if any (Ctrl without Alt).
@@ -1089,6 +1692,7 @@ pub fn shell_shortcut(key: KeyEvent) -> Option<ShellAction> {
         Key::Char('c' | 'C') => Some(ShellAction::Copy),
         Key::Char('x' | 'X') => Some(ShellAction::Cut),
         Key::Char('v' | 'V') => Some(ShellAction::Paste),
+        Key::Char('f' | 'F') => Some(ShellAction::Find),
         _ => None,
     }
 }

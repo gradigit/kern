@@ -84,6 +84,8 @@ KU-win-019 added shell editing M1: selection model and painting, mouse selection
 
 KU-win-020 added file fidelity: detection and round-trip of UTF-8 (with/without BOM), UTF-16 LE/BE, and a Latin-1 fallback, plus LF/CRLF/CR line-ending preservation. Unedited documents save their original bytes unchanged; a lossy decode warns before the first rewritten save. Review found that repaired decodes were silently written on save and a false round-trip claim; both were fixed. [S19]
 
+KU-win-021 added the find bar: smart-case matching, next/previous with wrap, hit painting, and a viewport-shrinking strip, with the Win32 strip type-checked. Review found the case-insensitive path allocated a folded document plus a 24-byte-per-byte origin table (256 MB peak on 10 MiB); it was replaced by a streaming KMP scan, cutting a query on the 3.8 MB fixture from ~100 ms to ~0.3-0.5 ms and memory from +92.8 MB to +384 kB. [S20]
+
 ## Sources
 [S1] Local: `/tmp/opencode/kbench` benchmark run (Rust 1.94, gcc 13.3, this machine); `/tmp/opencode/md4c`
 [S2] Local: windows/crates/kern-core; .swarm/units/KU-win-001/reconciliation.md
@@ -104,3 +106,4 @@ KU-win-020 added file fidelity: detection and round-trip of UTF-8 (with/without 
 [S17] Local: windows/crates/kern-shell/src/{app,file,win32}.rs; .swarm/units/KU-win-018/reconciliation.md
 [S18] Local: windows/crates/kern-shell/src/{app,paint}.rs; windows/crates/kern-view/src/state.rs; .swarm/units/KU-win-019/reconciliation.md
 [S19] Local: windows/crates/kern-shell/src/encoding.rs; .swarm/units/KU-win-020/reconciliation.md
+[S20] Local: windows/crates/kern-view/src/find.rs; .swarm/units/KU-win-021/reconciliation.md
