@@ -1,0 +1,362 @@
+//! GDI text metrics and painting: the M0 renderer.
+//!
+//! One monospace font family (Consolas, scaled by the window DPI) backs both
+//! measurement ([`GdiMetrics`] implements [`TextMetrics`]) and drawing
+//! ([`GdiPainter`] consumes a [`PaintPlan`]). The font is selected into a
+//! private memory DC for measurement; painting selects regular/bold/italic
+//! variants into the paint DC the host provides.
+//!
+//! Everything here is Win32 glue: the layout, wrapping and paint plan it
+//! draws are decided by the platform-neutral layers and tested there.
+
+use std::rc::Rc;
+
+use kern_core::WidgetKind;
+use kern_view::TextMetrics;
+
+use windows_sys::Win32::Foundation::{COLORREF, HWND, RECT, SIZE};
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateFontW, CreateSolidBrush, DeleteDC, DeleteObject, FillRect, GetDC,
+    GetTextExtentPoint32W, GetTextMetricsW, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
+    TextOutW, CLEARTYPE_QUALITY, DEFAULT_CHARSET, FF_MODERN, FW_BOLD, FW_NORMAL, HDC, HFONT,
+    HGDIOBJ, TEXTMETRICW, TRANSPARENT,
+};
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+
+use crate::paint::{Color, PaintPlan, Painter, Style};
+
+/// Nominal font height in pixels at 96 DPI.
+const FONT_HEIGHT: i32 = 16;
+
+/// The GDI objects a font family owns: the memory DC, the regular font
+/// selected into it, and the bold/italic variants used for painting.
+///
+/// Shared through [`Rc`] so a [`GdiMetrics`] copy keeps the DC alive as long as
+/// anything can measure with it.
+struct FontInner {
+    dc: HDC,
+    regular: HFONT,
+    bold: HFONT,
+    italic: HFONT,
+    previous: HGDIOBJ,
+}
+
+impl std::fmt::Debug for FontInner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FontInner")
+            .field("dc", &self.dc)
+            .field("regular", &self.regular)
+            .field("bold", &self.bold)
+            .field("italic", &self.italic)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for FontInner {
+    fn drop(&mut self) {
+        // SAFETY: restores the DC's original object, then deletes what this
+        // value created; nothing uses them afterwards.
+        unsafe {
+            SelectObject(self.dc, self.previous);
+            for font in [self.regular, self.bold, self.italic] {
+                if !font.is_null() {
+                    DeleteObject(font);
+                }
+            }
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+/// The monospace font family and the memory DC it is measured on.
+pub struct GdiFont {
+    inner: Rc<FontInner>,
+}
+
+impl GdiFont {
+    /// Create the font family for `window`, scaled to its DPI.
+    ///
+    /// Returns `None` when GDI cannot create the DC or the fonts; the caller
+    /// decides how to report it.
+    ///
+    /// # Safety
+    ///
+    /// `window` must be a live window handle.
+    pub unsafe fn new(window: HWND) -> Option<Self> {
+        // SAFETY: the caller guarantees a live window; every object created
+        // here is either owned by the returned value or deleted on failure.
+        unsafe {
+            let screen = GetDC(window);
+            if screen.is_null() {
+                return None;
+            }
+            let dc = CreateCompatibleDC(screen);
+            ReleaseDC(window, screen);
+            if dc.is_null() {
+                return None;
+            }
+            let dpi = GetDpiForWindow(window).max(96) as i32;
+            let height = -(FONT_HEIGHT * dpi / 96);
+            let regular = create_font(height, FW_NORMAL as i32, 0);
+            let bold = create_font(height, FW_BOLD as i32, 0);
+            let italic = create_font(height, FW_NORMAL as i32, 1);
+            if regular.is_null() || bold.is_null() || italic.is_null() {
+                for font in [regular, bold, italic] {
+                    if !font.is_null() {
+                        DeleteObject(font);
+                    }
+                }
+                DeleteDC(dc);
+                return None;
+            }
+            let previous = SelectObject(dc, regular);
+            if previous.is_null() {
+                for font in [regular, bold, italic] {
+                    DeleteObject(font);
+                }
+                DeleteDC(dc);
+                return None;
+            }
+            Some(Self {
+                inner: Rc::new(FontInner {
+                    dc,
+                    regular,
+                    bold,
+                    italic,
+                    previous,
+                }),
+            })
+        }
+    }
+
+    /// The metrics measured with this font.
+    pub fn metrics(&self) -> GdiMetrics {
+        let mut text_metric: TEXTMETRICW = TEXTMETRICW::default();
+        // SAFETY: the DC is alive for as long as the shared inner value is,
+        // and `text_metric` is a valid out pointer.
+        unsafe {
+            GetTextMetricsW(self.inner.dc, &mut text_metric);
+        }
+        GdiMetrics {
+            font: Rc::clone(&self.inner),
+            line_height: text_metric.tmHeight as f32,
+            ascent: text_metric.tmAscent as f32,
+            char_width: text_metric.tmAveCharWidth as f32,
+        }
+    }
+
+    /// The regular font handle.
+    pub fn handle(&self) -> HFONT {
+        self.inner.regular
+    }
+
+    /// The font variant for a run style.
+    fn handle_for(&self, style: Style) -> HFONT {
+        match style {
+            Style::Text {
+                emphasis: true,
+                strong: true,
+                ..
+            } => self.inner.bold,
+            Style::Text { strong: true, .. } => self.inner.bold,
+            Style::Text { emphasis: true, .. } => self.inner.italic,
+            _ => self.inner.regular,
+        }
+    }
+}
+
+/// Create one font variant; `0` when GDI fails.
+///
+/// # Safety
+///
+/// Calls GDI; no Rust-side preconditions.
+unsafe fn create_font(height: i32, weight: i32, italic: u32) -> HFONT {
+    let face = wide("Consolas");
+    // SAFETY: `face` is a valid NUL-terminated wide string for the call.
+    unsafe {
+        CreateFontW(
+            height,
+            0,
+            0,
+            0,
+            weight,
+            italic,
+            0,
+            0,
+            u32::from(DEFAULT_CHARSET),
+            0,
+            0,
+            u32::from(CLEARTYPE_QUALITY),
+            u32::from(FF_MODERN),
+            face.as_ptr(),
+        )
+    }
+}
+
+/// [`TextMetrics`] over a GDI device context with a monospace font selected.
+#[derive(Debug, Clone)]
+pub struct GdiMetrics {
+    /// Shared owner: the DC cannot be freed while a metrics copy exists.
+    font: Rc<FontInner>,
+    line_height: f32,
+    ascent: f32,
+    char_width: f32,
+}
+
+impl TextMetrics for GdiMetrics {
+    fn advance(&self, ch: char) -> f32 {
+        if ch.is_control() {
+            // Layout handles tabs and controls itself, exactly like the mock.
+            return 0.0;
+        }
+        if ch.is_ascii() {
+            // The font is monospace: the average width is the cell width, so
+            // the hot path needs no GDI call.
+            return self.char_width;
+        }
+        let mut units = [0u16; 2];
+        let units = ch.encode_utf16(&mut units);
+        let mut size = SIZE::default();
+        // SAFETY: `units` is a live slice and the DC is kept alive by the
+        // shared owner.
+        unsafe {
+            GetTextExtentPoint32W(self.font.dc, units.as_ptr(), units.len() as i32, &mut size);
+        }
+        size.cx as f32
+    }
+
+    fn widget_advance(&self, _widget: &WidgetKind) -> f32 {
+        self.advance('\u{FFFC}').max(self.char_width * 2.0)
+    }
+
+    fn line_height(&self) -> f32 {
+        self.line_height
+    }
+
+    fn ascent(&self) -> f32 {
+        self.ascent
+    }
+}
+
+/// Colors of the M0 theme.
+#[derive(Debug, Clone, Copy)]
+pub struct Theme {
+    /// Window background.
+    pub background: COLORREF,
+    /// Plain text.
+    pub text: COLORREF,
+    /// Revealed Markdown syntax.
+    pub marker: COLORREF,
+    /// Link labels.
+    pub link: COLORREF,
+    /// Code spans.
+    pub code: COLORREF,
+    /// Widget placeholders.
+    pub widget: COLORREF,
+    /// The caret.
+    pub caret: COLORREF,
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        Self {
+            background: colorref(Color::WHITE),
+            text: colorref(Color::rgb(30, 30, 30)),
+            marker: colorref(Color::rgb(140, 140, 140)),
+            link: colorref(Color::rgb(0, 102, 204)),
+            code: colorref(Color::rgb(0, 128, 128)),
+            widget: colorref(Color::rgb(120, 90, 160)),
+            caret: colorref(Color::BLACK),
+        }
+    }
+}
+
+impl Theme {
+    /// The color of one run style.
+    pub fn style_color(&self, style: Style) -> COLORREF {
+        match style {
+            Style::Widget => self.widget,
+            Style::Text { marker: true, .. } => self.marker,
+            Style::Text { link: true, .. } => self.link,
+            Style::Text { code: true, .. } => self.code,
+            Style::Text { .. } => self.text,
+        }
+    }
+}
+
+/// Convert an sRGB color to a Win32 `COLORREF` (`0x00BBGGRR`).
+pub fn colorref(color: Color) -> COLORREF {
+    u32::from(color.r) | (u32::from(color.g) << 8) | (u32::from(color.b) << 16)
+}
+
+/// [`Painter`] over a GDI device context.
+pub struct GdiPainter<'a> {
+    dc: HDC,
+    font: &'a GdiFont,
+    theme: &'a Theme,
+}
+
+impl<'a> GdiPainter<'a> {
+    /// A painter drawing into `dc` with `font` and `theme`.
+    pub fn new(dc: HDC, font: &'a GdiFont, theme: &'a Theme) -> Self {
+        Self { dc, font, theme }
+    }
+}
+
+impl Painter for GdiPainter<'_> {
+    fn paint(&mut self, plan: &PaintPlan) {
+        // SAFETY: `dc` is a live device context for the duration of the call
+        // and every GDI object created here is deleted before returning.
+        unsafe {
+            let background = CreateSolidBrush(self.theme.background);
+            let full = RECT {
+                left: 0,
+                top: 0,
+                right: plan.width.ceil() as i32,
+                bottom: plan.height.ceil() as i32,
+            };
+            FillRect(self.dc, &full, background);
+            DeleteObject(background);
+
+            let previous = SelectObject(self.dc, self.font.handle());
+            let mut selected = self.font.handle();
+            SetBkMode(self.dc, TRANSPARENT as i32);
+            for line in &plan.lines {
+                let y = line.y.round() as i32;
+                for run in &line.runs {
+                    let font = self.font.handle_for(run.style);
+                    if font != selected {
+                        SelectObject(self.dc, font);
+                        selected = font;
+                    }
+                    SetTextColor(self.dc, self.theme.style_color(run.style));
+                    let units: Vec<u16> = run.text.encode_utf16().collect();
+                    TextOutW(
+                        self.dc,
+                        run.x.round() as i32,
+                        y,
+                        units.as_ptr(),
+                        units.len() as i32,
+                    );
+                }
+                if let Some(caret) = line.caret {
+                    let brush = CreateSolidBrush(self.theme.caret);
+                    let rect = RECT {
+                        left: caret.x.round() as i32,
+                        top: caret.y.round() as i32,
+                        right: (caret.x + caret.width.max(1.0)).round() as i32,
+                        bottom: (caret.y + caret.height).round() as i32,
+                    };
+                    FillRect(self.dc, &rect, brush);
+                    DeleteObject(brush);
+                }
+            }
+            SelectObject(self.dc, previous);
+        }
+    }
+}
+
+/// A NUL-terminated UTF-16 string for the Win32 `W` APIs.
+pub(crate) fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}

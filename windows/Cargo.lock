@@ -106,6 +106,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "kern-shell"
+version = "0.1.0"
+dependencies = [
+ "kern-core",
+ "kern-view",
+ "windows-sys",
+]
+
+[[package]]
 name = "kern-view"
 version = "0.1.0"
 dependencies = [
@@ -278,6 +287,21 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "windows-link"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
+name = "windows-sys"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
+dependencies = [
+ "windows-link",
+]
 
 [[package]]
 name = "zmij"

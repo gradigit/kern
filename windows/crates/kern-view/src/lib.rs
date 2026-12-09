@@ -31,11 +31,13 @@
 mod caret;
 mod command;
 mod history;
+mod input;
 mod state;
 
 pub use caret::{Caret, Selection};
 pub use command::{Command, Composition, CopyFlavor, EditOutcome, Motion};
 pub use history::{AppliedEdit, History};
+pub use input::{keymap, Key, KeyEvent, Modifiers};
 pub use state::EditorState;
 
 pub use kern_core::{Affinity, BlockIndex, Reveal};

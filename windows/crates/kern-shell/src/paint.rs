@@ -1,0 +1,213 @@
+//! The paint plan: one frame's drawable content, independent of the drawing
+//! API.
+//!
+//! [`App::paint_plan`](crate::App::paint_plan) builds a [`PaintPlan`] from the
+//! editor layout and viewport; a [`Painter`] backend (GDI on Windows, a
+//! recording painter in tests) consumes it. Coordinates are window pixels with
+//! the origin at the top-left of the client area, already scrolled.
+
+use kern_core::StyleSet;
+use kern_view::Rect;
+
+/// An 8-bit sRGB color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Color {
+    /// Red channel.
+    pub r: u8,
+    /// Green channel.
+    pub g: u8,
+    /// Blue channel.
+    pub b: u8,
+}
+
+impl Color {
+    /// A color from its channels.
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+
+    /// Opaque white.
+    pub const WHITE: Self = Self::rgb(255, 255, 255);
+    /// Opaque black.
+    pub const BLACK: Self = Self::rgb(0, 0, 0);
+}
+
+/// Semantic style of one text run.
+///
+/// This is the renderer-neutral form of the display map's
+/// [`StyleSet`](kern_core::StyleSet): a backend maps it to colors, weights or
+/// fonts, a test compares it directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Style {
+    /// Visible text with the Markdown styles that apply to it.
+    Text {
+        /// `*em*`.
+        emphasis: bool,
+        /// `**strong**`.
+        strong: bool,
+        /// `~~strike~~`.
+        strikethrough: bool,
+        /// A code span.
+        code: bool,
+        /// A link label.
+        link: bool,
+        /// Revealed Markdown syntax.
+        marker: bool,
+    },
+    /// A widget placeholder (`U+FFFC`).
+    Widget,
+}
+
+impl Style {
+    /// Plain text with no style.
+    pub const PLAIN: Self = Self::Text {
+        emphasis: false,
+        strong: false,
+        strikethrough: false,
+        code: false,
+        link: false,
+        marker: false,
+    };
+
+    /// The style of a display map text entry.
+    pub fn from_set(set: StyleSet) -> Self {
+        Self::Text {
+            emphasis: set.contains(StyleSet::EMPHASIS),
+            strong: set.contains(StyleSet::STRONG),
+            strikethrough: set.contains(StyleSet::STRIKETHROUGH),
+            code: set.contains(StyleSet::CODE),
+            link: set.contains(StyleSet::LINK) || set.contains(StyleSet::AUTOLINK),
+            marker: set.contains(StyleSet::MARKER),
+        }
+    }
+}
+
+/// One horizontal run of text on a line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextRun {
+    /// Left edge in window pixels.
+    pub x: f32,
+    /// Advance width in pixels: the sum of the run's character advances as the
+    /// layout measured them. A shaper-backed painter can compare its own
+    /// shaped width against it.
+    pub width: f32,
+    /// The text to draw (widget placeholders are `U+FFFC`).
+    pub text: String,
+    /// How to draw it.
+    pub style: Style,
+}
+
+/// One visible line of the plan.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinePaint {
+    /// Flat layout line index.
+    pub line: usize,
+    /// Top edge in window pixels (already scrolled).
+    pub y: f32,
+    /// Line height in pixels.
+    pub height: f32,
+    /// Baseline offset from `y` in pixels.
+    pub baseline: f32,
+    /// Text runs, left to right.
+    pub runs: Vec<TextRun>,
+    /// The caret rectangle, when the caret paints on this line.
+    pub caret: Option<Rect>,
+}
+
+/// Everything one frame draws.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PaintPlan {
+    /// Client width in pixels.
+    pub width: f32,
+    /// Client height in pixels.
+    pub height: f32,
+    /// Visible lines, top to bottom.
+    pub lines: Vec<LinePaint>,
+}
+
+impl PaintPlan {
+    /// The caret rectangle of the frame, if it is visible.
+    pub fn caret(&self) -> Option<Rect> {
+        self.lines.iter().find_map(|line| line.caret)
+    }
+}
+
+/// A drawing backend for a [`PaintPlan`].
+pub trait Painter {
+    /// Draw one frame.
+    fn paint(&mut self, plan: &PaintPlan);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_set_maps_every_style_bit() {
+        assert_eq!(Style::from_set(StyleSet::EMPTY), Style::PLAIN);
+        assert_eq!(
+            Style::from_set(
+                StyleSet::EMPHASIS
+                    | StyleSet::STRONG
+                    | StyleSet::STRIKETHROUGH
+                    | StyleSet::CODE
+                    | StyleSet::LINK
+                    | StyleSet::MARKER
+            ),
+            Style::Text {
+                emphasis: true,
+                strong: true,
+                strikethrough: true,
+                code: true,
+                link: true,
+                marker: true,
+            }
+        );
+        // Autolinks paint like links.
+        assert_eq!(
+            Style::from_set(StyleSet::AUTOLINK),
+            Style::Text {
+                emphasis: false,
+                strong: false,
+                strikethrough: false,
+                code: false,
+                link: true,
+                marker: false,
+            }
+        );
+        // One bit at a time, so no bit is confused with another.
+        for (bit, style) in [
+            (StyleSet::EMPHASIS, "emphasis"),
+            (StyleSet::STRONG, "strong"),
+            (StyleSet::STRIKETHROUGH, "strikethrough"),
+            (StyleSet::CODE, "code"),
+            (StyleSet::LINK, "link"),
+            (StyleSet::MARKER, "marker"),
+        ] {
+            let mapped = Style::from_set(bit);
+            let set: Vec<&str> = match mapped {
+                Style::Text {
+                    emphasis,
+                    strong,
+                    strikethrough,
+                    code,
+                    link,
+                    marker,
+                } => [
+                    (emphasis, "emphasis"),
+                    (strong, "strong"),
+                    (strikethrough, "strikethrough"),
+                    (code, "code"),
+                    (link, "link"),
+                    (marker, "marker"),
+                ]
+                .iter()
+                .filter(|(on, _)| *on)
+                .map(|(_, name)| *name)
+                .collect(),
+                Style::Widget => Vec::new(),
+            };
+            assert_eq!(set, [style], "bit {style}");
+        }
+    }
+}

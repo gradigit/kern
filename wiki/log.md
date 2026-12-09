@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-09] unit | KU-win-017 Win32 shell M0 accepted
+- `kern-shell`: headless App state machine + paint plan, pure keymap, Win32/GDI host with resize coalescing, dirty guard and open/save. Type-checks for `x86_64-pc-windows-gnu` (not run on Windows). Three S2s (save-title drift, empty-document caret, unsaved-work loss) fixed after review. 471 tests.
+
 ## [2026-12-09] unit | KU-win-016 definition seam + view integration accepted
 - Caller-supplied definition maps/spans, `DefinitionMap::rebase`, `BlockIndex::last_edit`, and `LayoutEngine` inside `kern-view`. Mixed throughput 3.9 -> 123.8 cmd/s (31.6x); marker-block sync 31-35 -> 6.1 ms. Two S2 multi-line-definition stamp bugs and a constructor revision bug fixed after review. 447 tests.
 

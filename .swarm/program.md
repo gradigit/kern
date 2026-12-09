@@ -34,4 +34,5 @@ Goal: a Windows-native WYSIWYG Markdown editor that is the fastest WYSIWYG Markd
 | KU-win-013 | kern-layout M0: TextMetrics, wrapping, line boxes, height summary, viewport, hit testing | accepted (b78a6e9) |
 | KU-win-014 | kern-view M0: editor state, caret/selection, motions, edits, undo/redo, reveal-aware layout | accepted (e8f0730) |
 | KU-win-015 | Incremental layout M1: block-slot reuse, exact height summary, viewport anchoring | accepted (ef0a47e) |
-| KU-win-016 | Definition seam + view integration: caller-supplied maps/spans, rebase, LayoutEngine in kern-view | accepted |
+| KU-win-016 | Definition seam + view integration: caller-supplied maps/spans, rebase, LayoutEngine in kern-view | accepted (545cc78) |
+| KU-win-017 | kern-shell M0: Win32 host, GDI painter, keymap, app state machine, file open/save | accepted |
