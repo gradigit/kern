@@ -45,7 +45,7 @@ impl ReplayHost {
             }
             match effect {
                 Effect::SetTitle(title) => self.window_title = title,
-                Effect::Save(_) => {
+                Effect::Save { .. } => {
                     let event = if self.write_ok {
                         Event::Saved
                     } else {
@@ -68,6 +68,7 @@ impl ReplayHost {
                 | Effect::ConfirmDiscard(_)
                 | Effect::Repaint
                 | Effect::ShowError(_)
+                | Effect::ShowWarning(_)
                 | Effect::SetClipboard(_)
                 | Effect::RequestClipboard
                 | Effect::SetScrollInfo(_) => {}
@@ -165,12 +166,15 @@ fn f_ar_001_a_failed_save_never_leaves_a_clean_title() {
     let effects = app.handle(Event::Key(ctrl(Key::Char('s'))));
     assert_eq!(
         effects,
-        vec![Effect::Save(path.clone())],
+        vec![Effect::Save {
+            path: path.clone(),
+            contents: b"xabc".to_vec(),
+        }],
         "a save request does not claim the document is saved"
     );
     for effect in effects {
         match effect {
-            Effect::Save(_) => {
+            Effect::Save { .. } => {
                 // The real host: the write fails, then the failure is
                 // dispatched before the outer batch ends.
                 for inner in app.handle(Event::SaveFailed("disk full".into())) {
@@ -201,7 +205,13 @@ fn f_ar_001_a_confirmed_save_clears_the_title() {
     let mut app = App::open(MockMetrics::monospace(), &path, 320.0, 120.0).expect("open fixture");
     type_text(&mut app, "x");
     let effects = app.handle(Event::Key(ctrl(Key::Char('s'))));
-    assert_eq!(effects, vec![Effect::Save(path.clone())]);
+    assert_eq!(
+        effects,
+        vec![Effect::Save {
+            path: path.clone(),
+            contents: b"xabc".to_vec(),
+        }]
+    );
     assert!(app.is_dirty());
     let effects = app.handle(Event::Saved);
     assert!(

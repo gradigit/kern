@@ -1,8 +1,9 @@
 //! Atomic file writes: a save must never truncate a good file.
 //!
-//! [`write_atomic`] writes the new contents to a sibling temp file, syncs it,
-//! and only then installs it over the target. A crash or error before the
-//! install leaves the original untouched.
+//! [`write_atomic_bytes`] writes the new contents to a sibling temp file,
+//! syncs it, and only then installs it over the target. A crash or error
+//! before the install leaves the original untouched. [`write_atomic`] is the
+//! UTF-8 text shorthand.
 //!
 //! # Policy
 //!
@@ -37,6 +38,15 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// On error the target keeps its old contents (the install is the only step
 /// that touches it) and the temp file is removed.
 pub fn write_atomic(path: &Path, contents: &str) -> io::Result<()> {
+    write_atomic_bytes(path, contents.as_bytes())
+}
+
+/// Write `contents` bytes to `path` atomically, the form an encoded save uses.
+///
+/// Same policy as [`write_atomic`]: the temp is written and synced first, the
+/// install is the only step that touches the target, and a failed write
+/// removes its temp.
+pub fn write_atomic_bytes(path: &Path, contents: &[u8]) -> io::Result<()> {
     let target = resolve(path);
     let temp = temp_path(&target)?;
     write_atomic_via(&target, &temp, contents)
@@ -91,7 +101,7 @@ fn temp_path(path: &Path) -> io::Result<PathBuf> {
 
 /// The write itself, with the temp path explicit so tests can force failures
 /// at each stage.
-fn write_atomic_via(path: &Path, temp: &Path, contents: &str) -> io::Result<()> {
+fn write_atomic_via(path: &Path, temp: &Path, contents: &[u8]) -> io::Result<()> {
     let write = || -> io::Result<()> {
         let mut file = File::create(temp)?;
         // Protect the content like the file it will replace, before writing
@@ -100,7 +110,7 @@ fn write_atomic_via(path: &Path, temp: &Path, contents: &str) -> io::Result<()> 
         if let Ok(metadata) = std::fs::metadata(path) {
             file.set_permissions(metadata.permissions())?;
         }
-        file.write_all(contents.as_bytes())?;
+        file.write_all(contents)?;
         // The data must be on disk before the install makes it visible:
         // otherwise a crash can leave a renamed but empty file.
         file.sync_all()
@@ -232,6 +242,17 @@ mod tests {
     }
 
     #[test]
+    fn non_utf8_contents_are_written_exactly() {
+        let dir = scratch_dir("bytes");
+        let path = dir.join("utf16.md");
+        // UTF-16 LE "hi" with a BOM: not valid UTF-8, so the byte form is the
+        // only honest way to save it.
+        let contents = [0xFF, 0xFE, b'h', 0x00, b'i', 0x00];
+        write_atomic_bytes(&path, &contents).expect("atomic write");
+        assert_eq!(std::fs::read(&path).unwrap(), contents);
+    }
+
+    #[test]
     fn a_failed_temp_write_leaves_the_original_intact() {
         let dir = scratch_dir("temp-failure");
         let path = dir.join("intact.md");
@@ -239,7 +260,7 @@ mod tests {
         // The temp lives in a directory that does not exist: creating it fails
         // before anything touches the target.
         let temp = dir.join("no-such-dir").join("nested").join("temp.md");
-        let error = write_atomic_via(&path, &temp, "replacement").expect_err("write fails");
+        let error = write_atomic_via(&path, &temp, b"replacement").expect_err("write fails");
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
     }
@@ -252,7 +273,7 @@ mod tests {
         // The temp write succeeds, but a file cannot be installed over a
         // directory: the last step fails.
         let temp = dir.join("temp.md");
-        let error = write_atomic_via(&target, &temp, "replacement").expect_err("install fails");
+        let error = write_atomic_via(&target, &temp, b"replacement").expect_err("install fails");
         assert!(target.is_dir(), "the original target is untouched: {error}");
         assert!(!temp.exists(), "the failed write removes its temp");
     }
@@ -265,7 +286,7 @@ mod tests {
         let path = dir.join("document.md");
         for _ in 0..3 {
             let temp = temp_path(&path).unwrap();
-            assert!(write_atomic_via(&target, &temp, "document contents").is_err());
+            assert!(write_atomic_via(&target, &temp, b"document contents").is_err());
         }
         assert!(
             temp_files_in(&dir).is_empty(),

@@ -130,7 +130,9 @@ fn ctrl_shift_s_opens_save_as_and_the_returned_path_becomes_the_document_path() 
 
     let effects = app.handle(Event::SaveAsPath(Some(path.clone())));
     assert!(
-        effects.contains(&Effect::Save(path.clone())),
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Save { path: saved, .. } if saved == &path)),
         "the returned path is saved: {effects:?}"
     );
     assert_eq!(
@@ -197,7 +199,10 @@ fn a_confirmed_save_moves_the_save_point() {
 
     assert_eq!(
         key_with(&mut app, Key::Char('s'), Modifiers::CTRL),
-        vec![Effect::Save(path.clone())]
+        vec![Effect::Save {
+            path: path.clone(),
+            contents: b"xabc".to_vec(),
+        }]
     );
     assert!(app.is_dirty(), "the save request claims nothing");
     app.handle(Event::Saved);
@@ -273,7 +278,10 @@ fn closing_can_save_first_and_closes_only_after_the_confirmation() {
     assert_eq!(app.handle(Event::Close), vec![Effect::ConfirmClose]);
     assert_eq!(
         app.handle(Event::CloseConfirmed(CloseChoice::Save)),
-        vec![Effect::Save(path.clone())]
+        vec![Effect::Save {
+            path: path.clone(),
+            contents: b"xabc".to_vec(),
+        }]
     );
     assert_eq!(
         app.handle(Event::Saved),
@@ -309,7 +317,9 @@ fn closing_an_untitled_document_with_save_asks_for_a_path() {
     app.handle(Event::Close);
     app.handle(Event::CloseConfirmed(CloseChoice::Save));
     let effects = app.handle(Event::SaveAsPath(Some(path.clone())));
-    assert!(effects.contains(&Effect::Save(path.clone())));
+    assert!(effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::Save { path: saved, .. } if saved == &path)));
     assert_eq!(
         app.handle(Event::Saved),
         vec![
@@ -396,7 +406,7 @@ fn save_as_during_a_pending_save_waits_for_the_write() {
     assert!(
         effects
             .iter()
-            .all(|effect| !matches!(effect, Effect::Save(_))),
+            .all(|effect| !matches!(effect, Effect::Save { .. })),
         "no second write before the first confirms: {effects:?}"
     );
     assert_eq!(app.path(), Some(first.as_path()));
@@ -404,7 +414,9 @@ fn save_as_during_a_pending_save_waits_for_the_write() {
     // The first write confirms: the queued path is written now.
     let effects = app.handle(Event::Saved);
     assert!(
-        effects.contains(&Effect::Save(second.clone())),
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Save { path: saved, .. } if saved == &second)),
         "the queued Save As writes after the first: {effects:?}"
     );
     assert_eq!(app.path(), Some(first.as_path()), "still the written file");

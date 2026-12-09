@@ -14,6 +14,7 @@
 #![warn(missing_docs)]
 
 pub mod app;
+pub mod encoding;
 pub mod file;
 pub mod paint;
 
@@ -26,7 +27,11 @@ pub use app::{
     shell_shortcut, App, CloseChoice, Discard, Effect, Event, MouseEvent, MouseKind,
     ScrollBarEvent, ScrollMetrics, ShellAction,
 };
-pub use file::write_atomic;
+pub use encoding::{
+    decode, decode_file, detect_line_ending, encode, encode_with_encoding, DecodedFile, Encoding,
+    FileMeta, LineEnding,
+};
+pub use file::{write_atomic, write_atomic_bytes};
 pub use paint::{Color, LinePaint, PaintPlan, Painter, SelectionSpan, Style, TextRun};
 
 /// The text metrics the app measures with on this platform.

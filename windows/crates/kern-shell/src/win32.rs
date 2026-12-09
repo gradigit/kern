@@ -57,7 +57,7 @@ use crate::app::{
     shell_shortcut, App, CloseChoice, Discard, Effect, Event, MouseEvent, MouseKind,
     ScrollBarEvent, ScrollMetrics,
 };
-use crate::file::write_atomic;
+use crate::file::write_atomic_bytes;
 use crate::gdi::{wide, GdiFont, GdiMetrics, GdiPainter, Theme};
 use crate::paint::Painter;
 
@@ -544,24 +544,15 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
                 let title = wide(&title);
                 SetWindowTextW(hwnd, title.as_ptr());
             }
-            Effect::Save(path) => {
-                let text = match with_host(hwnd, |host| host.app.text()) {
-                    Some(text) => text,
-                    None => return,
-                };
-                match write_atomic(&path, &text) {
-                    Ok(()) => dispatch(hwnd, Event::Saved),
-                    Err(error) => {
-                        dispatch(
-                            hwnd,
-                            Event::SaveFailed(format!(
-                                "Could not save {}: {error}",
-                                path.display()
-                            )),
-                        );
-                    }
+            Effect::Save { path, contents } => match write_atomic_bytes(&path, &contents) {
+                Ok(()) => dispatch(hwnd, Event::Saved),
+                Err(error) => {
+                    dispatch(
+                        hwnd,
+                        Event::SaveFailed(format!("Could not save {}: {error}", path.display())),
+                    );
                 }
-            }
+            },
             Effect::OpenDialog => match open_file_dialog(hwnd) {
                 Ok(path) => dispatch(hwnd, Event::OpenPath(path)),
                 Err(message) => {
@@ -583,6 +574,7 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
                 }
             }
             Effect::ShowError(message) => message_box(hwnd, &message),
+            Effect::ShowWarning(message) => warning_box(hwnd, &message),
             Effect::ConfirmDiscard(discard) => match discard {
                 Discard::Open(path) => {
                     let message = format!(
@@ -611,14 +603,27 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
 ///
 /// `hwnd` must be a live window or null.
 unsafe fn message_box(hwnd: HWND, message: &str) {
+    text_box(hwnd, message, MB_ICONERROR);
+}
+
+/// Show a modal warning box.
+///
+/// # Safety
+///
+/// `hwnd` must be a live window or null.
+unsafe fn warning_box(hwnd: HWND, message: &str) {
+    text_box(hwnd, message, MB_ICONWARNING);
+}
+
+/// Show one modal message with `icon` and an OK button.
+///
+/// # Safety
+///
+/// `hwnd` must be a live window or null.
+unsafe fn text_box(hwnd: HWND, message: &str, icon: u32) {
     let message = wide(message);
     let caption = wide("Kern");
-    MessageBoxW(
-        hwnd,
-        message.as_ptr(),
-        caption.as_ptr(),
-        MB_OK | MB_ICONERROR,
-    );
+    MessageBoxW(hwnd, message.as_ptr(), caption.as_ptr(), MB_OK | icon);
 }
 
 /// Ask a yes/no question; `true` for yes.

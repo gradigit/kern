@@ -49,6 +49,10 @@ use kern_view::{
     Modifiers, Point, Selection, TextMetrics,
 };
 
+use crate::encoding::{
+    decode_file, detect_line_ending, encode, encode_with_encoding, normalize_line_endings,
+    DecodedFile, Encoding, FileMeta,
+};
 use crate::paint::{LinePaint, PaintPlan, SelectionSpan, Style, TextRun};
 use crate::PlatformMetrics;
 
@@ -57,9 +61,9 @@ use crate::PlatformMetrics;
 pub enum Event {
     /// A key press (the host's `WM_KEYDOWN`/`WM_SYSKEYDOWN`).
     Key(KeyEvent),
-    /// Trusted text commit (IME, automation, tests): inserted verbatim, not a
-    /// key. Pasted clipboard text is [`Event::Clipboard`], which normalizes
-    /// line endings first.
+    /// Trusted text commit (IME, automation, tests): inserted with line
+    /// endings normalized to LF, not a key. Pasted clipboard text is
+    /// [`Event::Clipboard`], which normalizes the same way.
     Text(String),
     /// The client area changed size.
     Resize {
@@ -202,7 +206,12 @@ pub enum Effect {
     Repaint,
     /// Write the document to the path; the host confirms with
     /// [`Event::Saved`] or [`Event::SaveFailed`].
-    Save(PathBuf),
+    Save {
+        /// Where to write.
+        path: PathBuf,
+        /// The document in the file's own encoding and line endings.
+        contents: Vec<u8>,
+    },
     /// Show the open dialog; the host returns [`Event::OpenPath`].
     OpenDialog,
     /// Show the save-as dialog; the host returns [`Event::SaveAsPath`].
@@ -211,6 +220,8 @@ pub enum Effect {
     SetTitle(String),
     /// Show a message to the user.
     ShowError(String),
+    /// Warn the user before a save that cannot preserve the original bytes.
+    ShowWarning(String),
     /// Put `text` on the clipboard as plain Unicode text (the host owns the
     /// OS clipboard).
     SetClipboard(String),
@@ -242,6 +253,18 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
     reported_title: String,
     /// The write the host has not confirmed yet.
     pending_save: Option<PendingSave>,
+    /// How the open file is stored (encoding and line ending): a save writes
+    /// it back in this form. Defaults to UTF-8/LF for an untitled document.
+    file_meta: FileMeta,
+    /// The exact bytes on disk, kept only when re-encoding the text would not
+    /// reproduce them (mixed endings, a repaired decode, a misdetected
+    /// encoding, binary content): a clean save writes them unchanged.
+    original_bytes: Option<Vec<u8>>,
+    /// The open bytes were malformed and repaired for display: saving edited
+    /// text writes the repair.
+    repaired: bool,
+    /// The repair warning was already shown for this open.
+    repair_warned: bool,
     /// The document text at the last confirmed save (the save point).
     saved_text: String,
     /// Close the window once the pending save is confirmed (the close prompt
@@ -266,6 +289,12 @@ struct PendingSave {
     /// A Save As path chosen while this write was in flight: written after
     /// this one confirms.
     next_path: Option<PathBuf>,
+    /// The encoding the host wrote: committed to the file's meta on success
+    /// (Latin-1 may have upgraded to UTF-8).
+    encoding: Encoding,
+    /// The write passed the original bytes through: the file on disk is not a
+    /// re-encoding, so the meta and the kept bytes stay valid.
+    passthrough: bool,
 }
 
 impl<M: TextMetrics + Clone> App<M> {
@@ -292,6 +321,10 @@ impl<M: TextMetrics + Clone> App<M> {
             error: None,
             reported_title,
             pending_save: None,
+            file_meta: FileMeta::default(),
+            original_bytes: None,
+            repaired: false,
+            repair_warned: false,
             saved_text: text.to_string(),
             close_after_save: false,
             focused: true,
@@ -319,29 +352,63 @@ impl<M: TextMetrics + Clone> App<M> {
     }
 
     /// Replace the document with the contents of `path`.
+    ///
+    /// The bytes are decoded by the file codec: the buffer gets LF line
+    /// endings and the file's encoding and line-ending style are remembered
+    /// for the next save (see [`crate::encoding`]). A malformed file still
+    /// opens, repaired for display; its original bytes are kept until the
+    /// first save of an edit.
     pub fn open_path(&mut self, path: impl AsRef<Path>) -> std::io::Result<()> {
         let path = path.as_ref();
-        let text = std::fs::read_to_string(path)?;
-        self.open_text(path.to_path_buf(), &text);
+        let bytes = std::fs::read(path)?;
+        let decoded = decode_file(&bytes);
+        self.open_decoded(path.to_path_buf(), decoded, Some(bytes));
         Ok(())
     }
 
-    /// Replace the document with `text`, remembering `path` as its file.
+    /// Replace the document with already-decoded `text`, remembering `path`
+    /// as its file.
+    ///
+    /// The text is taken to be UTF-8 (no BOM): line endings are normalized to
+    /// LF and the dominant style is remembered for the save. Use
+    /// [`App::open_path`] to read a file in any supported encoding.
     ///
     /// `text` becomes the save point: the document is clean until edited.
     /// This emits no effects and does not update the host's window title - an
     /// embedder calling it directly must repaint and retitle (the next
     /// [`App::handle`] also reports the title and scrollbar changes).
     pub fn open_text(&mut self, path: PathBuf, text: &str) {
+        let decoded = DecodedFile {
+            text: normalize_line_endings(text),
+            meta: FileMeta {
+                encoding: Encoding::Utf8,
+                line_ending: detect_line_ending(text),
+            },
+            repaired: false,
+        };
+        self.open_decoded(path, decoded, Some(text.as_bytes().to_vec()));
+    }
+
+    /// Install a decoded document and the bytes it came from.
+    ///
+    /// The original bytes are kept only when re-encoding the text would not
+    /// reproduce them: then a clean save must write them unchanged instead of
+    /// rewriting the file (mixed endings, a repair, a misdetected encoding).
+    fn open_decoded(&mut self, path: PathBuf, decoded: DecodedFile, original: Option<Vec<u8>>) {
         let width = self.state.width();
         let height = self.state.viewport_height();
         let metrics = self.state.metrics().clone();
-        self.state = EditorState::new(BlockIndex::new(text), width, height, metrics);
+        self.state = EditorState::new(BlockIndex::new(&decoded.text), width, height, metrics);
         self.path = Some(path);
         self.dirty = false;
         self.error = None;
         self.pending_save = None;
-        self.saved_text = text.to_string();
+        self.file_meta = decoded.meta;
+        self.original_bytes =
+            original.filter(|bytes| encode(&decoded.text, &decoded.meta) != *bytes);
+        self.repaired = decoded.repaired;
+        self.repair_warned = false;
+        self.saved_text = decoded.text;
         self.close_after_save = false;
         // A press pending from the old document must not extend into the new
         // one (F-AR-012).
@@ -369,6 +436,39 @@ impl<M: TextMetrics + Clone> App<M> {
     /// The file the document was opened from, if any.
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    /// How the open file is stored (encoding and line ending).
+    ///
+    /// Set when a file is opened and kept across Save As, so a save writes the
+    /// document back in the form it was read in. The encoding is the one the
+    /// next save will use: a Latin-1 document whose text gained a character
+    /// Latin-1 cannot hold reports UTF-8 (the save upgrades rather than loses
+    /// it).
+    pub fn file_meta(&self) -> FileMeta {
+        FileMeta {
+            encoding: self.effective_encoding(),
+            line_ending: self.file_meta.line_ending,
+        }
+    }
+
+    /// The encoding the next save uses: Latin-1 upgrades to UTF-8 when the
+    /// buffer holds a character it cannot represent.
+    fn effective_encoding(&self) -> Encoding {
+        if self.file_meta.encoding != Encoding::Latin1 {
+            return self.file_meta.encoding;
+        }
+        let fits = self
+            .state
+            .index()
+            .text_buffer()
+            .chars()
+            .all(|ch| u32::from(ch) <= 0xFF);
+        if fits {
+            Encoding::Latin1
+        } else {
+            Encoding::Utf8
+        }
     }
 
     /// Whether the document differs from the save point.
@@ -414,7 +514,12 @@ impl<M: TextMetrics + Clone> App<M> {
         match event {
             Event::Key(key) => self.handle_key(key, &mut effects),
             Event::Text(text) => {
-                let outcome = self.state.apply(Command::Insert(text));
+                // The buffer convention is LF: an IME or automation commit
+                // with CRLF/CR must not make a clean document disagree with
+                // the file a save writes.
+                let outcome = self
+                    .state
+                    .apply(Command::Insert(normalize_line_endings(&text)));
                 self.note_outcome(outcome, &mut effects);
             }
             Event::Resize { width, height } => {
@@ -451,6 +556,14 @@ impl<M: TextMetrics + Clone> App<M> {
                     // now: edits made while the write was in flight stay dirty.
                     self.saved_text = pending.text;
                     self.error = None;
+                    if !pending.passthrough {
+                        // The encoding actually written becomes the file's:
+                        // an upgraded Latin-1 document stays UTF-8, and the
+                        // original bytes no longer describe the file on disk.
+                        self.file_meta.encoding = pending.encoding;
+                        self.original_bytes = None;
+                        self.repaired = false;
+                    }
                     self.refresh_dirty();
                     if let Some(next) = pending.next_path {
                         // A Save As chosen during the write: write there next.
@@ -742,7 +855,7 @@ impl<M: TextMetrics + Clone> App<M> {
         };
         let outcome = self
             .state
-            .apply(Command::InsertPaste(normalize_newlines(&text)));
+            .apply(Command::InsertPaste(normalize_line_endings(&text)));
         self.note_outcome(outcome, effects);
     }
 
@@ -802,18 +915,56 @@ impl<M: TextMetrics + Clone> App<M> {
     /// Start writing the document to `path`, unless a write is in flight.
     ///
     /// The path becomes the document's only once the host confirms; a failed
-    /// write leaves the document where it was.
+    /// write leaves the document where it was. A clean document writes the
+    /// original bytes unchanged when they are kept, so a plain Ctrl+S never
+    /// rewrites a file the user did not edit.
     fn begin_save(&mut self, path: PathBuf, effects: &mut Vec<Effect>) {
         if self.pending_save.is_some() {
             // One write in flight: the confirmation of the first one decides.
             return;
         }
+        let text = self.state.text();
+        // A clean document has nothing to save: pass the bytes read at open
+        // through untouched (mixed endings, repaired input, a misdetected
+        // encoding or binary content all survive a no-edit save).
+        if !self.dirty {
+            if let Some(original) = self.original_bytes.clone() {
+                let encoding = self.file_meta.encoding;
+                self.pending_save = Some(PendingSave {
+                    text,
+                    path: path.clone(),
+                    next_path: None,
+                    encoding,
+                    passthrough: true,
+                });
+                effects.push(Effect::Save {
+                    path,
+                    contents: original,
+                });
+                return;
+            }
+        }
+        // The bytes are fixed now, with the text the save point will record:
+        // the host never re-reads the document and never has to know what a
+        // BOM is.
+        let (contents, encoding) = encode_with_encoding(&text, &self.file_meta);
+        if self.repaired && !self.repair_warned {
+            // The open repaired malformed bytes; this save replaces them.
+            self.repair_warned = true;
+            effects.push(Effect::ShowWarning(
+                "This file contained malformed text that was repaired for editing.\n\n\
+                 Saving will write the repaired text, not the original bytes."
+                    .to_string(),
+            ));
+        }
         self.pending_save = Some(PendingSave {
-            text: self.state.text(),
+            text,
             path: path.clone(),
             next_path: None,
+            encoding,
+            passthrough: false,
         });
-        effects.push(Effect::Save(path));
+        effects.push(Effect::Save { path, contents });
     }
 
     // -- painting ----------------------------------------------------------
@@ -949,11 +1100,6 @@ fn scroll_metrics<M: TextMetrics + Clone>(state: &EditorState<M>) -> ScrollMetri
         max: state.layout().total_height(),
         page: state.viewport_height(),
     }
-}
-
-/// The buffer's line endings are LF: a pasted CRLF or CR becomes LF.
-fn normalize_newlines(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 /// The title of a document at `path` with the given dirty flag.

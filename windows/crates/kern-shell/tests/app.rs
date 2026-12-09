@@ -65,7 +65,10 @@ fn open_type_move_undo_save_resize_scroll() {
     let effects = app.handle(Event::Key(ctrl(Key::Char('s'))));
     assert_eq!(
         effects,
-        vec![Effect::Save(path.clone())],
+        vec![Effect::Save {
+            path: path.clone(),
+            contents: b"alpha!?\nbeta\n".to_vec(),
+        }],
         "save requests the file and claims nothing yet"
     );
     assert!(app.is_dirty(), "still dirty until the write is confirmed");

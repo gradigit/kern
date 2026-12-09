@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-10] unit | KU-win-020 file fidelity accepted
+- Encoding detection and round-trip (UTF-8/BOM/UTF-16/Latin-1) plus line-ending preservation; unedited files save original bytes; lossy decodes warn before rewrite. Silent-repair-on-save and a false round-trip claim fixed after review. 578 tests.
+
 ## [2026-12-09] unit | KU-win-019 shell editing accepted
 - Selection painting, mouse selection with autoscroll, clipboard copy/cut/paste, focus caret, native scrollbar. High `select_line` coordinate bug and S2 widget-selection bug fixed after review. 547 tests; Win32 half type-checked only.
 

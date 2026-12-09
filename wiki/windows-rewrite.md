@@ -82,6 +82,8 @@ KU-win-018 completed the file lifecycle: Open/Save As dialogs, save-point dirty 
 
 KU-win-019 added shell editing M1: selection model and painting, mouse selection (click/drag/shift/double/triple/wheel with autoscroll), plain-text clipboard copy/cut/paste, focus-driven caret, and a native scrollbar, with the Win32 bindings type-checked for the GNU target. Review found a High `select_line` coordinate bug and an S2 widget-selection bug; both were fixed with regression tests. [S18]
 
+KU-win-020 added file fidelity: detection and round-trip of UTF-8 (with/without BOM), UTF-16 LE/BE, and a Latin-1 fallback, plus LF/CRLF/CR line-ending preservation. Unedited documents save their original bytes unchanged; a lossy decode warns before the first rewritten save. Review found that repaired decodes were silently written on save and a false round-trip claim; both were fixed. [S19]
+
 ## Sources
 [S1] Local: `/tmp/opencode/kbench` benchmark run (Rust 1.94, gcc 13.3, this machine); `/tmp/opencode/md4c`
 [S2] Local: windows/crates/kern-core; .swarm/units/KU-win-001/reconciliation.md
@@ -101,3 +103,4 @@ KU-win-019 added shell editing M1: selection model and painting, mouse selection
 [S16] Local: windows/crates/kern-shell; .swarm/units/KU-win-017/reconciliation.md
 [S17] Local: windows/crates/kern-shell/src/{app,file,win32}.rs; .swarm/units/KU-win-018/reconciliation.md
 [S18] Local: windows/crates/kern-shell/src/{app,paint}.rs; windows/crates/kern-view/src/state.rs; .swarm/units/KU-win-019/reconciliation.md
+[S19] Local: windows/crates/kern-shell/src/encoding.rs; .swarm/units/KU-win-020/reconciliation.md

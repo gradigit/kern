@@ -7,6 +7,9 @@ Goal: a Windows-native WYSIWYG Markdown editor that is the fastest WYSIWYG Markd
 - Scratch work goes under `.swarm/scratch/<unit>/` inside the repo, not `/tmp`; leave it in place for later cleanup.
 - Additive edits, normal builds/tests/commits only.
 
+## Backlog (process)
+- `kern-bench` `cli_contract::json_combines_with_save_and_compare_baseline` is timing-flaky under load (pre-existing; excluded from Windows CI). Fix by using a very large `--threshold` in the plumbing test, in a small harness-maintenance unit.
+
 ## Non-negotiables
 - Native Windows text surface (DirectWrite shaping, Direct2D/D3D rendering); no WebView, Electron, or Tauri.
 - Markdown source is canonical; deterministic round-trip.
@@ -37,4 +40,5 @@ Goal: a Windows-native WYSIWYG Markdown editor that is the fastest WYSIWYG Markd
 | KU-win-016 | Definition seam + view integration: caller-supplied maps/spans, rebase, LayoutEngine in kern-view | accepted (545cc78) |
 | KU-win-017 | kern-shell M0: Win32 host, GDI painter, keymap, app state machine, file open/save | accepted (f3a93de) |
 | KU-win-018 | File lifecycle M1: dialogs, save-point dirty, close prompts, atomic write, Windows smoke + CI | accepted (60b08a5) |
-| KU-win-019 | Shell editing M1: selection paint, mouse, clipboard, focus/blink, scrollbar | accepted |
+| KU-win-019 | Shell editing M1: selection paint, mouse, clipboard, focus/blink, scrollbar | accepted (02d134e) |
+| KU-win-020 | File fidelity M2: encoding detection/round-trip (UTF-8/BOM/UTF-16/Latin-1) + line endings | accepted |
