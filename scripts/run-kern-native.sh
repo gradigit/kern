@@ -76,7 +76,7 @@ ensure_xcode_project() {
       need_xcodegen=true
     fi
 
-    if find KernApp/Sources KernApp/Resources -type f \( -name "*.swift" -o -name "*.xcassets" -o -name "*.plist" \) -newer "$pbxproj" 2>/dev/null | grep -q .; then
+    if find KernApp/Sources KernApp/Resources KernQuickLook -type f \( -name "*.swift" -o -name "*.xcassets" -o -name "*.plist" -o -name "*.entitlements" \) -newer "$pbxproj" 2>/dev/null | grep -q .; then
       need_xcodegen=true
     fi
   fi

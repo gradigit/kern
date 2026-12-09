@@ -1,0 +1,39 @@
+name: QLFloor
+options:
+  bundleIdPrefix: com.gradigit.kern.qlfloor
+  deploymentTarget:
+    macOS: "14.0"
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+targets:
+  QLFloor:
+    type: application
+    platform: macOS
+    sources: [App]
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: true
+        PRODUCT_BUNDLE_IDENTIFIER: com.gradigit.kern.qlfloor
+        CODE_SIGN_IDENTITY: "-"
+        SWIFT_STRICT_CONCURRENCY: complete
+    dependencies:
+      - target: QLFloorPreview
+        embed: true
+        codeSign: true
+  QLFloorPreview:
+    type: app-extension
+    platform: macOS
+    sources: [Ext]
+    settings:
+      base:
+        INFOPLIST_FILE: Ext/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Ext/Ext.entitlements
+        CODE_SIGN_IDENTITY: "-"
+        PRODUCT_BUNDLE_IDENTIFIER: com.gradigit.kern.qlfloor.preview
+        PRODUCT_MODULE_NAME: QLFloorPreview
+        GENERATE_INFOPLIST_FILE: false
+        ENABLE_HARDENED_RUNTIME: "NO"
+        SWIFT_STRICT_CONCURRENCY: complete
+    dependencies:
+      - sdk: QuickLookUI.framework

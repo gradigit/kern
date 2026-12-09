@@ -172,10 +172,11 @@ final class MarkdownImageAttachment: NSTextAttachment {
             isLoading = true
             loadState = .loading
             let fileURL = url
+            let owner = WeakMainThreadHandoff(self)
             DispatchQueue.global(qos: .userInitiated).async {
                 let image = Self.validatedImage(fromFileURL: fileURL)
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
+                DispatchQueue.main.async {
+                    guard let self = owner.value else { return }
                     self.isLoading = false
                     if let image {
                         let cost = Self.estimatedImageCostBytes(image)
@@ -195,9 +196,10 @@ final class MarkdownImageAttachment: NSTextAttachment {
         loadState = .loading
 
         let req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 8)
+        let owner = WeakMainThreadHandoff(self)
         Self.remoteImageSession.dataTask(with: req) { data, response, error in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
+            Task { @MainActor in
+                guard let self = owner.value else { return }
                 self.isLoading = false
 
                 guard error == nil,
@@ -1260,6 +1262,7 @@ enum MermaidOfficialExternalRenderer {
             return
         }
 
+        let completionHandoff = MainThreadHandoff(completion)
         renderQueue.async {
             do {
                 try FileManager.default.createDirectory(
@@ -1280,7 +1283,7 @@ enum MermaidOfficialExternalRenderer {
 
                 let commandComponents = parseCommandComponents(command)
                 guard !commandComponents.isEmpty else {
-                    DispatchQueue.main.async { completion(.failed) }
+                    DispatchQueue.main.async { completionHandoff.value(.failed) }
                     return
                 }
 
@@ -1323,7 +1326,7 @@ enum MermaidOfficialExternalRenderer {
                 guard process.terminationStatus == 0,
                       FileManager.default.fileExists(atPath: outputURL.path)
                 else {
-                    DispatchQueue.main.async { completion(.failed) }
+                    DispatchQueue.main.async { completionHandoff.value(.failed) }
                     return
                 }
 
@@ -1333,12 +1336,12 @@ enum MermaidOfficialExternalRenderer {
                 try FileManager.default.moveItem(at: outputURL, to: cacheURL)
 
                 guard let image = NSImage(contentsOf: cacheURL), image.size.width > 0, image.size.height > 0 else {
-                    DispatchQueue.main.async { completion(.failed) }
+                    DispatchQueue.main.async { completionHandoff.value(.failed) }
                     return
                 }
-                DispatchQueue.main.async { completion(.rendered(image)) }
+                DispatchQueue.main.async { completionHandoff.value(.rendered(image)) }
             } catch {
-                DispatchQueue.main.async { completion(.failed) }
+                DispatchQueue.main.async { completionHandoff.value(.failed) }
             }
         }
     }
@@ -3324,4 +3327,19 @@ private enum MermaidASCIIFormatter {
         }
         return lines
     }
+}
+
+/// Carries a main-thread-confined value across a GCD hop (worker queue -> main queue).
+/// The value is only ever used on the main thread; the box exists so strict concurrency
+/// checking accepts the hop in every target, including the app-extension-API-only
+/// Quick Look extension build.
+final class MainThreadHandoff<Value>: @unchecked Sendable {
+    let value: Value
+    init(_ value: Value) { self.value = value }
+}
+
+/// Weak variant of `MainThreadHandoff` for `[weak self]`-style callbacks.
+final class WeakMainThreadHandoff<Value: AnyObject>: @unchecked Sendable {
+    weak var value: Value?
+    init(_ value: Value) { self.value = value }
 }

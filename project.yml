@@ -194,12 +194,42 @@ targets:
       configs:
         Release:
           CODE_SIGN_INJECT_BASE_ENTITLEMENTS: "NO"
+    dependencies:
+      - target: KernQuickLook
+        embed: true
+        codeSign: true
+
+  # Finder spacebar (Quick Look) preview for Markdown, rendered by the native editor in
+  # read-only mode. Compiles the shared editor sources directly (no framework) so the
+  # preview process loads one binary.
+  KernQuickLook:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: KernQuickLook/Sources
+      - path: KernApp/Sources/Editor
+    settings:
+      base:
+        MACOSX_DEPLOYMENT_TARGET: "14.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+        INFOPLIST_FILE: KernQuickLook/Info.plist
+        CODE_SIGN_ENTITLEMENTS: KernQuickLook/KernQuickLook.entitlements
+        CODE_SIGN_IDENTITY: "-"
+        PRODUCT_BUNDLE_IDENTIFIER: com.gradigit.kern.quicklook
+        PRODUCT_NAME: KernQuickLook
+        PRODUCT_MODULE_NAME: KernQuickLook
+        GENERATE_INFOPLIST_FILE: false
+        ENABLE_HARDENED_RUNTIME: "NO"
+    dependencies:
+      - sdk: QuickLookUI.framework
 
   KernTextKitTests:
     type: bundle.unit-test
     platform: macOS
     sources:
       - path: KernTests
+      # Quick Look extension helper with no app dependencies, compiled in for unit tests.
+      - path: KernQuickLook/Sources/KernPreviewPreferences.swift
     dependencies:
       - target: KernTextKit
       - package: SnapshotTesting
