@@ -14,6 +14,7 @@
 #![warn(missing_docs)]
 
 pub mod app;
+pub mod file;
 pub mod paint;
 
 #[cfg(windows)]
@@ -21,7 +22,8 @@ pub mod gdi;
 #[cfg(windows)]
 pub mod win32;
 
-pub use app::{is_shell_shortcut, App, Discard, Effect, Event};
+pub use app::{shell_shortcut, App, CloseChoice, Discard, Effect, Event, ShellAction};
+pub use file::write_atomic;
 pub use paint::{Color, LinePaint, PaintPlan, Painter, Style, TextRun};
 
 /// The text metrics the app measures with on this platform.

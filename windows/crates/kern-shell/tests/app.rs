@@ -73,7 +73,10 @@ fn open_type_move_undo_save_resize_scroll() {
     assert!(effects.contains(&Effect::SetTitle("scripted-session.md - Kern".into())));
     assert!(!app.is_dirty());
 
-    // A host write failure keeps the dirty flag and reports once.
+    // A host write failure keeps the dirty flag and reports once. Make an
+    // edit first: the failure must preserve the real save-point difference,
+    // not invent one.
+    type_text(&mut app, "more");
     app.handle(Event::Key(ctrl(Key::Char('s'))));
     let effects = app.handle(Event::SaveFailed("disk full".into()));
     assert!(app.is_dirty());
@@ -131,23 +134,20 @@ fn open_type_move_undo_save_resize_scroll() {
 
     // Quit is an effect the host runs.
     let effects = app.handle(Event::Quit);
-    assert!(effects.contains(&Effect::Quit));
+    assert!(effects.contains(&Effect::Close));
 }
 
 #[test]
-fn untitled_save_reports_instead_of_writing() {
+fn untitled_save_asks_for_a_path() {
     let mut app = app(320.0, 120.0);
     let effects = app.handle(Event::Key(ctrl(Key::Char('s'))));
-    assert!(
-        effects
-            .iter()
-            .all(|effect| !matches!(effect, Effect::Save(_))),
-        "no path, no save: {effects:?}"
+    assert_eq!(
+        effects,
+        vec![Effect::SaveAsDialog],
+        "no path: the host is asked for one"
     );
-    assert!(effects
-        .iter()
-        .any(|effect| matches!(effect, Effect::ShowError(_))));
-    assert!(app.error().is_some());
+    assert_eq!(app.path(), None, "nothing is claimed before the dialog");
+    assert!(!app.is_dirty());
 }
 
 #[test]

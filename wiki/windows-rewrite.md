@@ -78,6 +78,8 @@ KU-win-016 added the `kern-core` definition seam (caller-supplied map/spans, `De
 
 KU-win-017 added `kern-shell` M0: a headless app state machine (events -> effects -> paint plan), a pure keymap in `kern-view`, and a thin Win32/GDI host (window, message loop, double-buffered paint, keyboard, wheel, resize coalescing, open/save with a dirty guard). It type-checks for `x86_64-pc-windows-gnu` but has not been run on Windows. Review found three S2s (save-failure title drift, empty-document caret, silent discard of unsaved edits) plus resize and paint-scan costs; all were fixed. [S16]
 
+KU-win-018 completed the file lifecycle: Open/Save As dialogs, save-point dirty tracking, close/quit save-discard-cancel prompts (including WM_QUERYENDSESSION), and atomic writes that preserve permissions and write through symlinks (ReplaceFileW on Windows). It also added a PowerShell smoke script and a windows-latest CI workflow. Review found S2 save/close/title races and metadata loss in the atomic write; all were fixed. Windows-only paths remain type-checked, not run. [S17]
+
 ## Sources
 [S1] Local: `/tmp/opencode/kbench` benchmark run (Rust 1.94, gcc 13.3, this machine); `/tmp/opencode/md4c`
 [S2] Local: windows/crates/kern-core; .swarm/units/KU-win-001/reconciliation.md
@@ -95,3 +97,4 @@ KU-win-017 added `kern-shell` M0: a headless app state machine (events -> effect
 [S14] Local: windows/crates/kern-layout/src/engine.rs; .swarm/units/KU-win-015/reconciliation.md
 [S15] Local: windows/crates/kern-core/src/definitions.rs; windows/crates/kern-view/src/state.rs; .swarm/units/KU-win-016/reconciliation.md
 [S16] Local: windows/crates/kern-shell; .swarm/units/KU-win-017/reconciliation.md
+[S17] Local: windows/crates/kern-shell/src/{app,file,win32}.rs; .swarm/units/KU-win-018/reconciliation.md

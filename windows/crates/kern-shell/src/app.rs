@@ -10,15 +10,21 @@
 //! # File lifecycle and the dirty flag
 //!
 //! The app reads files itself; a save is a request (`Effect::Save`) the host
-//! performs. The dirty flag is only cleared by a **confirmed** save
-//! ([`Event::Saved`]), so a failed write never leaves a clean title over an
-//! unsaved document; the host reports the failure with [`Event::SaveFailed`]
-//! and the app shows exactly one error. Opening another file or closing the
-//! window while dirty emits [`Effect::ConfirmDiscard`] instead of discarding
-//! silently.
+//! performs. The dirty flag is **derived from the save point** - the document
+//! text at the last confirmed save - and recomputed on every document change,
+//! so it is never claimed clean optimistically: a failed write ([`Event::SaveFailed`])
+//! leaves the document dirty with one error, an edit made while a write is in
+//! flight stays dirty after [`Event::Saved`], and undo/redo back to the save
+//! point clears it again.
 //!
-//! The savepoint is the document text at the last save: undo/redo back to it
-//! clears the dirty flag again.
+//! Dialogs are effects too: [`Effect::OpenDialog`] / [`Effect::SaveAsDialog`]
+//! ask the host for a path, which comes back as [`Event::OpenPath`] /
+//! [`Event::SaveAsPath`]. Opening another file while dirty emits
+//! [`Effect::ConfirmDiscard`]; closing the window emits [`Effect::ConfirmClose`]
+//! and [`Event::CloseConfirmed`] carries the save/discard/cancel answer. A close
+//! approved for save happens only once the document is clean, and a Save As
+//! chosen while a write is in flight is queued: the document moves to the new
+//! path only when the write there succeeds.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -47,20 +53,42 @@ pub enum Event {
     },
     /// A wheel scroll in pixels; positive scrolls down.
     Wheel(f32),
-    /// Save the document.
+    /// Save the document: write it, or ask for a path first (Ctrl+S).
     Save,
     /// The host wrote the pending save successfully.
     Saved,
     /// The host could not write the pending save.
     SaveFailed(String),
-    /// Open a file, asking first when the document is dirty.
+    /// Ask the host for a file to open (Ctrl+O).
+    OpenRequested,
+    /// The open dialog returned: a path, or `None` when cancelled.
+    OpenPath(Option<PathBuf>),
+    /// Open a file directly, asking first when the document is dirty.
     Open(PathBuf),
     /// Open a file, discarding unsaved edits (the confirmed answer).
     OpenDiscarding(PathBuf),
-    /// The user asked to close the window.
+    /// Ask the host for a path to save to (Ctrl+Shift+S, or Save with no path).
+    SaveAsRequested,
+    /// The save-as dialog returned: a path, or `None` when cancelled.
+    SaveAsPath(Option<PathBuf>),
+    /// The user asked to close the window (the host's `WM_CLOSE`).
     Close,
-    /// Quit, discarding unsaved edits (the confirmed answer).
+    /// The answer to [`Effect::ConfirmClose`].
+    CloseConfirmed(CloseChoice),
+    /// Quit now, discarding unsaved edits (the answer once the user has
+    /// confirmed).
     Quit,
+}
+
+/// What the user chose when asked about unsaved work before closing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseChoice {
+    /// Save first, then close.
+    Save,
+    /// Close and lose the changes.
+    Discard,
+    /// Keep editing.
+    Cancel,
 }
 
 /// Unsaved work a confirmation would discard.
@@ -68,8 +96,6 @@ pub enum Event {
 pub enum Discard {
     /// Open this file instead.
     Open(PathBuf),
-    /// Quit.
-    Quit,
 }
 
 /// One thing the host must do after an event.
@@ -80,15 +106,22 @@ pub enum Effect {
     /// Write the document to the path; the host confirms with
     /// [`Event::Saved`] or [`Event::SaveFailed`].
     Save(PathBuf),
+    /// Show the open dialog; the host returns [`Event::OpenPath`].
+    OpenDialog,
+    /// Show the save-as dialog; the host returns [`Event::SaveAsPath`].
+    SaveAsDialog,
     /// Set the window title.
     SetTitle(String),
     /// Show a message to the user.
     ShowError(String),
-    /// Ask the user before discarding unsaved work; on yes the host sends the
-    /// matching discarding event ([`Event::OpenDiscarding`] or [`Event::Quit`]).
+    /// Ask the user before discarding unsaved work; on yes the host sends
+    /// [`Event::OpenDiscarding`].
     ConfirmDiscard(Discard),
-    /// Quit the message loop.
-    Quit,
+    /// Ask save/discard/cancel before closing; the host sends
+    /// [`Event::CloseConfirmed`] with the answer.
+    ConfirmClose,
+    /// Close the window now.
+    Close,
 }
 
 /// The editor application: document, caret, scroll, file and window size.
@@ -103,10 +136,24 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
     error: Option<String>,
     /// The title last reported to the host, so effects carry only changes.
     reported_title: String,
-    /// A save request whose write the host has not confirmed yet.
-    pending_save: Option<PathBuf>,
-    /// Hash of the document text at the last save (the savepoint).
-    saved_hash: u64,
+    /// The write the host has not confirmed yet.
+    pending_save: Option<PendingSave>,
+    /// The document text at the last confirmed save (the save point).
+    saved_text: String,
+    /// Close the window once the pending save is confirmed (the close prompt
+    /// answered "save").
+    close_after_save: bool,
+}
+
+/// A write the host has not confirmed yet.
+struct PendingSave {
+    /// The document text being written: on success it becomes the save point.
+    text: String,
+    /// Where the host is writing. Committed to [`App`]'s path on success.
+    path: PathBuf,
+    /// A Save As path chosen while this write was in flight: written after
+    /// this one confirms.
+    next_path: Option<PathBuf>,
 }
 
 impl<M: TextMetrics + Clone> App<M> {
@@ -117,6 +164,9 @@ impl<M: TextMetrics + Clone> App<M> {
     }
 
     /// A document over `text` at `width` x `height`, measured with `metrics`.
+    ///
+    /// `text` is the save point, so the document starts clean (an untitled
+    /// buffer with content is assumed to be its own baseline).
     pub fn from_text(metrics: M, text: &str, width: f32, height: f32) -> Self {
         let width = sane(width);
         let height = sane(height);
@@ -129,7 +179,8 @@ impl<M: TextMetrics + Clone> App<M> {
             error: None,
             reported_title,
             pending_save: None,
-            saved_hash: text_hash(text),
+            saved_text: text.to_string(),
+            close_after_save: false,
         }
     }
 
@@ -142,6 +193,9 @@ impl<M: TextMetrics + Clone> App<M> {
     ) -> std::io::Result<Self> {
         let mut app = Self::new(metrics, width, height);
         app.open_path(path)?;
+        // A constructor returns a complete app: the caller shows the window
+        // with this title, so it counts as already reported.
+        app.reported_title = app.title();
         Ok(app)
     }
 
@@ -154,6 +208,11 @@ impl<M: TextMetrics + Clone> App<M> {
     }
 
     /// Replace the document with `text`, remembering `path` as its file.
+    ///
+    /// `text` becomes the save point: the document is clean until edited.
+    /// This emits no effects and does not update the host's window title - an
+    /// embedder calling it directly must repaint and retitle (the next
+    /// [`App::handle`] also reports the title change).
     pub fn open_text(&mut self, path: PathBuf, text: &str) {
         let width = self.state.width();
         let height = self.state.viewport_height();
@@ -163,8 +222,8 @@ impl<M: TextMetrics + Clone> App<M> {
         self.dirty = false;
         self.error = None;
         self.pending_save = None;
-        self.saved_hash = text_hash(text);
-        self.reported_title = self.title();
+        self.saved_text = text.to_string();
+        self.close_after_save = false;
     }
 
     // -- accessors ---------------------------------------------------------
@@ -190,7 +249,11 @@ impl<M: TextMetrics + Clone> App<M> {
         self.path.as_deref()
     }
 
-    /// Whether the document has unsaved changes.
+    /// Whether the document differs from the save point.
+    ///
+    /// Derived from the saved text on every document change - never claimed by
+    /// a save request - so undo back to the save point is clean and an edit
+    /// made while a write is in flight stays dirty after it completes.
     pub fn is_dirty(&self) -> bool {
         self.dirty
     }
@@ -215,7 +278,7 @@ impl<M: TextMetrics + Clone> App<M> {
             Event::Key(key) => self.handle_key(key, &mut effects),
             Event::Text(text) => {
                 let outcome = self.state.apply(Command::Insert(text));
-                self.note_outcome(false, outcome, &mut effects);
+                self.note_outcome(outcome, &mut effects);
             }
             Event::Resize { width, height } => {
                 // Each dimension is applied independently: a zero height hides
@@ -235,57 +298,113 @@ impl<M: TextMetrics + Clone> App<M> {
             }
             Event::Wheel(delta) => {
                 let outcome = self.state.apply(Command::Scroll(delta));
-                self.note_outcome(false, outcome, &mut effects);
+                self.note_outcome(outcome, &mut effects);
             }
             Event::Save => self.save(&mut effects),
             Event::Saved => {
-                if self.pending_save.take().is_some() {
-                    self.dirty = false;
-                    self.saved_hash = self.document_hash();
+                if let Some(pending) = self.pending_save.take() {
+                    // The save point is the text the host wrote, not the text
+                    // now: edits made while the write was in flight stay dirty.
+                    self.saved_text = pending.text;
                     self.error = None;
+                    self.refresh_dirty();
+                    if let Some(next) = pending.next_path {
+                        // A Save As chosen during the write: write there next.
+                        // The document keeps its path until that succeeds.
+                        self.begin_save(next, &mut effects);
+                    } else {
+                        // The document is the file that was actually written.
+                        self.path = Some(pending.path);
+                        if self.close_after_save {
+                            if self.dirty {
+                                // Edits arrived during the write: ask again
+                                // instead of closing over them.
+                                self.close_after_save = false;
+                                effects.push(Effect::ConfirmClose);
+                            } else {
+                                self.close_after_save = false;
+                                effects.push(Effect::Close);
+                            }
+                        }
+                    }
                 }
             }
             Event::SaveFailed(message) => {
-                // Only the save this failure belongs to may change the dirty
-                // flag; a stale failure is ignored.
+                // Only the save this failure belongs to may change state; a
+                // stale failure is ignored. A queued Save As path is dropped:
+                // the document keeps the path whose write failed.
                 if self.pending_save.take().is_some() {
-                    self.dirty = true;
+                    self.close_after_save = false;
+                    self.refresh_dirty();
                     self.error = Some(message.clone());
                     effects.push(Effect::ShowError(message));
                 }
             }
-            Event::Open(path) => {
-                if self.dirty {
-                    effects.push(Effect::ConfirmDiscard(Discard::Open(path)));
-                } else {
-                    self.load_path(&path, &mut effects);
+            Event::OpenRequested => effects.push(Effect::OpenDialog),
+            Event::OpenPath(path) => {
+                if let Some(path) = path {
+                    self.open_or_confirm(path, &mut effects);
                 }
             }
+            Event::Open(path) => self.open_or_confirm(path, &mut effects),
             Event::OpenDiscarding(path) => self.load_path(&path, &mut effects),
+            Event::SaveAsRequested => effects.push(Effect::SaveAsDialog),
+            Event::SaveAsPath(path) => match path {
+                Some(path) => match &mut self.pending_save {
+                    // A write is in flight: queue the path. The document never
+                    // points at a file it did not save.
+                    Some(pending) => pending.next_path = Some(path),
+                    None => self.begin_save(path, &mut effects),
+                },
+                // Cancelled: nothing changes, and a close waiting on the
+                // save-as is abandoned with it.
+                None => self.close_after_save = false,
+            },
             Event::Close => {
                 if self.dirty {
-                    effects.push(Effect::ConfirmDiscard(Discard::Quit));
+                    effects.push(Effect::ConfirmClose);
                 } else {
-                    effects.push(Effect::Quit);
+                    effects.push(Effect::Close);
                 }
             }
-            Event::Quit => effects.push(Effect::Quit),
+            Event::CloseConfirmed(choice) => match choice {
+                CloseChoice::Save => {
+                    self.close_after_save = true;
+                    self.save(&mut effects);
+                }
+                CloseChoice::Discard => effects.push(Effect::Close),
+                // The last answer wins: Cancel also abandons a close that an
+                // earlier prompt started.
+                CloseChoice::Cancel => self.close_after_save = false,
+            },
+            Event::Quit => effects.push(Effect::Close),
         }
         let title = self.title();
         if title != self.reported_title {
             self.reported_title = title.clone();
-            effects.push(Effect::SetTitle(title));
+            // The title describes the state right now, and the effects that
+            // follow can pump messages (dialogs) or dispatch confirmations
+            // (`Saved`, `SaveFailed`) that produce a newer title. Applied
+            // first, this one can never overwrite them.
+            effects.insert(0, Effect::SetTitle(title));
         }
         effects
+    }
+
+    /// Open `path`, asking first when the document is dirty.
+    fn open_or_confirm(&mut self, path: PathBuf, effects: &mut Vec<Effect>) {
+        if self.dirty {
+            effects.push(Effect::ConfirmDiscard(Discard::Open(path)));
+        } else {
+            self.load_path(&path, effects);
+        }
     }
 
     /// Open `path` through the app, reporting success or failure.
     fn load_path(&mut self, path: &Path, effects: &mut Vec<Effect>) {
         match self.open_path(path) {
-            Ok(()) => {
-                effects.push(Effect::Repaint);
-                effects.push(Effect::SetTitle(self.title()));
-            }
+            // The title effect comes from the reconciliation in `handle`.
+            Ok(()) => effects.push(Effect::Repaint),
             Err(error) => {
                 let message = format!("Could not open {}: {error}", path.display());
                 self.error = Some(message.clone());
@@ -296,54 +415,67 @@ impl<M: TextMetrics + Clone> App<M> {
 
     /// One key press: the shell's own shortcuts first, then the pure keymap.
     fn handle_key(&mut self, key: KeyEvent, effects: &mut Vec<Effect>) {
-        if is_shell_shortcut(key) {
-            self.save(effects);
-            return;
-        }
-        if let Some(command) = keymap(key) {
-            let savepoint = matches!(command, Command::Undo | Command::Redo);
-            let outcome = self.state.apply(command);
-            self.note_outcome(savepoint, outcome, effects);
+        match shell_shortcut(key) {
+            Some(ShellAction::Save) => self.save(effects),
+            Some(ShellAction::SaveAs) => effects.push(Effect::SaveAsDialog),
+            Some(ShellAction::Open) => effects.push(Effect::OpenDialog),
+            None => {
+                if let Some(command) = keymap(key) {
+                    let outcome = self.state.apply(command);
+                    self.note_outcome(outcome, effects);
+                }
+            }
         }
     }
 
-    /// Track the dirty flag and request a repaint when anything moved.
-    ///
-    /// An undo/redo re-evaluates the savepoint (it may return to the saved
-    /// text); every other edit is dirty.
-    fn note_outcome(&mut self, savepoint: bool, outcome: EditOutcome, effects: &mut Vec<Effect>) {
+    /// Re-derive the dirty flag after a document change and request a repaint
+    /// when anything moved.
+    fn note_outcome(&mut self, outcome: EditOutcome, effects: &mut Vec<Effect>) {
         if outcome.document_changed {
-            self.dirty = if savepoint {
-                self.document_hash() != self.saved_hash
-            } else {
-                true
-            };
+            self.refresh_dirty();
         }
         if outcome.needs_repaint() {
             effects.push(Effect::Repaint);
         }
     }
 
-    /// Seal the undo run and request a save; the dirty flag waits for the
-    /// host's confirmation.
+    /// Recompute [`App::is_dirty`] from the save point.
+    ///
+    /// The length check is the cheap path: almost every edit changes the byte
+    /// length, so the full text is only materialized when a comparison could
+    /// actually succeed (undo to the save point, retyping deleted text).
+    fn refresh_dirty(&mut self) {
+        self.dirty =
+            self.state.byte_len() != self.saved_text.len() || self.state.text() != self.saved_text;
+    }
+
+    /// Seal the undo run and request a save.
+    ///
+    /// An untitled document asks the host for a path instead; the dirty flag
+    /// waits for the host's confirmation either way.
     fn save(&mut self, effects: &mut Vec<Effect>) {
         self.state.seal_history();
         match &self.path {
-            Some(path) => {
-                self.pending_save = Some(path.clone());
-                effects.push(Effect::Save(path.clone()));
-            }
-            None => {
-                let message = "No file path: Save As is not implemented".to_string();
-                self.error = Some(message.clone());
-                effects.push(Effect::ShowError(message));
-            }
+            Some(path) => self.begin_save(path.clone(), effects),
+            None => effects.push(Effect::SaveAsDialog),
         }
     }
 
-    /// Hash of the current document text (the savepoint comparison).
-    fn document_hash(&self) -> u64 {
-        text_hash(&self.state.text())
+    /// Start writing the document to `path`, unless a write is in flight.
+    ///
+    /// The path becomes the document's only once the host confirms; a failed
+    /// write leaves the document where it was.
+    fn begin_save(&mut self, path: PathBuf, effects: &mut Vec<Effect>) {
+        if self.pending_save.is_some() {
+            // One write in flight: the confirmation of the first one decides.
+            return;
+        }
+        self.pending_save = Some(PendingSave {
+            text: self.state.text(),
+            path: path.clone(),
+            next_path: None,
+        });
+        effects.push(Effect::Save(path));
     }
 
     // -- painting ----------------------------------------------------------
@@ -412,22 +544,31 @@ fn sane(value: f32) -> f32 {
     }
 }
 
-/// Whether the shell itself owns this key (Ctrl+S), before the view keymap.
-///
-/// Shared by [`App::handle`] and the Win32 host so the shortcut is decided in
-/// one place.
-pub fn is_shell_shortcut(key: KeyEvent) -> bool {
-    key.modifiers.ctrl && !key.modifiers.alt && matches!(key.key, Key::Char('s' | 'S'))
+/// A file command the shell owns before the view keymap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellAction {
+    /// Save the document (Ctrl+S).
+    Save,
+    /// Save to a new path (Ctrl+Shift+S).
+    SaveAs,
+    /// Open another file (Ctrl+O).
+    Open,
 }
 
-/// FNV-1a over `text`: the savepoint identity.
-fn text_hash(text: &str) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in text.bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+/// The shell shortcut a key press is, if any (Ctrl without Alt).
+///
+/// Shared by [`App::handle`] and the Win32 host so the shortcuts are decided in
+/// one place.
+pub fn shell_shortcut(key: KeyEvent) -> Option<ShellAction> {
+    if !key.modifiers.ctrl || key.modifiers.alt {
+        return None;
     }
-    hash
+    match key.key {
+        Key::Char('s' | 'S') if key.modifiers.shift => Some(ShellAction::SaveAs),
+        Key::Char('s' | 'S') => Some(ShellAction::Save),
+        Key::Char('o' | 'O') => Some(ShellAction::Open),
+        _ => None,
+    }
 }
 
 /// The title of a document at `path` with the given dirty flag.

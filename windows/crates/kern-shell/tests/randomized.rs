@@ -13,9 +13,9 @@
 
 mod common;
 
-use common::{app_with, markdown_document, plain_document};
+use common::{app_with, markdown_document, plain_document, scratch};
 use kern_core::rng::SplitMix64;
-use kern_shell::{App, Event};
+use kern_shell::{App, CloseChoice, Event};
 use kern_view::{Key, KeyEvent, MockMetrics, Modifiers};
 
 /// Replay the primitive edits of one event onto the reference model.
@@ -52,9 +52,17 @@ fn replay(model: &mut String, edits: &[kern_view::AppliedEdit], context: &str) {
 fn assert_plan(app: &App<MockMetrics>, context: &str) {
     let plan = app.paint_plan();
     let viewport = app.state().viewport();
+    // An empty document has no viewport line but still paints one caret line
+    // (an editor always shows where typing will go).
+    let empty_document_line = app.state().layout().line_count() == 0 && plan.height > 0.0;
+    let expected_lines = if empty_document_line {
+        1
+    } else {
+        viewport.lines.len()
+    };
     assert_eq!(
         plan.lines.len(),
-        viewport.lines.len(),
+        expected_lines,
         "{context}: one paint per visible line"
     );
     assert_eq!(plan.width, app.state().width(), "{context}: plan width");
@@ -182,7 +190,7 @@ fn seeded_reference_model_sequence() {
 }
 
 /// One random event from the full menu.
-fn random_event(rng: &mut SplitMix64) -> Event {
+fn random_event(rng: &mut SplitMix64, save_path: &std::path::Path) -> Event {
     const KEYS: &[Key] = &[
         Key::Left,
         Key::Right,
@@ -206,7 +214,8 @@ fn random_event(rng: &mut SplitMix64) -> Event {
         ctrl: rng.below(5) == 0,
         alt: rng.below(6) == 0,
     };
-    match rng.below(20) {
+    // One more than the highest arm: `below` is exclusive.
+    match rng.below(29) {
         0..=7 => {
             let mut text = String::new();
             for _ in 0..(1 + rng.below(3)) {
@@ -231,6 +240,21 @@ fn random_event(rng: &mut SplitMix64) -> Event {
         20 => Event::Saved,
         21 => Event::SaveFailed("simulated failure".into()),
         22 => Event::Quit,
+        23 => Event::OpenRequested,
+        24 => Event::OpenPath(None),
+        25 => Event::SaveAsRequested,
+        26 => Event::SaveAsPath(if rng.below(2) == 0 {
+            Some(save_path.to_path_buf())
+        } else {
+            None
+        }),
+        27 => Event::Close,
+        28 => Event::CloseConfirmed(match rng.below(3) {
+            0 => CloseChoice::Save,
+            1 => CloseChoice::Discard,
+            _ => CloseChoice::Cancel,
+        }),
+        // Exhaustiveness fallback for `usize`; `below(29)` covers 0..=28.
         _ => Event::Key(KeyEvent {
             key: Key::Char('z'),
             modifiers: Modifiers::CTRL,
@@ -241,12 +265,13 @@ fn random_event(rng: &mut SplitMix64) -> Event {
 #[test]
 fn seeded_event_soup_keeps_invariants_and_paint_plan() {
     let mut rng = SplitMix64::new(0x50AB_0017);
+    let save_path = scratch("event-soup-save.md");
     for seed in 0..3u64 {
         let document = markdown_document(&mut rng);
         let mut app = app_with(&document, 240.0, 120.0);
         let mut model = app.text();
         for step in 0..200 {
-            let event = random_event(&mut rng);
+            let event = random_event(&mut rng, &save_path);
             app.handle(event.clone());
             // `last_edits` describes the last *command*: only replay it when
             // this event actually ran one (an unbound key leaves the previous

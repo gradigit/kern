@@ -1,0 +1,346 @@
+//! Atomic file writes: a save must never truncate a good file.
+//!
+//! [`write_atomic`] writes the new contents to a sibling temp file, syncs it,
+//! and only then installs it over the target. A crash or error before the
+//! install leaves the original untouched.
+//!
+//! # Policy
+//!
+//! - **Identity.** The path is resolved first, so saving through a symlink
+//!   updates the file behind it instead of replacing the link. Hard links are
+//!   *not* preserved: a save replaces one directory entry, so another name for
+//!   the old inode keeps the old content (atomic replace and in-place update
+//!   are mutually exclusive). Special files (FIFOs, devices) are replaced by a
+//!   regular file; saving a document onto one is not a supported flow.
+//! - **Metadata.** On Unix the target's permission bits are applied to the
+//!   temp *before* the content is written, so a private file never widens. On
+//!   Windows `ReplaceFileW` keeps the target's ACLs, attributes and creation
+//!   time; a new file gets the usual defaults.
+//! - **Temps.** The temp name is short and fixed-width
+//!   (`.kern-save-<pid>-<counter>.tmp`), independent of the target name, so a
+//!   saveable name stays saveable. A write that fails removes its temp: retries
+//!   never accumulate copies of the document. A crash can still leave one.
+//! - **External changes** are not detected: the last writer wins. That is a
+//!   later unit (watching/reload), not hidden here.
+
+use std::fs::File;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Distinguishes temp files of concurrent writes within one process.
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Write `contents` to `path` atomically: a sibling temp file is written and
+/// synced, then installed over the target.
+///
+/// On error the target keeps its old contents (the install is the only step
+/// that touches it) and the temp file is removed.
+pub fn write_atomic(path: &Path, contents: &str) -> io::Result<()> {
+    let target = resolve(path);
+    let temp = temp_path(&target)?;
+    write_atomic_via(&target, &temp, contents)
+}
+
+/// Resolve the final path so a save writes through symlinks.
+///
+/// The file itself is resolved when it exists; for a new file (Save As) the
+/// parent directory is resolved and the name kept.
+fn resolve(path: &Path) -> PathBuf {
+    if let Ok(resolved) = std::fs::canonicalize(path) {
+        return resolved;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => {
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            match std::fs::canonicalize(parent) {
+                Ok(parent) => parent.join(name),
+                Err(_) => path.to_path_buf(),
+            }
+        }
+        _ => path.to_path_buf(),
+    }
+}
+
+/// The sibling temp path a write to `path` goes through.
+///
+/// It lives in the target's own directory so the final install stays on one
+/// filesystem (a cross-device rename is not atomic and can fail), and its name
+/// does not grow with the target's.
+fn temp_path(path: &Path) -> io::Result<PathBuf> {
+    if path.file_name().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} has no file name to save to", path.display()),
+        ));
+    }
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    Ok(parent.join(format!(
+        ".kern-save-{}-{}.tmp",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    )))
+}
+
+/// The write itself, with the temp path explicit so tests can force failures
+/// at each stage.
+fn write_atomic_via(path: &Path, temp: &Path, contents: &str) -> io::Result<()> {
+    let write = || -> io::Result<()> {
+        let mut file = File::create(temp)?;
+        // Protect the content like the file it will replace, before writing
+        // it: on Unix a 0600 document must not spend a moment at 0664.
+        #[cfg(unix)]
+        if let Ok(metadata) = std::fs::metadata(path) {
+            file.set_permissions(metadata.permissions())?;
+        }
+        file.write_all(contents.as_bytes())?;
+        // The data must be on disk before the install makes it visible:
+        // otherwise a crash can leave a renamed but empty file.
+        file.sync_all()
+    };
+    if let Err(error) = write().and_then(|()| install(temp, path)) {
+        // Bounded temp policy: a failed save does not accumulate copies.
+        let _ = std::fs::remove_file(temp);
+        return Err(error);
+    }
+    // The install is durable only after its directory is synced. Not
+    // representable on Windows; there the install's own error is what matters.
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(directory) = File::open(parent) {
+                // Best effort: the save already happened.
+                let _ = directory.sync_all();
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Install the written temp over the target.
+///
+/// On Windows an existing target is replaced with `ReplaceFileW`, which keeps
+/// its ACLs, attributes and creation time; elsewhere a rename replaces the
+/// directory entry.
+fn install(temp: &Path, path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    if path.exists() {
+        return replace_file(temp, path);
+    }
+    std::fs::rename(temp, path)
+}
+
+/// `ReplaceFileW`: replace `path` with `temp`, preserving the target's
+/// metadata.
+#[cfg(windows)]
+fn replace_file(temp: &Path, path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows_sys::Win32::Storage::FileSystem::{ReplaceFileW, REPLACEFILE_IGNORE_MERGE_ERRORS};
+
+    let wide = |path: &Path| -> Vec<u16> {
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let replaced = wide(path);
+    let replacement = wide(temp);
+    // SAFETY: both strings are NUL-terminated and live for the call; no
+    // backup file, exclusion or reserved data is requested.
+    let result = unsafe {
+        ReplaceFileW(
+            replaced.as_ptr(),
+            replacement.as_ptr(),
+            std::ptr::null(),
+            REPLACEFILE_IGNORE_MERGE_ERRORS,
+            std::ptr::null(),
+            std::ptr::null(),
+        )
+    };
+    if result == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A scratch directory for one test (never `/tmp`, never shared).
+    ///
+    /// Keyed by process id so a rerun starts fresh (the symlink test cannot
+    /// create a link over a previous run's).
+    fn scratch_dir(name: &str) -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("tmp")
+            .join("file-tests")
+            .join(format!("{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    /// The temp files left in `dir` by this helper.
+    fn temp_files_in(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .expect("read scratch dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".kern-save-"))
+            .collect()
+    }
+
+    #[test]
+    fn replaces_the_target_and_leaves_no_temp_file() {
+        let dir = scratch_dir("replace");
+        let path = dir.join("replace.md");
+        std::fs::write(&path, "old contents").expect("write fixture");
+        write_atomic(&path, "new contents").expect("atomic write");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new contents");
+        assert!(
+            temp_files_in(&dir).is_empty(),
+            "the temp is installed away: {:?}",
+            temp_files_in(&dir)
+        );
+    }
+
+    #[test]
+    fn creates_a_missing_file() {
+        let dir = scratch_dir("create");
+        let path = dir.join("created.md");
+        write_atomic(&path, "hello").expect("atomic write");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello");
+    }
+
+    #[test]
+    fn an_empty_document_is_written() {
+        let dir = scratch_dir("empty");
+        let path = dir.join("empty.md");
+        std::fs::write(&path, "was not empty").expect("write fixture");
+        write_atomic(&path, "").expect("atomic write");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    }
+
+    #[test]
+    fn a_failed_temp_write_leaves_the_original_intact() {
+        let dir = scratch_dir("temp-failure");
+        let path = dir.join("intact.md");
+        std::fs::write(&path, "original").expect("write fixture");
+        // The temp lives in a directory that does not exist: creating it fails
+        // before anything touches the target.
+        let temp = dir.join("no-such-dir").join("nested").join("temp.md");
+        let error = write_atomic_via(&path, &temp, "replacement").expect_err("write fails");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+    }
+
+    #[test]
+    fn a_failed_install_leaves_the_original_intact() {
+        let dir = scratch_dir("install-failure");
+        let target = dir.join("target-dir");
+        std::fs::create_dir_all(&target).expect("create directory target");
+        // The temp write succeeds, but a file cannot be installed over a
+        // directory: the last step fails.
+        let temp = dir.join("temp.md");
+        let error = write_atomic_via(&target, &temp, "replacement").expect_err("install fails");
+        assert!(target.is_dir(), "the original target is untouched: {error}");
+        assert!(!temp.exists(), "the failed write removes its temp");
+    }
+
+    #[test]
+    fn repeated_failures_do_not_accumulate_temps() {
+        let dir = scratch_dir("bounded");
+        let target = dir.join("target-dir");
+        std::fs::create_dir_all(&target).expect("create directory target");
+        let path = dir.join("document.md");
+        for _ in 0..3 {
+            let temp = temp_path(&path).unwrap();
+            assert!(write_atomic_via(&target, &temp, "document contents").is_err());
+        }
+        assert!(
+            temp_files_in(&dir).is_empty(),
+            "no copies accumulate: {:?}",
+            temp_files_in(&dir)
+        );
+    }
+
+    #[test]
+    fn a_path_without_a_file_name_is_rejected() {
+        let error = write_atomic(Path::new("/"), "x").expect_err("no file name");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn the_temp_file_is_a_short_sibling_of_the_target() {
+        let dir = scratch_dir("sibling");
+        let path = dir.join("sibling.md");
+        let temp = temp_path(&path).unwrap();
+        assert_eq!(temp.parent(), path.parent(), "same directory, same volume");
+        let name = temp.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(
+            name.starts_with(".kern-save-"),
+            "temp names the writer: {name}"
+        );
+        assert!(name.ends_with(".tmp"), "temp is recognisable: {name}");
+        assert!(
+            !name.contains("sibling"),
+            "the temp does not grow with the target name: {name}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_keeps_the_target_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch_dir("permissions");
+        let path = dir.join("private.md");
+        std::fs::write(&path, "old").expect("write fixture");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("restrict fixture");
+        write_atomic(&path, "new").expect("atomic write");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "a save keeps the file's protection");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_save_writes_through_a_symlink() {
+        let dir = scratch_dir("symlink");
+        let target = dir.join("real.md");
+        std::fs::write(&target, "old target").expect("write fixture");
+        let link = dir.join("link.md");
+        std::os::unix::fs::symlink(&target, &link).expect("create link");
+
+        write_atomic(&link, "new contents").expect("atomic write");
+
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link survives"
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "new contents");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_long_name_still_saves() {
+        let dir = scratch_dir("long-name");
+        let path = dir.join(format!("{}.md", "a".repeat(240)));
+        std::fs::write(&path, "old").expect("write fixture");
+        write_atomic(&path, "new").expect("a saveable name stays saveable");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+    }
+}

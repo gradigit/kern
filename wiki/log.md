@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-09] unit | KU-win-018 file lifecycle accepted
+- Dialogs, save-point dirty tracking, close/quit prompts (incl. WM_QUERYENDSESSION), atomic metadata-preserving writes, plus a Windows smoke script and CI workflow. S2 save/close/title races and metadata loss fixed after review. Windows-only paths type-checked, not run. 505 tests.
+
 ## [2026-12-09] unit | KU-win-017 Win32 shell M0 accepted
 - `kern-shell`: headless App state machine + paint plan, pure keymap, Win32/GDI host with resize coalescing, dirty guard and open/save. Type-checks for `x86_64-pc-windows-gnu` (not run on Windows). Three S2s (save-title drift, empty-document caret, unsaved-work loss) fixed after review. 471 tests.
 

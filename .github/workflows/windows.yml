@@ -1,0 +1,49 @@
+name: Windows
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    defaults:
+      run:
+        working-directory: windows
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          # The GNU target is checked from the same host: it compiles the
+          # cfg(windows) code exactly like the cross-check on Linux does.
+          targets: x86_64-pc-windows-gnu
+          components: clippy, rustfmt
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # kern-bench's variance-gate tests are timing sensitive and flake on
+      # shared runners (observed in review); the benchmark gate belongs on a
+      # dedicated machine. Everything else in the workspace runs here.
+      - name: Test
+        run: cargo test --workspace --exclude kern-bench --locked
+
+      - name: Check the GNU target
+        run: cargo check --workspace --target x86_64-pc-windows-gnu --locked
+
+      - name: Release build
+        run: cargo build --release --locked

@@ -7,36 +7,43 @@
 //! The VK -> key table and the `WM_*` map are the only untestable part of the
 //! shell, so they stay small and dumb.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr;
 
 use kern_view::{keymap, Key, KeyEvent, Modifiers, TextMetrics};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-    EndPaint, InvalidateRect, SelectObject, UpdateWindow, PAINTSTRUCT, SRCCOPY,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
+    DeleteObject, EndPaint, FillRect, InvalidateRect, SelectObject, UpdateWindow, HDC, PAINTSTRUCT,
+    SRCCOPY,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    CommDlgExtendedError, GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST,
+    OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 use windows_sys::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VK_A, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
-    VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_TAB, VK_UP, VK_Y,
-    VK_Z,
+    VK_LEFT, VK_MENU, VK_NEXT, VK_O, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_TAB, VK_UP,
+    VK_Y, VK_Z,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, LoadCursorW, MessageBoxW, PostQuitMessage, RegisterClassW,
+    GetWindowLongPtrW, IsWindow, LoadCursorW, MessageBoxW, PostQuitMessage, RegisterClassW,
     SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW,
-    CW_USEDEFAULT, GWLP_USERDATA, IDC_IBEAM, IDYES, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO,
-    MSG, SIZE_MINIMIZED, SW_SHOW, WHEEL_DELTA, WM_CHAR, WM_CLOSE, WM_CREATE, WM_DESTROY,
-    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN, WM_KILLFOCUS, WM_MOUSEWHEEL,
-    WM_PAINT, WM_SIZE, WM_SYSKEYDOWN, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    CW_USEDEFAULT, GWLP_USERDATA, IDC_IBEAM, IDNO, IDYES, MB_ICONERROR, MB_ICONWARNING, MB_OK,
+    MB_YESNO, MB_YESNOCANCEL, MSG, SIZE_MINIMIZED, SW_SHOW, WHEEL_DELTA, WM_CHAR, WM_CLOSE,
+    WM_CREATE, WM_DESTROY, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_MOUSEWHEEL, WM_PAINT, WM_QUERYENDSESSION, WM_SIZE, WM_SYSKEYDOWN, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW,
 };
 
-use crate::app::{is_shell_shortcut, App, Discard, Effect, Event};
+use crate::app::{shell_shortcut, App, CloseChoice, Discard, Effect, Event};
+use crate::file::write_atomic;
 use crate::gdi::{wide, GdiFont, GdiMetrics, GdiPainter, Theme};
 use crate::paint::Painter;
 
@@ -171,7 +178,7 @@ unsafe extern "system" fn wndproc(
             // plain letters must arrive as WM_CHAR text or they insert twice.
             if let Some(key) = key_from_vk(wparam as u16, modifiers.ctrl && !modifiers.alt) {
                 let event = KeyEvent { key, modifiers };
-                if is_shell_shortcut(event) || keymap(event).is_some() {
+                if shell_shortcut(event).is_some() || keymap(event).is_some() {
                     dispatch(hwnd, Event::Key(event));
                     return 0;
                 }
@@ -222,18 +229,43 @@ unsafe extern "system" fn wndproc(
             with_host(hwnd, |host| host.app.state_mut().seal_history());
             0
         }
+        WM_QUERYENDSESSION => {
+            // Windows is shutting down or logging off: protect unsaved work
+            // with the same prompt as WM_CLOSE. 1 allows the session to end,
+            // 0 vetoes it.
+            let dirty = with_host(hwnd, |host| host.app.is_dirty()).unwrap_or(false);
+            if !dirty {
+                1
+            } else {
+                match confirm_close(hwnd) {
+                    CloseChoice::Save => {
+                        // The host writes synchronously; a failed or cancelled
+                        // save leaves the document dirty and vetoes shutdown.
+                        dispatch(hwnd, Event::Save);
+                        if with_host(hwnd, |host| host.app.is_dirty()).unwrap_or(false) {
+                            0
+                        } else {
+                            1
+                        }
+                    }
+                    CloseChoice::Discard => 1,
+                    CloseChoice::Cancel => 0,
+                }
+            }
+        }
         WM_PAINT => {
             let mut paint: PAINTSTRUCT = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut paint);
             if !dc.is_null() {
-                with_host(hwnd, |host| paint_frame(dc, host));
+                with_host(hwnd, |host| paint_frame(hwnd, dc, host));
                 EndPaint(hwnd, &paint);
             }
             0
         }
         WM_ERASEBKGND => 1,
         WM_CLOSE => {
-            // Ask the app: it destroys the window (Effect::Quit) or asks first.
+            // Ask the app: it closes the window (`Effect::Close`) or asks
+            // save/discard/cancel first (`Effect::ConfirmClose`).
             dispatch(hwnd, Event::Close);
             0
         }
@@ -252,13 +284,19 @@ unsafe extern "system" fn wndproc(
 
 /// Draw one frame into the paint DC through a double buffer.
 ///
+/// The buffer is the whole client area, not the paint plan: during a coalesced
+/// resize the plan still describes the old size, and the strip a growing window
+/// exposed must be filled (the window class never erases its background).
+///
 /// # Safety
 ///
-/// `dc` must be a live paint device context.
-unsafe fn paint_frame(dc: windows_sys::Win32::Graphics::Gdi::HDC, host: &mut Host) {
+/// `hwnd` must be a live window and `dc` a live paint device context.
+unsafe fn paint_frame(hwnd: HWND, dc: HDC, host: &mut Host) {
     let plan = host.app.paint_plan();
-    let width = plan.width.ceil().max(1.0) as i32;
-    let height = plan.height.ceil().max(1.0) as i32;
+    let mut client = RECT::default();
+    GetClientRect(hwnd, &mut client);
+    let width = (client.right - client.left).max(1);
+    let height = (client.bottom - client.top).max(1);
     // Draw the whole frame into a memory DC, then blit it once, so a line
     // never flickers.
     let memory = CreateCompatibleDC(dc);
@@ -276,6 +314,16 @@ unsafe fn paint_frame(dc: windows_sys::Win32::Graphics::Gdi::HDC, host: &mut Hos
         DeleteDC(memory);
         return;
     }
+    // Background first: the plan may cover less than the client during a drag.
+    let background = CreateSolidBrush(host.theme.background);
+    let full = RECT {
+        left: 0,
+        top: 0,
+        right: width,
+        bottom: height,
+    };
+    FillRect(memory, &full, background);
+    DeleteObject(background);
     GdiPainter::new(memory, &host.font, &host.theme).paint(&plan);
     BitBlt(dc, 0, 0, width, height, memory, 0, 0, SRCCOPY);
     SelectObject(memory, previous);
@@ -343,11 +391,21 @@ unsafe fn dispatch(hwnd: HWND, event: Event) {
 
 /// Execute the effects of one event.
 ///
+/// Rule: no borrow of the host is held across an effect that pumps messages
+/// (file dialogs, message boxes). Each arm takes what it needs from the host
+/// first, then runs the blocking call.
+///
 /// # Safety
 ///
 /// `hwnd` must be a live window.
 unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
     for effect in effects {
+        // An effect may destroy the window (`Close`), and a recursive dispatch
+        // can do it before this loop resumes: never apply an effect to a dead
+        // window.
+        if IsWindow(hwnd) == 0 {
+            return;
+        }
         match effect {
             Effect::Repaint => {
                 InvalidateRect(hwnd, ptr::null(), 0);
@@ -361,7 +419,7 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
                     Some(text) => text,
                     None => return,
                 };
-                match std::fs::write(&path, text) {
+                match write_atomic(&path, &text) {
                     Ok(()) => dispatch(hwnd, Event::Saved),
                     Err(error) => {
                         dispatch(
@@ -374,25 +432,43 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
                     }
                 }
             }
-            Effect::ShowError(message) => message_box(hwnd, &message),
-            Effect::ConfirmDiscard(discard) => {
-                let message = match &discard {
-                    Discard::Open(path) => format!(
-                        "This document has unsaved changes.\n\nDiscard them and open {}?",
-                        path.display()
-                    ),
-                    Discard::Quit => {
-                        "This document has unsaved changes.\n\nDiscard them and quit?".to_string()
-                    }
-                };
-                if confirm(hwnd, &message) {
-                    match discard {
-                        Discard::Open(path) => dispatch(hwnd, Event::OpenDiscarding(path)),
-                        Discard::Quit => dispatch(hwnd, Event::Quit),
+            Effect::OpenDialog => match open_file_dialog(hwnd) {
+                Ok(path) => dispatch(hwnd, Event::OpenPath(path)),
+                Err(message) => {
+                    // A failed dialog is not a cancel: report it, then leave
+                    // the app unchanged as a cancel would.
+                    message_box(hwnd, &message);
+                    dispatch(hwnd, Event::OpenPath(None));
+                }
+            },
+            Effect::SaveAsDialog => {
+                let current =
+                    with_host(hwnd, |host| host.app.path().map(Path::to_path_buf)).flatten();
+                match save_file_dialog(hwnd, current.as_deref()) {
+                    Ok(path) => dispatch(hwnd, Event::SaveAsPath(path)),
+                    Err(message) => {
+                        message_box(hwnd, &message);
+                        dispatch(hwnd, Event::SaveAsPath(None));
                     }
                 }
             }
-            Effect::Quit => {
+            Effect::ShowError(message) => message_box(hwnd, &message),
+            Effect::ConfirmDiscard(discard) => match discard {
+                Discard::Open(path) => {
+                    let message = format!(
+                        "This document has unsaved changes.\n\nDiscard them and open {}?",
+                        path.display()
+                    );
+                    if confirm(hwnd, &message) {
+                        dispatch(hwnd, Event::OpenDiscarding(path));
+                    }
+                }
+            },
+            Effect::ConfirmClose => {
+                let choice = confirm_close(hwnd);
+                dispatch(hwnd, Event::CloseConfirmed(choice));
+            }
+            Effect::Close => {
                 DestroyWindow(hwnd);
             }
         }
@@ -431,6 +507,140 @@ unsafe fn confirm(hwnd: HWND, message: &str) -> bool {
     ) == IDYES
 }
 
+/// Ask save/discard/cancel before closing.
+///
+/// # Safety
+///
+/// `hwnd` must be a live window or null.
+unsafe fn confirm_close(hwnd: HWND) -> CloseChoice {
+    let message = wide("This document has unsaved changes.\n\nSave before closing?");
+    let caption = wide("Kern");
+    match MessageBoxW(
+        hwnd,
+        message.as_ptr(),
+        caption.as_ptr(),
+        MB_YESNOCANCEL | MB_ICONWARNING,
+    ) {
+        IDYES => CloseChoice::Save,
+        IDNO => CloseChoice::Discard,
+        // Cancel - and any dialog failure - keeps the window open.
+        _ => CloseChoice::Cancel,
+    }
+}
+
+/// Capacity of the file dialog buffer, in UTF-16 units: room for long paths.
+const DIALOG_BUFFER: usize = 32768;
+
+/// The common-dialog filter: Markdown first, then every file.
+fn file_filter() -> Vec<u16> {
+    // Double NUL terminated: `wide` supplies the final NUL after the last
+    // entry's own terminator.
+    wide("Markdown (*.md;*.markdown)\0*.md;*.markdown\0All files (*.*)\0*.*\0")
+}
+
+/// Put `path` at the start of a dialog buffer (truncated to fit).
+fn fill_buffer(buffer: &mut [u16], path: Option<&Path>) {
+    use std::os::windows::ffi::OsStrExt;
+
+    let Some(path) = path else {
+        return;
+    };
+    let mut units: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .take(buffer.len() - 1)
+        .collect();
+    // A cut inside a surrogate pair would make an ill-formed path.
+    if units
+        .last()
+        .is_some_and(|unit| (0xD800..0xDC00).contains(unit))
+    {
+        units.pop();
+    }
+    buffer[..units.len()].copy_from_slice(&units);
+}
+
+/// The path in a dialog buffer: up to the first NUL, `None` when empty.
+fn path_from_buffer(buffer: &[u16]) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+
+    let len = buffer.iter().position(|unit| *unit == 0)?;
+    if len == 0 {
+        return None;
+    }
+    Some(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len])))
+}
+
+/// Run the open dialog; `Some` is the chosen path, `Ok(None)` a user cancel.
+///
+/// # Safety
+///
+/// `hwnd` must be a live window or null.
+unsafe fn open_file_dialog(hwnd: HWND) -> Result<Option<PathBuf>, String> {
+    let mut buffer = [0u16; DIALOG_BUFFER];
+    let filter = file_filter();
+    let title = wide("Open");
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: filter.as_ptr(),
+        lpstrFile: buffer.as_mut_ptr(),
+        nMaxFile: buffer.len() as u32,
+        lpstrTitle: title.as_ptr(),
+        Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..OPENFILENAMEW::default()
+    };
+    if GetOpenFileNameW(&mut dialog) != 0 {
+        Ok(path_from_buffer(&buffer))
+    } else {
+        dialog_result()
+    }
+}
+
+/// Run the save-as dialog, prefilled with the current file; `Some` is the
+/// chosen path, `Ok(None)` a user cancel.
+///
+/// # Safety
+///
+/// `hwnd` must be a live window or null.
+unsafe fn save_file_dialog(hwnd: HWND, current: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    let mut buffer = [0u16; DIALOG_BUFFER];
+    fill_buffer(&mut buffer, current);
+    let filter = file_filter();
+    let title = wide("Save As");
+    let extension = wide("md");
+    let mut dialog = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: filter.as_ptr(),
+        lpstrFile: buffer.as_mut_ptr(),
+        nMaxFile: buffer.len() as u32,
+        lpstrTitle: title.as_ptr(),
+        lpstrDefExt: extension.as_ptr(),
+        Flags: OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        ..OPENFILENAMEW::default()
+    };
+    if GetSaveFileNameW(&mut dialog) != 0 {
+        Ok(path_from_buffer(&buffer))
+    } else {
+        dialog_result()
+    }
+}
+
+/// Classify a common dialog's 0 return: a real cancel or a dialog failure.
+///
+/// `CommDlgExtendedError` is 0 for a cancel and a `CDERR_*`/`FNERR_*` code for
+/// a failure (out of memory, invalid owner, buffer too small, bad template).
+fn dialog_result() -> Result<Option<PathBuf>, String> {
+    // SAFETY: plain query of this thread's last common-dialog error.
+    let code = unsafe { CommDlgExtendedError() };
+    if code == 0 {
+        Ok(None)
+    } else {
+        Err(format!("The file dialog failed (error {code:#x})."))
+    }
+}
+
 /// The modifier state of the current message.
 fn modifiers() -> Modifiers {
     // SAFETY: GetKeyState is a plain query of this thread's input state.
@@ -464,6 +674,7 @@ fn key_from_vk(vk: u16, shortcut: bool) -> Option<Key> {
         VK_TAB => Key::Tab,
         VK_ESCAPE => Key::Escape,
         VK_A if shortcut => Key::Char('a'),
+        VK_O if shortcut => Key::Char('o'),
         VK_S if shortcut => Key::Char('s'),
         VK_Y if shortcut => Key::Char('y'),
         VK_Z if shortcut => Key::Char('z'),
