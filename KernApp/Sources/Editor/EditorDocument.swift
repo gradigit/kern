@@ -27,25 +27,28 @@ final class EditorDocument: NSDocument {
     // MARK: - Reading
 
     override func read(from data: Data, ofType typeName: String) throws {
+        stringValue = try Self.decodeMarkdownText(from: data)
+    }
+
+    /// Decodes markdown file bytes using the same encoding fallbacks for every host
+    /// (the document app and the Quick Look preview extension).
+    nonisolated static func decodeMarkdownText(from data: Data) throws -> String {
         // Try UTF-8 first (the common case).
         if let content = String(data: data, encoding: .utf8) {
-            stringValue = content
-            return
+            return content
         }
         // Check for UTF-16 BOM before trying lossy single-byte encodings.
         if data.count >= 2 {
             let bom = (data[data.startIndex], data[data.startIndex + 1])
             if bom == (0xFF, 0xFE) || bom == (0xFE, 0xFF) {
                 if let content = String(data: data, encoding: .utf16) {
-                    stringValue = content
-                    return
+                    return content
                 }
             }
         }
         // Fall back to common single-byte encodings (isoLatin1 covers all 0-255 byte values).
         if let content = String(data: data, encoding: .isoLatin1) {
-            stringValue = content
-            return
+            return content
         }
         throw NSError(
             domain: NSOSStatusErrorDomain,

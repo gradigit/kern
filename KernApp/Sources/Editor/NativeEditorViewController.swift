@@ -509,13 +509,6 @@ final class NativeEditorViewController: NSViewController, NSTextViewDelegate, Na
     private let scrollView = NSScrollView()
     private let textView = NativeMarkdownTextView()
     private let minimumEditorHorizontalInset: CGFloat = 32
-    private struct TableOverflowAnalysis {
-        var widestLikelyTableRowCharacters: Int = 0
-        var widestLikelyTableColumnCount: Int = 0
-
-        static let empty = TableOverflowAnalysis()
-    }
-    private var tableOverflowAnalysis: TableOverflowAnalysis = .empty
     private var isHorizontalTableOverflowActive = false
 
     // Code block chrome (two independent overlays):
@@ -610,9 +603,14 @@ final class NativeEditorViewController: NSViewController, NSTextViewDelegate, Na
     private var lastUserScrollEventUptime: TimeInterval?
     private var isUserLiveScrolling: Bool = false
     private var renderGeneration: Int = 0
-    private let stagedOpenCharThreshold = 250_000
-    private let stagedOpenPrefixLineBudget = 900
-    private let stagedOpenPrefixCharBudget = 140_000
+    // Quick Look previews stage much earlier: only the first screen has to appear quickly, the
+    // panel is often dismissed within a second, and there is no typing to keep responsive.
+    private var stagedOpenCharThreshold: Int { isReadOnlyPreview ? Self.previewStagedOpenCharThreshold : 250_000 }
+    private var stagedOpenPrefixLineBudget: Int { isReadOnlyPreview ? Self.previewStagedOpenPrefixLineBudget : 900 }
+    private var stagedOpenPrefixCharBudget: Int { isReadOnlyPreview ? Self.previewStagedOpenPrefixCharBudget : 140_000 }
+    nonisolated static let previewStagedOpenCharThreshold = 64_000
+    nonisolated static let previewStagedOpenPrefixLineBudget = 400
+    nonisolated static let previewStagedOpenPrefixCharBudget = 32_000
     private let stagedOpenVeryLargeDocCharThreshold = 1_000_000
     private let stagedOpenVeryLargePrefixLineBudget = 220
     private let stagedOpenVeryLargePrefixCharBudget = 48_000
@@ -719,6 +717,11 @@ final class NativeEditorViewController: NSViewController, NSTextViewDelegate, Na
     /// Called when Markdown changes due to user editing.
     var onContentChanged: ((String) -> Void)?
 
+    /// Read-only presentation used by the Quick Look preview extension. Set before the view loads.
+    /// Text stays selectable/copyable and links stay clickable, but nothing mutates the document:
+    /// no editing, undo, spell checking, checkbox toggles, hybrid syntax reveal, export, or outline sidebar.
+    var isReadOnlyPreview = false
+
     override func loadView() {
         let container = NSView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
         container.setAccessibilityIdentifier("NativeEditor.Container")
@@ -780,9 +783,9 @@ final class NativeEditorViewController: NSViewController, NSTextViewDelegate, Na
         textView.nativeDelegate = self
         textView.delegate = self
         textView.setAccessibilityIdentifier("NativeEditor.TextView")
-        textView.isEditable = true
+        textView.isEditable = !isReadOnlyPreview
         textView.isSelectable = true
-        textView.allowsUndo = ProcessInfo.processInfo.environment["KERN_TEST_DISABLE_UNDO"] == "1" ? false : true
+        textView.allowsUndo = isReadOnlyPreview || ProcessInfo.processInfo.environment["KERN_TEST_DISABLE_UNDO"] == "1" ? false : true
         textView.isRichText = true
         // Required for NSTextAttachment rendering (images, mermaid, block math, thematic breaks).
         // When false, TextKit shows fallback replacement glyphs instead of attachment cells.
@@ -794,8 +797,8 @@ final class NativeEditorViewController: NSViewController, NSTextViewDelegate, Na
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.isAutomaticTextReplacementEnabled = false
-        textView.isAutomaticSpellingCorrectionEnabled = true
-        textView.isContinuousSpellCheckingEnabled = true
+        textView.isAutomaticSpellingCorrectionEnabled = !isReadOnlyPreview
+        textView.isContinuousSpellCheckingEnabled = !isReadOnlyPreview
         textView.isAutomaticLinkDetectionEnabled = false
         textView.onHoverCodeBlockRangeChanged = { [weak self] range in
             self?.handleCodeBlockHoverRangeChanged(range)
@@ -924,7 +927,7 @@ final class NativeEditorViewController: NSViewController, NSTextViewDelegate, Na
 
     private func applyHeadingOutlineVisibility(animated: Bool) {
         let hasHeadings = !headingOutlineEntries.isEmpty
-        let shouldShow = headingOutlineVisiblePreference && hasHeadings
+        let shouldShow = headingOutlineVisiblePreference && hasHeadings && !isReadOnlyPreview
         let targetWidth: CGFloat = shouldShow ? headingOutlinePreferredWidth : 0
 
         headingOutlineContainer.isHidden = !shouldShow
@@ -944,6 +947,12 @@ final class NativeEditorViewController: NSViewController, NSTextViewDelegate, Na
     }
 
     private func rebuildHeadingOutlineFromStorage() {
+        if isReadOnlyPreview {
+            // Hidden sidebar in previews: no heading scan, just keep the container hidden.
+            headingOutlineEntries = []
+            applyHeadingOutlineVisibility(animated: false)
+            return
+        }
         guard let storage = textView.textStorage else {
             headingOutlineEntries = []
             headingOutlineTableView.reloadData()
@@ -982,6 +991,10 @@ final class NativeEditorViewController: NSViewController, NSTextViewDelegate, Na
 
     private func scheduleHeadingOutlineRefresh() {
         if isRunningKernPerformanceTests {
+            return
+        }
+        // The outline sidebar never shows in a read-only preview; skip the whole-document heading scan.
+        if isReadOnlyPreview {
             return
         }
 
@@ -1152,55 +1165,6 @@ final class NativeEditorViewController: NSViewController, NSTextViewDelegate, Na
         let maxWidth = NativeEditorAppearance.readableMaxWidth()
         let idealCenteredInset = floor((viewportWidth - maxWidth) / 2)
         return max(minimumEditorHorizontalInset, idealCenteredInset)
-    }
-
-    private func desiredHorizontalTableOverflowWidth(viewportWidth: CGFloat) -> CGFloat {
-        guard NativeEditorAppearance.tableOverflowMode() == .horizontal else { return viewportWidth }
-        guard tableOverflowAnalysis.widestLikelyTableRowCharacters > 0 else { return viewportWidth }
-
-        let baseFont = NativeEditorAppearance.baseFont()
-        let averageGlyphWidth = max(6.2, baseFont.pointSize * 0.56)
-        let estimatedRowWidth = CGFloat(tableOverflowAnalysis.widestLikelyTableRowCharacters) * averageGlyphWidth
-        let columnBonus = CGFloat(tableOverflowAnalysis.widestLikelyTableColumnCount) * 56
-        let desired = estimatedRowWidth + columnBonus + 96
-
-        let minWidth = max(viewportWidth, 920)
-        let clamped = min(4_800, max(minWidth, desired))
-        return clamped
-    }
-
-    private func rebuildTableOverflowAnalysis(markdown: String) {
-        let newlineSet = CharacterSet.newlines
-        var inFence = false
-        var analysis = TableOverflowAnalysis.empty
-
-        markdown.enumerateSubstrings(in: markdown.startIndex..<markdown.endIndex, options: .byLines) { line, _, _, _ in
-            guard let line else { return }
-            let trimmed = line.trimmingCharacters(in: newlineSet.union(.whitespaces))
-
-            if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
-                inFence.toggle()
-                return
-            }
-            if inFence || trimmed.isEmpty { return }
-
-            let pipeCount = line.reduce(into: 0) { count, ch in
-                if ch == "|" { count += 1 }
-            }
-            guard pipeCount >= 2 else { return }
-            let looksLikeTableRow =
-                trimmed.hasPrefix("|")
-                || trimmed.hasSuffix("|")
-                || trimmed.contains(" | ")
-                || trimmed.contains("| ")
-                || trimmed.contains(" |")
-            guard looksLikeTableRow else { return }
-
-            analysis.widestLikelyTableRowCharacters = max(analysis.widestLikelyTableRowCharacters, line.utf16.count)
-            analysis.widestLikelyTableColumnCount = max(analysis.widestLikelyTableColumnCount, max(1, pipeCount - 1))
-        }
-
-        tableOverflowAnalysis = analysis
     }
 
     func isHorizontalTableOverflowActiveForTesting() -> Bool {
@@ -1493,7 +1457,6 @@ final class NativeEditorViewController: NSViewController, NSTextViewDelegate, Na
         let referenceDefinitions = useStagedOpen
             ? NativeMarkdownCodec.collectReferenceDefinitions(in: markdown)
             : nil
-        rebuildTableOverflowAnalysis(markdown: markdown)
 
         wow.beginOpenReady()
         wow.beginViewportSemanticReady()
@@ -2062,6 +2025,7 @@ final class NativeEditorViewController: NSViewController, NSTextViewDelegate, Na
     // MARK: - Checkbox Toggle
 
     func nativeTextViewToggleCheckbox(at characterIndex: Int) {
+        guard !isReadOnlyPreview else { return }
         guard let storage = textView.textStorage, characterIndex < storage.length else { return }
 
         // Preserve semantic attributes that might be stored only on the checkbox character
@@ -2920,7 +2884,7 @@ final class NativeEditorViewController: NSViewController, NSTextViewDelegate, Na
     }
 
     private func maybeApplyHybridInlineExpansionForSelection() {
-        if !syntaxVisibilityMode.isHybridCaretSyntaxMode {
+        if isReadOnlyPreview || !syntaxVisibilityMode.isHybridCaretSyntaxMode {
             collapseHybridInlineExpansionIfNeeded()
             return
         }
@@ -3279,6 +3243,7 @@ final class NativeEditorViewController: NSViewController, NSTextViewDelegate, Na
     }
 
     private func updateSpellcheckBehaviorForSelection() {
+        guard !isReadOnlyPreview else { return }
         guard let storage = textView.textStorage, storage.length > 0 else {
             if spellingSuppressedForCodeBlock {
                 spellingSuppressedForCodeBlock = false
@@ -4119,6 +4084,7 @@ final class NativeEditorViewController: NSViewController, NSTextViewDelegate, Na
     // MARK: - Export
 
     private func scheduleExport() {
+        guard !isReadOnlyPreview else { return }
         hasUnexportedChanges = true
 
         if disablesDebouncedExportsForTesting {

@@ -1,10 +1,6 @@
 import AppKit
 import UniformTypeIdentifiers
 
-extension Notification.Name {
-    static let nativeEditorPreferencesDidChange = Notification.Name("NativeEditorPreferencesDidChange")
-}
-
 @MainActor
 final class NativeEditorPreferencesWindowController: NSWindowController, NSTextFieldDelegate {
     private struct Choice {
