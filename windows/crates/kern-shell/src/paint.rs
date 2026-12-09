@@ -9,6 +9,8 @@
 use kern_core::StyleSet;
 use kern_view::Rect;
 
+use crate::app::FindField;
+
 /// An 8-bit sRGB color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Color {
@@ -161,12 +163,21 @@ pub struct FindStrip {
     pub height: f32,
     /// The query text, as typed.
     pub query: String,
+    /// The replacement text, as typed.
+    pub replace: String,
+    /// Whether the replacement row is shown (Ctrl+H).
+    pub replace_visible: bool,
+    /// The focused field, when the bar owns the keyboard.
+    pub field: Option<FindField>,
     /// Number of matches (the capped count).
     pub match_count: usize,
     /// Whether the match list hit the cap: `match_count` is a lower bound.
     pub truncated: bool,
     /// Zero-based index of the active match, if any.
     pub active: Option<usize>,
+    /// A one-line message (e.g. a refused replace-all), drawn instead of the
+    /// plain count.
+    pub status: Option<String>,
 }
 
 /// Everything one frame draws.

@@ -96,6 +96,17 @@ pub enum Event {
     FindClose,
     /// Replace the find query with this text (the host's edit control changed).
     FindQueryChanged(String),
+    /// Show or hide the replacement row and focus it (Ctrl+H).
+    FindToggleReplace,
+    /// Replace the replacement field with this text (the host's edit control
+    /// changed).
+    FindReplaceChanged(String),
+    /// Replace the active match with the replacement text (Alt+R / Enter in
+    /// the replacement field).
+    FindReplaceOne,
+    /// Replace every match with the replacement text, as one undo step
+    /// (Alt+A). Refused with a strip message when the match list is capped.
+    FindReplaceAll,
     /// Select the next match, wrapping (Enter).
     FindNext,
     /// Select the previous match, wrapping (Shift+Enter).
@@ -210,12 +221,21 @@ pub enum Discard {
     Open(PathBuf),
 }
 
-/// The find bar's headless state: query, matches, active match and the
-/// selection to restore when it closes.
+/// Which field of the find bar owns typing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FindField {
+    /// The search query.
+    Query,
+    /// The replacement text.
+    Replace,
+}
+
+/// The find bar's headless state: query, replacement, matches, active match,
+/// field focus and the selection to restore when it closes.
 ///
 /// The Win32 host has no child edit control in M0: while the bar is focused
-/// every printable key edits the query, so the whole interaction is testable
-/// without a window.
+/// every printable key edits the focused field, so the whole interaction is
+/// testable without a window.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FindBar {
     state: FindState,
@@ -227,8 +247,19 @@ pub struct FindBar {
     pre_find_selection: Selection,
     /// The document revision the pre-find selection belongs to.
     pre_find_revision: u64,
-    /// Whether the query field has keyboard focus (the editor does not).
+    /// Whether the find bar owns the keyboard (the editor does not).
     focused: bool,
+    /// Which field typing goes to while the bar is focused.
+    field: FindField,
+    /// The replacement text.
+    replace: String,
+    /// Whether the replacement row is shown (Ctrl+H toggles it).
+    replace_visible: bool,
+    /// A one-line message shown by the strip (e.g. a refused replace-all).
+    status: Option<String>,
+    /// The source range the last replace-one inserted, so a following
+    /// replace never wraps into its own output.
+    last_replacement: Option<Range<usize>>,
     /// Document text cached across keystrokes; refilled only when stale.
     haystack: String,
     /// The cached text no longer matches the document.
@@ -247,6 +278,26 @@ impl FindBar {
     /// The query text.
     pub fn query(&self) -> &str {
         &self.state.query().text
+    }
+
+    /// The replacement text.
+    pub fn replace(&self) -> &str {
+        &self.replace
+    }
+
+    /// Whether the replacement row is shown.
+    pub fn replace_visible(&self) -> bool {
+        self.replace_visible
+    }
+
+    /// The field typing goes to while the bar is focused.
+    pub fn field(&self) -> FindField {
+        self.field
+    }
+
+    /// The strip's status message, if one is set.
+    pub fn status(&self) -> Option<&str> {
+        self.status.as_deref()
     }
 
     /// Number of matches of the current query (capped).
@@ -269,7 +320,7 @@ impl FindBar {
         self.editor_height
     }
 
-    /// Whether the query field has keyboard focus.
+    /// Whether the find bar owns the keyboard.
     pub fn is_focused(&self) -> bool {
         self.focused
     }
@@ -591,14 +642,26 @@ impl<M: TextMetrics + Clone> App<M> {
         self.find.as_ref()
     }
 
-    /// Whether the find bar is open and its query field has keyboard focus.
+    /// Whether the find bar is open and owns the keyboard.
     pub fn find_focused(&self) -> bool {
         self.find.as_ref().is_some_and(|find| find.focused)
     }
 
-    /// Height of the find strip in pixels: one line of text plus padding.
+    /// Which find field owns typing while the bar is focused.
+    pub fn find_field(&self) -> Option<FindField> {
+        self.find.as_ref().map(|find| find.field)
+    }
+
+    /// Height of the find strip in pixels: one line of text per row (query,
+    /// plus replacement when shown) and padding.
     pub fn find_strip_height(&self) -> f32 {
-        self.state.metrics().line_height() + FIND_STRIP_PADDING
+        self.strip_height(self.find.as_ref().is_some_and(|find| find.replace_visible))
+    }
+
+    /// The height the strip would have with `replace_visible` rows.
+    fn strip_height(&self, replace_visible: bool) -> f32 {
+        let rows = if replace_visible { 2.0 } else { 1.0 };
+        self.state.metrics().line_height() * rows + FIND_STRIP_PADDING
     }
 
     /// The document height in pixels: the scrollable extent.
@@ -661,6 +724,10 @@ impl<M: TextMetrics + Clone> App<M> {
             Event::FindOpen => self.open_find(&mut effects),
             Event::FindClose => self.close_find(&mut effects),
             Event::FindQueryChanged(text) => self.set_find_query(text, &mut effects),
+            Event::FindToggleReplace => self.toggle_replace(&mut effects),
+            Event::FindReplaceChanged(text) => self.set_find_replace(text, &mut effects),
+            Event::FindReplaceOne => self.replace_one(&mut effects),
+            Event::FindReplaceAll => self.replace_all(&mut effects),
             Event::FindNext => self.find_step(true, &mut effects),
             Event::FindPrev => self.find_step(false, &mut effects),
             Event::Save => self.save(&mut effects),
@@ -811,6 +878,7 @@ impl<M: TextMetrics + Clone> App<M> {
         }
         match shell_shortcut(key) {
             Some(ShellAction::Find) => self.open_find(effects),
+            Some(ShellAction::Replace) => self.toggle_replace(effects),
             Some(ShellAction::Save) => self.save(effects),
             Some(ShellAction::SaveAs) => effects.push(Effect::SaveAsDialog),
             Some(ShellAction::Open) => effects.push(Effect::OpenDialog),
@@ -826,18 +894,22 @@ impl<M: TextMetrics + Clone> App<M> {
         }
     }
 
-    /// One key press while the find query field has focus.
+    /// One key press while the find bar has focus.
     ///
-    /// Plain characters and Backspace edit the query, Enter/Shift+Enter walk
-    /// the matches, Escape closes and restores the selection. File shortcuts
-    /// still work; every other key is swallowed so it cannot edit the document
+    /// Plain characters and Backspace edit the focused field (query or
+    /// replacement), Enter walks the matches (query) or replaces one
+    /// (replacement), Tab switches fields, Alt+R replaces one, Alt+A replaces
+    /// all, Escape closes and restores the selection. File shortcuts still
+    /// work; every other key is swallowed so it cannot edit the document
     /// behind the bar.
     fn handle_find_key(&mut self, key: KeyEvent, effects: &mut Vec<Effect>) {
         match shell_shortcut(key) {
             Some(ShellAction::Find) => {
-                if let Some(find) = &mut self.find {
-                    find.focused = true;
-                }
+                self.find_focus_with(false, effects);
+                return;
+            }
+            Some(ShellAction::Replace) => {
+                self.toggle_replace(effects);
                 return;
             }
             Some(ShellAction::Save) => {
@@ -858,14 +930,26 @@ impl<M: TextMetrics + Clone> App<M> {
         match key.key {
             Key::Escape => self.close_find(effects),
             Key::Enter if key.modifiers.shift => self.find_step(false, effects),
+            Key::Enter if self.find_field() == Some(FindField::Replace) => {
+                self.replace_one(effects)
+            }
             Key::Enter => self.find_step(true, effects),
+            Key::Tab => self.cycle_find_field(effects),
             Key::Backspace if key.modifiers.ctrl && !key.modifiers.alt => {
                 self.pop_find_word(effects);
             }
             Key::Backspace if !key.modifiers.ctrl && !key.modifiers.alt => {
-                self.pop_find_query(effects);
+                self.pop_find_field(effects);
             }
             Key::Backspace => {}
+            // Alt without Ctrl is the chord; Ctrl+Alt is AltGr text and falls
+            // through to the character branch.
+            Key::Char('r' | 'R') if key.modifiers.alt && !key.modifiers.ctrl => {
+                self.replace_one(effects)
+            }
+            Key::Char('a' | 'A') if key.modifiers.alt && !key.modifiers.ctrl => {
+                self.replace_all(effects)
+            }
             Key::Char(ch) => {
                 let alt_gr = key.modifiers.ctrl && key.modifiers.alt;
                 let plain = !key.modifiers.ctrl && !key.modifiers.alt;
@@ -897,10 +981,18 @@ impl<M: TextMetrics + Clone> App<M> {
     fn handle_mouse(&mut self, mouse: MouseEvent, effects: &mut Vec<Effect>) {
         if self.find.is_some() {
             // The strip owns the bottom of the client area: a click there
-            // focuses the query field instead of hitting the document.
-            if mouse.y >= self.state.viewport_height() {
+            // focuses the row it hit instead of hitting the document.
+            let strip_y = self.state.viewport_height();
+            if mouse.y >= strip_y {
+                let line_height = self.state.metrics().line_height();
+                let second_row = mouse.y >= strip_y + line_height + FIND_STRIP_PADDING / 2.0;
                 if let Some(find) = &mut self.find {
                     find.focused = true;
+                    find.field = if find.replace_visible && second_row {
+                        FindField::Replace
+                    } else {
+                        FindField::Query
+                    };
                 }
                 if mouse.kind == MouseKind::Up {
                     self.drag_anchor = None;
@@ -913,6 +1005,7 @@ impl<M: TextMetrics + Clone> App<M> {
                 // open and Ctrl+F focuses it again.
                 if let Some(find) = &mut self.find {
                     find.focused = false;
+                    find.last_replacement = None;
                 }
             }
         }
@@ -1067,14 +1160,18 @@ impl<M: TextMetrics + Clone> App<M> {
     /// Open the find bar (or refocus it), shrinking the editor viewport by the
     /// strip height. The selection at this moment is kept for Escape.
     fn open_find(&mut self, effects: &mut Vec<Effect>) {
-        if let Some(find) = &mut self.find {
-            find.focused = true;
-            effects.push(Effect::Repaint);
+        self.open_find_with(false, effects);
+    }
+
+    /// Open the find bar, optionally with the replacement row shown.
+    fn open_find_with(&mut self, replace_visible: bool, effects: &mut Vec<Effect>) {
+        if self.find.is_some() {
+            self.find_focus_with(replace_visible, effects);
             return;
         }
         let pre_find_selection = self.state.selection();
         let editor_height = self.state.viewport_height();
-        let strip = self.find_strip_height();
+        let strip = self.strip_height(replace_visible);
         let outcome = self
             .state
             .apply(Command::SetViewportHeight((editor_height - strip).max(0.0)));
@@ -1087,11 +1184,92 @@ impl<M: TextMetrics + Clone> App<M> {
             pre_find_selection,
             pre_find_revision: self.state.index().revision(),
             focused: true,
+            field: if replace_visible {
+                FindField::Replace
+            } else {
+                FindField::Query
+            },
+            replace: String::new(),
+            replace_visible,
+            status: None,
+            last_replacement: None,
             haystack: String::new(),
             haystack_stale: true,
             anchor_pending: true,
         });
         effects.push(Effect::Repaint);
+    }
+
+    /// Focus the bar (and the replacement row when `show_replace`), adjusting
+    /// the editor viewport when the row appears.
+    fn find_focus_with(&mut self, show_replace: bool, effects: &mut Vec<Effect>) {
+        let Some(find) = &mut self.find else {
+            return;
+        };
+        find.focused = true;
+        if show_replace {
+            find.field = FindField::Replace;
+            if !find.replace_visible {
+                find.replace_visible = true;
+                self.resize_find_strip(effects);
+            }
+        } else {
+            find.field = FindField::Query;
+        }
+        effects.push(Effect::Repaint);
+    }
+
+    /// Show or hide the replacement row (Ctrl+H), focusing it when shown.
+    fn toggle_replace(&mut self, effects: &mut Vec<Effect>) {
+        if self.find.is_none() {
+            self.open_find_with(true, effects);
+            return;
+        }
+        let Some(find) = &mut self.find else {
+            return;
+        };
+        find.focused = true;
+        find.replace_visible = !find.replace_visible;
+        find.field = if find.replace_visible {
+            FindField::Replace
+        } else {
+            FindField::Query
+        };
+        self.resize_find_strip(effects);
+        effects.push(Effect::Repaint);
+    }
+
+    /// Move typing between the query and replacement fields (Tab), showing the
+    /// replacement row when it first gets focus.
+    fn cycle_find_field(&mut self, effects: &mut Vec<Effect>) {
+        let Some(find) = &mut self.find else {
+            return;
+        };
+        find.focused = true;
+        let was_visible = find.replace_visible;
+        find.field = match find.field {
+            FindField::Query => FindField::Replace,
+            FindField::Replace => FindField::Query,
+        };
+        if find.field == FindField::Replace {
+            find.replace_visible = true;
+        }
+        if find.replace_visible != was_visible {
+            self.resize_find_strip(effects);
+        }
+        effects.push(Effect::Repaint);
+    }
+
+    /// Re-apply the editor viewport height for the current strip height.
+    fn resize_find_strip(&mut self, effects: &mut Vec<Effect>) {
+        let strip = self.find_strip_height();
+        let Some(editor_height) = self.find.as_ref().map(|find| find.editor_height) else {
+            return;
+        };
+        let outcome = self
+            .state
+            .apply(Command::SetViewportHeight((editor_height - strip).max(0.0)));
+        self.note_outcome(outcome, effects);
     }
 
     /// Close the find bar, restore the editor viewport and the selection from
@@ -1126,8 +1304,10 @@ impl<M: TextMetrics + Clone> App<M> {
         if self.find.is_none() {
             return;
         }
+        let find = self.find.as_mut().expect("checked above");
+        find.status = None;
+        find.last_replacement = None;
         if text.is_empty() {
-            let find = self.find.as_mut().expect("checked above");
             find.state.set_query_text("", "", DEFAULT_MATCH_CAP);
             find.anchor_pending = true;
             effects.push(Effect::Repaint);
@@ -1138,6 +1318,16 @@ impl<M: TextMetrics + Clone> App<M> {
         find.state
             .set_query_text(&text, &find.haystack, DEFAULT_MATCH_CAP);
         find.anchor_pending = true;
+        effects.push(Effect::Repaint);
+    }
+
+    /// Replace the replacement text (the strip shows it).
+    fn set_find_replace(&mut self, text: String, effects: &mut Vec<Effect>) {
+        let Some(find) = &mut self.find else {
+            return;
+        };
+        find.replace = text;
+        find.status = None;
         effects.push(Effect::Repaint);
     }
 
@@ -1155,41 +1345,164 @@ impl<M: TextMetrics + Clone> App<M> {
         find.haystack_stale = false;
     }
 
-    /// Append typed text to the find query (control characters are dropped:
-    /// the query is one line).
+    /// The text of the focused find field.
+    fn find_field_text(&self) -> Option<String> {
+        let find = self.find.as_ref()?;
+        Some(match find.field {
+            FindField::Query => find.state.query().text.clone(),
+            FindField::Replace => find.replace.clone(),
+        })
+    }
+
+    /// Replace the focused find field's text.
+    fn set_find_field_text(&mut self, text: String, effects: &mut Vec<Effect>) {
+        match self.find_field() {
+            Some(FindField::Query) => self.set_find_query(text, effects),
+            Some(FindField::Replace) => self.set_find_replace(text, effects),
+            None => {}
+        }
+    }
+
+    /// Append typed text to the focused find field (control characters are
+    /// dropped: both fields are one line).
     fn append_find_text(&mut self, text: &str, effects: &mut Vec<Effect>) {
-        let Some(find) = &self.find else {
+        let Some(mut value) = self.find_field_text() else {
             return;
         };
-        let mut query = find.state.query().text.clone();
-        query.extend(text.chars().filter(|ch| !ch.is_control()));
-        self.set_find_query(query, effects);
+        value.extend(text.chars().filter(|ch| !ch.is_control()));
+        self.set_find_field_text(value, effects);
     }
 
-    /// Remove the last character of the find query.
-    fn pop_find_query(&mut self, effects: &mut Vec<Effect>) {
-        let Some(find) = &self.find else {
+    /// Remove the last character of the focused find field.
+    fn pop_find_field(&mut self, effects: &mut Vec<Effect>) {
+        let Some(mut value) = self.find_field_text() else {
             return;
         };
-        let mut query = find.state.query().text.clone();
-        query.pop();
-        self.set_find_query(query, effects);
+        value.pop();
+        self.set_find_field_text(value, effects);
     }
 
-    /// Remove the last word of the find query (Ctrl+Backspace): trailing
-    /// whitespace first, then the word before it.
+    /// Remove the last word of the focused find field (Ctrl+Backspace):
+    /// trailing whitespace first, then the word before it.
     fn pop_find_word(&mut self, effects: &mut Vec<Effect>) {
+        let Some(mut value) = self.find_field_text() else {
+            return;
+        };
+        while value.chars().last().is_some_and(char::is_whitespace) {
+            value.pop();
+        }
+        while value.chars().last().is_some_and(|ch| !ch.is_whitespace()) {
+            value.pop();
+        }
+        self.set_find_field_text(value, effects);
+    }
+
+    /// Replace the active match with the replacement text.
+    ///
+    /// If no match is active yet, the first match from the caret is selected
+    /// first (like Enter) - never wrapping into text a previous replace just
+    /// inserted. The edit is a `ReplaceRange` over the exact match range (one
+    /// undo step), not a normalized selection, so a match inside a widget or a
+    /// CRLF pair is replaced as matched. Afterwards the selection covers the
+    /// replaced region and the active match is the first match after it.
+    fn replace_one(&mut self, effects: &mut Vec<Effect>) {
+        if self
+            .find
+            .as_ref()
+            .is_none_or(|find| find.state.query().is_empty())
+        {
+            return;
+        }
+        self.ensure_find_haystack();
+        if self
+            .find
+            .as_ref()
+            .is_some_and(|find| find.state.active_index().is_none())
+        {
+            let avoid = self
+                .find
+                .as_ref()
+                .and_then(|find| find.last_replacement.clone());
+            match avoid {
+                Some(avoid) => {
+                    let advanced = self.find.as_mut().is_some_and(|find| {
+                        find.state.next_from_avoiding(avoid.end, avoid).is_some()
+                    });
+                    if !advanced {
+                        return;
+                    }
+                }
+                None => self.find_step(true, effects),
+            }
+        }
+        let Some(find) = &mut self.find else {
+            return;
+        };
+        let Some(replacement) = kern_view::replace_one(
+            &mut find.state,
+            &find.haystack,
+            &find.replace,
+            DEFAULT_MATCH_CAP,
+        ) else {
+            return;
+        };
+        find.anchor_pending = false;
+        find.status = None;
+        let inserted = replacement.range.start..replacement.range.start + replacement.text.len();
+        // Show the match being replaced (and make it the undo target); the
+        // edit itself is the exact source range, never this selection.
+        self.state.set_selection(Selection::new(
+            Caret::before(replacement.range.start),
+            Caret::after(replacement.range.end),
+        ));
+        let outcome = self.state.apply(Command::ReplaceRange {
+            range: replacement.range,
+            text: replacement.text,
+        });
+        self.note_outcome(outcome, effects);
+        self.state.set_selection(Selection::new(
+            Caret::before(inserted.start),
+            Caret::after(inserted.end),
+        ));
+        let find = self.find.as_mut().expect("checked above");
+        find.last_replacement = Some(inserted);
+        effects.push(Effect::Repaint);
+    }
+
+    /// Replace every match with the replacement text as one undo step.
+    ///
+    /// Refused with a strip message when the match list is capped: replacing
+    /// only the visible 10k of an unknown total would silently leave the rest.
+    /// The status reports what actually happened (an identity replacement is
+    /// no edit and keeps the selection).
+    fn replace_all(&mut self, effects: &mut Vec<Effect>) {
         let Some(find) = &self.find else {
             return;
         };
-        let mut query = find.state.query().text.clone();
-        while query.chars().last().is_some_and(char::is_whitespace) {
-            query.pop();
+        if find.state.query().is_empty() || find.state.match_count() == 0 {
+            return;
         }
-        while query.chars().last().is_some_and(|ch| !ch.is_whitespace()) {
-            query.pop();
+        if find.state.truncated() {
+            let find = self.find.as_mut().expect("checked above");
+            find.status = Some("Too many matches: narrow the query to replace all".to_string());
+            effects.push(Effect::Repaint);
+            return;
         }
-        self.set_find_query(query, effects);
+        let query = find.state.query().clone();
+        let replacement = find.replace.clone();
+        let count = find.state.match_count();
+        let outcome = self.state.apply(Command::ReplaceAll { query, replacement });
+        self.note_outcome(outcome, effects);
+        let find = self.find.as_mut().expect("checked above");
+        find.last_replacement = None;
+        find.status = Some(if !outcome.document_changed {
+            "Nothing to replace".to_string()
+        } else if count == 1 {
+            "Replaced 1 match".to_string()
+        } else {
+            format!("Replaced {count} matches")
+        });
+        effects.push(Effect::Repaint);
     }
 
     /// Select the next (`next`) or previous match, wrapping.
@@ -1198,6 +1511,7 @@ impl<M: TextMetrics + Clone> App<M> {
         let Some(find) = &mut self.find else {
             return;
         };
+        find.last_replacement = None;
         let range = if find.anchor_pending {
             // First step after a query change starts from the caret, not
             // from match 0 (or from the match the previous query left behind).
@@ -1451,9 +1765,13 @@ impl<M: TextMetrics + Clone> App<M> {
             y: viewport.height,
             height: self.find_strip_height(),
             query: find.state.query().text.clone(),
+            replace: find.replace.clone(),
+            replace_visible: find.replace_visible,
+            field: find.focused.then_some(find.field),
             match_count: find.state.match_count(),
             truncated: find.state.truncated(),
             active: find.state.active_index(),
+            status: find.status.clone(),
         });
         PaintPlan {
             width: self.state.width(),
@@ -1675,6 +1993,8 @@ pub enum ShellAction {
     Paste,
     /// Open (or refocus) the find bar (Ctrl+F).
     Find,
+    /// Show or hide the find bar's replacement row (Ctrl+H).
+    Replace,
 }
 
 /// The shell shortcut a key press is, if any (Ctrl without Alt).
@@ -1693,6 +2013,7 @@ pub fn shell_shortcut(key: KeyEvent) -> Option<ShellAction> {
         Key::Char('x' | 'X') => Some(ShellAction::Cut),
         Key::Char('v' | 'V') => Some(ShellAction::Paste),
         Key::Char('f' | 'F') => Some(ShellAction::Find),
+        Key::Char('h' | 'H') => Some(ShellAction::Replace),
         _ => None,
     }
 }

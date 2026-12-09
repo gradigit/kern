@@ -39,6 +39,14 @@
 //! [`FindState`] owns a query, its matches and an active match index. `next` /
 //! `prev` move the active match with wrapping, `select_active` reports the
 //! active range for a caller to turn into a selection.
+//!
+//! # Replacement
+//!
+//! [`replace_all`] matches on the **original** text and substitutes every
+//! match once: a replacement is never searched again, so replacing `a` with
+//! `aa` cannot cascade. [`replace_one`] replaces the active match and moves the
+//! active index past the inserted text, so a replacement containing the query
+//! does not immediately re-match itself.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -352,6 +360,21 @@ impl FindState {
     /// replaced-end), which plain [`next`](Self::next) cannot express because
     /// it always continues from the active index.
     pub fn next_from(&mut self, offset: usize) -> Option<Range<usize>> {
+        self.next_from_avoiding(offset, offset..offset)
+    }
+
+    /// [`next_from`](Self::next_from) that never lands on a match overlapping
+    /// `avoid`.
+    ///
+    /// `avoid` is the text a replacement just inserted: wrapping must not
+    /// re-match the replacement's own output. A candidate overlapping
+    /// `avoid` leaves no active match (`None`) instead of wrapping into it;
+    /// matches entirely before or after it still wrap normally.
+    pub fn next_from_avoiding(
+        &mut self,
+        offset: usize,
+        avoid: Range<usize>,
+    ) -> Option<Range<usize>> {
         if self.matches.is_empty() {
             self.active = None;
             return None;
@@ -362,6 +385,11 @@ impl FindState {
         } else {
             index
         };
+        let candidate = &self.matches[index];
+        if candidate.start < avoid.end && candidate.end > avoid.start {
+            self.active = None;
+            return None;
+        }
         self.active = Some(index);
         self.matches.get(index).cloned()
     }
@@ -382,6 +410,123 @@ impl FindState {
         self.active = Some(index);
         self.matches.get(index).cloned()
     }
+}
+
+/// One replacement to apply to the editor: put `text` at `range`.
+///
+/// Returned by [`replace_one`]; `range` is a source byte range of the text the
+/// replacement was computed against (always on char boundaries).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replacement {
+    /// The matched source range to replace.
+    pub range: Range<usize>,
+    /// The replacement text (may be empty: a deletion).
+    pub text: String,
+}
+
+/// The result of [`replace_all`] over one document text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplaceResult {
+    /// The text with every (capped) match replaced.
+    pub text: String,
+    /// How many matches were replaced.
+    pub replaced: usize,
+    /// Whether more matches existed beyond `cap`: the text then holds a
+    /// partial replacement of the first `cap` matches, and the caller decides
+    /// whether to apply it or refuse.
+    pub truncated: bool,
+}
+
+/// Replace every match of `query` in `text` with `replacement`.
+///
+/// Matches are computed on the **original** `text` and applied exactly once
+/// each, so the output is never searched: replacing `a` with `aa` in `aaa`
+/// gives `aaaaaa`, not an unbounded cascade. The result equals applying the
+/// matches right-to-left with [`String::replace_range`] on the original text
+/// (earlier ranges stay valid); this implementation assembles the same string
+/// in one left-to-right pass, which is O(text) instead of O(matches * text).
+///
+/// At most `cap` matches are replaced ([`DEFAULT_MATCH_CAP`] is the editor's
+/// cap); `truncated` reports that the list was cut. An empty query replaces
+/// nothing.
+pub fn replace_all(text: &str, query: &FindQuery, replacement: &str, cap: usize) -> ReplaceResult {
+    let (matches, truncated) = search(text, query, cap);
+    let mut result = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for range in &matches {
+        result.push_str(&text[cursor..range.start]);
+        result.push_str(replacement);
+        cursor = range.end;
+    }
+    result.push_str(&text[cursor..]);
+    ReplaceResult {
+        text: result,
+        replaced: matches.len(),
+        truncated,
+    }
+}
+
+/// Replace the active match of `state` in `text` with `replacement`.
+///
+/// `text` must be the haystack `state` was computed against; the active range
+/// is checked against it (it must be a match of the query in `text`) and a
+/// mismatch returns `None` instead of replacing unrelated source. The returned
+/// [`Replacement`] is what the caller applies to its document - by source
+/// range, not by turning it into a selection (a selection normalizes to widget
+/// and CRLF edges and can cover more than the match). `state` is updated to
+/// the **resulting** text with the active match advanced to the first match
+/// starting at or after the end of the inserted replacement, wrapping only to
+/// a match that does not overlap the inserted text (so a replacement
+/// containing the query is never immediately re-matched).
+///
+/// Returns `None` when no match is active, the active range is not valid in
+/// `text`, or `text` does not start with a match there; the state is then
+/// unchanged.
+pub fn replace_one(
+    state: &mut FindState,
+    text: &str,
+    replacement: &str,
+    cap: usize,
+) -> Option<Replacement> {
+    let range = state.active_range()?;
+    let matched = text.get(range.clone())?;
+    // Cheap necessary condition: the range must start with a match of the
+    // query. A stale or unrelated caller text usually fails here. The range
+    // end cannot be fully verified from the slice alone; debug builds check the
+    // full match list of the prefix.
+    let starts_with_match = find_matches(matched, &state.query, 1)
+        .first()
+        .is_some_and(|m| m.start == 0);
+    if !starts_with_match {
+        return None;
+    }
+    debug_assert!(
+        {
+            let prefix = &text[..range.end];
+            let probe = FindState::new(
+                state.query.clone(),
+                prefix,
+                state.matches.len().saturating_add(1),
+            );
+            probe.matches.contains(&range)
+        },
+        "replace_one: {range:?} is not a match of {:?} in the given text",
+        state.query
+    );
+    let offset = range.start + replacement.len();
+    let mut replaced = String::with_capacity(text.len() - range.len() + replacement.len());
+    replaced.push_str(&text[..range.start]);
+    replaced.push_str(replacement);
+    replaced.push_str(&text[range.end..]);
+    let (matches, truncated) = search(&replaced, &state.query, cap);
+    state.matches = matches;
+    state.truncated = truncated;
+    state.active = None;
+    state.next_from_avoiding(offset, range.start..offset);
+    Some(Replacement {
+        range,
+        text: replacement.to_string(),
+    })
 }
 
 /// Search with a truncation signal: one extra match is requested to tell a

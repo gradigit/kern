@@ -36,8 +36,8 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_A, VK_BACK, VK_C, VK_CONTROL,
-    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_O,
-    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_TAB, VK_UP, VK_V, VK_X, VK_Y, VK_Z,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F, VK_H, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_O,
+    VK_PRIOR, VK_R, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_TAB, VK_UP, VK_V, VK_X, VK_Y, VK_Z,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
@@ -196,9 +196,10 @@ unsafe extern "system" fn wndproc(
             // does not bind (Escape, Enter, Backspace...), so the app sees
             // them before DefWindowProc would swallow them.
             let find_open = with_host(hwnd, |host| host.app.find().is_some()).unwrap_or(false);
-            // Letters only reach the keymap as Ctrl shortcuts (without Alt);
-            // plain letters must arrive as WM_CHAR text or they insert twice.
-            if let Some(key) = key_from_vk(wparam as u16, modifiers.ctrl && !modifiers.alt) {
+            // Letters only reach the keymap as Ctrl or Alt chords (never as
+            // AltGr, whose text arrives through WM_CHAR); plain letters must
+            // arrive as WM_CHAR text or they insert twice.
+            if let Some(key) = key_from_vk(wparam as u16, modifiers) {
                 let event = KeyEvent { key, modifiers };
                 if find_open || shell_shortcut(event).is_some() || keymap(event).is_some() {
                     dispatch(hwnd, Event::Key(event));
@@ -800,9 +801,11 @@ fn modifiers() -> Modifiers {
 /// Translate a virtual-key code into a [`Key`], when it is a key the keymap can
 /// decide without the character message.
 ///
-/// Letters are only translated when `shortcut` (Ctrl without Alt): a plain
-/// letter must reach `WM_CHAR` as text, or it would insert twice.
-fn key_from_vk(vk: u16, shortcut: bool) -> Option<Key> {
+/// Letters are only translated for a Ctrl or Alt chord (exactly one of the
+/// two): a plain letter - and an AltGr (Ctrl+Alt) letter - must reach
+/// `WM_CHAR` as text, or it would insert twice.
+fn key_from_vk(vk: u16, modifiers: Modifiers) -> Option<Key> {
+    let shortcut = modifiers.ctrl ^ modifiers.alt;
     Some(match vk {
         VK_LEFT => Key::Left,
         VK_RIGHT => Key::Right,
@@ -820,7 +823,9 @@ fn key_from_vk(vk: u16, shortcut: bool) -> Option<Key> {
         VK_A if shortcut => Key::Char('a'),
         VK_C if shortcut => Key::Char('c'),
         VK_F if shortcut => Key::Char('f'),
+        VK_H if shortcut => Key::Char('h'),
         VK_O if shortcut => Key::Char('o'),
+        VK_R if shortcut => Key::Char('r'),
         VK_S if shortcut => Key::Char('s'),
         VK_V if shortcut => Key::Char('v'),
         VK_X if shortcut => Key::Char('x'),

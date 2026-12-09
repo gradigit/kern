@@ -2,6 +2,8 @@
 
 use std::ops::Range;
 
+use crate::find::FindQuery;
+
 /// One caret motion.
 ///
 /// Motions never edit the document; they move the caret (and, through
@@ -99,6 +101,35 @@ pub enum Command {
     Indent,
     /// Remove up to four leading spaces from the caret's source line.
     Outdent,
+    /// Replace source `range` with `text` as one undoable edit.
+    ///
+    /// Unlike [`Insert`](Self::Insert) this edits the exact source range: it
+    /// does not go through selection normalization, so a range inside an
+    /// atomic widget or a CRLF pair is replaced as asked, not widened to the
+    /// widget's or line break's edges. `range` is clamped to the document and
+    /// snapped to char boundaries; the caret ends after the inserted text.
+    ReplaceRange {
+        /// Source byte range to replace.
+        range: Range<usize>,
+        /// What to put there (empty deletes).
+        text: String,
+    },
+    /// Replace every match of `query` with `replacement` as one undoable edit.
+    ///
+    /// Matches are computed on the document as it is (never on the output), so
+    /// a replacement containing the query does not cascade. The whole document
+    /// is one primitive edit: one undo restores the exact original text and
+    /// selection, redo restores the parked caret. At most
+    /// [`DEFAULT_MATCH_CAP`](crate::DEFAULT_MATCH_CAP) matches are handled; a
+    /// match list that would hit the cap is refused (no edit) rather than
+    /// partially applied - [`crate::replace_all`] exposes the truncation
+    /// signal for a caller that wants to report it.
+    ReplaceAll {
+        /// What to search for.
+        query: FindQuery,
+        /// What to put at every match (empty deletes).
+        replacement: String,
+    },
     /// Undo one grouped step.
     Undo,
     /// Redo one undone step.

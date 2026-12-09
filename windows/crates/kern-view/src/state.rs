@@ -10,6 +10,7 @@ use kern_layout::{LayoutEngine, LayoutView, MockMetrics, Point, Rect, TextMetric
 
 use crate::caret::{Caret, Selection};
 use crate::command::{Command, Composition, CopyFlavor, EditOutcome, Motion};
+use crate::find::FindQuery;
 use crate::history::{AppliedEdit, EditRecord, GroupKind, History};
 
 /// The editor state machine: one document, one layout, one caret and
@@ -410,6 +411,10 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     pub fn apply(&mut self, command: Command) -> EditOutcome {
         let mut outcome = EditOutcome::default();
         self.last_edits.clear();
+        // Undo restores a recorded selection verbatim: it was legal in the
+        // document being restored, and re-normalizing its anchor here would
+        // drift it (F-AR-002).
+        let restoring = matches!(command, Command::Undo);
         let edit = matches!(
             command,
             Command::Insert(_)
@@ -423,6 +428,8 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 | Command::Join
                 | Command::Indent
                 | Command::Outdent
+                | Command::ReplaceRange { .. }
+                | Command::ReplaceAll { .. }
         );
         let follow = matches!(
             command,
@@ -440,6 +447,8 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 | Command::Join
                 | Command::Indent
                 | Command::Outdent
+                | Command::ReplaceRange { .. }
+                | Command::ReplaceAll { .. }
                 | Command::Undo
                 | Command::Redo
                 | Command::SetWidth(_)
@@ -465,6 +474,12 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             Command::Join => self.join(&mut outcome),
             Command::Indent => self.indent(&mut outcome),
             Command::Outdent => self.outdent(&mut outcome),
+            Command::ReplaceRange { range, text } => {
+                self.replace_source(range, &text, GroupKind::None, &mut outcome);
+            }
+            Command::ReplaceAll { query, replacement } => {
+                self.replace_all(&query, &replacement, &mut outcome)
+            }
             Command::Undo => self.undo(&mut outcome),
             Command::Redo => self.redo(&mut outcome),
             Command::SealHistory => {}
@@ -505,8 +520,13 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         }
         self.sync_layout(&mut outcome);
         // The reveal moved with the caret: re-check the selection ends against
-        // the final layout before anything else can act on them.
-        self.settle_selection();
+        // the final layout before anything else can act on them. An undo
+        // restores a recorded selection that was legal in the restored
+        // document, and a command that changed nothing must not touch the
+        // selection either, so both keep it verbatim.
+        if !restoring && outcome.needs_repaint() {
+            self.settle_selection();
+        }
         if follow && self.follow_caret() {
             outcome.viewport_changed = true;
         }
@@ -1482,6 +1502,21 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         group: GroupKind,
         outcome: &mut EditOutcome,
     ) -> Option<Range<usize>> {
+        self.replace_source_parked(range, replacement, group, None, outcome)
+    }
+
+    /// [`replace_source`](Self::replace_source) with an optional caret override
+    /// for the recorded post-edit position (`park`): redo restores it, so a
+    /// whole-document edit can park where the user should continue instead of
+    /// at the document end.
+    fn replace_source_parked(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+        group: GroupKind,
+        park: Option<usize>,
+        outcome: &mut EditOutcome,
+    ) -> Option<Range<usize>> {
         let end = self.doc_end();
         let buffer = self.index.text_buffer();
         let start = range.start.min(end);
@@ -1512,11 +1547,14 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         self.composition = None;
 
         let inserted = replacement.chars().count();
-        let raw_caret = Caret::before(
-            self.index
-                .text_buffer()
-                .char_to_byte(char_range.start + inserted),
-        );
+        let raw_caret = match park {
+            Some(offset) => Caret::before(offset.min(self.doc_end())),
+            None => Caret::before(
+                self.index
+                    .text_buffer()
+                    .char_to_byte(char_range.start + inserted),
+            ),
+        };
         // Normalize against the *new* document before the one layout build:
         // the edited block's fresh map is enough, the rest of the layout is
         // stale anyway.
@@ -1771,6 +1809,29 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         if range.start < range.end {
             self.replace_source(range, "", GroupKind::None, outcome);
         }
+    }
+
+    /// Replace every match of `query` with `replacement` as one undoable edit.
+    ///
+    /// Matches are computed on the document as it is now
+    /// ([`DEFAULT_MATCH_CAP`](crate::DEFAULT_MATCH_CAP) bounds them), so the
+    /// replacement never re-matches its own output. The edit replaces the
+    /// whole document in one primitive edit: one undo step restores the exact
+    /// original text and selection, redo restores the caret parked at the
+    /// first match. A match list that would be truncated is refused (no edit),
+    /// and an identity replacement is a no-op that keeps the selection.
+    fn replace_all(&mut self, query: &FindQuery, replacement: &str, outcome: &mut EditOutcome) {
+        let text = self.text();
+        let result =
+            crate::find::replace_all(&text, query, replacement, crate::find::DEFAULT_MATCH_CAP);
+        if result.replaced == 0 || result.truncated || result.text == text {
+            return;
+        }
+        let first = crate::find::find_matches(&text, query, 1)
+            .first()
+            .map_or(0, |range| range.start);
+        let end = self.doc_end();
+        self.replace_source_parked(0..end, &result.text, GroupKind::None, Some(first), outcome);
     }
 
     /// Insert four spaces at the start of the caret's source line.

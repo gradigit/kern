@@ -23,6 +23,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 
+use crate::app::FindField;
 use crate::paint::{Color, PaintPlan, Painter, Style};
 
 /// Nominal font height in pixels at 96 DPI.
@@ -420,46 +421,80 @@ impl Painter for GdiPainter<'_> {
                 DeleteObject(background);
                 SelectObject(self.dc, self.font.handle());
                 SetTextColor(self.dc, self.theme.text);
+                let rows = if strip.replace_visible { 2.0 } else { 1.0 };
+                let row_height = ((strip.height - 8.0) / rows).max(1.0);
+                let top = strip.y.round() as i32 + 4;
+                let right = plan.width.ceil() as i32 - 8;
+                let marker = |field: FindField| {
+                    if strip.field == Some(field) {
+                        "> "
+                    } else {
+                        "  "
+                    }
+                };
                 let query: String = strip.query.chars().take(80).collect();
-                let label = format!("Find: {query}");
-                let units: Vec<u16> = label.encode_utf16().collect();
-                TextOutW(
+                draw_text(
                     self.dc,
                     8,
-                    strip.y.round() as i32 + 4,
-                    units.as_ptr(),
-                    units.len() as i32,
+                    top,
+                    &format!("{}Find: {query}", marker(FindField::Query)),
                 );
                 let count = if strip.truncated {
                     format!("{}+", strip.match_count)
                 } else {
                     strip.match_count.to_string()
                 };
-                let status = if strip.query.is_empty() {
-                    String::new()
-                } else if strip.match_count == 0 {
-                    "No results".to_string()
-                } else {
-                    match strip.active {
-                        Some(index) => format!("{}/{}", index + 1, count),
-                        None => format!("{count} matches"),
+                let status = strip.status.clone().unwrap_or_else(|| {
+                    if strip.query.is_empty() {
+                        String::new()
+                    } else if strip.match_count == 0 {
+                        "No results".to_string()
+                    } else {
+                        match strip.active {
+                            Some(index) => format!("{}/{}", index + 1, count),
+                            None => format!("{count} matches"),
+                        }
                     }
-                };
+                });
                 if !status.is_empty() {
-                    let units: Vec<u16> = status.encode_utf16().collect();
-                    let mut size = SIZE::default();
-                    GetTextExtentPoint32W(self.dc, units.as_ptr(), units.len() as i32, &mut size);
-                    TextOutW(
+                    draw_right(self.dc, right, top, &status);
+                }
+                if strip.replace_visible {
+                    let row = top + row_height.round() as i32;
+                    let replace: String = strip.replace.chars().take(80).collect();
+                    draw_text(
                         self.dc,
-                        plan.width.ceil() as i32 - size.cx - 8,
-                        strip.y.round() as i32 + 4,
-                        units.as_ptr(),
-                        units.len() as i32,
+                        8,
+                        row,
+                        &format!("{}Replace: {replace}", marker(FindField::Replace)),
                     );
+                    draw_right(self.dc, right, row, "Alt+R one  Alt+A all");
                 }
             }
             SelectObject(self.dc, previous);
         }
+    }
+}
+
+/// Draw one line of `text` at (`x`, `y`) with the font and color already
+/// selected into `dc`.
+fn draw_text(dc: HDC, x: i32, y: i32, text: &str) {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    // SAFETY: `dc` is the painter's live device context and `units` is a valid
+    // slice for the duration of the call.
+    unsafe {
+        TextOutW(dc, x, y, units.as_ptr(), units.len() as i32);
+    }
+}
+
+/// Draw `text` right-aligned, ending at `right`.
+fn draw_right(dc: HDC, right: i32, y: i32, text: &str) {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut size = SIZE::default();
+    // SAFETY: as `draw_text`; `size` is a valid out pointer.
+    unsafe {
+        GetTextExtentPoint32W(dc, units.as_ptr(), units.len() as i32, &mut size);
+        TextOutW(dc, right - size.cx, y, units.as_ptr(), units.len() as i32);
     }
 }
 

@@ -24,8 +24,8 @@ pub mod gdi;
 pub mod win32;
 
 pub use app::{
-    shell_shortcut, App, CloseChoice, Discard, Effect, Event, FindBar, MouseEvent, MouseKind,
-    ScrollBarEvent, ScrollMetrics, ShellAction,
+    shell_shortcut, App, CloseChoice, Discard, Effect, Event, FindBar, FindField, MouseEvent,
+    MouseKind, ScrollBarEvent, ScrollMetrics, ShellAction,
 };
 pub use encoding::{
     decode, decode_file, detect_line_ending, encode, encode_with_encoding, DecodedFile, Encoding,

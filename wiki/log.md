@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-10] unit | KU-win-022 replace accepted
+- Replace/replace-all with a replacement field, exact-range replace-one, and non-cascading replace-all as one undo step. Widget/CRLF corruption in replace-one and undo selection drift fixed after review. 653 tests.
+
 ## [2026-12-10] unit | KU-win-021 find bar accepted
 - Smart-case matching, next/prev wrap, hit painting, viewport strip. Review found the case-insensitive path used ~92 MB per keystroke; a streaming KMP scan cut it to ~0.3-0.5 ms and +384 kB on the 3.8 MB fixture. 608 tests.
 
