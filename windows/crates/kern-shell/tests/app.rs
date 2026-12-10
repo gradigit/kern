@@ -101,7 +101,7 @@ fn open_type_move_undo_save_resize_scroll() {
     });
     assert!(repaints(&effects));
     assert_eq!(app.state().width(), 200.0);
-    assert_eq!(app.state().viewport_height(), 60.0);
+    assert_eq!(app.state().viewport_height(), 60.0 - app.status_height());
 
     // A zero height hides everything but the width still applies.
     app.handle(Event::Resize {

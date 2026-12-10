@@ -1,32 +1,38 @@
 # kern-shell paint-plan golden v1
 # Regenerate: cd windows && KERN_REGENERATE_GOLDEN=1 cargo test -p kern-shell --test paint_plan_golden -- --ignored regenerate_paint_plan_golden
 == scenario showcase
-plan width=480 height=400
+plan width=480 height=376
 palette #ffffff #1e1e1e #6b6b6b #0066cc #008080 #785aa0 #000000 #3399ff #ffee8c #ffaa3c #f2f2f2 #1e1e1e
 find none
-line 0 y=0 height=20 baseline=15 caret_visible=false caret=none
+status x=0 y=376 width=480 height=24
+ item label=file value="Untitled"
+ item label=position value="Ln 20, Col 1"
+ item label=selection value="517 sel"
+ item label=encoding value="UTF-8"
+ item label=eol value="LF"
+line 0 y=-4 height=20 baseline=15 caret_visible=false caret=none
  run x=0 width=32 style=text text="Kern"
-line 1 y=20 height=20 baseline=15 caret_visible=false caret=none
+line 1 y=16 height=20 baseline=15 caret_visible=false caret=none
  run x=0 width=448 style=text text="A fully native macOS WYSIWYG Markdown editor built with "
-line 2 y=40 height=20 baseline=15 caret_visible=false caret=none
+line 2 y=36 height=20 baseline=15 caret_visible=false caret=none
  run x=0 width=440 style=text text="Swift, AppKit, and TextKit — no Electron, no Tauri, no "
-line 3 y=60 height=20 baseline=15 caret_visible=false caret=none
+line 3 y=56 height=20 baseline=15 caret_visible=false caret=none
  run x=0 width=64 style=text text="WebView."
-line 4 y=80 height=20 baseline=15 caret_visible=false caret=none
+line 4 y=76 height=20 baseline=15 caret_visible=false caret=none
  run x=0 width=192 style=text text="[!NOTE] Native by design"
-line 5 y=100 height=20 baseline=15 caret_visible=false caret=none
+line 5 y=96 height=20 baseline=15 caret_visible=false caret=none
  run x=0 width=104 style=text text="Open a local "
  run x=104 width=24 style=text:code text=".md"
  run x=128 width=352 style=text text=" file, edit the rendered document directly, "
-line 6 y=120 height=20 baseline=15 caret_visible=false caret=none
+line 6 y=116 height=20 baseline=15 caret_visible=false caret=none
  run x=0 width=360 style=text text="and save deterministic Markdown back to disk."
-line 7 y=140 height=20 baseline=15 caret_visible=false caret=none
+line 7 y=136 height=20 baseline=15 caret_visible=false caret=none
  run x=0 width=120 style=text text="WYSIWYG editing"
  sel x=0 width=120
-line 8 y=160 height=20 baseline=15 caret_visible=false caret=none
+line 8 y=156 height=20 baseline=15 caret_visible=false caret=none
  run x=0 width=464 style=text text="Kern keeps Markdown semantics visible through rich native "
  sel x=0 width=464
-line 9 y=180 height=20 baseline=15 caret_visible=false caret=none
+line 9 y=176 height=20 baseline=15 caret_visible=false caret=none
  run x=0 width=48 style=text text="text: "
  run x=48 width=32 style=text:strong text="bold"
  run x=80 width=16 style=text text=", "
@@ -39,45 +45,43 @@ line 9 y=180 height=20 baseline=15 caret_visible=false caret=none
  run x=392 width=40 style=text:link text="links"
  run x=432 width=48 style=text text=", and "
  sel x=0 width=480
-line 10 y=200 height=20 baseline=15 caret_visible=false caret=none
+line 10 y=196 height=20 baseline=15 caret_visible=false caret=none
  run x=0 width=248 style=text text="local images all edit in place."
  sel x=0 width=248
-line 11 y=220 height=20 baseline=15 caret_visible=false caret=none
+line 11 y=216 height=20 baseline=15 caret_visible=false caret=none
  run x=0 width=152 style=text text="Draft release notes"
  sel x=0 width=152
-line 12 y=240 height=20 baseline=15 caret_visible=false caret=none
+line 12 y=236 height=20 baseline=15 caret_visible=false caret=none
  run x=0 width=184 style=text text="Verify checksum sidecar"
  sel x=0 width=184
-line 13 y=260 height=20 baseline=15 caret_visible=false caret=none
+line 13 y=256 height=20 baseline=15 caret_visible=false caret=none
  run x=0 width=208 style=text text="Capture README screenshots"
  sel x=0 width=208
-line 14 y=280 height=20 baseline=15 caret_visible=false caret=none
+line 14 y=276 height=20 baseline=15 caret_visible=false caret=none
  run x=0 width=448 style=text text="Ordered task support keeps numbered checklists readable."
  sel x=0 width=448
-line 15 y=300 height=20 baseline=15 caret_visible=false caret=none
+line 15 y=296 height=20 baseline=15 caret_visible=false caret=none
  run x=0 width=448 style=text text="Kern can preserve extension syntax when you want richer "
  sel x=0 width=448
-line 16 y=320 height=20 baseline=15 caret_visible=false caret=none
+line 16 y=316 height=20 baseline=15 caret_visible=false caret=none
  run x=0 width=96 style=text text="local notes."
  sel x=0 width=96
-line 17 y=340 height=20 baseline=15 caret_visible=false caret=none
+line 17 y=336 height=20 baseline=15 caret_visible=false caret=none
  run x=0 width=472 style=text text="Export settings decide how portable the Markdown should be."
  sel x=0 width=472
-line 18 y=360 height=20 baseline=15 caret_visible=true caret=0,360,1,20
+line 18 y=356 height=20 baseline=15 caret_visible=true caret=0,356,1,20
  run x=0 width=24 style=text:marker text="## "
  run x=24 width=160 style=text text="Rich Markdown blocks"
-line 19 y=380 height=20 baseline=15 caret_visible=false caret=none
- run x=0 width=8 style=text:marker text="|"
- run x=8 width=72 style=text text=" Feature "
- run x=80 width=8 style=text:marker text="|"
- run x=88 width=136 style=text text=" Native behavior "
- run x=224 width=8 style=text:marker text="|"
- run x=232 width=128 style=text text=" Why it matters "
- run x=360 width=8 style=text:marker text="|"
 == scenario find
-plan width=480 height=212
+plan width=480 height=188
 palette #ffffff #1e1e1e #6b6b6b #0066cc #008080 #785aa0 #000000 #3399ff #ffee8c #ffaa3c #f2f2f2 #1e1e1e
-find y=212 height=28 query="Kern" replace="" replace_visible=false field=Some(Query) match_count=6 truncated=false active=None status=None
+find y=188 height=28 query="Kern" replace="" replace_visible=false field=Some(Query) match_count=6 truncated=false active=None status=None
+status x=0 y=216 width=480 height=24
+ item label=file value="Untitled"
+ item label=position value="Ln 1, Col 1"
+ item label=selection value="0 sel"
+ item label=encoding value="UTF-8"
+ item label=eol value="LF"
 line 0 y=0 height=20 baseline=15 caret_visible=true caret=0,0,1,20
  run x=0 width=16 style=text:marker text="# "
  run x=16 width=32 style=text text="Kern"
@@ -113,5 +117,3 @@ line 9 y=180 height=20 baseline=15 caret_visible=false caret=none
  run x=376 width=16 style=text text=", "
  run x=392 width=40 style=text:link text="links"
  run x=432 width=48 style=text text=", and "
-line 10 y=200 height=20 baseline=15 caret_visible=false caret=none
- run x=0 width=248 style=text text="local images all edit in place."

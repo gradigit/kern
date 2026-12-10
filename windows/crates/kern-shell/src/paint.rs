@@ -265,13 +265,31 @@ pub struct SheetRowPaint {
     pub height: f32,
 }
 
+/// The status line drawn along the bottom of the client area.
+///
+/// The editor viewport is shrunk by the status height, so `rect` sits below
+/// the editor (and below the find strip when it is open) and reaches the
+/// bottom of the client area. It is always present; the option on
+/// [`PaintPlan::status`] leaves room for a future "hide the status bar"
+/// setting.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatusPaint {
+    /// The whole strip in window pixels: full width, bottom row.
+    pub rect: Rect,
+    /// Labelled values in display order. A painter draws the first item at
+    /// the left edge and the rest as one right-aligned group; labels are
+    /// stable semantic keys, values the display text.
+    pub items: Vec<(String, String)>,
+}
+
 /// Everything one frame draws.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaintPlan {
     /// Editor width in pixels.
     pub width: f32,
-    /// Editor viewport height in pixels. The find strip, when present, sits
-    /// directly below it, so the full client height is `height + strip.height`.
+    /// Editor viewport height in pixels. The find strip and the status line
+    /// sit below it, so the full client height is `height` plus their
+    /// heights.
     pub height: f32,
     /// The palette this frame was built for: every color a painter needs is
     /// resolved from it by [`Role`], never hardcoded in the backend.
@@ -280,6 +298,8 @@ pub struct PaintPlan {
     pub lines: Vec<LinePaint>,
     /// The find strip, when the find bar is open.
     pub find: Option<FindStrip>,
+    /// The status line, when it is shown (it always is today).
+    pub status: Option<StatusPaint>,
     /// The settings sheet overlay, when it is open.
     pub sheet: Option<SheetPaint>,
 }

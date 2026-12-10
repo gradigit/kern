@@ -2,9 +2,15 @@
 # Regenerate: cd windows && KERN_REGENERATE_GOLDEN=1 cargo test -p kern-shell --test paint_plan_golden -- --ignored regenerate_shaped_paint_plan_golden
 # Metrics: ReplayMetrics over "e\u{301}x AV" (clusters 12/8/4/10, run 33, breaks [4])
 == scenario shaped
-plan width=240 height=200
+plan width=240 height=176
 palette #ffffff #1e1e1e #6b6b6b #0066cc #008080 #785aa0 #000000 #3399ff #ffee8c #ffaa3c #f2f2f2 #1e1e1e
 find none
+status x=0 y=176 width=240 height=24
+ item label=file value="Untitled"
+ item label=position value="Ln 1, Col 4"
+ item label=selection value="3 sel"
+ item label=encoding value="UTF-8"
+ item label=eol value="LF"
 line 0 y=0 height=20 baseline=15 caret_visible=true caret=20,0,1,20
  run x=0 width=33 style=text text="éx AV"
  sel x=0 width=20

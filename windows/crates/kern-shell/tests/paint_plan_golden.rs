@@ -245,6 +245,19 @@ fn render_plan(plan: &PaintPlan) -> String {
             );
         }
     }
+    match &plan.status {
+        None => out.push_str("status none\n"),
+        Some(status) => {
+            let _ = writeln!(
+                out,
+                "status x={} y={} width={} height={}",
+                status.rect.x, status.rect.y, status.rect.width, status.rect.height
+            );
+            for (label, value) in &status.items {
+                let _ = writeln!(out, " item label={label} value={}", quote(value));
+            }
+        }
+    }
     for line in &plan.lines {
         render_line(&mut out, line);
     }

@@ -287,6 +287,7 @@ fn closing_can_save_first_and_closes_only_after_the_confirmation() {
         app.handle(Event::Saved),
         vec![
             Effect::SetTitle("close-save.md - Kern".into()),
+            Effect::Repaint,
             Effect::Close
         ],
         "the window closes after the save is confirmed"
@@ -324,6 +325,7 @@ fn closing_an_untitled_document_with_save_asks_for_a_path() {
         app.handle(Event::Saved),
         vec![
             Effect::SetTitle("close-save-as.md - Kern".into()),
+            Effect::Repaint,
             Effect::Close
         ]
     );

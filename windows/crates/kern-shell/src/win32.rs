@@ -15,8 +15,8 @@ use kern_view::{keymap, CachingMetrics, Key, KeyEvent, Modifiers, TextMetrics};
 use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-    EndPaint, FillRect, InvalidateRect, SelectObject, UpdateWindow, HBITMAP, HDC, HGDIOBJ,
-    PAINTSTRUCT, SRCCOPY,
+    EndPaint, FillRect, InvalidateRect, ScreenToClient, SelectObject, UpdateWindow, HBITMAP, HDC,
+    HGDIOBJ, PAINTSTRUCT, SRCCOPY,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
@@ -45,20 +45,22 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_OEM_COMMA, VK_PRIOR, VK_R, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_TAB, VK_UP, VK_V, VK_X,
     VK_Y, VK_Z,
 };
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetScrollInfo, GetWindowLongPtrW, IsWindow, LoadCursorW, LoadIconW, MessageBoxW,
-    PostQuitMessage, RegisterClassW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_IBEAM,
-    IDNO, IDYES, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO, MB_YESNOCANCEL, MSG, SB_BOTTOM,
-    SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP,
-    SB_VERT, SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE, SIF_TRACKPOS, SIZE_MINIMIZED,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WHEEL_DELTA, WM_CHAR, WM_CLOSE, WM_COPY, WM_CREATE,
-    WM_CUT, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
-    WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WM_PASTE, WM_QUERYENDSESSION, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_VSCROLL,
-    WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VSCROLL,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
+    GetMessageW, GetScrollInfo, GetWindowLongPtrW, IsWindow, LoadCursorW, LoadIconW, MessageBoxW,
+    PostQuitMessage, RegisterClassW, SetCursor, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA,
+    HTCLIENT, IDC_HAND, IDC_IBEAM, IDNO, IDYES, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO,
+    MB_YESNOCANCEL, MSG, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP,
+    SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE,
+    SIF_TRACKPOS, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, SW_SHOWNORMAL,
+    WHEEL_DELTA, WM_CHAR, WM_CLOSE, WM_COPY, WM_CREATE, WM_CUT, WM_DESTROY, WM_DPICHANGED,
+    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_IME_CHAR, WM_IME_COMPOSITION,
+    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_PASTE,
+    WM_QUERYENDSESSION, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_VSCROLL, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW, WS_VSCROLL,
 };
 
 use crate::app::{
@@ -475,6 +477,40 @@ unsafe extern "system" fn wndproc(
             );
             0
         }
+        WM_SETCURSOR => {
+            // Over the client area a link shows the hand cursor; everything
+            // else keeps the class cursor (the I-beam). The cursor position is
+            // queried now, not cached from the last mouse move: a wheel scroll
+            // or a resize moves the document under a still pointer.
+            let hit_test = (lparam & 0xFFFF) as u16;
+            if hit_test == HTCLIENT as u16 {
+                let over_link = with_host(hwnd, |host| {
+                    // The sheet is modal: links under it are not clickable.
+                    if host.app.settings_open() {
+                        return false;
+                    }
+                    let mut point = POINT::default();
+                    // SAFETY: `point` is a valid out pointer.
+                    if unsafe { GetCursorPos(&mut point) } == 0 {
+                        return false;
+                    }
+                    // SAFETY: `hwnd` is live and `point` is a valid in/out point.
+                    unsafe { ScreenToClient(hwnd, &mut point) };
+                    let (x, y) = (point.x as f32, point.y as f32);
+                    // The strips below the editor are chrome, not links.
+                    if y >= host.app.state().viewport_height() {
+                        return false;
+                    }
+                    host.app.link_at_point(x, y).is_some()
+                })
+                .unwrap_or(false);
+                if over_link {
+                    SetCursor(LoadCursorW(ptr::null_mut(), IDC_HAND));
+                    return 1;
+                }
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
         WM_SETFOCUS => {
             dispatch(hwnd, Event::Focus(true));
             0
@@ -811,6 +847,26 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
                 InvalidateRect(hwnd, ptr::null(), 0);
             }
             Effect::SetClipboard(text) => set_clipboard(hwnd, &text),
+            Effect::OpenUrl(url) => {
+                // The app already checked the scheme allowlist; this is only
+                // the OS hand-off. A result <= 32 is a ShellExecuteW failure
+                // code, not an instance handle.
+                let operation = wide("open");
+                let target = wide(&url);
+                // SAFETY: both strings are NUL-terminated and live for the
+                // call; the window is only the owner of any error UI.
+                let result = ShellExecuteW(
+                    hwnd,
+                    operation.as_ptr(),
+                    target.as_ptr(),
+                    ptr::null(),
+                    ptr::null(),
+                    SW_SHOWNORMAL,
+                );
+                if result as isize <= 32 {
+                    warning_box(hwnd, &format!("Could not open {url}"));
+                }
+            }
             Effect::RequestClipboard => {
                 // Read before dispatching: the clipboard call may block and
                 // must not run inside a host borrow.

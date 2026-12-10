@@ -74,7 +74,8 @@ impl ReplayHost {
                 | Effect::SetScrollInfo(_)
                 | Effect::SetFindStrip(_)
                 | Effect::SetPalette(_)
-                | Effect::SaveConfig(_) => {}
+                | Effect::SaveConfig(_)
+                | Effect::OpenUrl(_) => {}
             }
         }
     }

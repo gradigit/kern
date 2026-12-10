@@ -43,9 +43,9 @@ pub use find::{
 };
 pub use history::{AppliedEdit, History};
 pub use input::{keymap, Key, KeyEvent, Modifiers};
-pub use state::{CompositionPaint, EditorState, LineSelection};
+pub use state::{link_url, CompositionPaint, EditorState, LineSelection};
 
-pub use kern_core::{Affinity, BlockIndex, Reveal};
+pub use kern_core::{Affinity, BlockIndex, LinkInfo, LinkTarget, Reveal};
 pub use kern_layout::{
     CacheCounts, CachingMetrics, Layout, LayoutEngine, LayoutView, LineSegment, LineStop,
     LineStops, MockMetrics, Point, Rect, StopAffinity, TextMetrics, Viewport,

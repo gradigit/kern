@@ -100,6 +100,8 @@ KU-win-027 added persistent settings and theming: a versioned JSON config (theme
 
 KU-win-028 added an in-window settings sheet (Ctrl+comma) with modal key routing, runtime switching of theme/font size/tab width/readable width, coalesced config saves, and GDI overlay painting (type-checked only). Review found palette-only changes were forcing a metrics rebuild and retained brushes could go stale; both were fixed, with saves now coalesced on sheet close. [S27]
 
+KU-win-029 added link handling and a status line: enclosing-link resolution at a source offset, Ctrl+click open with a URL scheme policy, a bottom status strip (path, dirty, line:column, selection, encoding, line ending) that shrinks the viewport, and Win32 `ShellExecuteW`/hand-cursor/status painting (type-checked only). Review found status-row clicks leaking into the document, a missing repaint after save, and a loose URL policy; all were fixed, and per-block link and encoding scans are now cached. [S28]
+
 ## Sources
 [S1] Local: `/tmp/opencode/kbench` benchmark run (Rust 1.94, gcc 13.3, this machine); `/tmp/opencode/md4c`
 [S2] Local: windows/crates/kern-core; .swarm/units/KU-win-001/reconciliation.md
@@ -128,3 +130,4 @@ KU-win-028 added an in-window settings sheet (Ctrl+comma) with modal key routing
 [S25] Local: windows/crates/kern-layout/src/stops.rs; .swarm/units/KU-win-026/reconciliation.md
 [S26] Local: windows/crates/kern-shell/src/{config,theme,metrics}.rs; .swarm/units/KU-win-027/reconciliation.md
 [S27] Local: windows/crates/kern-shell/src/settings_sheet.rs; .swarm/units/KU-win-028/reconciliation.md
+[S28] Local: windows/crates/kern-shell/src/status.rs; windows/crates/kern-view/src/state.rs; .swarm/units/KU-win-029/reconciliation.md

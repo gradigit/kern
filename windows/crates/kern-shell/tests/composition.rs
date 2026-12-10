@@ -144,7 +144,7 @@ fn dpi_with_the_find_bar_open_resizes_the_strip() {
     app.handle(Event::FindOpen);
     let strip_before = app.find_strip_height();
     let viewport_before = app.state().viewport_height();
-    assert_eq!(viewport_before, 200.0 - strip_before);
+    assert_eq!(viewport_before, 200.0 - strip_before - app.status_height());
 
     app.set_metrics(MockMetrics::monospace().with_line_height(40.0));
     let strip_after = app.find_strip_height();
@@ -154,8 +154,8 @@ fn dpi_with_the_find_bar_open_resizes_the_strip() {
     );
     assert_eq!(
         app.state().viewport_height(),
-        (200.0 - strip_after).max(0.0),
-        "the editor viewport shrinks by the taller strip"
+        (200.0 - strip_after - app.status_height()).max(0.0),
+        "the editor viewport shrinks by the taller strip and status line"
     );
 }
 

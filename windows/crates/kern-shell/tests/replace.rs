@@ -42,14 +42,21 @@ fn ctrl_h_opens_the_replacement_row_and_shrinks_the_viewport() {
     assert!(find.replace_visible());
     assert_eq!(find.field(), FindField::Replace);
     assert_eq!(app.find_strip_height(), 48.0, "two 20px rows plus padding");
-    assert_eq!(app.state().viewport_height(), 120.0 - 48.0);
+    assert_eq!(
+        app.state().viewport_height(),
+        120.0 - 48.0 - app.status_height()
+    );
     let strip = app.paint_plan().find.expect("strip data");
     assert!(strip.replace_visible);
     assert_eq!(strip.field, Some(FindField::Replace));
     assert_eq!(strip.height, 48.0);
 
     key(&mut app, Key::Escape);
-    assert_eq!(app.state().viewport_height(), 120.0, "closing restores it");
+    assert_eq!(
+        app.state().viewport_height(),
+        120.0 - app.status_height(),
+        "closing restores it"
+    );
 }
 
 #[test]
@@ -57,15 +64,15 @@ fn toggling_replace_resizes_between_one_and_two_rows() {
     let mut app = app_with("alpha", 320.0, 120.0);
     open_find(&mut app);
     assert_eq!(app.find_strip_height(), 28.0);
-    assert_eq!(app.state().viewport_height(), 92.0);
+    assert_eq!(app.state().viewport_height(), 92.0 - app.status_height());
 
     key_with(&mut app, Key::Char('h'), Modifiers::CTRL);
     assert_eq!(app.find_strip_height(), 48.0);
-    assert_eq!(app.state().viewport_height(), 72.0);
+    assert_eq!(app.state().viewport_height(), 72.0 - app.status_height());
 
     key_with(&mut app, Key::Char('h'), Modifiers::CTRL);
     assert_eq!(app.find_strip_height(), 28.0);
-    assert_eq!(app.state().viewport_height(), 92.0);
+    assert_eq!(app.state().viewport_height(), 92.0 - app.status_height());
 
     // Resizing while the replacement row is open accounts for both rows.
     key_with(&mut app, Key::Char('h'), Modifiers::CTRL);
@@ -73,7 +80,10 @@ fn toggling_replace_resizes_between_one_and_two_rows() {
         width: 320.0,
         height: 200.0,
     });
-    assert_eq!(app.state().viewport_height(), 200.0 - 48.0);
+    assert_eq!(
+        app.state().viewport_height(),
+        200.0 - 48.0 - app.status_height()
+    );
 }
 
 #[test]

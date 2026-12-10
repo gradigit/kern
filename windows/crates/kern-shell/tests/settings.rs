@@ -544,7 +544,8 @@ fn a_font_size_change_resizes_the_find_strip() {
     let plan = app.paint_plan();
     let strip = plan.find.as_ref().expect("find bar is open");
     assert_eq!(strip.height, after);
-    assert_eq!(plan.height + strip.height, 200.0);
+    let status = plan.status.as_ref().expect("status line is shown");
+    assert_eq!(plan.height + strip.height + status.rect.height, 200.0);
 }
 
 #[test]
@@ -807,11 +808,15 @@ fn seeded_settings_changes_keep_the_plan_invariants() {
                 );
             }
         }
-        if find_open {
+        // With the status line and the find strip, a maximum font can leave
+        // no editor room at all in this window: then nothing can be painted,
+        // and asserting a hit would assert the impossible.
+        let editor_has_room = app.state().viewport_height() > 0.0;
+        if find_open && editor_has_room {
             let hits = plan.lines.iter().map(|line| line.hits.len()).sum::<usize>();
             assert!(hits > 0, "{context}: the query matches something");
         }
-        if composition {
+        if composition && editor_has_room {
             let painted = plan
                 .lines
                 .iter()

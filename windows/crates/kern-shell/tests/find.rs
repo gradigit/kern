@@ -219,9 +219,12 @@ fn resizing_while_open_keeps_the_strip_and_restores_the_new_height() {
         width: 320.0,
         height: 200.0,
     });
-    assert_eq!(app.state().viewport_height(), 200.0 - strip);
+    assert_eq!(
+        app.state().viewport_height(),
+        200.0 - strip - app.status_height()
+    );
     key(&mut app, Key::Escape);
-    assert_eq!(app.state().viewport_height(), 200.0);
+    assert_eq!(app.state().viewport_height(), 200.0 - app.status_height());
 }
 
 #[test]
@@ -497,6 +500,6 @@ fn opening_another_document_closes_the_find_bar() {
         "opening a document hides the strip: {effects:?}"
     );
     assert!(app.find().is_none());
-    assert_eq!(app.state().viewport_height(), 120.0);
+    assert_eq!(app.state().viewport_height(), 120.0 - app.status_height());
     assert_eq!(app.text(), "another document");
 }

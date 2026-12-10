@@ -50,15 +50,31 @@
 //! [`Effect::SaveConfig`] is emitted only when the apply succeeded. The
 //! document shortcuts (save, save as, open) keep working while it is open;
 //! every other editor input is captured.
+//!
+//! # Status line and links
+//!
+//! The bottom row is a status line ([`StatusInfo`]): the file path (or
+//! `Untitled`) with a `*` dirty marker, the 1-based caret line and column, the
+//! selection's character count, the encoding and line ending the next save
+//! writes, and a transient message. It is derived from the live state on
+//! every frame, and the editor viewport is the client height minus it (and
+//! the find strip when that is open).
+//!
+//! Ctrl+click on a link, image or autolink ([`Event::LinkClick`], or a
+//! [`Event::Mouse`] press with Ctrl) opens it with [`Effect::OpenUrl`] when
+//! its scheme is on the [`ALLOWED_LINK_SCHEMES`] allowlist; a plain click
+//! keeps placing the caret. Any other scheme (`file:`, `javascript:`, a
+//! relative path) is refused with a status message instead.
 
+use std::cell::Cell;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use kern_core::DisplayKind;
 use kern_view::{
-    keymap, Affinity, BlockIndex, Caret, Command, Composition, CopyFlavor, EditOutcome,
-    EditorState, FindQuery, FindState, Key, KeyEvent, LineStops, Modifiers, Point, Selection,
-    TextMetrics, DEFAULT_MATCH_CAP,
+    keymap, link_url, Affinity, BlockIndex, Caret, Command, Composition, CopyFlavor, EditOutcome,
+    EditorState, FindQuery, FindState, Key, KeyEvent, LineStops, LinkInfo, Modifiers, Point,
+    Selection, TextMetrics, DEFAULT_MATCH_CAP,
 };
 
 use crate::config::{Config, ConfigWarning, LoadedConfig, CONFIG_VERSION};
@@ -68,10 +84,11 @@ use crate::encoding::{
 };
 use crate::metrics::ConfigMetrics;
 use crate::paint::{
-    FindStrip, HitSpan, LinePaint, PaintPlan, SelectionSpan, SheetPaint, SheetRowPaint, Style,
-    TextRun,
+    FindStrip, HitSpan, LinePaint, PaintPlan, SelectionSpan, SheetPaint, SheetRowPaint,
+    StatusPaint, Style, TextRun,
 };
 use crate::settings_sheet::{self, SettingsSheet};
+use crate::status::{caret_line_column, range_chars, StatusInfo};
 use crate::theme::{Palette, ThemeChoice};
 use crate::PlatformMetrics;
 
@@ -102,6 +119,18 @@ pub enum Event {
     Wheel(f32),
     /// A mouse event in client coordinates.
     Mouse(MouseEvent),
+    /// A click on the source offset `offset` with `modifiers`.
+    ///
+    /// The Ctrl+click link gesture, already resolved to a document offset by
+    /// the host or by [`App`]'s own mouse handling. With the link modifier it
+    /// opens the link (or refuses its scheme) under `offset`; without it
+    /// nothing happens - caret placement is [`Event::Mouse`]'s job.
+    LinkClick {
+        /// Source byte offset of the click.
+        offset: usize,
+        /// Modifier state at the time of the click.
+        modifiers: Modifiers,
+    },
     /// Clipboard text for a paste; `None` when the clipboard holds no text.
     Clipboard(Option<String>),
     /// The window gained (`true`) or lost keyboard focus.
@@ -316,9 +345,6 @@ pub enum FindField {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FindBar {
     state: FindState,
-    /// The editor viewport height before the strip shrank it; resizes while
-    /// the bar is open update it.
-    editor_height: f32,
     /// The selection when the bar opened: Escape restores it while the
     /// document revision is unchanged.
     pre_find_selection: Selection,
@@ -392,11 +418,6 @@ impl FindBar {
         self.state.active_index()
     }
 
-    /// The full editor height, without the strip.
-    pub fn editor_height(&self) -> f32 {
-        self.editor_height
-    }
-
     /// Whether the find bar owns the keyboard.
     pub fn is_focused(&self) -> bool {
         self.focused
@@ -431,6 +452,9 @@ pub enum Effect {
     /// Put `text` on the clipboard as plain Unicode text (the host owns the
     /// OS clipboard).
     SetClipboard(String),
+    /// Open `url` with the operating system's default handler (the host owns
+    /// the shell call). Only emitted after the scheme allowlist accepted it.
+    OpenUrl(String),
     /// Read the clipboard; the host answers with [`Event::Clipboard`].
     RequestClipboard,
     /// Update the window's vertical scrollbar.
@@ -488,6 +512,19 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
     focused: bool,
     /// The window DPI last reported by the host (96 until it says otherwise).
     dpi: u32,
+    /// The full client height in pixels, the last size the host reported.
+    ///
+    /// The editor viewport is derived from it: client minus the status line
+    /// and (when open) the find strip. Storing the client height instead of
+    /// the viewport keeps every consumer correct when a chrome height changes
+    /// (font size, find row toggled, status line added).
+    client_height: f32,
+    /// A transient status-line message (a refused link, a warning).
+    status_message: Option<String>,
+    /// Cached "the buffer still fits Latin-1" answer, keyed by document
+    /// revision: the encoding scan is O(document) and the status line asks
+    /// every frame.
+    latin1_fits: Cell<Option<(u64, bool)>>,
     /// The selection anchor a drag extends from; set by a mouse press.
     drag_anchor: Option<kern_view::Caret>,
     /// The scrollbar metrics last reported to the host, so an effect carries
@@ -515,6 +552,9 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
 
 /// Vertical padding of the find strip around one line of text.
 const FIND_STRIP_PADDING: f32 = 8.0;
+
+/// Vertical padding of the status line around its one row of text.
+const STATUS_PADDING: f32 = 4.0;
 
 /// Margin between the settings sheet panel and the client edges.
 const SHEET_MARGIN: f32 = 16.0;
@@ -565,7 +605,15 @@ impl<M: TextMetrics + Clone> App<M> {
     pub fn from_text(metrics: M, text: &str, width: f32, height: f32) -> Self {
         let width = sane(width);
         let height = sane(height);
-        let state = EditorState::new(BlockIndex::new(text), width, height, metrics);
+        // The status line is bottom chrome: the editor starts with the space
+        // above it.
+        let status_height = metrics.line_height().max(0.0) + STATUS_PADDING;
+        let state = EditorState::new(
+            BlockIndex::new(text),
+            width,
+            (height - status_height).max(0.0),
+            metrics,
+        );
         let reported_title = title_for(None, false);
         let reported_scroll = Some(scroll_metrics(&state));
         Self {
@@ -583,6 +631,9 @@ impl<M: TextMetrics + Clone> App<M> {
             close_after_save: false,
             focused: true,
             dpi: 96,
+            client_height: height,
+            status_message: None,
+            latin1_fits: Cell::new(None),
             drag_anchor: None,
             reported_scroll,
             find: None,
@@ -658,18 +709,18 @@ impl<M: TextMetrics + Clone> App<M> {
     /// rewriting the file (mixed endings, a repair, a misdetected encoding).
     fn open_decoded(&mut self, path: PathBuf, decoded: DecodedFile, original: Option<Vec<u8>>) {
         let width = self.state.width();
-        // A find strip shrinks the editor viewport; the new document starts
-        // with the full editor height and the bar closed.
-        let height = self
-            .find
-            .as_ref()
-            .map_or(self.state.viewport_height(), |find| find.editor_height);
+        // The find bar closes; the status line stays. The new document gets
+        // the whole area above the status line.
+        let height = (self.client_height - self.status_height()).max(0.0);
         let metrics = self.state.metrics().clone();
         self.state = EditorState::new(BlockIndex::new(&decoded.text), width, height, metrics);
         self.find = None;
+        // The cached encoding scan belongs to the document this replaces.
+        self.latin1_fits.set(None);
         self.path = Some(path);
         self.dirty = false;
         self.error = None;
+        self.status_message = None;
         self.pending_save = None;
         self.file_meta = decoded.meta;
         self.original_bytes =
@@ -722,16 +773,27 @@ impl<M: TextMetrics + Clone> App<M> {
 
     /// The encoding the next save uses: Latin-1 upgrades to UTF-8 when the
     /// buffer holds a character it cannot represent.
+    ///
+    /// The scan is O(document) and the status line asks every frame, so its
+    /// answer is cached per document revision.
     fn effective_encoding(&self) -> Encoding {
         if self.file_meta.encoding != Encoding::Latin1 {
             return self.file_meta.encoding;
         }
-        let fits = self
-            .state
-            .index()
-            .text_buffer()
-            .chars()
-            .all(|ch| u32::from(ch) <= 0xFF);
+        let revision = self.state.index().revision();
+        let fits = match self.latin1_fits.get() {
+            Some((cached, fits)) if cached == revision => fits,
+            _ => {
+                let fits = self
+                    .state
+                    .index()
+                    .text_buffer()
+                    .chars()
+                    .all(|ch| u32::from(ch) <= 0xFF);
+                self.latin1_fits.set(Some((revision, fits)));
+                fits
+            }
+        };
         if fits {
             Encoding::Latin1
         } else {
@@ -816,6 +878,68 @@ impl<M: TextMetrics + Clone> App<M> {
         self.dpi
     }
 
+    /// The full client height in pixels, the last size the host reported.
+    pub fn client_height(&self) -> f32 {
+        self.client_height
+    }
+
+    /// Height of the status line in pixels: one row of text plus padding.
+    pub fn status_height(&self) -> f32 {
+        self.state.metrics().line_height().max(0.0) + STATUS_PADDING
+    }
+
+    /// The status line's content, computed from the live state.
+    pub fn status_info(&self) -> StatusInfo {
+        let buffer = self.state.index().text_buffer();
+        let (line, column) = caret_line_column(buffer, self.state.caret().offset);
+        let meta = self.file_meta();
+        StatusInfo {
+            path: self.path.clone(),
+            dirty: self.dirty,
+            line,
+            column,
+            selection_chars: range_chars(buffer, self.state.selection().range()),
+            encoding: meta.encoding,
+            line_ending: meta.line_ending,
+            message: self.status_message.clone(),
+        }
+    }
+
+    /// The status strip's rectangle: full width, bottom-anchored, never
+    /// taller than the client.
+    fn status_rect(&self) -> kern_view::Rect {
+        let height = self.status_height().min(self.client_height).max(0.0);
+        let y = (self.client_height - height).max(0.0);
+        kern_view::Rect::new(0.0, y, self.state.width(), height)
+    }
+
+    /// The find strip's rectangle when the bar is open: directly above the
+    /// status row, clamped to the room that is left.
+    ///
+    /// Stacking is allocated in priority order from the bottom: the status row
+    /// keeps its height first, the find strip gets what remains (it can be
+    /// clipped to nothing in a degenerate window), the editor gets the rest.
+    /// That is what keeps the two strips from overlapping.
+    fn find_rect(&self) -> Option<kern_view::Rect> {
+        self.find.as_ref()?;
+        let status = self.status_rect();
+        let height = self.find_strip_height().min(status.y).max(0.0);
+        Some(kern_view::Rect::new(
+            0.0,
+            (status.y - height).max(0.0),
+            self.state.width(),
+            height,
+        ))
+    }
+
+    /// The status line's paint strip, anchored to the bottom of the client.
+    fn status_paint(&self) -> StatusPaint {
+        StatusPaint {
+            rect: self.status_rect(),
+            items: self.status_info().items(),
+        }
+    }
+
     /// The settings in use.
     pub fn config(&self) -> &Config {
         &self.config
@@ -880,19 +1004,17 @@ impl<M: TextMetrics + Clone> App<M> {
     ///
     /// The host re-creates its font for the new DPI and hands the new metrics
     /// here; the document, the caret, the selection and the history are
-    /// untouched. The find strip's height follows the new line height, so its
-    /// editor viewport is re-applied when the bar is open.
+    /// untouched. The status line and the find strip are measured in line
+    /// heights, so the editor viewport is re-applied with the new metrics.
     pub fn set_metrics(&mut self, metrics: M) -> EditOutcome {
         let mut outcome = self.state.set_metrics(metrics);
-        if let Some(find) = &self.find {
-            let strip = self.strip_height(find.replace_visible);
-            let editor_height = find.editor_height;
-            let resize = self
-                .state
-                .apply(Command::SetViewportHeight((editor_height - strip).max(0.0)));
-            outcome.layout_rebuilt |= resize.layout_rebuilt;
-            outcome.viewport_changed |= resize.viewport_changed;
-        }
+        // The status line and the find strip are measured in line heights:
+        // their new heights change how much of the client is the editor.
+        let resize = self
+            .state
+            .apply(Command::SetViewportHeight(self.editor_viewport_height()));
+        outcome.layout_rebuilt |= resize.layout_rebuilt;
+        outcome.viewport_changed |= resize.viewport_changed;
         outcome
     }
 
@@ -981,6 +1103,9 @@ impl<M: TextMetrics + Clone> App<M> {
                 self.note_outcome(outcome, &mut effects);
             }
             Event::Mouse(mouse) => self.handle_mouse(mouse, &mut effects),
+            Event::LinkClick { offset, modifiers } => {
+                self.link_click(offset, modifiers, &mut effects)
+            }
             Event::Clipboard(text) => self.handle_clipboard(text, &mut effects),
             Event::Focus(focused) => self.handle_focus(focused, &mut effects),
             Event::ScrollBar(request) => self.handle_scrollbar(request, &mut effects),
@@ -1012,6 +1137,10 @@ impl<M: TextMetrics + Clone> App<M> {
                         self.repaired = false;
                     }
                     self.refresh_dirty();
+                    // The status row shows the dirty marker, path and
+                    // encoding: they change with this save even when the
+                    // window title does not.
+                    effects.push(Effect::Repaint);
                     if let Some(next) = pending.next_path {
                         // A Save As chosen during the write: write there next.
                         // The document keeps its path until that succeeds.
@@ -1354,6 +1483,9 @@ impl<M: TextMetrics + Clone> App<M> {
     /// when anything moved.
     fn note_outcome(&mut self, outcome: EditOutcome, effects: &mut Vec<Effect>) {
         if outcome.document_changed {
+            // The document moved on: a transient status message (a refused
+            // link) describes the old state.
+            self.status_message = None;
             self.refresh_dirty();
             self.refresh_find();
         }
@@ -1433,39 +1565,65 @@ impl<M: TextMetrics + Clone> App<M> {
     /// anchor), a drag extends from the press, a double click selects a word
     /// and a triple click a line.
     fn handle_mouse(&mut self, mouse: MouseEvent, effects: &mut Vec<Effect>) {
-        if self.find.is_some() {
-            // The strip owns the bottom of the client area: a click there
-            // focuses the row it hit instead of hitting the document.
-            let strip_y = self.state.viewport_height();
-            if mouse.y >= strip_y {
-                let line_height = self.state.metrics().line_height();
-                let second_row = mouse.y >= strip_y + line_height + FIND_STRIP_PADDING / 2.0;
-                if let Some(find) = &mut self.find {
-                    find.focused = true;
-                    find.field = if find.replace_visible && second_row {
-                        FindField::Replace
-                    } else {
-                        FindField::Query
-                    };
+        // Bottom chrome owns its bands, top to bottom: the find strip (when
+        // open) and the status row. A click there never reaches the document -
+        // hit testing clamps any y to the nearest line, so without this guard a
+        // status-row click edits the document and Ctrl+click can open the last
+        // line's link. A drag is not a click: dragging into chrome is dragging
+        // past the viewport, which the drag arm already turns into scrolling.
+        let find = self.find_rect();
+        if mouse.kind != MouseKind::Drag {
+            if let Some(rect) = find {
+                if mouse.y >= rect.y && mouse.y < rect.y + rect.height {
+                    let line_height = self.state.metrics().line_height();
+                    let second_row = mouse.y >= rect.y + line_height + FIND_STRIP_PADDING / 2.0;
+                    if let Some(find) = &mut self.find {
+                        find.focused = true;
+                        find.field = if find.replace_visible && second_row {
+                            FindField::Replace
+                        } else {
+                            FindField::Query
+                        };
+                    }
+                    if mouse.kind == MouseKind::Up {
+                        self.drag_anchor = None;
+                    }
+                    effects.push(Effect::Repaint);
+                    return;
                 }
+            }
+            let status = self.status_rect();
+            if mouse.y >= status.y {
+                // The status row is informational: no caret, no link, no
+                // focus.
                 if mouse.kind == MouseKind::Up {
                     self.drag_anchor = None;
                 }
-                effects.push(Effect::Repaint);
                 return;
             }
-            if mouse.kind == MouseKind::Down {
-                // A click in the editor moves focus back to it; the bar stays
-                // open and Ctrl+F focuses it again.
-                if let Some(find) = &mut self.find {
-                    find.focused = false;
-                    find.last_replacement = None;
-                }
+        }
+        if find.is_some() && mouse.kind == MouseKind::Down {
+            // A click in the editor moves focus back to it; the bar stays
+            // open and Ctrl+F focuses it again.
+            if let Some(find) = &mut self.find {
+                find.focused = false;
+                find.last_replacement = None;
             }
         }
         match mouse.kind {
             MouseKind::Down => {
                 let caret = self.caret_at(mouse.x, mouse.y);
+                if link_click_opens(mouse.modifiers) {
+                    if let Some(link) = self.link_at_point(mouse.x, mouse.y) {
+                        // Ctrl+click on a link opens it instead of moving the
+                        // caret (the host took capture on the press; the
+                        // button-up releases it). A drag that follows still
+                        // selects from here.
+                        self.drag_anchor = Some(caret);
+                        self.open_link(&link, effects);
+                        return;
+                    }
+                }
                 if mouse.modifiers.shift {
                     let anchor = if self.state.selection().is_collapsed() {
                         self.state.caret()
@@ -1526,6 +1684,88 @@ impl<M: TextMetrics + Clone> App<M> {
         self.state
             .layout()
             .offset_at_point_with(point, Affinity::Before)
+    }
+
+    /// [`offset_at`](Self::offset_at), exposed for callers that need the raw
+    /// hit offset without the link geometry rules.
+    pub fn source_offset_at(&self, x: f32, y: f32) -> Option<usize> {
+        self.offset_at(x, y)
+    }
+
+    /// The link under a client point, if the point is really on it.
+    ///
+    /// Unlike a bare hit test this rejects a point outside the painted line
+    /// box (a gap between blocks, the empty area below the text) and outside
+    /// the line's horizontal extent: the layout clamps both, which would
+    /// otherwise resolve the nearest link from anywhere in the window.
+    ///
+    /// A widget is one object over its whole painted span: the line segment
+    /// under the pointer decides, so both halves of an image target the image
+    /// (and not just the half that happens to resolve its source range).
+    pub fn link_at_point(&self, x: f32, y: f32) -> Option<LinkInfo> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        let point = Point::new(x, y + self.state.scroll());
+        let layout = self.state.layout();
+        let line_index = layout.line_at_y(point.y)?;
+        let line = layout.line(line_index)?;
+        if point.y < line.y || point.y >= line.y + line.height {
+            return None;
+        }
+        if point.x < line.x || point.x > line.x + line.width {
+            return None;
+        }
+        let local_x = point.x - line.x;
+        if let Some(stops) = layout.line_stops(line_index) {
+            let segment = stops.segments().into_iter().find(|segment| {
+                segment.advance > 0.0
+                    && segment.x <= local_x
+                    && local_x <= segment.x + segment.advance
+            });
+            if let Some(segment) = segment {
+                if let Some(map) = layout.block_display_map(line.block) {
+                    if let Some(entry) = map.entry_at_source(segment.source.start) {
+                        if matches!(map.entries()[entry].kind, DisplayKind::Widget { .. }) {
+                            return self.state.link_at(segment.source.start);
+                        }
+                    }
+                }
+            }
+        }
+        let offset = layout.offset_at_point_with(point, Affinity::Before)?;
+        self.state.link_at(offset)
+    }
+
+    /// Open a resolved link, or refuse its destination with a status message.
+    fn open_link(&mut self, link: &LinkInfo, effects: &mut Vec<Effect>) {
+        let url = open_url_for(link);
+        let policy = link_policy(&url);
+        if let Some(message) = refusal_message(&url, policy) {
+            self.status_message = Some(message);
+            effects.push(Effect::Repaint);
+        } else {
+            // A refusal message from an earlier click is stale now.
+            if self.status_message.take().is_some() {
+                effects.push(Effect::Repaint);
+            }
+            effects.push(Effect::OpenUrl(url));
+        }
+    }
+
+    /// The Ctrl+click link gesture on a source offset ([`Event::LinkClick`]):
+    /// resolve the link there and open it.
+    ///
+    /// Without the link modifier nothing happens - a plain click is a caret
+    /// placement, handled by [`Event::Mouse`]. A modifier-bearing click that
+    /// is not on a link is ignored too.
+    fn link_click(&mut self, offset: usize, modifiers: Modifiers, effects: &mut Vec<Effect>) {
+        if !link_click_opens(modifiers) {
+            return;
+        }
+        if let Some(link) = self.state.link_at(offset) {
+            self.open_link(&link, effects);
+        }
     }
 
     /// The caret nearest to a client point (or the current caret when the
@@ -1624,17 +1864,10 @@ impl<M: TextMetrics + Clone> App<M> {
             return;
         }
         let pre_find_selection = self.state.selection();
-        let editor_height = self.state.viewport_height();
-        let strip = self.strip_height(replace_visible);
-        let outcome = self
-            .state
-            .apply(Command::SetViewportHeight((editor_height - strip).max(0.0)));
-        self.note_outcome(outcome, effects);
         self.find = Some(FindBar {
             // An empty query matches nothing, so the document is not
             // materialized just to open the bar.
             state: FindState::new(FindQuery::smart_case(""), "", DEFAULT_MATCH_CAP),
-            editor_height,
             pre_find_selection,
             pre_find_revision: self.state.index().revision(),
             focused: true,
@@ -1651,6 +1884,8 @@ impl<M: TextMetrics + Clone> App<M> {
             haystack_stale: true,
             anchor_pending: true,
         });
+        // The strip takes its height from the editor viewport.
+        self.resize_find_strip(effects);
         effects.push(Effect::Repaint);
     }
 
@@ -1714,15 +1949,14 @@ impl<M: TextMetrics + Clone> App<M> {
         effects.push(Effect::Repaint);
     }
 
-    /// Re-apply the editor viewport height for the current strip height.
+    /// Re-apply the editor viewport height for the current strip state.
     fn resize_find_strip(&mut self, effects: &mut Vec<Effect>) {
-        let strip = self.find_strip_height();
-        let Some(editor_height) = self.find.as_ref().map(|find| find.editor_height) else {
+        if self.find.is_none() {
             return;
-        };
+        }
         let outcome = self
             .state
-            .apply(Command::SetViewportHeight((editor_height - strip).max(0.0)));
+            .apply(Command::SetViewportHeight(self.editor_viewport_height()));
         self.note_outcome(outcome, effects);
     }
 
@@ -1734,7 +1968,7 @@ impl<M: TextMetrics + Clone> App<M> {
         };
         let outcome = self
             .state
-            .apply(Command::SetViewportHeight(find.editor_height));
+            .apply(Command::SetViewportHeight(self.editor_viewport_height()));
         self.note_outcome(outcome, effects);
         // The saved selection is only meaningful in the document it was taken
         // from. After an edit its raw offsets can cover different text, so it
@@ -2013,22 +2247,25 @@ impl<M: TextMetrics + Clone> App<M> {
         ));
     }
 
-    /// Set the full client height, accounting for the find strip when it is
-    /// open; returns whether the editor viewport changed.
-    fn set_client_height(&mut self, height: f32) -> bool {
-        let strip = self.find_strip_height();
-        let find_open = self.find.is_some();
-        if let Some(find) = &mut self.find {
-            find.editor_height = height;
+    /// The editor viewport height the client height, the status line and the
+    /// find strip leave.
+    fn editor_viewport_height(&self) -> f32 {
+        match self.find_rect() {
+            Some(find) => find.y,
+            None => self.status_rect().y,
         }
-        let target = if find_open {
-            (height - strip).max(0.0)
-        } else {
-            height
-        };
-        self.state
-            .apply(Command::SetViewportHeight(target))
-            .viewport_changed
+    }
+
+    /// Set the full client height, accounting for the status line and the
+    /// find strip; returns whether anything on screen changed.
+    fn set_client_height(&mut self, height: f32) -> bool {
+        let height = height.max(0.0);
+        let changed = height != self.client_height;
+        self.client_height = height;
+        let viewport = self
+            .state
+            .apply(Command::SetViewportHeight(self.editor_viewport_height()));
+        changed || viewport.viewport_changed
     }
 
     /// Track focus: losing it seals the undo run, ends a live composition and
@@ -2376,17 +2613,20 @@ impl<M: TextMetrics + Clone> App<M> {
                 caret,
             });
         }
-        let find = self.find.as_ref().map(|find| FindStrip {
-            y: viewport.height,
-            height: self.find_strip_height(),
-            query: find.state.query().text.clone(),
-            replace: find.replace.clone(),
-            replace_visible: find.replace_visible,
-            field: find.focused.then_some(find.field),
-            match_count: find.state.match_count(),
-            truncated: find.state.truncated(),
-            active: find.state.active_index(),
-            status: find.status.clone(),
+        let find = self.find.as_ref().and_then(|find| {
+            let rect = self.find_rect()?;
+            Some(FindStrip {
+                y: rect.y,
+                height: rect.height,
+                query: find.state.query().text.clone(),
+                replace: find.replace.clone(),
+                replace_visible: find.replace_visible,
+                field: find.focused.then_some(find.field),
+                match_count: find.state.match_count(),
+                truncated: find.state.truncated(),
+                active: find.state.active_index(),
+                status: find.status.clone(),
+            })
         });
         PaintPlan {
             width: self.state.width(),
@@ -2394,6 +2634,7 @@ impl<M: TextMetrics + Clone> App<M> {
             palette: self.palette,
             lines,
             find,
+            status: Some(self.status_paint()),
             sheet: self.sheet.as_ref().map(|sheet| self.sheet_paint(sheet)),
         }
     }
@@ -2409,14 +2650,9 @@ impl<M: TextMetrics + Clone> App<M> {
     fn sheet_paint(&self, sheet: &SettingsSheet) -> SheetPaint {
         let metrics = self.state.metrics();
         let width = self.state.width();
-        // The sheet covers the whole client area: when the find strip is open
-        // it is part of the window, so the panel centers against it too.
-        let client_height = self.state.viewport_height()
-            + if self.find.is_some() {
-                self.find_strip_height()
-            } else {
-                0.0
-            };
+        // The sheet covers the whole client area: the height the host last
+        // reported already includes the find strip and the status line.
+        let client_height = self.client_height;
         let line_height = metrics.line_height();
         let row_height = line_height + SHEET_ROW_GAP;
         let rows_count = settings_sheet::SettingsRow::ALL.len() as f32;
@@ -2660,6 +2896,177 @@ pub fn shell_shortcut(key: KeyEvent) -> Option<ShellAction> {
     }
 }
 
+/// Schemes a link may open with: the allowlist of [`Effect::OpenUrl`].
+///
+/// Everything else is refused with a status message: `file:` could launch
+/// local executables or documents, `javascript:` and friends are never a
+/// link target, and a relative path has no base to resolve against yet.
+pub const ALLOWED_LINK_SCHEMES: [&str; 3] = ["http", "https", "mailto"];
+
+/// The scheme of `url` and the text after its colon.
+fn split_scheme(url: &str) -> Option<(&str, &str)> {
+    let url = url.trim();
+    let colon = url.find(':')?;
+    if url[..colon].chars().any(|ch| matches!(ch, '/' | '?' | '#')) {
+        return None;
+    }
+    let scheme = &url[..colon];
+    let mut chars = scheme.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    chars
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+        .then(|| (scheme, &url[colon + 1..]))
+}
+
+/// The scheme of `url` (`https` in `https://example.com`), if it has one.
+///
+/// A scheme is an ASCII letter followed by letters, digits, `+`, `-` or `.`
+/// up to a `:` that appears before any `/`, `?` or `#`. A relative path or a
+/// bare host therefore has no scheme. Surrounding whitespace is ignored.
+pub fn link_scheme(url: &str) -> Option<&str> {
+    split_scheme(url).map(|(scheme, _)| scheme)
+}
+
+/// The policy verdict for one link destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LinkPolicy {
+    /// An allowlisted scheme with the shape it needs.
+    Allowed,
+    /// No scheme at all: a relative path, a bare host or an empty string.
+    NoScheme,
+    /// A scheme outside [`ALLOWED_LINK_SCHEMES`].
+    UnsupportedScheme,
+    /// `http`/`https` without `://` and a non-empty host.
+    MissingHost,
+    /// `mailto` without a non-empty `local@domain` address.
+    InvalidAddress,
+    /// ASCII control characters, backslashes or interior whitespace: Win32
+    /// would truncate at a NUL, and a backslash is not a URL separator.
+    InvalidCharacters,
+}
+
+/// The policy verdict for `url`: the one table the allowlist and the refusal
+/// message read.
+///
+/// `http`/`https` need `://` and a host; `mailto` needs an address; every
+/// other scheme is unsupported; a URL with control characters, a backslash or
+/// interior whitespace is refused before the scheme is even considered.
+pub fn link_policy(url: &str) -> LinkPolicy {
+    let url = url.trim();
+    if url
+        .chars()
+        .any(|ch| ch.is_control() || ch == '\\' || ch.is_whitespace())
+    {
+        return LinkPolicy::InvalidCharacters;
+    }
+    let Some((scheme, rest)) = split_scheme(url) else {
+        return LinkPolicy::NoScheme;
+    };
+    if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+        let Some(after_slashes) = rest.strip_prefix("//") else {
+            return LinkPolicy::MissingHost;
+        };
+        let authority = after_slashes.split(['/', '?', '#']).next().unwrap_or("");
+        // A host is required; userinfo alone (`https://user@`) is not one.
+        let host = authority.rsplit('@').next().unwrap_or(authority);
+        if host.is_empty() || host.starts_with(':') {
+            LinkPolicy::MissingHost
+        } else {
+            LinkPolicy::Allowed
+        }
+    } else if scheme.eq_ignore_ascii_case("mailto") {
+        let address = rest.split('?').next().unwrap_or("");
+        if valid_mail_address(address) {
+            LinkPolicy::Allowed
+        } else {
+            LinkPolicy::InvalidAddress
+        }
+    } else {
+        LinkPolicy::UnsupportedScheme
+    }
+}
+
+/// Whether `url` passes [`link_policy`] (ASCII case-insensitive scheme).
+pub fn link_scheme_allowed(url: &str) -> bool {
+    link_policy(url) == LinkPolicy::Allowed
+}
+
+/// Whether `address` is a non-empty `local@domain` mail address.
+fn valid_mail_address(address: &str) -> bool {
+    let Some((local, domain)) = address.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && !domain.contains('@')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+}
+
+/// The URL a link opens: its destination, with an email autolink's bare
+/// address turned into a `mailto:` URL.
+///
+/// pulldown-cmark reports an email autolink's destination as the address
+/// itself (`user@example.com`), which has no scheme for the OS to dispatch
+/// on. Only an autolink is upgraded: its label is the address itself, while a
+/// link such as `[icon](logo@2x.png)` has its own text and stays a (refused)
+/// relative destination.
+pub fn open_url_for(link: &LinkInfo) -> String {
+    let destination = link_url(link).trim();
+    if link_scheme(destination).is_none()
+        && link.text == destination
+        && looks_like_email(destination)
+    {
+        format!("mailto:{destination}")
+    } else {
+        destination.to_string()
+    }
+}
+
+/// Whether `text` reads as one bare email address (`local@domain`).
+fn looks_like_email(text: &str) -> bool {
+    let Some((local, domain)) = text.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && !domain.contains('@')
+        && !text
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || matches!(ch, '/' | '\\'))
+}
+
+/// The status message for a destination the policy refuses, `None` when it
+/// allows it.
+fn refusal_message(url: &str, policy: LinkPolicy) -> Option<String> {
+    let reason = match policy {
+        LinkPolicy::Allowed => return None,
+        LinkPolicy::NoScheme => "no scheme".to_string(),
+        LinkPolicy::UnsupportedScheme => {
+            format!("{} scheme", link_scheme(url).unwrap_or("unsupported"))
+        }
+        LinkPolicy::MissingHost => "missing host".to_string(),
+        LinkPolicy::InvalidAddress => "invalid mail address".to_string(),
+        LinkPolicy::InvalidCharacters => "invalid characters".to_string(),
+    };
+    Some(format!(
+        "Cannot open this link ({reason}): only {} links open",
+        ALLOWED_LINK_SCHEMES.join(", ")
+    ))
+}
+
+/// Whether these modifiers are the link-click gesture: Ctrl without Alt or
+/// Shift.
+///
+/// Ctrl+Shift+click still extends the selection and Ctrl+Alt is AltGr text, so
+/// only plain Ctrl opens.
+pub fn link_click_opens(modifiers: Modifiers) -> bool {
+    modifiers.ctrl && !modifiers.alt && !modifiers.shift
+}
+
 /// Whether an open settings sheet takes this event before the editor.
 ///
 /// The sheet is modal for editor input - keys, text, composition, clipboard,
@@ -2673,6 +3080,7 @@ fn sheet_captures(event: &Event) -> bool {
             | Event::Composition(_)
             | Event::Clipboard(_)
             | Event::Mouse(_)
+            | Event::LinkClick { .. }
             | Event::Wheel(_)
             | Event::ScrollBar(_)
             | Event::Copy

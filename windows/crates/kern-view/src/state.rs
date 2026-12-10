@@ -1,10 +1,12 @@
 //! The headless editor view model: document, layout, caret, selection,
 //! scrolling and the command interpreter.
 
+use std::cell::RefCell;
 use std::ops::Range;
 
 use kern_core::{
-    Affinity, BlockIndex, BlockKind, DefinitionMap, DisplayKind, DisplayMap, InlineCache, Reveal,
+    Affinity, BlockIndex, BlockKind, DefinitionMap, DisplayKind, DisplayMap, InlineCache, LinkInfo,
+    LinkTarget, Reveal,
 };
 use kern_layout::{
     text_advance, LayoutEngine, LayoutView, LineStops, MockMetrics, Point, Rect, TextMetrics,
@@ -108,6 +110,20 @@ pub struct EditorState<M: TextMetrics = MockMetrics> {
     /// part of the document. Cleared by document edits and undo/redo; kept by
     /// motions, selection changes and metrics changes.
     composition: Option<Composition>,
+    /// Last block's links, kept for the pointer queries (hand cursor, click):
+    /// a hover over one block must parse it once, not once per mouse move.
+    link_cache: RefCell<Option<LinkCacheEntry>>,
+}
+
+/// One cached block parse for [`EditorState::link_at`].
+#[derive(Debug, Clone)]
+struct LinkCacheEntry {
+    /// The document revision the links were parsed from.
+    revision: u64,
+    /// The block they belong to.
+    block: usize,
+    /// Its resolved links, in document order.
+    links: Vec<LinkInfo>,
 }
 
 /// One visual line's slice of a selection, in layout geometry.
@@ -191,6 +207,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             definitions_valid: true,
             last_edits: Vec::new(),
             composition: None,
+            link_cache: RefCell::new(None),
         }
     }
 
@@ -465,6 +482,54 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// gap between blocks belong to the block before them.
     pub fn block_at_source(&self, source: usize) -> Option<usize> {
         self.block_containing(source)
+    }
+
+    /// The link, image or autolink whose source span encloses `offset`.
+    ///
+    /// The nearest enclosing construct wins: emphasis inside a link's label
+    /// still resolves the link, while an image inside a link's label is
+    /// smaller and resolves the image. Inline links, reference links resolved
+    /// against the document's definitions and autolinks all come from the same
+    /// inline parse, so a reference the document does not define resolves
+    /// nothing (the parse produces no link for it).
+    ///
+    /// The offset is an absolute source byte offset, the caret's coordinate
+    /// system. The link range is half-open: an offset exactly at its end is
+    /// outside it. The containing block's links are cached until the document
+    /// revision or the block changes, so pointer feedback (a hand cursor over
+    /// a link) parses each block once, not once per mouse move. An offset no
+    /// block contains is clamped by the layout to the nearest block, so it
+    /// still resolves nothing unless a link span there encloses it.
+    pub fn link_at(&self, offset: usize) -> Option<LinkInfo> {
+        let block = self.block_containing(offset)?;
+        let revision = self.index.revision();
+        let mut cache = self.link_cache.borrow_mut();
+        let stale = cache.as_ref().map_or(true, |entry| {
+            entry.revision != revision || entry.block != block
+        });
+        if stale {
+            // The retained map is authoritative while it is valid; after an
+            // edit that may have changed a definition the index's rebuilt map
+            // is.
+            let definitions = if self.definitions_valid {
+                &self.definitions
+            } else {
+                self.index.definitions()
+            };
+            let mut inline = InlineCache::with_capacity(1);
+            let parse = inline.parse_tree_with(&self.index, block, definitions);
+            *cache = Some(LinkCacheEntry {
+                revision,
+                block,
+                links: parse.links.clone(),
+            });
+        }
+        let links = &cache.as_ref().expect("filled above").links;
+        links
+            .iter()
+            .filter(|link| link.range.start <= offset && offset < link.range.end)
+            .min_by_key(|link| link.range.end - link.range.start)
+            .cloned()
     }
 
     // -- external position setters ----------------------------------------
@@ -2338,6 +2403,18 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             violations.is_empty(),
             "editor state invariants violated: {violations:?}"
         );
+    }
+}
+
+/// The destination of `link`, whichever way it was written.
+///
+/// Inline links and autolinks carry it directly; reference links carry the
+/// destination their definition resolved to at parse time.
+pub fn link_url(link: &LinkInfo) -> &str {
+    match &link.target {
+        LinkTarget::Inline { destination, .. } | LinkTarget::Reference { destination, .. } => {
+            destination
+        }
     }
 }
 

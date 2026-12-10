@@ -105,7 +105,9 @@ fn double_click_selects_a_word_and_triple_click_a_line() {
 #[test]
 fn a_click_below_the_last_line_clamps_to_the_document() {
     let mut app = app_with("abc", 400.0, 120.0);
-    app.handle(mouse(MouseKind::Down, 10_000.0, 10_000.0));
+    // Inside the editor viewport but below the only line: hit testing clamps.
+    let editor_bottom = app.state().viewport_height() - 1.0;
+    app.handle(mouse(MouseKind::Down, 10_000.0, editor_bottom));
     assert_eq!(
         app.state().caret().offset,
         3,
@@ -117,6 +119,12 @@ fn a_click_below_the_last_line_clamps_to_the_document() {
         0,
         "clamped to the first line start"
     );
+    // The status row is chrome: a click there changes nothing.
+    let status_y = app.paint_plan().status.expect("status line").rect.y + 2.0;
+    let caret = app.state().caret();
+    let effects = app.handle(mouse(MouseKind::Down, 10.0, status_y));
+    assert!(effects.is_empty(), "{effects:?}");
+    assert_eq!(app.state().caret(), caret);
 }
 
 #[test]
@@ -296,7 +304,7 @@ fn scrollbar_metrics_follow_document_viewport_and_scroll() {
     let metrics = scroll_info(&effects).expect("scrolling reports the thumb move");
     assert_eq!(metrics.position, 20.0);
     assert_eq!(metrics.max, app.document_height());
-    assert_eq!(metrics.page, 100.0);
+    assert_eq!(metrics.page, 100.0 - app.status_height());
     assert_eq!(metrics, app.scroll_metrics());
 
     // A resize changes the page (and re-clamps the scroll).
@@ -305,7 +313,7 @@ fn scrollbar_metrics_follow_document_viewport_and_scroll() {
         height: 60.0,
     });
     let metrics = scroll_info(&effects).expect("a resize reports the new page");
-    assert_eq!(metrics.page, 60.0);
+    assert_eq!(metrics.page, 60.0 - app.status_height());
     assert_eq!(metrics.max, app.document_height());
 
     // An edit that grows the document changes the range.

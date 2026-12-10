@@ -556,8 +556,12 @@ impl Painter for GdiPainter<'_> {
             } else {
                 0
             };
-            let height =
-                plan.height.max(0.0) + plan.find.as_ref().map_or(0.0, |find| find.height.max(0.0));
+            let height = plan.height.max(0.0)
+                + plan.find.as_ref().map_or(0.0, |find| find.height.max(0.0))
+                + plan
+                    .status
+                    .as_ref()
+                    .map_or(0.0, |status| status.rect.height.max(0.0));
             let height = if height.is_finite() {
                 height.ceil() as i32
             } else {
@@ -725,6 +729,61 @@ impl Painter for GdiPainter<'_> {
                     draw_right(self.dc, right, row, "Alt+R one  Alt+A all");
                 }
             }
+            if let Some(status) = &plan.status {
+                // The status row is bottom chrome like the find strip: the
+                // same surface color, a marker-colored top edge and the
+                // normal text color. The first item is left-aligned, the rest
+                // right-aligned as one group; the clip keeps text in the row.
+                let rect = RECT {
+                    left: status.rect.x.round() as i32,
+                    top: status.rect.y.round() as i32,
+                    right: (status.rect.x + status.rect.width).round() as i32,
+                    bottom: (status.rect.y + status.rect.height).round() as i32,
+                };
+                FillRect(self.dc, &rect, brushes.find_bar);
+                let edge = RECT {
+                    left: rect.left,
+                    top: rect.top,
+                    right: rect.right,
+                    bottom: rect.top + 1,
+                };
+                FillRect(self.dc, &edge, brushes.marker);
+                let clipped = SaveDC(self.dc);
+                if clipped != 0 {
+                    IntersectClipRect(self.dc, rect.left, rect.top, rect.right, rect.bottom);
+                }
+                SelectObject(self.dc, self.font.handle());
+                SetTextColor(self.dc, colorref(plan.palette.text));
+                let y = rect.top + 2;
+                let left = rect.left + 8;
+                let right = rect.right - 8;
+                let row = (right - left).max(0);
+                let left_value = status.items.first().map_or("", |(_, value)| value.as_str());
+                let rest = status
+                    .items
+                    .iter()
+                    .skip(1)
+                    .map(|(_, value)| value.as_str())
+                    .filter(|value| !value.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("  ");
+                // Budget the right group first (it carries the position and
+                // the message), then give the file item what is left: the
+                // two groups can never overpaint each other, and each
+                // degrades by eliding.
+                let gap = 8;
+                let right_text = elide_to_width(self.dc, &rest, row * 3 / 5);
+                let right_width = text_width(self.dc, &right_text);
+                let left_text =
+                    elide_to_width(self.dc, left_value, (row - right_width - gap).max(0));
+                draw_text(self.dc, left, y, &left_text);
+                if !right_text.is_empty() {
+                    draw_right(self.dc, right, y, &right_text);
+                }
+                if clipped != 0 {
+                    RestoreDC(self.dc, clipped);
+                }
+            }
             if let Some(sheet) = &plan.sheet {
                 // The sheet is the top overlay: drawn after the editor and
                 // the find strip. The panel is a secondary surface (the find
@@ -840,6 +899,49 @@ fn draw_right(dc: HDC, right: i32, y: i32, text: &str) {
         GetTextExtentPoint32W(dc, units.as_ptr(), units.len() as i32, &mut size);
         TextOutW(dc, right - size.cx, y, units.as_ptr(), units.len() as i32);
     }
+}
+
+/// Width of `text` in the font currently selected into `dc`.
+fn text_width(dc: HDC, text: &str) -> i32 {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut size = SIZE::default();
+    // SAFETY: `dc` is live and `size` is a valid out pointer; `units` lives
+    // for the call.
+    unsafe {
+        GetTextExtentPoint32W(dc, units.as_ptr(), units.len() as i32, &mut size);
+    }
+    size.cx
+}
+
+/// `text` shortened with a trailing ellipsis until it fits `budget` pixels.
+///
+/// Measured with the font selected into `dc`. An empty result means not even
+/// the ellipsis fits; the head is kept, which is a backstop behind the status
+/// model's own path elision (that one keeps the file name).
+fn elide_to_width(dc: HDC, text: &str, budget: i32) -> String {
+    if budget <= 0 {
+        return String::new();
+    }
+    if text_width(dc, text) <= budget {
+        return text.to_string();
+    }
+    let mut width = text_width(dc, "…");
+    if width > budget {
+        return String::new();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        let mut buffer = [0u8; 4];
+        let encoded = ch.encode_utf8(&mut buffer);
+        let advance = text_width(dc, encoded);
+        if width + advance > budget {
+            break;
+        }
+        out.push(ch);
+        width += advance;
+    }
+    out.push('…');
+    out
 }
 
 /// A NUL-terminated UTF-16 string for the Win32 `W` APIs.

@@ -21,6 +21,7 @@ pub mod ime;
 pub mod metrics;
 pub mod paint;
 pub mod settings_sheet;
+pub mod status;
 pub mod theme;
 
 #[cfg(windows)]
@@ -29,8 +30,9 @@ pub mod gdi;
 pub mod win32;
 
 pub use app::{
-    shell_shortcut, App, CloseChoice, CompositionEvent, Discard, Effect, Event, FindBar, FindField,
-    MouseEvent, MouseKind, ScrollBarEvent, ScrollMetrics, ShellAction,
+    link_click_opens, link_policy, link_scheme, link_scheme_allowed, open_url_for, shell_shortcut,
+    App, CloseChoice, CompositionEvent, Discard, Effect, Event, FindBar, FindField, LinkPolicy,
+    MouseEvent, MouseKind, ScrollBarEvent, ScrollMetrics, ShellAction, ALLOWED_LINK_SCHEMES,
 };
 pub use config::{
     config_path, config_path_for, Config, ConfigWarning, LoadedConfig, Platform, CONFIG_DIR_NAME,
@@ -46,9 +48,10 @@ pub use ime::{ImeMessage, ImeState, ImeTransition};
 pub use metrics::{ConfigMetrics, TabbedMetrics};
 pub use paint::{
     Color, FindStrip, HitSpan, LinePaint, PaintPlan, Painter, SelectionSpan, SheetPaint,
-    SheetRowPaint, Style, TextRun,
+    SheetRowPaint, StatusPaint, Style, TextRun,
 };
 pub use settings_sheet::{SettingsRow, SettingsSheet};
+pub use status::{caret_line_column, elide_middle, range_chars, StatusInfo, STATUS_PATH_BUDGET};
 pub use theme::{Palette, Role, ThemeChoice};
 
 /// The text metrics the app measures with on this platform.
