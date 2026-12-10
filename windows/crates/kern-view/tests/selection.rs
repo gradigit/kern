@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{assert_valid, state, state_with};
+use common::{assert_valid, state, state_with, state_with_metrics, ShapedMetrics};
 use kern_view::{Affinity, Caret, Command, MockMetrics, Motion, Selection, TextMetrics};
 
 fn select(state: &mut kern_view::EditorState, start: usize, end: usize) {
@@ -511,4 +511,21 @@ fn a_paste_is_its_own_undo_step() {
     editor.apply(Command::InsertPaste("c".into()));
     editor.apply(Command::Insert("d".into()));
     assert_eq!(editor.history().undo_len(), 2);
+}
+
+#[test]
+fn a_range_ending_inside_a_shaped_cluster_highlights_the_cluster() {
+    // "e" + combining acute is one 10 px cluster. A range ending inside it
+    // (the end affinity is After) must paint the whole cluster - the caret
+    // can never sit inside it - instead of collapsing to zero width.
+    let editor = state_with_metrics("e\u{301}x", 400.0, 100.0, ShapedMetrics::new());
+    let lines = editor.range_lines(0..1, 0..editor.layout().line_count());
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].x, 0.0);
+    assert_eq!(lines[0].width, 10.0, "the whole shaped cluster");
+
+    // A range covering the second half of the cluster still paints it whole.
+    let lines = editor.range_lines(1..3, 0..editor.layout().line_count());
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(lines[0].width, 10.0);
 }

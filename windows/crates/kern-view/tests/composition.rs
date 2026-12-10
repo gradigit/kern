@@ -6,7 +6,8 @@ mod common;
 
 use common::{
     assert_caret_legal, assert_layout_is_fresh_with_metrics, assert_valid, generate_markdown,
-    generate_plain_text, random_command, replay_edits, state, state_with,
+    generate_plain_text, random_command, replay_edits, state, state_with, state_with_metrics,
+    ShapedMetrics,
 };
 use kern_core::rng::SplitMix64;
 use kern_view::{Caret, Command, Composition, EditorState, MockMetrics, Motion, Selection};
@@ -138,6 +139,19 @@ fn composition_paint_follows_the_anchor_line_and_clamps() {
     // Empty text paints nothing (there is no underline to draw).
     state.set_composition(Some(composition(0..0, "")));
     assert!(state.composition_paint().is_none());
+}
+
+#[test]
+fn composition_geometry_uses_the_shaped_stop_walk() {
+    // "e" + combining acute is one 10 px cluster: the caret after it sits at
+    // x 10, not at the per-char 16. The composition "x" is its own 6 px
+    // cluster, not the mock's 8.
+    let mut state = state_with_metrics("e\u{301}x", 400.0, 120.0, ShapedMetrics::new());
+    state.set_caret(Caret::before(3));
+    state.set_composition(Some(composition(3..3, "x")));
+    let paint = state.composition_paint().unwrap();
+    assert_eq!(paint.x, 10.0);
+    assert_eq!(paint.width, 6.0);
 }
 
 #[test]

@@ -3,7 +3,9 @@
 #![allow(dead_code)]
 
 use kern_core::rng::SplitMix64;
-use kern_view::{Affinity, Caret, Command, EditorState, Motion};
+use kern_core::{BlockIndex, WidgetKind};
+use kern_layout::{Cluster, ShapedRun};
+use kern_view::{Affinity, Caret, Command, EditorState, MockMetrics, Motion, TextMetrics};
 
 /// Default wrap width of the tests.
 pub const WIDTH: f32 = 40.0;
@@ -18,6 +20,101 @@ pub fn state(text: &str) -> EditorState {
 /// Monospace editor over `text` at an explicit width and viewport.
 pub fn state_with(text: &str, width: f32, viewport: f32) -> EditorState {
     EditorState::from_text(text, width, viewport)
+}
+
+/// Editor over `text` with explicit metrics.
+pub fn state_with_metrics<M: TextMetrics + Clone>(
+    text: &str,
+    width: f32,
+    viewport: f32,
+    metrics: M,
+) -> EditorState<M> {
+    EditorState::new(BlockIndex::new(text), width, viewport, metrics)
+}
+
+/// Monospace metrics with shaped clusters: a base and its following combining
+/// marks are one cluster advancing `4 + 2 * bytes` px, and the run total kerns
+/// 0.5 px off per junction. Every width differs from the per-char sum, so a
+/// geometry test can tell the shaped walk from a per-char re-measure.
+#[derive(Debug, Clone)]
+pub struct ShapedMetrics {
+    base: MockMetrics,
+}
+
+impl ShapedMetrics {
+    /// The shaped double.
+    pub fn new() -> Self {
+        Self {
+            base: MockMetrics::monospace(),
+        }
+    }
+}
+
+impl Default for ShapedMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Whether `ch` continues the previous cluster (a combining mark).
+fn continues_cluster(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0300..=0x036F | 0x1AB0..=0x1AFF | 0x1DC0..=0x1DFF | 0x20D0..=0x20FF | 0xFE20..=0xFE2F
+    )
+}
+
+impl TextMetrics for ShapedMetrics {
+    fn advance(&self, ch: char) -> f32 {
+        self.base.advance(ch)
+    }
+
+    fn widget_advance(&self, widget: &WidgetKind) -> f32 {
+        self.base.widget_advance(widget)
+    }
+
+    fn line_height(&self) -> f32 {
+        self.base.line_height()
+    }
+
+    fn ascent(&self) -> f32 {
+        self.base.ascent()
+    }
+
+    fn cluster_starts(&self, text: &str) -> Vec<usize> {
+        let mut starts = vec![0];
+        for (offset, ch) in text.char_indices() {
+            if offset > 0 && !continues_cluster(ch) {
+                starts.push(offset);
+            }
+        }
+        starts.push(text.len());
+        starts.sort_unstable();
+        starts.dedup();
+        starts
+    }
+
+    fn shape(&self, text: &str) -> ShapedRun {
+        let starts = self.cluster_starts(text);
+        let mut clusters = Vec::new();
+        for pair in starts.windows(2) {
+            let (start, end) = (pair[0], pair[1]);
+            clusters.push(Cluster {
+                range: start..end,
+                advance: 4.0 + 2.0 * (end - start) as f32,
+            });
+        }
+        let sum: f32 = clusters.iter().map(|cluster| cluster.advance).sum();
+        // A kerning residual per junction, bounded so it can never undercut
+        // the last cluster (the shape contract: the last atom stays
+        // non-negative).
+        let last = clusters.last().map_or(0.0, |cluster| cluster.advance);
+        let residual = (0.5 * clusters.len().saturating_sub(1) as f32).min(last);
+        ShapedRun {
+            clusters,
+            advance: (sum - residual).max(0.0),
+        }
+    }
 }
 
 /// A pseudo-random Markdown document mixing every construct the display map

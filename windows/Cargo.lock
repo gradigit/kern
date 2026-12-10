@@ -118,6 +118,7 @@ name = "kern-shell"
 version = "0.1.0"
 dependencies = [
  "kern-core",
+ "kern-layout",
  "kern-view",
  "miniz_oxide",
  "roxmltree",

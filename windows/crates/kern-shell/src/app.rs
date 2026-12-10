@@ -46,8 +46,8 @@ use std::path::{Path, PathBuf};
 use kern_core::DisplayKind;
 use kern_view::{
     keymap, Affinity, BlockIndex, Caret, Command, Composition, CopyFlavor, EditOutcome,
-    EditorState, FindQuery, FindState, Key, KeyEvent, Modifiers, Point, Selection, TextMetrics,
-    DEFAULT_MATCH_CAP,
+    EditorState, FindQuery, FindState, Key, KeyEvent, LineStops, Modifiers, Point, Selection,
+    TextMetrics, DEFAULT_MATCH_CAP,
 };
 
 use crate::encoding::{
@@ -1824,7 +1824,14 @@ impl<M: TextMetrics + Clone> App<M> {
         // Selection spans for the visible lines, in line order (a line the
         // selection does not cover has no entry).
         let selections = self.state.selection_lines(viewport.lines.clone());
-        let hits = self.hit_spans(viewport.lines.clone());
+        // One stop walk per visible line for the whole frame: the find spans
+        // and the text runs read the same geometry instead of walking twice.
+        let stops: Vec<Option<LineStops>> = viewport
+            .lines
+            .clone()
+            .map(|index| self.state.line_stops(index))
+            .collect();
+        let hits = self.hit_spans(viewport.lines.clone(), &stops);
         let composition = self.state.composition_paint();
         let mut next_selection = 0;
         let mut lines = Vec::new();
@@ -1853,8 +1860,8 @@ impl<M: TextMetrics + Clone> App<M> {
                 baseline: line.baseline,
                 runs: line_runs(
                     &self.state,
-                    line.block,
-                    line.content_display.clone(),
+                    index,
+                    stops.get(offset).and_then(Option::as_ref),
                     line.x,
                 ),
                 hits: hits.get(offset).cloned().unwrap_or_default(),
@@ -1925,7 +1932,11 @@ impl<M: TextMetrics + Clone> App<M> {
     /// soft wrap contributes to each line it covers; a hidden-only match has
     /// zero display width and contributes no span (it stays counted and
     /// selectable).
-    fn hit_spans(&self, lines: Range<usize>) -> Vec<Vec<HitSpan>> {
+    fn hit_spans(
+        &self,
+        lines: Range<usize>,
+        line_stops: &[Option<LineStops>],
+    ) -> Vec<Vec<HitSpan>> {
         let mut hits = vec![Vec::new(); lines.len()];
         let Some(find) = &self.find else {
             return hits;
@@ -1947,7 +1958,9 @@ impl<M: TextMetrics + Clone> App<M> {
             let Some(map) = layout.block_display_map(line.block) else {
                 continue;
             };
-            let mut stops: Option<LineStops> = None;
+            let Some(stops) = line_stops.get(offset).and_then(Option::as_ref) else {
+                continue;
+            };
             for (index, m) in matches[first..].iter().enumerate() {
                 if m.start >= line.source.end {
                     break;
@@ -1956,10 +1969,6 @@ impl<M: TextMetrics + Clone> App<M> {
                 if clipped.is_empty() {
                     continue;
                 }
-                let stops = stops.get_or_insert_with(|| {
-                    self.line_stops(line.block, line.content_display.clone())
-                        .unwrap_or_default()
-                });
                 let mut display = map.source_range_to_display(clipped.clone(), Affinity::After);
                 // Widgets are atomic, like the selection geometry: a match
                 // that merely starts or ends inside one does not claim its
@@ -1991,8 +2000,12 @@ impl<M: TextMetrics + Clone> App<M> {
                     .max(line.content_display.start)
                     .min(line.content_display.end);
                 let end = display.end.max(start).min(line.content_display.end);
+                // Start: Before (the smallest preimage, never inside a
+                // cluster). End: After - a match ending inside a shaped
+                // cluster covers it whole, exactly like the caret cannot sit
+                // inside one.
                 let x0 = stops.x_at(start);
-                let x1 = stops.x_at(end);
+                let x1 = stops.x_at_with(end, Affinity::After);
                 if x1 > x0 {
                     hits[offset].push(HitSpan {
                         x: line.x + x0,
@@ -2004,103 +2017,6 @@ impl<M: TextMetrics + Clone> App<M> {
         }
         hits
     }
-
-    /// One visual line's display-offset -> pen-x table, built in a single walk
-    /// of the line's display entries.
-    ///
-    /// This mirrors the layout's own stop walk (text advances, tab stops,
-    /// widget advance, zero-width hidden runs) without paying caret geometry
-    /// per queried offset.
-    fn line_stops(&self, block: usize, content_display: Range<usize>) -> Option<LineStops> {
-        let layout = self.state.layout();
-        let map = layout.block_display_map(block)?;
-        let buffer = self.state.index().text_buffer();
-        let metrics = self.state.metrics();
-        let display_base = map.display().start;
-        let entries = map.entries();
-        let first = entries
-            .partition_point(|entry| display_base + entry.display.end <= content_display.start);
-        let mut stops = Vec::new();
-        let mut x = 0.0f32;
-        push_stop(&mut stops, content_display.start, 0.0);
-        for entry in &entries[first..] {
-            let entry_display =
-                display_base + entry.display.start..display_base + entry.display.end;
-            if entry_display.start >= content_display.end {
-                break;
-            }
-            let start = entry_display.start.max(content_display.start);
-            let end = entry_display.end.min(content_display.end);
-            if start >= end {
-                continue;
-            }
-            match &entry.kind {
-                DisplayKind::Text { .. } => {
-                    let entry_source = map.block().start + entry.source.start
-                        ..map.block().start + entry.source.end;
-                    let source_start = map
-                        .display_to_source_with(start, Affinity::Before)
-                        .clamp(entry_source.start, entry_source.end);
-                    let source_end = map
-                        .display_to_source_with(end, Affinity::Before)
-                        .clamp(entry_source.start, entry_source.end);
-                    let chars = buffer.byte_to_char(source_start)..buffer.byte_to_char(source_end);
-                    let text = buffer.slice(chars);
-                    let mut display = start;
-                    for ch in text.chars() {
-                        let advance = if ch == '\t' {
-                            metrics.tab_advance(x)
-                        } else {
-                            metrics.advance(ch)
-                        };
-                        x += advance;
-                        display += ch.len_utf16();
-                        push_stop(&mut stops, display, x);
-                    }
-                }
-                DisplayKind::Widget { widget, .. } => {
-                    push_stop(&mut stops, start, x);
-                    x += metrics.widget_advance(widget);
-                    push_stop(&mut stops, end, x);
-                }
-                DisplayKind::Hidden | DisplayKind::LineBreak => {}
-            }
-        }
-        push_stop(&mut stops, content_display.end, x);
-        Some(LineStops { stops })
-    }
-}
-
-/// Per-line caret geometry: sorted `(absolute display offset, line-relative
-/// x)` stops. Duplicate display offsets keep the last x.
-#[derive(Debug, Clone, Default, PartialEq)]
-struct LineStops {
-    stops: Vec<(usize, f32)>,
-}
-
-impl LineStops {
-    /// Pen x at `display`: the stop at or before it (0 before the first).
-    fn x_at(&self, display: usize) -> f32 {
-        match self
-            .stops
-            .binary_search_by_key(&display, |(offset, _)| *offset)
-        {
-            Ok(index) => self.stops[index].1,
-            Err(0) => 0.0,
-            Err(index) => self.stops[index - 1].1,
-        }
-    }
-}
-
-/// Append `(display, x)`, replacing the x of a repeated display offset.
-fn push_stop(stops: &mut Vec<(usize, f32)>, display: usize, x: f32) {
-    if let Some(last) = stops.last_mut() {
-        if last.0 == display {
-            last.1 = x;
-            return;
-        }
-    }
-    stops.push((display, x));
 }
 
 /// A finite, non-negative dimension (`NaN` and infinities become 0).
@@ -2176,91 +2092,73 @@ fn title_for(path: Option<&Path>, dirty: bool) -> String {
     }
 }
 
-/// Build the text runs of one visual line.
+/// Build the text runs of one visual line from the layout's caret stops.
 ///
-/// Only the entries intersecting `content_display` are visited (entries are
-/// ordered by display offset), and each text entry is clipped to its visible
-/// display range before the source is sliced, so the cost is proportional to
-/// what is on the line, not to the block. Hidden entries take no space; a
-/// widget takes its measured advance and one `U+FFFC` placeholder.
+/// Every segment between two stops is one atom (a shaped cluster, a tab, a
+/// widget) at the exact x and width the layout measured - the same walk hit
+/// testing uses, never a per-char re-measure. Segments are merged into runs by
+/// style; hidden runs have no display width and produce nothing, a widget
+/// takes its measured advance and one `U+FFFC` placeholder.
 fn line_runs<M: TextMetrics + Clone>(
     state: &EditorState<M>,
-    block: usize,
-    content_display: Range<usize>,
+    line_index: usize,
+    stops: Option<&kern_view::LineStops>,
     start_x: f32,
 ) -> Vec<TextRun> {
+    let Some(stops) = stops else {
+        return Vec::new();
+    };
     let layout = state.layout();
-    let Some(map) = layout.block_display_map(block) else {
+    let Some(line) = layout.line(line_index) else {
+        return Vec::new();
+    };
+    let Some(map) = layout.block_display_map(line.block) else {
         return Vec::new();
     };
     let buffer = state.index().text_buffer();
-    let metrics = state.metrics();
-    let display_base = map.display().start;
-    let entries = map.entries();
-    // First entry whose display range reaches the line; hidden entries have an
-    // empty range and are skipped at the boundary.
-    let first =
-        entries.partition_point(|entry| display_base + entry.display.end <= content_display.start);
     let mut runs: Vec<TextRun> = Vec::new();
-    let mut x = start_x;
-    for entry in &entries[first..] {
-        let entry_display = display_base + entry.display.start..display_base + entry.display.end;
-        if entry_display.start >= content_display.end {
+    for segment in stops.segments() {
+        // The line owns its break in `display` but not in `content_display`:
+        // the break segment has zero advance and is not drawn.
+        if segment.display.start >= line.content_display.end {
             break;
         }
-        let start = entry_display.start.max(content_display.start);
-        let end = entry_display.end.min(content_display.end);
-        if start >= end {
+        if segment.display.end <= line.content_display.start {
             continue;
         }
-        match &entry.kind {
+        let Some(entry) = map.entry_at_source(segment.source.start) else {
+            continue;
+        };
+        match &map.entries()[entry].kind {
             DisplayKind::Text { styles } => {
-                let style = Style::from_set(*styles);
-                // Clip in source coordinates: only the visible slice is
-                // copied and iterated. The clamp keeps the slice inside this
-                // entry - at a display offset shared with a hidden run the
-                // Before affinity maps back into the hidden source.
-                let entry_source =
-                    map.block().start + entry.source.start..map.block().start + entry.source.end;
-                let source_start = map
-                    .display_to_source_with(start, Affinity::Before)
-                    .clamp(entry_source.start, entry_source.end);
-                let source_end = map
-                    .display_to_source_with(end, Affinity::Before)
-                    .clamp(entry_source.start, entry_source.end);
-                let chars = buffer.byte_to_char(source_start)..buffer.byte_to_char(source_end);
+                let chars = buffer.byte_to_char(segment.source.start)
+                    ..buffer.byte_to_char(segment.source.end);
                 let text = buffer.slice(chars);
-                for ch in text.chars() {
-                    let advance = if ch == '\t' {
-                        metrics.tab_advance(x)
-                    } else {
-                        metrics.advance(ch)
-                    };
-                    push_text(&mut runs, x, ch, advance, style);
-                    x += advance;
-                }
+                push_text(
+                    &mut runs,
+                    start_x + segment.x,
+                    &text,
+                    segment.advance,
+                    Style::from_set(*styles),
+                );
             }
-            DisplayKind::Widget { widget, .. } => {
-                let advance = metrics.widget_advance(widget);
-                runs.push(TextRun {
-                    x,
-                    width: advance,
-                    text: "\u{FFFC}".to_string(),
-                    style: Style::Widget,
-                });
-                x += advance;
-            }
+            DisplayKind::Widget { .. } => runs.push(TextRun {
+                x: start_x + segment.x,
+                width: segment.advance,
+                text: "\u{FFFC}".to_string(),
+                style: Style::Widget,
+            }),
             DisplayKind::Hidden | DisplayKind::LineBreak => {}
         }
     }
     runs
 }
 
-/// Append `ch` to the last run when the style matches, else start a run.
-fn push_text(runs: &mut Vec<TextRun>, x: f32, ch: char, advance: f32, style: Style) {
+/// Append `text` to the last run when the style matches, else start a run.
+fn push_text(runs: &mut Vec<TextRun>, x: f32, text: &str, advance: f32, style: Style) {
     if let Some(last) = runs.last_mut() {
         if last.style == style {
-            last.text.push(ch);
+            last.text.push_str(text);
             last.width += advance;
             return;
         }
@@ -2268,7 +2166,7 @@ fn push_text(runs: &mut Vec<TextRun>, x: f32, ch: char, advance: f32, style: Sty
     runs.push(TextRun {
         x,
         width: advance,
-        text: ch.to_string(),
+        text: text.to_string(),
         style,
     });
 }

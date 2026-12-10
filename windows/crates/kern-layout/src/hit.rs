@@ -7,13 +7,13 @@
 //! not re-shape the line.
 
 use std::ops::Range;
-use std::rc::Rc;
 
 use kern_core::Affinity;
 
 use crate::geometry::{Point, Rect};
-use crate::layout::{atom_advance, Atom, Layout, LineBox, CARET_WIDTH};
+use crate::layout::{AtomCache, Layout, LineBox, CARET_WIDTH};
 use crate::metrics::TextMetrics;
+use crate::stops::LineStops;
 
 impl<M: TextMetrics> Layout<M> {
     /// Caret rectangle for source `source` (Before affinity).
@@ -47,14 +47,16 @@ impl<M: TextMetrics> Layout<M> {
         let display = data.map.normalize_caret_position(display);
         let line_index = self.caret_line(block, source, affinity)?;
         let line = &self.lines[line_index];
-        let atoms = cached_atoms(
+        let stops = cached_stops(
             &data.atoms,
             &data.map,
             &data.source,
             line.source.start,
+            line_index,
+            line,
             &self.metrics,
         )?;
-        let x = x_at_display(&atoms, line, &self.metrics, display, affinity);
+        let x = stops.x_at_with(display, affinity);
         Some(Rect::new(line.x + x, line.y, CARET_WIDTH, line.height))
     }
 
@@ -93,14 +95,16 @@ impl<M: TextMetrics> Layout<M> {
         } else {
             point.x.clamp(0.0, max_x)
         };
-        let atoms = cached_atoms(
+        let stops = cached_stops(
             &data.atoms,
             &data.map,
             &data.source,
             line.source.start,
+            line_index,
+            line,
             &self.metrics,
         )?;
-        let display = nearest_display(&atoms, line, &self.metrics, x, affinity)?;
+        let display = stops.nearest_display(x, affinity)?;
         let source = data.map.display_to_source_with(display, affinity);
         Some(source.clamp(line.source.start, line.source.end))
     }
@@ -113,17 +117,25 @@ impl<M: TextMetrics> Layout<M> {
     }
 }
 
-/// Cached atoms of the display line containing `source` (an offset in the
-/// map's own coordinate system).
-pub(crate) fn cached_atoms<M: TextMetrics>(
-    cache: &crate::layout::AtomCache,
+/// Cached stops of one visual line, in the map's own (block-relative)
+/// coordinates.
+///
+/// `line_key` must be unique per visual line within the cache owner: the flat
+/// line index for [`Layout`], the local line index for a block slot. Atoms and
+/// stops come from the same cache, so a caret query neither re-shapes nor
+/// re-walks a line it already visited.
+pub(crate) fn cached_stops<M: TextMetrics>(
+    cache: &AtomCache,
     map: &kern_core::DisplayMap,
     text: &str,
     source: usize,
+    line_key: usize,
+    line: &LineBox,
     metrics: &M,
-) -> Option<Rc<Vec<Atom>>> {
+) -> Option<LineStops> {
     let index = map.line_of_source(source)?;
-    Some(cache.atoms(map, text, index, metrics))
+    let atoms = cache.atoms(map, text, index, metrics);
+    Some(cache.stops(line_key, &atoms, line, metrics, 0, 0))
 }
 
 /// One visual line's ranges, the fields line-boundary logic needs.
@@ -175,104 +187,4 @@ pub(crate) fn caret_line_among(
         position -= 1;
     }
     Some(position)
-}
-
-/// Pen x within `line` at display offset `target`.
-///
-/// Stops are cluster boundaries (see [`walk_line_stops`]). A target that is
-/// exactly a stop returns that stop's x; one inside a cluster returns the
-/// cluster start for `Before` and the cluster end for `After`, so a caret
-/// never paints inside a cluster and the affinity picks the side.
-pub(crate) fn x_at_display<M: TextMetrics>(
-    atoms: &[Atom],
-    line: &LineBox,
-    metrics: &M,
-    target: usize,
-    affinity: Affinity,
-) -> f32 {
-    let mut before = 0.0f32;
-    let mut exact = false;
-    let mut after: Option<f32> = None;
-    walk_line_stops(atoms, line, metrics, |display, stop_x| {
-        if display <= target {
-            before = stop_x;
-            exact |= display == target;
-        } else if after.is_none() {
-            after = Some(stop_x);
-        }
-    });
-    if exact || affinity == Affinity::Before {
-        before
-    } else {
-        after.unwrap_or(before)
-    }
-}
-
-/// Visit every caret stop of `line` in display order as `(display, x)`.
-///
-/// Stops are atom boundaries - with shaping, cluster boundaries, so no stop
-/// ever lands inside a cluster - bounded to the line: atom boundaries inside
-/// `[line.display.start, line.display.end]`, the line's content end (when it
-/// owns a break) and the line's display end. A hidden run contributes two
-/// stops at one x, an astral char never contributes a stop inside its
-/// surrogate pair, and no stop of a later line is ever visited.
-pub(crate) fn walk_line_stops<M: TextMetrics>(
-    atoms: &[Atom],
-    line: &LineBox,
-    metrics: &M,
-    mut visit: impl FnMut(usize, f32),
-) {
-    let mut x = 0.0f32;
-    let mut started = false;
-    for atom in atoms {
-        if !started {
-            if atom.display.start >= line.display.start {
-                started = true;
-                // The visual line starts here: pen positions are line-local
-                // (tab stops restart at every visual line).
-                x = 0.0;
-            } else {
-                continue;
-            }
-        }
-        if atom.display.start >= line.display.end {
-            break;
-        }
-        visit(atom.display.start, x);
-        x += atom_advance(atom, x, metrics);
-        visit(atom.display.end, x);
-    }
-    // The content end is a caret stop of its own: for an empty display line
-    // (a bare break) it is the only position before the break, and without it
-    // the break end would own the line's single x.
-    if line.content_display.end >= line.display.start && line.content_display.end < line.display.end
-    {
-        visit(line.content_display.end, x);
-    }
-    visit(line.display.end, x);
-}
-
-/// Display offset of the stop nearest to `x`.
-pub(crate) fn nearest_display<M: TextMetrics>(
-    atoms: &[Atom],
-    line: &LineBox,
-    metrics: &M,
-    x: f32,
-    affinity: Affinity,
-) -> Option<usize> {
-    let mut best: Option<(usize, f32)> = None;
-    walk_line_stops(atoms, line, metrics, |display, stop_x| {
-        let distance = (stop_x - x).abs();
-        let better = match best {
-            None => true,
-            Some((_, best_distance)) => match affinity {
-                Affinity::Before => distance < best_distance,
-                Affinity::After => distance <= best_distance,
-            },
-        };
-        if better {
-            best = Some((display, distance));
-        }
-    });
-    best.map(|(display, _)| display)
 }

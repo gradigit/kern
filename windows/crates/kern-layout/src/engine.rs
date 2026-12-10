@@ -1516,6 +1516,37 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         })
     }
 
+    /// The caret stops of visual line `line`, in document coordinates.
+    ///
+    /// [`Layout::line_stops`](crate::Layout::line_stops) over the incremental
+    /// slots: the line's atoms come from the per-slot cache, so repeated walks
+    /// never re-shape.
+    ///
+    /// The returned stops are in document coordinates; the slot caches
+    /// block-relative walks for hit testing, so this materializes one walk per
+    /// call. The shell computes it once per visible line per frame and shares
+    /// it between the find spans and the text runs.
+    pub fn line_stops(&self, line: usize) -> Option<crate::LineStops> {
+        let (block, _) = self.locate(line)?;
+        let slot = &self.engine.slots[block];
+        let local_line = self.local_line(line)?;
+        // A block whose map has no lines still has one synthetic line box.
+        let atoms = match slot.map.line_of_source(local_line.source.start) {
+            Some(display_line) => {
+                slot.atoms
+                    .atoms(&slot.map, &slot.text, display_line, &self.engine.metrics)
+            }
+            None => std::rc::Rc::new(Vec::new()),
+        };
+        Some(crate::LineStops::from_atoms(
+            &atoms,
+            &local_line,
+            &self.engine.metrics,
+            slot.source.start,
+            self.engine.display_starts[block],
+        ))
+    }
+
     /// Flat index of the line containing source `source`.
     ///
     /// The line is found by source containment (an offset at a line start
@@ -1603,14 +1634,19 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         let display = slot.map.normalize_caret_position(display);
         let line_index = self.caret_line(block, local_source, affinity)?;
         let line = self.local_line(line_index)?;
-        let atoms = crate::hit::cached_atoms(
+        // Local line index: the slot cache is cleared on re-wrap, and the
+        // stops are block-relative, so a moved slot still hits.
+        let key = line_index - self.engine.line_starts[block];
+        let stops = crate::hit::cached_stops(
             &slot.atoms,
             &slot.map,
             &slot.text,
-            local_source,
+            line.source.start,
+            key,
+            &line,
             &self.engine.metrics,
         )?;
-        let x = crate::hit::x_at_display(&atoms, &line, &self.engine.metrics, display, affinity);
+        let x = stops.x_at_with(display, affinity);
         Some(Rect::new(line.x + x, line.y, CARET_WIDTH, line.height))
     }
 
@@ -1636,15 +1672,17 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         } else {
             point.x.clamp(0.0, max_x)
         };
-        let atoms = crate::hit::cached_atoms(
+        let key = line_index - self.engine.line_starts[line.block];
+        let stops = crate::hit::cached_stops(
             &slot.atoms,
             &slot.map,
             &slot.text,
             line.source.start,
+            key,
+            &line,
             &self.engine.metrics,
         )?;
-        let display =
-            crate::hit::nearest_display(&atoms, &line, &self.engine.metrics, x, affinity)?;
+        let display = stops.nearest_display(x, affinity)?;
         let source = slot.map.display_to_source_with(display, affinity);
         Some(source.clamp(line.source.start, line.source.end) + slot.source.start)
     }

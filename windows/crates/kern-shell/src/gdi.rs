@@ -2,9 +2,14 @@
 //!
 //! One monospace font family (Consolas, scaled by the window DPI) backs both
 //! measurement ([`GdiMetrics`] implements [`TextMetrics`]) and drawing
-//! ([`GdiPainter`] consumes a [`PaintPlan`]). The font is selected into a
-//! private memory DC for measurement; painting selects regular/bold/italic
-//! variants into the paint DC the host provides.
+//! ([`GdiPainter`] consumes a [`PaintPlan`]). The family owns one `HFONT` per
+//! style variant (regular, bold, italic, bold-italic) and a private memory DC
+//! with the regular one selected for measurement; painting selects the same
+//! `HFONT`s into the paint DC the host provides, so a run is measured and
+//! drawn with one font object per variant. Measurement is regular-only (the
+//! [`TextMetrics`] seam carries no style): the variants are assumed
+//! cell-compatible in the monospace family until a Windows probe says
+//! otherwise.
 //!
 //! Everything here is Win32 glue: the layout, wrapping and paint plan it
 //! draws are decided by the platform-neutral layers and tested there.
@@ -17,38 +22,84 @@ use kern_view::TextMetrics;
 use windows_sys::Win32::Foundation::{COLORREF, HWND, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateFontW, CreateSolidBrush, DeleteDC, DeleteObject, FillRect, GetDC,
-    GetTextExtentPoint32W, GetTextMetricsW, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
-    TextOutW, CLEARTYPE_QUALITY, DEFAULT_CHARSET, FF_MODERN, FW_BOLD, FW_NORMAL, HDC, HFONT,
-    HGDIOBJ, TEXTMETRICW, TRANSPARENT,
+    GetTextExtentPoint32W, GetTextMetricsW, IntersectClipRect, ReleaseDC, RestoreDC, SaveDC,
+    SelectObject, SetBkMode, SetTextColor, TextOutW, CLEARTYPE_QUALITY, DEFAULT_CHARSET, FF_MODERN,
+    FW_BOLD, FW_NORMAL, HBRUSH, HDC, HFONT, HGDIOBJ, TEXTMETRICW, TMPF_FIXED_PITCH, TRANSPARENT,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 
 use crate::app::FindField;
-use crate::paint::{Color, PaintPlan, Painter, Style};
+use crate::paint::{baseline_top, guarded_height, scale_for_dpi, Color, PaintPlan, Painter, Style};
 
 /// Nominal font height in pixels at 96 DPI.
 const FONT_HEIGHT: i32 = 16;
 
-/// The GDI objects a font family owns: the memory DC, the regular font
-/// selected into it, and the bold/italic variants used for painting.
+/// One font variant a run style can select.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Variant {
+    Regular,
+    Bold,
+    Italic,
+    BoldItalic,
+}
+
+impl Variant {
+    /// Every variant, regular first.
+    const ALL: [Variant; 4] = [
+        Variant::Regular,
+        Variant::Bold,
+        Variant::Italic,
+        Variant::BoldItalic,
+    ];
+
+    /// Index into a font's per-variant arrays.
+    fn index(self) -> usize {
+        match self {
+            Variant::Regular => 0,
+            Variant::Bold => 1,
+            Variant::Italic => 2,
+            Variant::BoldItalic => 3,
+        }
+    }
+
+    /// The variant a run style paints with.
+    fn from_style(style: Style) -> Variant {
+        match style {
+            Style::Text {
+                emphasis, strong, ..
+            } => match (strong, emphasis) {
+                (true, true) => Variant::BoldItalic,
+                (true, false) => Variant::Bold,
+                (false, true) => Variant::Italic,
+                (false, false) => Variant::Regular,
+            },
+            Style::Widget | Style::Composition => Variant::Regular,
+        }
+    }
+}
+
+/// The GDI objects a font family owns: the memory DC, one font per variant and
+/// the text metrics measured once for each.
 ///
 /// Shared through [`Rc`] so a [`GdiMetrics`] copy keeps the DC alive as long as
-/// anything can measure with it.
+/// anything can measure with it. The same `HFONT`s are selected into the paint
+/// DC by [`GdiPainter`], so a run is measured and drawn with one font object
+/// per variant - never a family pick in one place and a different one in the
+/// other.
 struct FontInner {
     dc: HDC,
-    regular: HFONT,
-    bold: HFONT,
-    italic: HFONT,
     previous: HGDIOBJ,
+    variants: [HFONT; 4],
+    /// `TEXTMETRICW` of each variant, measured once at creation (indexed by
+    /// [`Variant::index`]).
+    text_metrics: [TEXTMETRICW; 4],
 }
 
 impl std::fmt::Debug for FontInner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FontInner")
             .field("dc", &self.dc)
-            .field("regular", &self.regular)
-            .field("bold", &self.bold)
-            .field("italic", &self.italic)
+            .field("variants", &self.variants)
             .finish_non_exhaustive()
     }
 }
@@ -59,7 +110,7 @@ impl Drop for FontInner {
         // value created; nothing uses them afterwards.
         unsafe {
             SelectObject(self.dc, self.previous);
-            for font in [self.regular, self.bold, self.italic] {
+            for font in self.variants {
                 if !font.is_null() {
                     DeleteObject(font);
                 }
@@ -96,35 +147,53 @@ impl GdiFont {
             if dc.is_null() {
                 return None;
             }
-            let dpi = GetDpiForWindow(window).max(96) as i32;
-            let height = -(FONT_HEIGHT * dpi / 96);
-            let regular = create_font(height, FW_NORMAL as i32, 0);
-            let bold = create_font(height, FW_BOLD as i32, 0);
-            let italic = create_font(height, FW_NORMAL as i32, 1);
-            if regular.is_null() || bold.is_null() || italic.is_null() {
-                for font in [regular, bold, italic] {
-                    if !font.is_null() {
-                        DeleteObject(font);
+            let dpi = GetDpiForWindow(window).max(96);
+            let height = -scale_for_dpi(FONT_HEIGHT, dpi);
+            let mut variants: [HFONT; 4] = [std::ptr::null_mut(); 4];
+            for variant in Variant::ALL {
+                let (weight, italic) = match variant {
+                    Variant::Regular => (FW_NORMAL as i32, 0),
+                    Variant::Bold => (FW_BOLD as i32, 0),
+                    Variant::Italic => (FW_NORMAL as i32, 1),
+                    Variant::BoldItalic => (FW_BOLD as i32, 1),
+                };
+                let font = create_font(height, weight, italic);
+                if font.is_null() {
+                    for font in variants {
+                        if !font.is_null() {
+                            DeleteObject(font);
+                        }
                     }
+                    DeleteDC(dc);
+                    return None;
                 }
-                DeleteDC(dc);
-                return None;
+                variants[variant.index()] = font;
             }
-            let previous = SelectObject(dc, regular);
+            let previous = SelectObject(dc, variants[Variant::Regular.index()]);
             if previous.is_null() {
-                for font in [regular, bold, italic] {
+                for font in variants {
                     DeleteObject(font);
                 }
                 DeleteDC(dc);
                 return None;
             }
+            // Measure every variant once: painting needs each one's ascent to
+            // put its baseline on the line's.
+            let mut text_metrics: [TEXTMETRICW; 4] =
+                std::array::from_fn(|_| TEXTMETRICW::default());
+            for variant in Variant::ALL {
+                SelectObject(dc, variants[variant.index()]);
+                if GetTextMetricsW(dc, &mut text_metrics[variant.index()]) == 0 {
+                    text_metrics[variant.index()] = TEXTMETRICW::default();
+                }
+            }
+            SelectObject(dc, variants[Variant::Regular.index()]);
             Some(Self {
                 inner: Rc::new(FontInner {
                     dc,
-                    regular,
-                    bold,
-                    italic,
                     previous,
+                    variants,
+                    text_metrics,
                 }),
             })
         }
@@ -132,37 +201,41 @@ impl GdiFont {
 
     /// The metrics measured with this font.
     pub fn metrics(&self) -> GdiMetrics {
-        let mut text_metric: TEXTMETRICW = TEXTMETRICW::default();
-        // SAFETY: the DC is alive for as long as the shared inner value is,
-        // and `text_metric` is a valid out pointer.
-        unsafe {
-            GetTextMetricsW(self.inner.dc, &mut text_metric);
-        }
+        let text_metric = &self.inner.text_metrics[Variant::Regular.index()];
+        let line_height = guarded_height(text_metric.tmHeight);
         GdiMetrics {
             font: Rc::clone(&self.inner),
-            line_height: text_metric.tmHeight as f32,
-            ascent: text_metric.tmAscent as f32,
-            char_width: text_metric.tmAveCharWidth as f32,
+            line_height,
+            // Degenerate metrics (a failed GetTextMetricsW) must not give an
+            // all-zero advance or a baseline above the line: keep both usable.
+            ascent: if text_metric.tmAscent > 0 {
+                (text_metric.tmAscent as f32).min(line_height)
+            } else {
+                line_height * 0.8
+            },
+            char_width: text_metric.tmAveCharWidth.max(1) as f32,
+            // The ASCII fast path (advance == average char width) is only
+            // sound for a genuinely fixed-pitch face; a substituted
+            // proportional font falls back to per-char measurement.
+            fixed_pitch: text_metric.tmPitchAndFamily & TMPF_FIXED_PITCH == 0,
         }
     }
 
     /// The regular font handle.
     pub fn handle(&self) -> HFONT {
-        self.inner.regular
+        self.inner.variants[Variant::Regular.index()]
     }
 
     /// The font variant for a run style.
     fn handle_for(&self, style: Style) -> HFONT {
-        match style {
-            Style::Text {
-                emphasis: true,
-                strong: true,
-                ..
-            } => self.inner.bold,
-            Style::Text { strong: true, .. } => self.inner.bold,
-            Style::Text { emphasis: true, .. } => self.inner.italic,
-            _ => self.inner.regular,
-        }
+        self.inner.variants[Variant::from_style(style).index()]
+    }
+
+    /// Ascent in pixels of the font variant for a run style.
+    fn ascent_for(&self, style: Style) -> f32 {
+        self.inner.text_metrics[Variant::from_style(style).index()]
+            .tmAscent
+            .max(0) as f32
     }
 }
 
@@ -202,6 +275,9 @@ pub struct GdiMetrics {
     line_height: f32,
     ascent: f32,
     char_width: f32,
+    /// The selected face is fixed pitch, so the average char width is the
+    /// cell advance for ASCII.
+    fixed_pitch: bool,
 }
 
 impl TextMetrics for GdiMetrics {
@@ -210,9 +286,9 @@ impl TextMetrics for GdiMetrics {
             // Layout handles tabs and controls itself, exactly like the mock.
             return 0.0;
         }
-        if ch.is_ascii() {
-            // The font is monospace: the average width is the cell width, so
-            // the hot path needs no GDI call.
+        if ch.is_ascii() && self.fixed_pitch {
+            // Monospace face: the average width is the cell width, so the hot
+            // path needs no GDI call.
             return self.char_width;
         }
         let mut units = [0u16; 2];
@@ -248,6 +324,9 @@ impl TextMetrics for GdiMetrics {
                 .wrapping_mul(0x0000_0100_0000_01b3)
                 .wrapping_add(u64::from(bits.to_bits()));
         }
+        hash = hash
+            .wrapping_mul(0x0000_0100_0000_01b3)
+            .wrapping_add(u64::from(self.fixed_pitch));
         Some(hash)
     }
 }
@@ -316,43 +395,152 @@ pub fn colorref(color: Color) -> COLORREF {
     u32::from(color.r) | (u32::from(color.g) << 8) | (u32::from(color.b) << 16)
 }
 
+/// Solid brushes reused across frames.
+///
+/// The theme is fixed for a host's lifetime, so the brushes are created once
+/// with the window and deleted when it is destroyed - instead of one
+/// `CreateSolidBrush`/`DeleteObject` pair per paint (plus one per caret).
+pub struct GdiBrushes {
+    background: HBRUSH,
+    selection: HBRUSH,
+    find_hit: HBRUSH,
+    find_active: HBRUSH,
+    find_bar: HBRUSH,
+    composition: HBRUSH,
+    caret: HBRUSH,
+}
+
+impl std::fmt::Debug for GdiBrushes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GdiBrushes").finish_non_exhaustive()
+    }
+}
+
+impl GdiBrushes {
+    /// The window background brush (the host fills exposed areas with it).
+    pub fn background(&self) -> HBRUSH {
+        self.background
+    }
+
+    /// Create every brush of `theme`; `None` when GDI cannot create one (a
+    /// partial set is deleted, never leaked).
+    pub fn new(theme: &Theme) -> Option<Self> {
+        let colors = [
+            theme.background,
+            theme.selection,
+            theme.find_hit,
+            theme.find_active,
+            theme.find_bar,
+            // The composition underline uses the text color.
+            theme.text,
+            theme.caret,
+        ];
+        // SAFETY: plain GDI object creation/deletion on owned handles.
+        unsafe {
+            let mut brushes: [HBRUSH; 7] = [std::ptr::null_mut(); 7];
+            for (brush, color) in brushes.iter_mut().zip(colors) {
+                *brush = CreateSolidBrush(color);
+                if brush.is_null() {
+                    for brush in brushes {
+                        if !brush.is_null() {
+                            DeleteObject(brush);
+                        }
+                    }
+                    return None;
+                }
+            }
+            Some(Self {
+                background: brushes[0],
+                selection: brushes[1],
+                find_hit: brushes[2],
+                find_active: brushes[3],
+                find_bar: brushes[4],
+                composition: brushes[5],
+                caret: brushes[6],
+            })
+        }
+    }
+}
+
+impl Drop for GdiBrushes {
+    fn drop(&mut self) {
+        // SAFETY: deletes the brushes this value created; nothing uses them
+        // afterwards.
+        unsafe {
+            for brush in [
+                self.background,
+                self.selection,
+                self.find_hit,
+                self.find_active,
+                self.find_bar,
+                self.composition,
+                self.caret,
+            ] {
+                if !brush.is_null() {
+                    DeleteObject(brush);
+                }
+            }
+        }
+    }
+}
+
 /// [`Painter`] over a GDI device context.
 pub struct GdiPainter<'a> {
     dc: HDC,
     font: &'a GdiFont,
     theme: &'a Theme,
+    brushes: &'a GdiBrushes,
 }
 
 impl<'a> GdiPainter<'a> {
-    /// A painter drawing into `dc` with `font` and `theme`.
-    pub fn new(dc: HDC, font: &'a GdiFont, theme: &'a Theme) -> Self {
-        Self { dc, font, theme }
+    /// A painter drawing into `dc` with `font`, `theme` and the host's
+    /// retained brushes.
+    pub fn new(dc: HDC, font: &'a GdiFont, theme: &'a Theme, brushes: &'a GdiBrushes) -> Self {
+        Self {
+            dc,
+            font,
+            theme,
+            brushes,
+        }
     }
 }
 
 impl Painter for GdiPainter<'_> {
     fn paint(&mut self, plan: &PaintPlan) {
-        // SAFETY: `dc` is a live device context for the duration of the call
-        // and every GDI object created here is deleted before returning.
+        // SAFETY: `dc` is a live device context for the duration of the call,
+        // every GDI object used is owned by the painter's borrowed owners, and
+        // the clip state is restored before returning.
         unsafe {
-            let background = CreateSolidBrush(self.theme.background);
+            // Everything stays inside the plan's extent (the editor viewport
+            // plus the find strip): during a coalesced resize the plan still
+            // describes the old size and must not draw over the frame.
+            let width = if plan.width.is_finite() {
+                plan.width.max(0.0).ceil() as i32
+            } else {
+                0
+            };
+            let height =
+                plan.height.max(0.0) + plan.find.as_ref().map_or(0.0, |find| find.height.max(0.0));
+            let height = if height.is_finite() {
+                height.ceil() as i32
+            } else {
+                0
+            };
+            let saved = SaveDC(self.dc);
+            if saved != 0 {
+                IntersectClipRect(self.dc, 0, 0, width, height);
+            }
             let full = RECT {
                 left: 0,
                 top: 0,
-                right: plan.width.ceil() as i32,
-                bottom: plan.height.ceil() as i32,
+                right: width,
+                bottom: height,
             };
-            FillRect(self.dc, &full, background);
-            DeleteObject(background);
+            FillRect(self.dc, &full, self.brushes.background);
 
             let previous = SelectObject(self.dc, self.font.handle());
             let mut selected = self.font.handle();
             SetBkMode(self.dc, TRANSPARENT as i32);
-            let hit_brush = CreateSolidBrush(self.theme.find_hit);
-            let active_hit_brush = CreateSolidBrush(self.theme.find_active);
-            let selection_brush = CreateSolidBrush(self.theme.selection);
-            // The composition underline uses the text color.
-            let composition_brush = CreateSolidBrush(self.theme.text);
             for line in &plan.lines {
                 let y = line.y.round() as i32;
                 // Inactive find matches sit under the selection.
@@ -366,7 +554,7 @@ impl Painter for GdiPainter<'_> {
                         right: (hit.x + hit.width).round() as i32,
                         bottom: (line.y + line.height).round() as i32,
                     };
-                    FillRect(self.dc, &rect, hit_brush);
+                    FillRect(self.dc, &rect, self.brushes.find_hit);
                 }
                 for span in &line.selection {
                     if span.width <= 0.0 {
@@ -378,7 +566,7 @@ impl Painter for GdiPainter<'_> {
                         right: (span.x + span.width).round() as i32,
                         bottom: (line.y + line.height).round() as i32,
                     };
-                    FillRect(self.dc, &rect, selection_brush);
+                    FillRect(self.dc, &rect, self.brushes.selection);
                 }
                 // The active match is painted over the selection so its
                 // stronger color stays visible (the selection covers it).
@@ -392,20 +580,28 @@ impl Painter for GdiPainter<'_> {
                         right: (hit.x + hit.width).round() as i32,
                         bottom: (line.y + line.height).round() as i32,
                     };
-                    FillRect(self.dc, &rect, active_hit_brush);
+                    FillRect(self.dc, &rect, self.brushes.find_active);
                 }
                 for run in line.runs.iter().chain(line.composition.iter()) {
+                    // One variant per run: the same HFONT measures (its
+                    // ascent places the baseline) and draws the run.
                     let font = self.font.handle_for(run.style);
                     if font != selected {
                         SelectObject(self.dc, font);
                         selected = font;
                     }
                     SetTextColor(self.dc, self.theme.style_color(run.style));
+                    let draw_y = baseline_top(
+                        line.y,
+                        line.baseline,
+                        self.font.ascent_for(run.style),
+                    )
+                    .round() as i32;
                     let units: Vec<u16> = run.text.encode_utf16().collect();
                     TextOutW(
                         self.dc,
                         run.x.round() as i32,
-                        y,
+                        draw_y,
                         units.as_ptr(),
                         units.len() as i32,
                     );
@@ -419,35 +615,27 @@ impl Painter for GdiPainter<'_> {
                             right: (run.x + run.width).round() as i32,
                             bottom: underline_y + 1,
                         };
-                        FillRect(self.dc, &rect, composition_brush);
+                        FillRect(self.dc, &rect, self.brushes.composition);
                     }
                 }
                 if let Some(caret) = line.caret.filter(|_| line.caret_visible) {
-                    let brush = CreateSolidBrush(self.theme.caret);
                     let rect = RECT {
                         left: caret.x.round() as i32,
                         top: caret.y.round() as i32,
                         right: (caret.x + caret.width.max(1.0)).round() as i32,
                         bottom: (caret.y + caret.height).round() as i32,
                     };
-                    FillRect(self.dc, &rect, brush);
-                    DeleteObject(brush);
+                    FillRect(self.dc, &rect, self.brushes.caret);
                 }
             }
-            DeleteObject(hit_brush);
-            DeleteObject(active_hit_brush);
-            DeleteObject(selection_brush);
-            DeleteObject(composition_brush);
             if let Some(strip) = &plan.find {
-                let background = CreateSolidBrush(self.theme.find_bar);
                 let rect = RECT {
                     left: 0,
                     top: strip.y.round() as i32,
-                    right: plan.width.ceil() as i32,
+                    right: width,
                     bottom: (strip.y + strip.height).ceil() as i32,
                 };
-                FillRect(self.dc, &rect, background);
-                DeleteObject(background);
+                FillRect(self.dc, &rect, self.brushes.find_bar);
                 SelectObject(self.dc, self.font.handle());
                 SetTextColor(self.dc, self.theme.text);
                 let rows = if strip.replace_visible { 2.0 } else { 1.0 };
@@ -501,6 +689,9 @@ impl Painter for GdiPainter<'_> {
                 }
             }
             SelectObject(self.dc, previous);
+            if saved != 0 {
+                RestoreDC(self.dc, saved);
+            }
         }
     }
 }

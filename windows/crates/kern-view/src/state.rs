@@ -6,7 +6,10 @@ use std::ops::Range;
 use kern_core::{
     Affinity, BlockIndex, BlockKind, DefinitionMap, DisplayKind, DisplayMap, InlineCache, Reveal,
 };
-use kern_layout::{LayoutEngine, LayoutView, MockMetrics, Point, Rect, TextMetrics, Viewport};
+use kern_layout::{
+    text_advance, LayoutEngine, LayoutView, LineStops, MockMetrics, Point, Rect, TextMetrics,
+    Viewport,
+};
 
 use crate::caret::{Caret, Selection};
 use crate::command::{Command, Composition, CopyFlavor, EditOutcome, Motion};
@@ -359,23 +362,26 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         } else {
             let line_index = layout.line_at_source(anchor)?;
             let caret = self.caret_on_line(anchor, line_index, Affinity::After);
-            let rect = layout.caret_rect_with(caret.offset, caret.affinity)?;
             let line = layout.line(line_index)?;
-            (line_index, (rect.x - line.x).clamp(0.0, line.width))
+            // The same stop walk hit testing uses: normalize the caret's
+            // display offset, then read its pen x (never inside a cluster).
+            let map = layout.block_display_map(line.block)?;
+            let display =
+                map.normalize_caret_position(map.source_to_display(caret.offset, caret.affinity));
+            let stops = layout.line_stops(line_index)?;
+            (
+                line_index,
+                stops
+                    .x_at_with(display, caret.affinity)
+                    // A malformed metrics must not make the clamp panic: the
+                    // upper bound is the line width, never negative.
+                    .clamp(0.0, line.width.max(0.0)),
+            )
         };
-        let metrics = self.engine.metrics();
-        // Tabs advance relative to the pen, so the pen starts at the run's x.
-        let mut pen = x;
-        let mut width = 0.0;
-        for ch in text.chars() {
-            let advance = if ch == '\t' {
-                metrics.tab_advance(pen)
-            } else {
-                metrics.advance(ch)
-            };
-            pen += advance;
-            width += advance;
-        }
+        // The overlay is not part of the document, so it has no stops of its
+        // own: measure it with the layout's cluster/tab/kerning rules from the
+        // anchor pen (tabs advance relative to it).
+        let width = text_advance(self.engine.metrics(), &text, x);
         Some(CompositionPaint {
             line,
             x,
@@ -444,6 +450,15 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         self.engine
             .layout()
             .viewport(self.scroll, self.viewport_height)
+    }
+
+    /// The caret stops of visual line `line` in the current layout.
+    ///
+    /// The walk hit testing uses, exposed so the shell's paint plan derives
+    /// text-run widths, find spans and composition geometry from the layout's
+    /// own shaped clusters instead of re-measuring per char.
+    pub fn line_stops(&self, line: usize) -> Option<LineStops> {
+        self.engine.layout().line_stops(line)
     }
 
     /// The block containing `source`, clamped like the layout: offsets in a
@@ -1585,11 +1600,14 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             } else {
                 self.selection_end_x(&layout, &line, range.start, range.end) - line.x
             };
-            let x0 = x0.clamp(0.0, line.width);
-            let x1 = x1.clamp(0.0, line.width);
+            // A malformed metrics must not make the clamp panic: the upper
+            // bound is the line width, never negative.
+            let max_x = line.width.max(0.0);
+            let x0 = x0.clamp(0.0, max_x);
+            let x1 = x1.clamp(0.0, max_x);
             let (x, width) = if x1 > x0 {
                 (x0, x1 - x0)
-            } else if line.width == 0.0 {
+            } else if max_x == 0.0 {
                 // A fully hidden or empty line: a one-space sliver at the left
                 // marks the selection without leaving the line.
                 (0.0, self.metrics().advance(' ').max(1.0))
@@ -1629,8 +1647,10 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             .map_or(0.0, |rect| rect.x)
     }
 
-    /// x of a selection end on `line`: after a widget the selection covers
-    /// whole, before anything else.
+    /// x of a selection end on `line`: `After` at the end of a range, so a
+    /// range ending inside a shaped cluster covers the whole cluster (the
+    /// caret can never sit inside one), and after a widget the selection
+    /// covers whole.
     fn selection_end_x(
         &self,
         layout: &LayoutView<'_, M>,
@@ -1638,13 +1658,39 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         start: usize,
         end: usize,
     ) -> f32 {
-        let affinity = match self.widget_ending_at(layout, line.block, end) {
-            Some(widget) if start <= widget.start => Affinity::After,
-            _ => Affinity::Before,
+        let affinity = match self.widget_containing(layout, line.block, end) {
+            // The widget is covered whole: include its right edge.
+            Some(widget) if end == widget.end && start <= widget.start => Affinity::After,
+            // Merely touched (or entered): widgets are atomic, keep it out.
+            Some(_) => Affinity::Before,
+            // A range end covers the cluster it ends in; the caret cannot sit
+            // inside one, so Before would paint short.
+            None => Affinity::After,
         };
         layout
             .caret_rect_with(end, affinity)
             .map_or(line.width, |rect| rect.x)
+    }
+
+    /// Source range of the widget entry a boundary at `offset` touches: the
+    /// widget `offset - 1` is in, so `offset` is at its end or inside it.
+    fn widget_containing(
+        &self,
+        layout: &LayoutView<'_, M>,
+        block: usize,
+        offset: usize,
+    ) -> Option<Range<usize>> {
+        if offset == 0 {
+            return None;
+        }
+        let map = layout.block_display_map(block)?;
+        let entry = &map.entries()[map.entry_at_source(offset - 1)?];
+        if !matches!(entry.kind, DisplayKind::Widget { .. }) {
+            return None;
+        }
+        let start = map.block().start + entry.source.start;
+        let end = map.block().start + entry.source.end;
+        (offset <= end).then_some(start..end)
     }
 
     /// Source range of the widget entry ending exactly at `offset`, if any.

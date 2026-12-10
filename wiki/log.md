@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-11] unit | KU-win-026 renderer plumbing accepted
+- Shared caret-stop walk (layout/view/shell), per-line stop cache, CachingMetrics in the host, shaped paint golden, GDI fixes (type-checked only). Shaped-cluster hit-span and non-monotone-stop bugs fixed after review. 788 tests.
+
 ## [2026-12-10] unit | KU-win-025 shaping hooks accepted
 - `TextMetrics::shape` (clusters + run total) so kerning reaches line width, with defaults reproducing the old layout exactly (39 A/B entries). Replay/golden infrastructure, dev-only serde fixtures. Per-cluster run advance, text-keyed replay and a JSON panic fixed after review. 764 tests.
 

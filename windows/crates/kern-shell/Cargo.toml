@@ -12,6 +12,9 @@ kern-core.workspace = true
 kern-view.workspace = true
 
 [dev-dependencies]
+# Test-support replay of shaped metrics for the shaped paint-plan golden
+# (kern-layout's `testkit` feature; never part of a normal build).
+kern-layout = { workspace = true, features = ["testkit"] }
 # Structural packaging tests: namespace-aware manifest parsing and PNG IDAT
 # inflation. Dev-only: neither is linked into the shell binary.
 miniz_oxide = "0.9"

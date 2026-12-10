@@ -47,5 +47,6 @@ pub use state::{CompositionPaint, EditorState, LineSelection};
 
 pub use kern_core::{Affinity, BlockIndex, Reveal};
 pub use kern_layout::{
-    Layout, LayoutEngine, LayoutView, MockMetrics, Point, Rect, TextMetrics, Viewport,
+    CacheCounts, CachingMetrics, Layout, LayoutEngine, LayoutView, LineSegment, LineStop,
+    LineStops, MockMetrics, Point, Rect, StopAffinity, TextMetrics, Viewport,
 };

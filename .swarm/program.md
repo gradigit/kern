@@ -46,4 +46,5 @@ Goal: a Windows-native WYSIWYG Markdown editor that is the fastest WYSIWYG Markd
 | KU-win-022 | Replace / replace-all: non-cascading, single undo step, cap handling | accepted (d21e627) |
 | KU-win-023 | IME composition + DPI metrics seam | accepted (07c14d5) |
 | KU-win-024 | Packaging basics: manifest, icon, version resource, portable zip, CI artifact | accepted (f4bd9fe) |
-| KU-win-025 | TextMetrics shaping hooks + golden replay infrastructure | accepted |
+| KU-win-025 | TextMetrics shaping hooks + golden replay infrastructure | accepted (16bf3b7) |
+| KU-win-026 | Renderer R1a: public stop walk, caching metrics, shaped paint golden, GDI polish | accepted |

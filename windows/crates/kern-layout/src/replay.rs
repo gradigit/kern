@@ -1,8 +1,11 @@
 //! Test-support replay of shaped metrics from a JSON fixture.
 //!
-//! Dev-only: this module is compiled for this crate's unit tests
-//! (`#[cfg(test)] mod replay` in `lib.rs`) and is never part of a consumer's
-//! build. It depends on `serde`/`serde_json` as dev-dependencies.
+//! Dev-only: this module is compiled for this crate's own tests
+//! (`cfg(test)`) and, through the `testkit` feature (off by default), for
+//! consumer test harnesses - a `kern-shell` integration test cannot reach a
+//! `#[cfg(test)]` module of another crate. It is never part of a default
+//! library build; `serde`/`serde_json` are optional dependencies enabled by
+//! that feature (and dev-dependencies for this crate's tests).
 //!
 //! A [`MetricsFixture`] is the shaped measurement of one text run - clusters
 //! with their advances, the exact run advance, break opportunities and the
@@ -158,8 +161,19 @@ impl MetricsFixture {
         if !shaped.is_valid_for(&self.text) {
             return Err(ReplayError::new(
                 "clusters must tile the text with finite, non-negative advances \
-                 and a finite total",
+                 and a finite total that does not undercut the last cluster",
             ));
+        }
+        // A tab's advance is position-dependent and layout always makes it its
+        // own atom: a multi-char cluster spanning one would be silently
+        // re-measured per char, discarding the recorded total.
+        for cluster in &self.clusters {
+            let piece = &self.text[cluster.start..cluster.end];
+            if piece.chars().count() > 1 && piece.contains('\t') {
+                return Err(ReplayError::new(
+                    "a tab must be its own cluster, never inside a multi-char one",
+                ));
+            }
         }
         // The cluster sum must not overflow even when the recorded total is
         // finite: layout adds it up left to right.
@@ -601,6 +615,12 @@ mod tests {
             MetricsFixture {
                 space_advance: Some(0.0),
                 ..base.clone()
+            },
+            // A tab inside a multi-char cluster ("a\t"): layout would
+            // silently re-measure it per char.
+            MetricsFixture {
+                clusters: vec![cluster(0, 2, 10.0), cluster(2, 3, 8.0)],
+                ..fixture("a\tb", Vec::new())
             },
         ] {
             assert!(ReplayMetrics::new(bad.clone()).is_err(), "{bad:?}");

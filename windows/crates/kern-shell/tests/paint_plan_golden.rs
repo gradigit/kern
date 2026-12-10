@@ -19,13 +19,69 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use common::{app_with, key_with};
+use kern_layout::{FixtureCluster, MetricsFixture, ReplayMetrics};
 use kern_shell::{App, Event, LinePaint, PaintPlan, Style};
-use kern_view::{Caret, Key, MockMetrics, Modifiers, Selection};
+use kern_view::{Caret, Composition, Key, MockMetrics, Modifiers, Selection};
 
 /// Fixture document the plan is recorded for.
 const FIXTURE: &str = "test-fixtures/readme-showcase.md";
 /// Golden file, relative to this crate.
 const GOLDEN: &str = "tests/golden/paint_plan.golden";
+/// Shaped-metrics golden file, relative to this crate.
+const SHAPED_GOLDEN: &str = "tests/golden/paint_plan_shaped.golden";
+
+/// The shaped run the plan is recorded with: "e" + combining acute is one
+/// two-unit cluster, "AV" kerns (10 px for two clusters) and the run total is
+/// one pixel less than the cluster sum. Replayed through the public
+/// `ReplayMetrics` testkit exactly like a recording from a shaping backend.
+fn replay_metrics() -> ReplayMetrics {
+    ReplayMetrics::new(MetricsFixture {
+        version: 1,
+        text: "e\u{301}x AV".to_string(),
+        run_advance: Some(33.0),
+        clusters: vec![
+            FixtureCluster {
+                start: 0,
+                end: 3,
+                advance: 12.0,
+            },
+            FixtureCluster {
+                start: 3,
+                end: 4,
+                advance: 8.0,
+            },
+            FixtureCluster {
+                start: 4,
+                end: 5,
+                advance: 4.0,
+            },
+            FixtureCluster {
+                start: 5,
+                end: 7,
+                advance: 10.0,
+            },
+        ],
+        breaks: vec![4],
+        line_height: 20.0,
+        ascent: 15.0,
+        space_advance: None,
+    })
+    .expect("the shaped fixture is valid")
+}
+
+/// The shaped scenario: a shaped line with a selection and an IME composition,
+/// plus a widget line and a tab line measured by the same metrics.
+fn shaped_app() -> App<ReplayMetrics> {
+    let text = "e\u{301}x AV\n\n![img](pic.png) tail\n\n\t tab\n";
+    let mut app = App::from_text(replay_metrics(), text, 240.0, 200.0);
+    app.state_mut()
+        .set_selection(Selection::new(Caret::before(0), Caret::before(4)));
+    app.state_mut().set_composition(Some(Composition {
+        range: 4..4,
+        text: "AB".to_string(),
+    }));
+    app
+}
 
 fn fixture_path() -> PathBuf {
     let start = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -46,6 +102,10 @@ fn fixture_text() -> String {
 
 fn golden_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(GOLDEN)
+}
+
+fn shaped_golden_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join(SHAPED_GOLDEN)
 }
 
 /// A JSON-style quoted string: deterministic and unambiguous for any text.
@@ -215,21 +275,37 @@ fn render_golden() -> String {
     out
 }
 
-#[test]
-fn paint_plan_matches_the_golden() {
-    let path = golden_path();
-    let golden = std::fs::read_to_string(&path).unwrap_or_else(|err| {
+/// The shaped golden: the deterministic rendering of the shaped scenario.
+///
+/// The document is "e\u{301}x AV" (replayed exactly: a two-unit cluster, a
+/// kerned pair and a run residual) followed by a widget line and a tab line,
+/// with a selection and an IME composition on the shaped line.
+fn render_shaped_golden() -> String {
+    let mut out = String::from(
+        "# kern-shell shaped paint-plan golden v1\n\
+         # Regenerate: cd windows && KERN_REGENERATE_GOLDEN=1 cargo test -p kern-shell \
+         --test paint_plan_golden -- --ignored regenerate_shaped_paint_plan_golden\n\
+         # Metrics: ReplayMetrics over \"e\\u{301}x AV\" (clusters 12/8/4/10, run 33, breaks [4])\n",
+    );
+    let plan = shaped_app().paint_plan();
+    out.push_str("== scenario shaped\n");
+    out.push_str(&render_plan(&plan));
+    out
+}
+
+/// Compare `actual` against the golden at `path`, reporting the first
+/// differing line instead of two walls of text.
+fn assert_matches_golden(path: &Path, actual: &str) {
+    let golden = std::fs::read_to_string(path).unwrap_or_else(|err| {
         panic!(
             "read {}: {err} (regenerate with KERN_REGENERATE_GOLDEN=1 and the ignored \
              regenerate test)",
             path.display()
         )
     });
-    let actual = render_golden();
-    if golden == actual {
+    if golden == *actual {
         return;
     }
-    // Report the first differing line instead of two walls of text.
     let expected: Vec<&str> = golden.lines().collect();
     let actual_lines: Vec<&str> = actual.lines().collect();
     for (number, (expected, actual)) in expected.iter().zip(&actual_lines).enumerate() {
@@ -251,21 +327,45 @@ fn paint_plan_matches_the_golden() {
     );
 }
 
+#[test]
+fn paint_plan_matches_the_golden() {
+    assert_matches_golden(&golden_path(), &render_golden());
+}
+
+#[test]
+fn shaped_paint_plan_matches_the_golden() {
+    assert_matches_golden(&shaped_golden_path(), &render_shaped_golden());
+}
+
+/// Write `contents` to the golden at `path` through a temporary file. The
+/// caller is an ignored, environment-gated test: a normal run never touches
+/// the checked-in golden.
+fn write_golden(path: &Path, contents: &str) {
+    assert_eq!(
+        std::env::var("KERN_REGENERATE_GOLDEN").as_deref(),
+        Ok("1"),
+        "refusing to rewrite {}: set KERN_REGENERATE_GOLDEN=1",
+        path.display()
+    );
+    std::fs::create_dir_all(path.parent().expect("golden has a parent"))
+        .expect("create golden dir");
+    let tmp = path.with_extension("golden.tmp");
+    std::fs::write(&tmp, contents).expect("write temporary golden");
+    std::fs::rename(&tmp, path).expect("replace golden");
+}
+
 /// Rewrite the golden from the current plan. Ignored so a normal test run
 /// never touches the checked-in file, and gated on an explicit environment
 /// variable so a stale golden is only updated on purpose.
 #[test]
 #[ignore = "regenerates tests/golden/paint_plan.golden; run on purpose"]
 fn regenerate_paint_plan_golden() {
-    assert_eq!(
-        std::env::var("KERN_REGENERATE_GOLDEN").as_deref(),
-        Ok("1"),
-        "refusing to rewrite {GOLDEN}: set KERN_REGENERATE_GOLDEN=1"
-    );
-    let path = golden_path();
-    std::fs::create_dir_all(path.parent().expect("golden has a parent"))
-        .expect("create golden dir");
-    let tmp = path.with_extension("golden.tmp");
-    std::fs::write(&tmp, render_golden()).expect("write temporary golden");
-    std::fs::rename(&tmp, &path).expect("replace golden");
+    write_golden(&golden_path(), &render_golden());
+}
+
+/// Rewrite the shaped golden (same protocol).
+#[test]
+#[ignore = "regenerates tests/golden/paint_plan_shaped.golden; run on purpose"]
+fn regenerate_shaped_paint_plan_golden() {
+    write_golden(&shaped_golden_path(), &render_shaped_golden());
 }

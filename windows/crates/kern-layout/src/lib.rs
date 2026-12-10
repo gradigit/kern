@@ -36,6 +36,13 @@
 //! heights, no rendering. Reveal-aware layout exists as a build entry point
 //! ([`Layout::build_with_reveal`], [`Layout::build_with_metrics_and_reveal`]);
 //! the reveal policy (which caret reveals what) is the view's job.
+//!
+//! # Test-support replay
+//!
+//! The `testkit` feature (off by default) exposes `ReplayMetrics`,
+//! `ShapedMockMetrics` and the JSON `MetricsFixture` so a consumer's test
+//! harness can replay a recorded shaping run; this crate's own tests get the
+//! same module through `cfg(test)`. It never reaches a default build.
 
 #![forbid(unsafe_code)]
 
@@ -44,9 +51,12 @@ mod geometry;
 mod hit;
 mod layout;
 mod metrics;
-// Test-support replay of shaped metrics; never compiled into the library.
-#[cfg(test)]
+// Test-support replay of shaped metrics: compiled for this crate's own tests
+// and (through the `testkit` feature) for test harnesses of consumers; never
+// part of a default library build.
+#[cfg(any(test, feature = "testkit"))]
 mod replay;
+mod stops;
 mod summary;
 
 pub use engine::{
@@ -54,8 +64,14 @@ pub use engine::{
     LayoutView, SyncStats,
 };
 pub use geometry::{Point, Rect};
-pub use layout::{BlockLayout, Layout, LineBox, Viewport};
+pub use layout::{text_advance, BlockLayout, Layout, LineBox, Viewport};
 pub use metrics::{
-    Cluster, CountingMetrics, MockFlavor, MockMetrics, ShapedRun, TextMetrics, WorkCounts,
+    CacheCounts, CachingMetrics, Cluster, CountingMetrics, MockFlavor, MockMetrics, ShapedRun,
+    TextMetrics, WorkCounts,
 };
+#[cfg(feature = "testkit")]
+pub use replay::{
+    FixtureCluster, MetricsFixture, ReplayError, ReplayMetrics, ShapedEntry, ShapedMockMetrics,
+};
+pub use stops::{LineSegment, LineStop, LineStops, StopAffinity};
 pub use summary::HeightSummary;

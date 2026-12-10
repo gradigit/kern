@@ -39,8 +39,14 @@ pub use paint::{
 };
 
 /// The text metrics the app measures with on this platform.
+///
+/// On Windows the GDI metrics is wrapped in [`CachingMetrics`]: shaped runs and
+/// per-char advances are memoized across caret queries and repaints. A DPI
+/// change replaces the font, and with it the wrapped metrics and its cache.
+///
+/// [`CachingMetrics`]: kern_view::CachingMetrics
 #[cfg(windows)]
-pub type PlatformMetrics = gdi::GdiMetrics;
+pub type PlatformMetrics = kern_view::CachingMetrics<gdi::GdiMetrics>;
 
 /// The text metrics the app measures with on this platform.
 #[cfg(not(windows))]

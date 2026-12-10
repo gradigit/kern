@@ -321,6 +321,34 @@ impl<M: TextMetrics> Layout<M> {
         self.data.get(block).map(|data| &data.map)
     }
 
+    /// The caret stops of visual line `line`, in document coordinates.
+    ///
+    /// One walk of the line's shaped atoms: cluster boundaries, widget edges,
+    /// the content end and the display end, with the exact pen x the layout
+    /// measured. Hit testing and the shell's paint plan both consume it, so no
+    /// consumer re-derives per-char geometry.
+    ///
+    /// The walk is cached per line (a `Layout` is immutable), so repeated
+    /// queries hand out the same shared stops without re-measuring.
+    pub fn line_stops(&self, line: usize) -> Option<crate::LineStops> {
+        let line_box = self.line(line)?;
+        let data = self.data.get(line_box.block)?;
+        // A block whose map has no lines still has one synthetic line box:
+        // it has no atoms, but its single stop is real.
+        let atoms = match data.map.line_of_source(line_box.source.start) {
+            Some(display_line) => {
+                data.atoms
+                    .atoms(&data.map, &data.source, display_line, &self.metrics)
+            }
+            None => std::rc::Rc::new(Vec::new()),
+        };
+        // A `Layout` is immutable: the walk is cached per flat line index.
+        Some(
+            data.atoms
+                .stops(line, &atoms, line_box, &self.metrics, 0, 0),
+        )
+    }
+
     /// The source text of one block.
     pub fn block_source(&self, block: usize) -> Option<&str> {
         self.data.get(block).map(|data| data.source.as_str())
@@ -601,15 +629,17 @@ pub(crate) enum AtomKind {
     Hidden,
 }
 
-/// Per-display-line atom cache for hit testing.
+/// Per-display-line atom cache and per-visual-line stop cache for hit testing.
 ///
-/// Atoms are pure in `(display map, source, metrics)` and a cache owner's
-/// metrics never change while its entries are valid - a [`Layout`] is
-/// immutable, and a `BlockSlot` clears the cache whenever it is re-wrapped -
-/// so entries are keyed by display line index alone.
+/// Atoms and stops are pure in `(display map, source, metrics, line ranges)`
+/// and a cache owner's metrics never change while its entries are valid - a
+/// [`Layout`] is immutable, and a `BlockSlot` clears the cache whenever it is
+/// re-wrapped - so entries are keyed by display line index (atoms) and by a
+/// caller-unique visual line key (stops).
 #[derive(Debug, Default)]
 pub(crate) struct AtomCache {
     lines: std::cell::RefCell<std::collections::HashMap<usize, std::rc::Rc<Vec<Atom>>>>,
+    stops: std::cell::RefCell<std::collections::HashMap<usize, crate::LineStops>>,
 }
 
 impl AtomCache {
@@ -636,9 +666,34 @@ impl AtomCache {
         atoms
     }
 
+    /// Caret stops of one visual line, computed once per `key`.
+    ///
+    /// `key` must be unique per visual line within the owner: a flat line index
+    /// for [`Layout`], the local line index for a block slot. The stops are
+    /// stored in the coordinate system the caller passes (`source_base` /
+    /// `display_base`); a slot that moves must not reuse them, so only
+    /// block-relative walks (bases 0) go through a slot's cache.
+    pub(crate) fn stops<M: TextMetrics>(
+        &self,
+        key: usize,
+        atoms: &[Atom],
+        line: &LineBox,
+        metrics: &M,
+        source_base: usize,
+        display_base: usize,
+    ) -> crate::LineStops {
+        if let Some(stops) = self.stops.borrow().get(&key) {
+            return stops.clone();
+        }
+        let stops = crate::LineStops::from_atoms(atoms, line, metrics, source_base, display_base);
+        self.stops.borrow_mut().insert(key, stops.clone());
+        stops
+    }
+
     /// Drop every entry; the owner's lines are being re-wrapped or rebuilt.
     pub(crate) fn clear(&mut self) {
         self.lines.borrow_mut().clear();
+        self.stops.borrow_mut().clear();
     }
 }
 
@@ -648,6 +703,24 @@ pub(crate) fn atom_advance<M: TextMetrics>(atom: &Atom, x: f32, metrics: &M) -> 
         AtomKind::Tab => metrics.tab_advance(x),
         _ => atom.advance,
     }
+}
+
+/// Advance of `text` drawn as one run whose left edge is at pen position
+/// `start_x`.
+///
+/// Applies exactly the rules wrapping applies: one atom per shaped cluster,
+/// tabs measured at the pen position, and the run's kerning residual on the
+/// last cluster. An overlay that is not part of the document (the IME
+/// composition) is measured with it so its width agrees with the line it is
+/// painted on under any shaped metrics.
+pub fn text_advance<M: TextMetrics>(metrics: &M, text: &str, start_x: f32) -> f32 {
+    let mut atoms = Vec::new();
+    push_text_atoms(&mut atoms, text, 0, 0, metrics);
+    let mut pen = start_x;
+    for atom in &atoms {
+        pen += atom_advance(atom, pen, metrics);
+    }
+    pen - start_x
 }
 
 /// Split a display line's content into atoms.

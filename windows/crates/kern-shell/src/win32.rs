@@ -10,13 +10,13 @@
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use kern_view::{keymap, Key, KeyEvent, Modifiers, TextMetrics};
+use kern_view::{keymap, CachingMetrics, Key, KeyEvent, Modifiers, TextMetrics};
 
 use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
-    DeleteObject, EndPaint, FillRect, InvalidateRect, SelectObject, UpdateWindow, HDC, PAINTSTRUCT,
-    SRCCOPY,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
+    EndPaint, FillRect, InvalidateRect, SelectObject, UpdateWindow, HBITMAP, HDC, HGDIOBJ,
+    PAINTSTRUCT, SRCCOPY,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
@@ -64,15 +64,21 @@ use crate::app::{
     MouseKind, ScrollBarEvent, ScrollMetrics,
 };
 use crate::file::write_atomic_bytes;
-use crate::gdi::{wide, GdiFont, GdiMetrics, GdiPainter, Theme};
+use crate::gdi::{wide, GdiBrushes, GdiFont, GdiMetrics, GdiPainter, Theme};
 use crate::ime::{ImeMessage, ImeState, ImeTransition};
 use crate::paint::Painter;
 
 /// Everything the window procedure owns.
 struct Host {
-    app: App<GdiMetrics>,
+    /// The app measures through a cache: a caret query or repaint of an
+    /// unchanged line reuses its shaped runs and per-char advances.
+    app: App<CachingMetrics<GdiMetrics>>,
     font: GdiFont,
     theme: Theme,
+    /// Solid brushes reused across paints.
+    brushes: GdiBrushes,
+    /// The double buffer, kept across paints and recreated only on resize.
+    buffer: BackBuffer,
     /// The IME message state: which character messages are IME echoes.
     ime: ImeState,
     /// High surrogate of an astral character split across two `WM_CHAR`s.
@@ -328,15 +334,18 @@ unsafe extern "system" fn wndproc(
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
             // The font is DPI-scaled: recreate it at the new DPI and hand the
-            // new metrics to the app, which re-lays out and re-clamps.
+            // new metrics to the app, which re-lays out and re-clamps. On
+            // failure keep the old font *and* the old metrics - recording the
+            // new DPI while still measuring with the old font would lie about
+            // the scale.
             if let Some(font) = GdiFont::new(hwnd) {
                 with_host(hwnd, |host| {
                     host.font = font;
-                    let metrics = host.font.metrics();
+                    let metrics = CachingMetrics::new(host.font.metrics());
                     host.app.set_metrics(metrics);
                 });
+                dispatch(hwnd, Event::DpiChanged(dpi));
             }
-            dispatch(hwnd, Event::DpiChanged(dpi));
             InvalidateRect(hwnd, ptr::null(), 0);
             0
         }
@@ -510,7 +519,103 @@ unsafe extern "system" fn wndproc(
     }
 }
 
-/// Draw one frame into the paint DC through a double buffer.
+/// The double buffer, kept across paints.
+///
+/// Recreating a full-window compatible bitmap on every `WM_PAINT` was the M0
+/// renderer's largest avoidable cost; the buffer is now recreated only when
+/// the client size changes and deleted with the host.
+struct BackBuffer {
+    memory: HDC,
+    bitmap: HBITMAP,
+    /// The bitmap the memory DC had selected before ours; restored on release
+    /// (it is a stock object owned by the DC, never deleted).
+    previous: HGDIOBJ,
+    width: i32,
+    height: i32,
+}
+
+impl BackBuffer {
+    fn new() -> Self {
+        Self {
+            memory: std::ptr::null_mut(),
+            bitmap: std::ptr::null_mut(),
+            previous: std::ptr::null_mut(),
+            width: 0,
+            height: 0,
+        }
+    }
+
+    /// Make the buffer a `width` x `height` bitmap compatible with `dc`,
+    /// reusing the memory DC and only recreating the bitmap on a size change.
+    ///
+    /// # Safety
+    ///
+    /// `dc` must be a live device context.
+    unsafe fn ensure(&mut self, dc: HDC, width: i32, height: i32) -> bool {
+        if !self.memory.is_null() && self.width == width && self.height == height {
+            return true;
+        }
+        // SAFETY: the handles are this value's own (checked non-null), and the
+        // caller guarantees `dc`.
+        unsafe {
+            self.release_bitmap();
+            if self.memory.is_null() {
+                self.memory = CreateCompatibleDC(dc);
+                if self.memory.is_null() {
+                    return false;
+                }
+            }
+            let bitmap = CreateCompatibleBitmap(dc, width, height);
+            if bitmap.is_null() {
+                return false;
+            }
+            let previous = SelectObject(self.memory, bitmap);
+            if previous.is_null() {
+                DeleteObject(bitmap);
+                return false;
+            }
+            self.bitmap = bitmap;
+            self.previous = previous;
+            self.width = width;
+            self.height = height;
+            true
+        }
+    }
+
+    /// Deselect and delete the bitmap, keeping the memory DC.
+    ///
+    /// # Safety
+    ///
+    /// The memory DC must be live (or null).
+    unsafe fn release_bitmap(&mut self) {
+        // SAFETY: the handles are this value's own; the previous object
+        // belongs to the DC and is only reselected, never deleted.
+        unsafe {
+            if !self.bitmap.is_null() {
+                SelectObject(self.memory, self.previous);
+                DeleteObject(self.bitmap);
+            }
+        }
+        self.bitmap = std::ptr::null_mut();
+        self.previous = std::ptr::null_mut();
+        self.width = 0;
+        self.height = 0;
+    }
+}
+
+impl Drop for BackBuffer {
+    fn drop(&mut self) {
+        // SAFETY: releases this value's own GDI objects exactly once.
+        unsafe {
+            self.release_bitmap();
+            if !self.memory.is_null() {
+                DeleteDC(self.memory);
+            }
+        }
+    }
+}
+
+/// Draw one frame into the paint DC through the retained double buffer.
 ///
 /// The buffer is the whole client area, not the paint plan: during a coalesced
 /// resize the plan still describes the old size, and the strip a growing window
@@ -522,41 +627,30 @@ unsafe extern "system" fn wndproc(
 unsafe fn paint_frame(hwnd: HWND, dc: HDC, host: &mut Host) {
     let plan = host.app.paint_plan();
     let mut client = RECT::default();
-    GetClientRect(hwnd, &mut client);
+    // SAFETY: `hwnd` is live and `client` is a valid out pointer.
+    unsafe { GetClientRect(hwnd, &mut client) };
     let width = (client.right - client.left).max(1);
     let height = (client.bottom - client.top).max(1);
-    // Draw the whole frame into a memory DC, then blit it once, so a line
+    // Draw the whole frame into the memory DC, then blit it once, so a line
     // never flickers.
-    let memory = CreateCompatibleDC(dc);
-    if memory.is_null() {
+    // SAFETY: `dc` is live for the call.
+    if !unsafe { host.buffer.ensure(dc, width, height) } {
         return;
     }
-    let bitmap = CreateCompatibleBitmap(dc, width, height);
-    if bitmap.is_null() {
-        DeleteDC(memory);
-        return;
-    }
-    let previous = SelectObject(memory, bitmap);
-    if previous.is_null() {
-        DeleteObject(bitmap);
-        DeleteDC(memory);
-        return;
-    }
+    let memory = host.buffer.memory;
     // Background first: the plan may cover less than the client during a drag.
-    let background = CreateSolidBrush(host.theme.background);
     let full = RECT {
         left: 0,
         top: 0,
         right: width,
         bottom: height,
     };
-    FillRect(memory, &full, background);
-    DeleteObject(background);
-    GdiPainter::new(memory, &host.font, &host.theme).paint(&plan);
-    BitBlt(dc, 0, 0, width, height, memory, 0, 0, SRCCOPY);
-    SelectObject(memory, previous);
-    DeleteObject(bitmap);
-    DeleteDC(memory);
+    // SAFETY: the buffer and brushes belong to the live host.
+    unsafe {
+        FillRect(memory, &full, host.brushes.background());
+        GdiPainter::new(memory, &host.font, &host.theme, &host.brushes).paint(&plan);
+        BitBlt(dc, 0, 0, width, height, memory, 0, 0, SRCCOPY);
+    }
 }
 
 /// Create the app and its font and attach them to the window.
@@ -568,7 +662,7 @@ unsafe fn create_host(hwnd: HWND) -> bool {
     let Some(font) = GdiFont::new(hwnd) else {
         return false;
     };
-    let metrics = font.metrics();
+    let metrics = CachingMetrics::new(font.metrics());
     let mut client = windows_sys::Win32::Foundation::RECT::default();
     GetClientRect(hwnd, &mut client);
     let width = (client.right - client.left) as f32;
@@ -576,10 +670,18 @@ unsafe fn create_host(hwnd: HWND) -> bool {
     let app = App::new(metrics, width.max(1.0), height.max(1.0));
     let title = wide(&app.title());
     let scroll = app.scroll_metrics();
+    let theme = Theme::default();
+    // The brushes live as long as the window: a failed allocation aborts the
+    // host instead of painting without them.
+    let Some(brushes) = GdiBrushes::new(&theme) else {
+        return false;
+    };
     let host = Box::new(Host {
         app,
         font,
-        theme: Theme::default(),
+        theme,
+        brushes,
+        buffer: BackBuffer::new(),
         ime: ImeState::default(),
         surrogate: None,
         in_size_move: false,

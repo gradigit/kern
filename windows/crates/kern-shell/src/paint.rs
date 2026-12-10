@@ -213,6 +213,45 @@ pub trait Painter {
     fn paint(&mut self, plan: &PaintPlan);
 }
 
+/// The top of a text cell whose baseline must land on `line_y + baseline`.
+///
+/// A GDI `TextOutW` positions a run by the top of its character cell, while a
+/// [`LinePaint`] carries the line's baseline. For the font that measured the
+/// line the two agree (the cell top is the line top); a style or fallback font
+/// with a different ascent is shifted so its baseline still lands on the
+/// line's, which keeps mixed-font lines on one baseline.
+pub fn baseline_top(line_y: f32, baseline: f32, font_ascent: f32) -> f32 {
+    line_y + baseline - font_ascent
+}
+
+/// `pixels` scaled from the 96 DPI design size to `dpi`.
+///
+/// Rounds to nearest like Win32 `MulDiv` (halves away from zero); negative
+/// values - a font height - scale by magnitude so the sign is preserved.
+pub fn scale_for_dpi(pixels: i32, dpi: u32) -> i32 {
+    let scaled = i64::from(pixels) * i64::from(dpi);
+    let magnitude = (scaled.abs() + 48) / 96;
+    let magnitude = i32::try_from(magnitude).unwrap_or(i32::MAX);
+    if scaled < 0 {
+        -magnitude
+    } else {
+        magnitude
+    }
+}
+
+/// A font's line height as a usable pixel extent.
+///
+/// A failed or degenerate `GetTextMetricsW` reports 0 (or garbage): clamping
+/// to at least one pixel keeps a caret line instead of collapsing the editor to
+/// zero height.
+pub fn guarded_height(height: i32) -> f32 {
+    if height > 0 {
+        height as f32
+    } else {
+        1.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,5 +323,36 @@ mod tests {
             };
             assert_eq!(set, [style], "bit {style}");
         }
+    }
+
+    #[test]
+    fn baseline_top_puts_the_baseline_on_the_line() {
+        // The measuring font: the cell top is the line top.
+        assert_eq!(baseline_top(40.0, 15.0, 15.0), 40.0);
+        // A shorter font moves down so its baseline still lands at 55.
+        assert_eq!(baseline_top(40.0, 15.0, 12.0), 43.0);
+        // A taller one moves up.
+        assert_eq!(baseline_top(40.0, 15.0, 18.0), 37.0);
+    }
+
+    #[test]
+    fn scale_for_dpi_rounds_like_muldiv() {
+        assert_eq!(scale_for_dpi(16, 96), 16);
+        assert_eq!(scale_for_dpi(16, 120), 20);
+        assert_eq!(scale_for_dpi(16, 144), 24);
+        assert_eq!(scale_for_dpi(16, 192), 32);
+        // Font heights are negative: the sign survives scaling.
+        assert_eq!(scale_for_dpi(-16, 144), -24);
+        // Rounding to nearest, halves away from zero (MulDiv semantics).
+        assert_eq!(scale_for_dpi(1, 100), 1);
+        assert_eq!(scale_for_dpi(1, 168), 2);
+        assert_eq!(scale_for_dpi(0, 168), 0);
+    }
+
+    #[test]
+    fn guarded_height_never_collapses() {
+        assert_eq!(guarded_height(20), 20.0);
+        assert_eq!(guarded_height(0), 1.0);
+        assert_eq!(guarded_height(-3), 1.0);
     }
 }

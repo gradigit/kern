@@ -94,6 +94,8 @@ KU-win-024 added packaging basics: a PerMonitorV2/long-path/common-controls mani
 
 KU-win-025 evolved `TextMetrics` for shaping: a defaulted `shape` returning cluster ranges, per-cluster advances and a run total (so cross-cluster kerning reaches line width), plus replay/golden infrastructure. Defaults reproduce the previous layout exactly (39 A/B entries identical against HEAD). Review found the run advance was consumed per cluster, replay keyed clusters by text, and the JSON loader could panic; all were fixed, with replay moved to dev-only serde fixtures. [S24]
 
+KU-win-026 wired the renderer to the shaped model: a public caret-stop walk shared by layout, view, and shell; per-line stop caching; `CachingMetrics` in the host; a shaped paint-plan golden; and GDI host fixes (single font, baseline draw, clipping, buffer reuse, style variants) that remain type-checked only. Review found shaped-cluster hit-span errors and non-monotone stops under a legal kerning residual; both were fixed with clustered-metrics differential tests. [S25]
+
 ## Sources
 [S1] Local: `/tmp/opencode/kbench` benchmark run (Rust 1.94, gcc 13.3, this machine); `/tmp/opencode/md4c`
 [S2] Local: windows/crates/kern-core; .swarm/units/KU-win-001/reconciliation.md
@@ -119,3 +121,4 @@ KU-win-025 evolved `TextMetrics` for shaping: a defaulted `shape` returning clus
 [S22] Local: windows/crates/kern-view/src/state.rs; windows/crates/kern-shell/src/ime.rs; .swarm/units/KU-win-023/reconciliation.md
 [S23] Local: windows/AppManifest.xml; windows/kern.rc; windows/scripts; .swarm/units/KU-win-024/reconciliation.md
 [S24] Local: windows/crates/kern-layout/src/{metrics,replay,layout}.rs; .swarm/units/KU-win-025/reconciliation.md
+[S25] Local: windows/crates/kern-layout/src/stops.rs; .swarm/units/KU-win-026/reconciliation.md

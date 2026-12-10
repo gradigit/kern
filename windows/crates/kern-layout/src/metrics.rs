@@ -1,6 +1,9 @@
 //! Text measurement.
 
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
+use std::rc::Rc;
 
 use kern_core::WidgetKind;
 
@@ -112,10 +115,12 @@ pub trait TextMetrics {
     /// position dependent) and are never part of a multi-char cluster.
     ///
     /// Contract: clusters tile `text` with non-empty, char-boundary ranges;
-    /// every advance and the total are finite and non-negative; the method is
-    /// pure (same input, same output) - hit testing caches it per display
-    /// line. A result violating the contract is a bug: debug builds assert,
-    /// release builds fall back to per-char clusters.
+    /// every advance and the total are finite and non-negative; the total is
+    /// at least the cluster sum minus the last cluster's advance (layout puts
+    /// the kerning residual on the last atom, and no atom may become
+    /// negative); the method is pure (same input, same output) - hit testing
+    /// caches it per display line. A result violating the contract is a bug:
+    /// debug builds assert, release builds fall back to per-char clusters.
     ///
     /// The default shapes with [`cluster_starts`](Self::cluster_starts) as
     /// boundaries, sums per-char [`advance`](Self::advance) within each
@@ -202,8 +207,11 @@ impl ShapedRun {
     }
 
     /// Whether the run satisfies the [`TextMetrics::shape`] contract for
-    /// `text`: clusters tile it with non-empty char-boundary ranges, and all
-    /// advances and the total are finite and non-negative.
+    /// `text`: clusters tile it with non-empty char-boundary ranges, all
+    /// advances and the total are finite and non-negative, and the total does
+    /// not undercut the last cluster - layout puts the whole kerning residual
+    /// on the last atom, so a smaller total would give it a negative advance
+    /// (non-monotone caret stops and a negative line width).
     pub fn is_valid_for(&self, text: &str) -> bool {
         let finite = |value: f32| value.is_finite() && value >= 0.0;
         if !finite(self.advance) {
@@ -222,7 +230,18 @@ impl ShapedRun {
             }
             offset = cluster.range.end;
         }
-        offset == text.len()
+        if offset != text.len() {
+            return false;
+        }
+        if let Some(last) = self.clusters.last() {
+            // f64: the cluster sum may overflow f32 while the difference that
+            // matters is still exact.
+            let sum: f64 = self.clusters.iter().map(|c| f64::from(c.advance)).sum();
+            if f64::from(self.advance) < sum - f64::from(last.advance) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Pen x at `offset` from cluster prefixes: advances of the clusters that
@@ -535,6 +554,223 @@ impl<M: TextMetrics> TextMetrics for CountingMetrics<M> {
     }
 }
 
+/// Cache counters of a [`CachingMetrics`], in calls (never time).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CacheCounts {
+    /// `advance` calls served from the per-char cache.
+    pub advance_hits: u64,
+    /// `advance` calls that reached the inner metrics.
+    pub advance_misses: u64,
+    /// `shape` calls served from the run cache.
+    pub shape_hits: u64,
+    /// `shape` calls that reached the inner metrics.
+    pub shape_misses: u64,
+}
+
+impl CacheCounts {
+    /// Total cache hits.
+    pub fn hits(&self) -> u64 {
+        self.advance_hits + self.shape_hits
+    }
+
+    /// Total cache misses (inner measurement calls).
+    pub fn misses(&self) -> u64 {
+        self.advance_misses + self.shape_misses
+    }
+}
+
+/// Shared cache storage: clones of one [`CachingMetrics`] see the same entries
+/// and counters.
+struct CacheInner {
+    advances: RefCell<HashMap<char, f32>>,
+    shapes: RefCell<HashMap<String, ShapedRun>>,
+    /// Insertion order of the shaped keys, for FIFO eviction.
+    order: RefCell<VecDeque<String>>,
+    /// Maximum shaped runs kept; `0` disables the shaped cache.
+    capacity: usize,
+    counts: Cell<CacheCounts>,
+}
+
+/// A [`TextMetrics`] wrapper that memoizes per-char advances and shaped runs.
+///
+/// The caches are keyed exactly - one entry per distinct char and per distinct
+/// run text - so a hit returns a value identical to what the inner metrics
+/// would compute; a 64-bit digest is never the key. The shaped cache keeps at
+/// most [`DEFAULT_SHAPE_CACHE`](Self::DEFAULT_SHAPE_CACHE) runs (oldest first
+/// out) unless [`with_capacity`](Self::with_capacity) says otherwise, because
+/// a long document has many distinct run texts.
+///
+/// Interior mutability (`Rc<RefCell<_>>`/`Rc<Cell<_>>`) keeps the `&self`
+/// trait honest; the wrapper is `!Sync`, so use one instance per thread like
+/// the layout engine. Clones share the caches and the counters.
+///
+/// # Soundness of a hit
+///
+/// A hit returns a value the inner metrics produced earlier, so the wrapped
+/// metrics must be immutable for the life of the cache: `M` must not change
+/// what it measures between calls (no interior mutability that does), and
+/// clones of `M` must measure identically because clones of the wrapper share
+/// the cache. `MockMetrics`, `GdiMetrics` and `ReplayMetrics` satisfy this;
+/// a metrics whose measurement depends on mutable state must not be wrapped.
+pub struct CachingMetrics<M> {
+    inner: M,
+    cache: Rc<CacheInner>,
+}
+
+impl<M> CachingMetrics<M> {
+    /// Number of shaped runs kept by default.
+    pub const DEFAULT_SHAPE_CACHE: usize = 4096;
+
+    /// Wrap `inner` with a fresh cache of the default capacity.
+    pub fn new(inner: M) -> Self {
+        Self::with_capacity(inner, Self::DEFAULT_SHAPE_CACHE)
+    }
+
+    /// Wrap `inner`, keeping at most `capacity` shaped runs (`0` disables the
+    /// shaped cache; per-char advances are still cached).
+    pub fn with_capacity(inner: M, capacity: usize) -> Self {
+        Self {
+            inner,
+            cache: Rc::new(CacheInner {
+                advances: RefCell::new(HashMap::new()),
+                shapes: RefCell::new(HashMap::new()),
+                order: RefCell::new(VecDeque::new()),
+                capacity,
+                counts: Cell::new(CacheCounts::default()),
+            }),
+        }
+    }
+
+    /// The wrapped metrics.
+    pub fn inner(&self) -> &M {
+        &self.inner
+    }
+
+    /// A snapshot of the cache counters.
+    pub fn counts(&self) -> CacheCounts {
+        self.cache.counts.get()
+    }
+
+    /// Reset the cache counters to zero (the entries stay).
+    pub fn reset_counts(&self) {
+        self.cache.counts.set(CacheCounts::default());
+    }
+
+    /// Number of cached shaped runs.
+    pub fn shaped_len(&self) -> usize {
+        self.cache.shapes.borrow().len()
+    }
+
+    /// Number of cached per-char advances.
+    pub fn advance_len(&self) -> usize {
+        self.cache.advances.borrow().len()
+    }
+
+    /// Drop every cached entry (the counters stay).
+    pub fn clear(&self) {
+        self.cache.advances.borrow_mut().clear();
+        self.cache.shapes.borrow_mut().clear();
+        self.cache.order.borrow_mut().clear();
+    }
+
+    fn record(&self, update: impl FnOnce(&mut CacheCounts)) {
+        let mut counts = self.cache.counts.get();
+        update(&mut counts);
+        self.cache.counts.set(counts);
+    }
+}
+
+impl<M: Clone> Clone for CachingMetrics<M> {
+    /// A clone shares the caches and counters with the original.
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            cache: Rc::clone(&self.cache),
+        }
+    }
+}
+
+impl<M: std::fmt::Debug> std::fmt::Debug for CachingMetrics<M> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachingMetrics")
+            .field("inner", &self.inner)
+            .field("counts", &self.counts())
+            .field("advances", &self.advance_len())
+            .field("shapes", &self.shaped_len())
+            .finish()
+    }
+}
+
+impl<M: TextMetrics> TextMetrics for CachingMetrics<M> {
+    fn advance(&self, ch: char) -> f32 {
+        if let Some(&advance) = self.cache.advances.borrow().get(&ch) {
+            self.record(|counts| counts.advance_hits += 1);
+            return advance;
+        }
+        self.record(|counts| counts.advance_misses += 1);
+        let advance = self.inner.advance(ch);
+        self.cache.advances.borrow_mut().insert(ch, advance);
+        advance
+    }
+
+    fn widget_advance(&self, widget: &WidgetKind) -> f32 {
+        // Not cached: a widget's kind is not a cheap hash key and a document
+        // has few distinct widgets.
+        self.inner.widget_advance(widget)
+    }
+
+    fn line_height(&self) -> f32 {
+        self.inner.line_height()
+    }
+
+    fn ascent(&self) -> f32 {
+        self.inner.ascent()
+    }
+
+    fn tab_advance(&self, x: f32) -> f32 {
+        // Position-dependent: the key would be the pen x.
+        self.inner.tab_advance(x)
+    }
+
+    fn break_opportunities(&self, text: &str) -> Vec<usize> {
+        self.inner.break_opportunities(text)
+    }
+
+    fn run_advance(&self, text: &str) -> f32 {
+        self.inner.run_advance(text)
+    }
+
+    fn cluster_starts(&self, text: &str) -> Vec<usize> {
+        self.inner.cluster_starts(text)
+    }
+
+    fn shape(&self, text: &str) -> ShapedRun {
+        if let Some(run) = self.cache.shapes.borrow().get(text) {
+            self.record(|counts| counts.shape_hits += 1);
+            return run.clone();
+        }
+        self.record(|counts| counts.shape_misses += 1);
+        let run = self.inner.shape(text);
+        if self.cache.capacity > 0 {
+            let mut shapes = self.cache.shapes.borrow_mut();
+            if shapes.len() >= self.cache.capacity {
+                if let Some(oldest) = self.cache.order.borrow_mut().pop_front() {
+                    shapes.remove(&oldest);
+                }
+            }
+            shapes.insert(text.to_string(), run.clone());
+            self.cache.order.borrow_mut().push_back(text.to_string());
+        }
+        run
+    }
+
+    fn fingerprint(&self) -> Option<u64> {
+        // Caching does not change what is measured: the wrapped metrics'
+        // fingerprint stays exact.
+        self.inner.fingerprint()
+    }
+}
+
 /// Default cluster starts: every char boundary, the end included.
 fn default_clusters(text: &str) -> Vec<usize> {
     let mut starts: Vec<usize> = text.char_indices().map(|(offset, _)| offset).collect();
@@ -700,6 +936,19 @@ mod tests {
     }
 
     #[test]
+    fn a_residual_larger_than_the_last_cluster_is_invalid() {
+        // A contract-legal-looking run whose total undercuts the last cluster
+        // would give the last atom a negative advance (non-monotone stops, a
+        // negative line width), so it is not a valid shaped run.
+        let run = ShapedRun::from_clusters([(0..1, 8.0), (1..2, 8.0)]).with_advance(1.0);
+        assert!(!run.is_valid_for("ab"), "{run:?}");
+        // Exactly the last cluster's advance is the boundary: the last atom
+        // becomes zero-width but never negative.
+        let edge = ShapedRun::from_clusters([(0..1, 8.0), (1..2, 8.0)]).with_advance(8.0);
+        assert!(edge.is_valid_for("ab"), "{edge:?}");
+    }
+
+    #[test]
     fn shaped_run_helpers() {
         let run = ShapedRun::from_clusters([(0..2, 8.0), (2..4, 16.0)]);
         assert_eq!(run.advance, 24.0);
@@ -764,5 +1013,102 @@ mod tests {
             ]
         );
         assert!(shaped.is_valid_for("ab"));
+    }
+
+    #[test]
+    fn caching_metrics_returns_identical_values() {
+        for base in [MockMetrics::monospace(), MockMetrics::proportional()] {
+            let cached = CachingMetrics::new(base);
+            for text in ["", "a", "a b", "é中🙂", "x\u{0301}y"] {
+                assert_eq!(cached.shape(text), base.shape(text), "{text:?}");
+                for ch in text.chars() {
+                    assert_eq!(cached.advance(ch).to_bits(), base.advance(ch).to_bits());
+                }
+            }
+            assert_eq!(cached.line_height(), base.line_height());
+            assert_eq!(cached.ascent(), base.ascent());
+            assert_eq!(cached.fingerprint(), base.fingerprint());
+        }
+    }
+
+    #[test]
+    fn cached_queries_do_not_reach_the_inner_metrics() {
+        let counted = CountingMetrics::new(MockMetrics::monospace());
+        let cached = CachingMetrics::new(counted.clone());
+        // First shape measures; the second is served from the cache.
+        assert_eq!(cached.shape("ab"), cached.shape("ab"));
+        let after_first = counted.counts().chars;
+        assert!(after_first > 0, "the first shape measured");
+        cached.shape("ab");
+        assert_eq!(counted.counts().chars, after_first, "second shape is a hit");
+        // Same for per-char advances.
+        cached.advance('x');
+        let after_char = counted.counts().chars;
+        cached.advance('x');
+        assert_eq!(counted.counts().chars, after_char, "second char is a hit");
+        let counts = cached.counts();
+        // Two shapes after the first ("ab" twice more) and one advance.
+        assert_eq!(counts.shape_hits, 2);
+        assert_eq!(counts.shape_misses, 1);
+        assert_eq!(counts.advance_hits, 1);
+        assert_eq!(counts.advance_misses, 1);
+        assert_eq!(counts.hits(), 3);
+        assert_eq!(counts.misses(), 2);
+        cached.reset_counts();
+        assert_eq!(cached.counts(), CacheCounts::default());
+    }
+
+    #[test]
+    fn shape_cache_evicts_oldest_first() {
+        let cached = CachingMetrics::with_capacity(MockMetrics::monospace(), 2);
+        cached.shape("a");
+        cached.shape("b");
+        cached.shape("c");
+        assert_eq!(cached.shaped_len(), 2);
+        let counts = cached.counts();
+        assert_eq!(counts.shape_misses, 3);
+        // "a" was evicted, "c" is still cached.
+        cached.shape("a");
+        cached.shape("c");
+        let counts_after = cached.counts();
+        assert_eq!(counts_after.shape_misses, counts.shape_misses + 1);
+        assert_eq!(counts_after.shape_hits, counts.shape_hits + 1);
+        // Capacity 0 disables the shaped cache entirely.
+        let uncached = CachingMetrics::with_capacity(MockMetrics::monospace(), 0);
+        uncached.shape("a");
+        uncached.shape("a");
+        assert_eq!(uncached.shaped_len(), 0);
+        assert_eq!(uncached.counts().shape_misses, 2);
+    }
+
+    #[test]
+    fn a_second_layout_is_served_from_the_cache() {
+        use kern_core::BlockIndex;
+
+        use crate::layout::Layout;
+
+        let counted = CountingMetrics::new(MockMetrics::monospace());
+        let cached = CachingMetrics::new(counted.clone());
+        let index = BlockIndex::new("alpha beta gamma\ndelta epsilon zeta");
+        Layout::build_with_metrics(&index, 80.0, cached.clone());
+        assert!(counted.counts().chars > 0, "the first layout measures");
+        counted.reset();
+        Layout::build_with_metrics(&index, 80.0, cached);
+        assert_eq!(
+            counted.counts().chars,
+            0,
+            "the second layout is shaped entirely from the cache"
+        );
+    }
+
+    #[test]
+    fn clones_share_the_cache_and_its_counters() {
+        let cached = CachingMetrics::new(MockMetrics::monospace());
+        let clone = cached.clone();
+        clone.shape("ab");
+        cached.shape("ab");
+        assert_eq!(cached.counts().shape_hits, 1);
+        assert_eq!(cached.shaped_len(), 1);
+        assert_eq!(clone.counts(), cached.counts());
     }
 }

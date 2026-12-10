@@ -6,8 +6,17 @@ rust-version.workspace = true
 license.workspace = true
 description = "Portable line layout, height summary, viewport and hit testing for the Windows Kern editor"
 
+[features]
+# Test-support replay of shaped metrics (src/replay.rs): ReplayMetrics,
+# ShapedMockMetrics and the JSON MetricsFixture. Never enabled by a default
+# build; test harnesses of other workspace crates turn it on as a
+# dev-dependency so a golden can replay a recorded shaping run.
+testkit = ["dep:serde", "dep:serde_json"]
+
 [dependencies]
 kern-core.workspace = true
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
 
 [dev-dependencies]
 # Test-support replay of shaped metrics (src/replay.rs, cfg(test) only).
