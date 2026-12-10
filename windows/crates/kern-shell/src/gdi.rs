@@ -17,7 +17,7 @@
 use std::rc::Rc;
 
 use kern_core::WidgetKind;
-use kern_view::TextMetrics;
+use kern_view::{CachingMetrics, TextMetrics};
 
 use windows_sys::Win32::Foundation::{COLORREF, HWND, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -29,10 +29,10 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 
 use crate::app::FindField;
+use crate::config::{Config, DEFAULT_FONT_SIZE};
+use crate::metrics::ConfigMetrics;
 use crate::paint::{baseline_top, guarded_height, scale_for_dpi, Color, PaintPlan, Painter, Style};
-
-/// Nominal font height in pixels at 96 DPI.
-const FONT_HEIGHT: i32 = 16;
+use crate::theme::Palette;
 
 /// One font variant a run style can select.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +93,8 @@ struct FontInner {
     /// `TEXTMETRICW` of each variant, measured once at creation (indexed by
     /// [`Variant::index`]).
     text_metrics: [TEXTMETRICW; 4],
+    /// The DPI the font was created for: a font-size change keeps it.
+    dpi: u32,
 }
 
 impl std::fmt::Debug for FontInner {
@@ -120,35 +122,32 @@ impl Drop for FontInner {
     }
 }
 
-/// The monospace font family and the memory DC it is measured on.
-pub struct GdiFont {
-    inner: Rc<FontInner>,
-}
-
-impl GdiFont {
-    /// Create the font family for `window`, scaled to its DPI.
+impl FontInner {
+    /// Create the family at `font_size` logical pixels for `dpi`.
     ///
-    /// Returns `None` when GDI cannot create the DC or the fonts; the caller
-    /// decides how to report it.
+    /// The screen DC only supplies a device for the memory DC: the fonts
+    /// themselves are size- and DPI-explicit, so this works without a window
+    /// (a font-size change rebuilds the family from the live metrics).
     ///
     /// # Safety
     ///
-    /// `window` must be a live window handle.
-    pub unsafe fn new(window: HWND) -> Option<Self> {
-        // SAFETY: the caller guarantees a live window; every object created
-        // here is either owned by the returned value or deleted on failure.
+    /// Calls GDI. Every object created is owned by the result or deleted
+    /// before returning `None`.
+    unsafe fn create(dpi: u32, font_size: f32) -> Option<Self> {
+        // SAFETY: the caller accepts GDI calls; handles are checked and the
+        // screen DC is released on every path.
         unsafe {
-            let screen = GetDC(window);
+            let screen = GetDC(std::ptr::null_mut());
             if screen.is_null() {
                 return None;
             }
             let dc = CreateCompatibleDC(screen);
-            ReleaseDC(window, screen);
+            ReleaseDC(std::ptr::null_mut(), screen);
             if dc.is_null() {
                 return None;
             }
-            let dpi = GetDpiForWindow(window).max(96);
-            let height = -scale_for_dpi(FONT_HEIGHT, dpi);
+            let extent = scale_for_dpi(font_size.round().max(1.0) as i32, dpi).max(1);
+            let height = -extent;
             let mut variants: [HFONT; 4] = [std::ptr::null_mut(); 4];
             for variant in Variant::ALL {
                 let (weight, italic) = match variant {
@@ -189,36 +188,53 @@ impl GdiFont {
             }
             SelectObject(dc, variants[Variant::Regular.index()]);
             Some(Self {
-                inner: Rc::new(FontInner {
-                    dc,
-                    previous,
-                    variants,
-                    text_metrics,
-                }),
+                dc,
+                previous,
+                variants,
+                text_metrics,
+                dpi,
             })
         }
+    }
+}
+
+/// The monospace font family and the memory DC it is measured on.
+pub struct GdiFont {
+    inner: Rc<FontInner>,
+}
+
+impl GdiFont {
+    /// Create the font family for `window` at the default size, scaled to its
+    /// DPI.
+    ///
+    /// Returns `None` when GDI cannot create the DC or the fonts; the caller
+    /// decides how to report it.
+    ///
+    /// # Safety
+    ///
+    /// `window` must be a live window handle.
+    pub unsafe fn new(window: HWND) -> Option<Self> {
+        // SAFETY: the caller guarantees a live window.
+        unsafe { Self::new_at(window, DEFAULT_FONT_SIZE) }
+    }
+
+    /// Create the font family for `window` at `font_size` logical pixels,
+    /// scaled to its DPI.
+    ///
+    /// # Safety
+    ///
+    /// `window` must be a live window handle.
+    pub unsafe fn new_at(window: HWND, font_size: f32) -> Option<Self> {
+        let dpi = unsafe { GetDpiForWindow(window) }.max(96);
+        // SAFETY: GDI object creation; the result owns every object.
+        unsafe { FontInner::create(dpi, font_size) }.map(|inner| Self {
+            inner: Rc::new(inner),
+        })
     }
 
     /// The metrics measured with this font.
     pub fn metrics(&self) -> GdiMetrics {
-        let text_metric = &self.inner.text_metrics[Variant::Regular.index()];
-        let line_height = guarded_height(text_metric.tmHeight);
-        GdiMetrics {
-            font: Rc::clone(&self.inner),
-            line_height,
-            // Degenerate metrics (a failed GetTextMetricsW) must not give an
-            // all-zero advance or a baseline above the line: keep both usable.
-            ascent: if text_metric.tmAscent > 0 {
-                (text_metric.tmAscent as f32).min(line_height)
-            } else {
-                line_height * 0.8
-            },
-            char_width: text_metric.tmAveCharWidth.max(1) as f32,
-            // The ASCII fast path (advance == average char width) is only
-            // sound for a genuinely fixed-pitch face; a substituted
-            // proportional font falls back to per-char measurement.
-            fixed_pitch: text_metric.tmPitchAndFamily & TMPF_FIXED_PITCH == 0,
-        }
+        GdiMetrics::from_inner(Rc::clone(&self.inner))
     }
 
     /// The regular font handle.
@@ -280,6 +296,56 @@ pub struct GdiMetrics {
     fixed_pitch: bool,
 }
 
+impl GdiMetrics {
+    /// Wrap a font family as metrics, reading the regular variant's measurements.
+    fn from_inner(inner: Rc<FontInner>) -> Self {
+        let regular = &inner.text_metrics[Variant::Regular.index()];
+        let line_height = guarded_height(regular.tmHeight);
+        // Read every field before `inner` moves into the struct.
+        let ascent = if regular.tmAscent > 0 {
+            (regular.tmAscent as f32).min(line_height)
+        } else {
+            // Degenerate metrics (a failed GetTextMetricsW) must not give an
+            // all-zero advance or a baseline above the line: keep both usable.
+            line_height * 0.8
+        };
+        let char_width = regular.tmAveCharWidth.max(1) as f32;
+        // The ASCII fast path (advance == average char width) is only sound
+        // for a genuinely fixed-pitch face; a substituted proportional font
+        // falls back to per-char measurement.
+        let fixed_pitch = regular.tmPitchAndFamily & TMPF_FIXED_PITCH == 0;
+        Self {
+            font: inner,
+            line_height,
+            ascent,
+            char_width,
+            fixed_pitch,
+        }
+    }
+
+    /// These metrics at `font_size` logical pixels, or `None` when GDI cannot
+    /// create the font.
+    ///
+    /// The family is rebuilt at the same DPI: line height, baseline and
+    /// advances all come from the new font, so a font-size setting is a real
+    /// re-measure through the metrics seam.
+    pub fn with_font_size(&self, font_size: f32) -> Option<Self> {
+        // SAFETY: GDI object creation; FontInner owns or deletes everything.
+        let inner = unsafe { FontInner::create(self.font.dpi, font_size) }?;
+        Some(Self::from_inner(Rc::new(inner)))
+    }
+
+    /// The font family these metrics measure with.
+    ///
+    /// The painter draws with the same family (cloned `Rc`), so measurement
+    /// and painting can never diverge after a font-size change.
+    pub fn font(&self) -> GdiFont {
+        GdiFont {
+            inner: Rc::clone(&self.font),
+        }
+    }
+}
+
 impl TextMetrics for GdiMetrics {
     fn advance(&self, ch: char) -> f32 {
         if ch.is_control() {
@@ -331,62 +397,13 @@ impl TextMetrics for GdiMetrics {
     }
 }
 
-/// Colors of the M0 theme.
-#[derive(Debug, Clone, Copy)]
-pub struct Theme {
-    /// Window background.
-    pub background: COLORREF,
-    /// Selection highlight behind text.
-    pub selection: COLORREF,
-    /// Plain text.
-    pub text: COLORREF,
-    /// Revealed Markdown syntax.
-    pub marker: COLORREF,
-    /// Link labels.
-    pub link: COLORREF,
-    /// Code spans.
-    pub code: COLORREF,
-    /// Widget placeholders.
-    pub widget: COLORREF,
-    /// The caret.
-    pub caret: COLORREF,
-    /// Inactive find-match highlights.
-    pub find_hit: COLORREF,
-    /// The active find match.
-    pub find_active: COLORREF,
-    /// The find strip background.
-    pub find_bar: COLORREF,
-}
-
-impl Default for Theme {
-    fn default() -> Self {
-        Self {
-            background: colorref(Color::WHITE),
-            selection: colorref(Color::rgb(0x33, 0x99, 0xFF)),
-            text: colorref(Color::rgb(30, 30, 30)),
-            marker: colorref(Color::rgb(140, 140, 140)),
-            link: colorref(Color::rgb(0, 102, 204)),
-            code: colorref(Color::rgb(0, 128, 128)),
-            widget: colorref(Color::rgb(120, 90, 160)),
-            caret: colorref(Color::BLACK),
-            find_hit: colorref(Color::rgb(255, 238, 140)),
-            find_active: colorref(Color::rgb(255, 170, 60)),
-            find_bar: colorref(Color::rgb(242, 242, 242)),
-        }
-    }
-}
-
-impl Theme {
-    /// The color of one run style.
-    pub fn style_color(&self, style: Style) -> COLORREF {
-        match style {
-            Style::Widget => self.widget,
-            Style::Composition => self.text,
-            Style::Text { marker: true, .. } => self.marker,
-            Style::Text { link: true, .. } => self.link,
-            Style::Text { code: true, .. } => self.code,
-            Style::Text { .. } => self.text,
-        }
+impl ConfigMetrics for CachingMetrics<GdiMetrics> {
+    /// A settings change rebuilds the GDI font at the configured size; the
+    /// cache starts empty because every key belongs to the old font.
+    fn with_config(&self, config: &Config) -> Option<Self> {
+        self.inner()
+            .with_font_size(config.font_size)
+            .map(CachingMetrics::new)
     }
 }
 
@@ -397,9 +414,9 @@ pub fn colorref(color: Color) -> COLORREF {
 
 /// Solid brushes reused across frames.
 ///
-/// The theme is fixed for a host's lifetime, so the brushes are created once
-/// with the window and deleted when it is destroyed - instead of one
-/// `CreateSolidBrush`/`DeleteObject` pair per paint (plus one per caret).
+/// The host recreates the set when the palette changes (a settings change),
+/// so a frame allocates no brush: one `CreateSolidBrush`/`DeleteObject` pair
+/// per color per theme, not per paint (plus one per caret).
 pub struct GdiBrushes {
     background: HBRUSH,
     selection: HBRUSH,
@@ -408,6 +425,9 @@ pub struct GdiBrushes {
     find_bar: HBRUSH,
     composition: HBRUSH,
     caret: HBRUSH,
+    /// The palette the brushes were created from: the painter checks it
+    /// against the plan's palette.
+    palette: Palette,
 }
 
 impl std::fmt::Debug for GdiBrushes {
@@ -422,18 +442,22 @@ impl GdiBrushes {
         self.background
     }
 
-    /// Create every brush of `theme`; `None` when GDI cannot create one (a
+    /// The palette these brushes were created from.
+    pub fn palette(&self) -> Palette {
+        self.palette
+    }
+
+    /// Create every brush of `palette`; `None` when GDI cannot create one (a
     /// partial set is deleted, never leaked).
-    pub fn new(theme: &Theme) -> Option<Self> {
+    pub fn new(palette: &Palette) -> Option<Self> {
         let colors = [
-            theme.background,
-            theme.selection,
-            theme.find_hit,
-            theme.find_active,
-            theme.find_bar,
-            // The composition underline uses the text color.
-            theme.text,
-            theme.caret,
+            colorref(palette.background),
+            colorref(palette.selection),
+            colorref(palette.find_hit),
+            colorref(palette.find_active),
+            colorref(palette.find_bar),
+            colorref(palette.composition),
+            colorref(palette.caret),
         ];
         // SAFETY: plain GDI object creation/deletion on owned handles.
         unsafe {
@@ -457,6 +481,7 @@ impl GdiBrushes {
                 find_bar: brushes[4],
                 composition: brushes[5],
                 caret: brushes[6],
+                palette: *palette,
             })
         }
     }
@@ -488,28 +513,39 @@ impl Drop for GdiBrushes {
 pub struct GdiPainter<'a> {
     dc: HDC,
     font: &'a GdiFont,
-    theme: &'a Theme,
     brushes: &'a GdiBrushes,
 }
 
 impl<'a> GdiPainter<'a> {
-    /// A painter drawing into `dc` with `font`, `theme` and the host's
-    /// retained brushes.
-    pub fn new(dc: HDC, font: &'a GdiFont, theme: &'a Theme, brushes: &'a GdiBrushes) -> Self {
-        Self {
-            dc,
-            font,
-            theme,
-            brushes,
-        }
+    /// A painter drawing into `dc` with `font` and the host's retained
+    /// brushes. Colors come from the plan's palette, never from the painter.
+    pub fn new(dc: HDC, font: &'a GdiFont, brushes: &'a GdiBrushes) -> Self {
+        Self { dc, font, brushes }
     }
 }
 
 impl Painter for GdiPainter<'_> {
     fn paint(&mut self, plan: &PaintPlan) {
+        // The retained brushes must belong to this frame's palette: the host
+        // rebuilds them on a palette change. If that failed (or a palette was
+        // installed directly), paint the frame with its own brushes instead of
+        // mixing old fills with new text colors.
+        let stale = self.brushes.palette() != plan.palette;
+        debug_assert!(
+            !stale,
+            "the host's brushes follow the plan palette; rebuild them on a palette change"
+        );
+        let fallback;
+        let brushes = if stale {
+            fallback = GdiBrushes::new(&plan.palette);
+            fallback.as_ref().unwrap_or(self.brushes)
+        } else {
+            self.brushes
+        };
         // SAFETY: `dc` is a live device context for the duration of the call,
-        // every GDI object used is owned by the painter's borrowed owners, and
-        // the clip state is restored before returning.
+        // every GDI object used is owned by the painter's borrowed owners (or
+        // by `fallback`, alive for the call), and the clip state is restored
+        // before returning.
         unsafe {
             // Everything stays inside the plan's extent (the editor viewport
             // plus the find strip): during a coalesced resize the plan still
@@ -536,7 +572,7 @@ impl Painter for GdiPainter<'_> {
                 right: width,
                 bottom: height,
             };
-            FillRect(self.dc, &full, self.brushes.background);
+            FillRect(self.dc, &full, brushes.background);
 
             let previous = SelectObject(self.dc, self.font.handle());
             let mut selected = self.font.handle();
@@ -554,7 +590,7 @@ impl Painter for GdiPainter<'_> {
                         right: (hit.x + hit.width).round() as i32,
                         bottom: (line.y + line.height).round() as i32,
                     };
-                    FillRect(self.dc, &rect, self.brushes.find_hit);
+                    FillRect(self.dc, &rect, brushes.find_hit);
                 }
                 for span in &line.selection {
                     if span.width <= 0.0 {
@@ -566,7 +602,7 @@ impl Painter for GdiPainter<'_> {
                         right: (span.x + span.width).round() as i32,
                         bottom: (line.y + line.height).round() as i32,
                     };
-                    FillRect(self.dc, &rect, self.brushes.selection);
+                    FillRect(self.dc, &rect, brushes.selection);
                 }
                 // The active match is painted over the selection so its
                 // stronger color stays visible (the selection covers it).
@@ -580,7 +616,7 @@ impl Painter for GdiPainter<'_> {
                         right: (hit.x + hit.width).round() as i32,
                         bottom: (line.y + line.height).round() as i32,
                     };
-                    FillRect(self.dc, &rect, self.brushes.find_active);
+                    FillRect(self.dc, &rect, brushes.find_active);
                 }
                 for run in line.runs.iter().chain(line.composition.iter()) {
                     // One variant per run: the same HFONT measures (its
@@ -590,7 +626,7 @@ impl Painter for GdiPainter<'_> {
                         SelectObject(self.dc, font);
                         selected = font;
                     }
-                    SetTextColor(self.dc, self.theme.style_color(run.style));
+                    SetTextColor(self.dc, colorref(plan.palette.style_color(run.style)));
                     let draw_y = baseline_top(
                         line.y,
                         line.baseline,
@@ -615,7 +651,7 @@ impl Painter for GdiPainter<'_> {
                             right: (run.x + run.width).round() as i32,
                             bottom: underline_y + 1,
                         };
-                        FillRect(self.dc, &rect, self.brushes.composition);
+                        FillRect(self.dc, &rect, brushes.composition);
                     }
                 }
                 if let Some(caret) = line.caret.filter(|_| line.caret_visible) {
@@ -625,7 +661,7 @@ impl Painter for GdiPainter<'_> {
                         right: (caret.x + caret.width.max(1.0)).round() as i32,
                         bottom: (caret.y + caret.height).round() as i32,
                     };
-                    FillRect(self.dc, &rect, self.brushes.caret);
+                    FillRect(self.dc, &rect, brushes.caret);
                 }
             }
             if let Some(strip) = &plan.find {
@@ -635,9 +671,9 @@ impl Painter for GdiPainter<'_> {
                     right: width,
                     bottom: (strip.y + strip.height).ceil() as i32,
                 };
-                FillRect(self.dc, &rect, self.brushes.find_bar);
+                FillRect(self.dc, &rect, brushes.find_bar);
                 SelectObject(self.dc, self.font.handle());
-                SetTextColor(self.dc, self.theme.text);
+                SetTextColor(self.dc, colorref(plan.palette.text));
                 let rows = if strip.replace_visible { 2.0 } else { 1.0 };
                 let row_height = ((strip.height - 8.0) / rows).max(1.0);
                 let top = strip.y.round() as i32 + 4;

@@ -122,6 +122,8 @@ dependencies = [
  "kern-view",
  "miniz_oxide",
  "roxmltree",
+ "serde",
+ "serde_json",
  "windows-sys",
 ]
 

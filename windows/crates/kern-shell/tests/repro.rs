@@ -72,7 +72,8 @@ impl ReplayHost {
                 | Effect::SetClipboard(_)
                 | Effect::RequestClipboard
                 | Effect::SetScrollInfo(_)
-                | Effect::SetFindStrip(_) => {}
+                | Effect::SetFindStrip(_)
+                | Effect::SaveConfig(_) => {}
             }
         }
     }

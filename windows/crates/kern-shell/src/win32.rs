@@ -63,18 +63,24 @@ use crate::app::{
     shell_shortcut, App, CloseChoice, CompositionEvent, Discard, Effect, Event, MouseEvent,
     MouseKind, ScrollBarEvent, ScrollMetrics,
 };
+use crate::config::{config_path, Config};
 use crate::file::write_atomic_bytes;
-use crate::gdi::{wide, GdiBrushes, GdiFont, GdiMetrics, GdiPainter, Theme};
+use crate::gdi::{wide, GdiBrushes, GdiFont, GdiPainter};
 use crate::ime::{ImeMessage, ImeState, ImeTransition};
+use crate::metrics::TabbedMetrics;
 use crate::paint::Painter;
+use crate::theme::Palette;
+use crate::PlatformMetrics;
 
 /// Everything the window procedure owns.
 struct Host {
     /// The app measures through a cache: a caret query or repaint of an
-    /// unchanged line reuses its shaped runs and per-char advances.
-    app: App<CachingMetrics<GdiMetrics>>,
-    font: GdiFont,
-    theme: Theme,
+    /// unchanged line reuses its shaped runs and per-char advances. The font
+    /// the painter draws with is the one inside these metrics - one family
+    /// for measuring and painting, replaced only by `set_metrics`.
+    app: App<PlatformMetrics>,
+    /// The colors the app's frames resolve from.
+    palette: Palette,
     /// Solid brushes reused across paints.
     brushes: GdiBrushes,
     /// The double buffer, kept across paints and recreated only on resize.
@@ -333,17 +339,24 @@ unsafe extern "system" fn wndproc(
                 suggested.bottom - suggested.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
-            // The font is DPI-scaled: recreate it at the new DPI and hand the
-            // new metrics to the app, which re-lays out and re-clamps. On
-            // failure keep the old font *and* the old metrics - recording the
-            // new DPI while still measuring with the old font would lie about
-            // the scale.
-            if let Some(font) = GdiFont::new(hwnd) {
-                with_host(hwnd, |host| {
-                    host.font = font;
-                    let metrics = CachingMetrics::new(host.font.metrics());
-                    host.app.set_metrics(metrics);
-                });
+            // The font is DPI-scaled: recreate it at the new DPI (and the
+            // configured size) and hand the new metrics to the app, which
+            // re-lays out and re-clamps. On failure keep the old font *and*
+            // the old metrics - recording the new DPI while still measuring
+            // with the old font would lie about the scale.
+            let (font_size, tab_width) = with_host(hwnd, |host| {
+                (host.app.config().font_size, host.app.config().tab_width)
+            })
+            .unwrap_or((
+                crate::config::DEFAULT_FONT_SIZE,
+                crate::config::DEFAULT_TAB_WIDTH,
+            ));
+            if let Some(font) = GdiFont::new_at(hwnd, font_size) {
+                let metrics = TabbedMetrics::new(CachingMetrics::new(font.metrics()), tab_width);
+                // The app owns the metrics (and through them the font family
+                // the painter draws with): there is no second host font to
+                // keep in sync.
+                with_host(hwnd, |host| host.app.set_metrics(metrics));
                 dispatch(hwnd, Event::DpiChanged(dpi));
             }
             InvalidateRect(hwnd, ptr::null(), 0);
@@ -648,7 +661,10 @@ unsafe fn paint_frame(hwnd: HWND, dc: HDC, host: &mut Host) {
     // SAFETY: the buffer and brushes belong to the live host.
     unsafe {
         FillRect(memory, &full, host.brushes.background());
-        GdiPainter::new(memory, &host.font, &host.theme, &host.brushes).paint(&plan);
+        // Draw with the font family the app measures with: the metrics own it,
+        // so a font-size change cannot leave layout and painting disagreeing.
+        let font = host.app.state().metrics().base().inner().font();
+        GdiPainter::new(memory, &font, &host.brushes).paint(&plan);
         BitBlt(dc, 0, 0, width, height, memory, 0, 0, SRCCOPY);
     }
 }
@@ -659,27 +675,33 @@ unsafe fn paint_frame(hwnd: HWND, dc: HDC, host: &mut Host) {
 ///
 /// `hwnd` must be a live window.
 unsafe fn create_host(hwnd: HWND) -> bool {
-    let Some(font) = GdiFont::new(hwnd) else {
+    // Settings load best-effort: a missing or malformed file is the defaults
+    // (with a warning for the malformed one, shown once the window exists).
+    let loaded = config_path()
+        .map(|path| Config::load(&path))
+        .unwrap_or_default();
+    let config = loaded.config.clone();
+    let load_warnings = loaded.warnings.clone();
+    let Some(font) = GdiFont::new_at(hwnd, config.font_size) else {
         return false;
     };
-    let metrics = CachingMetrics::new(font.metrics());
+    let metrics = TabbedMetrics::new(CachingMetrics::new(font.metrics()), config.tab_width);
     let mut client = windows_sys::Win32::Foundation::RECT::default();
     GetClientRect(hwnd, &mut client);
     let width = (client.right - client.left) as f32;
     let height = (client.bottom - client.top) as f32;
-    let app = App::new(metrics, width.max(1.0), height.max(1.0));
+    let palette = Palette::for_choice(config.theme);
+    let app = App::new(metrics, width.max(1.0), height.max(1.0)).with_loaded_config(loaded);
     let title = wide(&app.title());
     let scroll = app.scroll_metrics();
-    let theme = Theme::default();
     // The brushes live as long as the window: a failed allocation aborts the
     // host instead of painting without them.
-    let Some(brushes) = GdiBrushes::new(&theme) else {
+    let Some(brushes) = GdiBrushes::new(&palette) else {
         return false;
     };
     let host = Box::new(Host {
         app,
-        font,
-        theme,
+        palette,
         brushes,
         buffer: BackBuffer::new(),
         ime: ImeState::default(),
@@ -694,6 +716,17 @@ unsafe fn create_host(hwnd: HWND) -> bool {
     apply_scroll_info(hwnd, scroll);
     // The initial monitor's DPI is not delivered as a `WM_DPICHANGED`.
     dispatch(hwnd, Event::DpiChanged(GetDpiForWindow(hwnd)));
+    if !load_warnings.is_empty() {
+        let message = load_warnings
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        warning_box(
+            hwnd,
+            &format!("Some settings could not be used:\n\n{message}"),
+        );
+    }
     true
 }
 
@@ -812,6 +845,51 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
             }
             Effect::Close => {
                 DestroyWindow(hwnd);
+            }
+            Effect::SaveConfig(config) => {
+                // The app already applied the settings (palette and metrics -
+                // and the app metrics own the font the painter uses). The disk
+                // write is the only step left, plus keeping the retained
+                // brushes in step with the new palette.
+                //
+                // Brushes are rebuilt before the save (and before any message
+                // box the save may show): a warning pumps messages, and a
+                // paint must never see the new plan palette with old brushes.
+                let palette = with_host(hwnd, |host| *host.app.palette());
+                let mut brushes_failed = false;
+                if let Some(palette) = palette {
+                    brushes_failed = with_host(hwnd, |host| {
+                        if host.palette == palette {
+                            return false;
+                        }
+                        match GdiBrushes::new(&palette) {
+                            Some(brushes) => {
+                                host.palette = palette;
+                                host.brushes = brushes;
+                                false
+                            }
+                            None => true,
+                        }
+                    }) == Some(true);
+                }
+                if let Some(path) = config_path() {
+                    if let Err(error) = config.save(&path) {
+                        warning_box(
+                            hwnd,
+                            &format!("Could not save settings to {}: {error}", path.display()),
+                        );
+                    }
+                }
+                if brushes_failed {
+                    // GdiPainter falls back to frame-local brushes when the
+                    // retained set is stale, so the frame stays consistent;
+                    // the next change retries the retained set.
+                    warning_box(
+                        hwnd,
+                        "Could not rebuild the window colors; painting with per-frame colors.",
+                    );
+                }
+                InvalidateRect(hwnd, ptr::null(), 0);
             }
         }
     }

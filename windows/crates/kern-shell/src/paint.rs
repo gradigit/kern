@@ -10,6 +10,7 @@ use kern_core::StyleSet;
 use kern_view::Rect;
 
 use crate::app::FindField;
+use crate::theme::{Palette, Role};
 
 /// An 8-bit sRGB color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -32,6 +33,35 @@ impl Color {
     pub const WHITE: Self = Self::rgb(255, 255, 255);
     /// Opaque black.
     pub const BLACK: Self = Self::rgb(0, 0, 0);
+
+    /// WCAG relative luminance: `0.2126 R + 0.7152 G + 0.0722 B` over
+    /// linearized channels.
+    pub fn relative_luminance(&self) -> f32 {
+        let linear = |channel: u8| {
+            let value = f32::from(channel) / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(self.r) + 0.7152 * linear(self.g) + 0.0722 * linear(self.b)
+    }
+
+    /// WCAG contrast ratio between two colors, from 1 (identical) to 21
+    /// (black against white). Symmetric.
+    pub fn contrast_ratio(&self, other: Self) -> f32 {
+        let (light, dark) = {
+            let a = self.relative_luminance();
+            let b = other.relative_luminance();
+            if a >= b {
+                (a, b)
+            } else {
+                (b, a)
+            }
+        };
+        (light + 0.05) / (dark + 0.05)
+    }
 }
 
 /// Semantic style of one text run.
@@ -83,6 +113,22 @@ impl Style {
             code: set.contains(StyleSet::CODE),
             link: set.contains(StyleSet::LINK) || set.contains(StyleSet::AUTOLINK),
             marker: set.contains(StyleSet::MARKER),
+        }
+    }
+
+    /// The palette role this style paints with.
+    ///
+    /// Total: every style resolves. Revealed syntax wins over a link or code
+    /// span it belongs to (a marker inside `[label](url)` stays a marker), and
+    /// code wins over link when a style carries both.
+    pub fn role(self) -> Role {
+        match self {
+            Style::Widget => Role::Widget,
+            Style::Composition => Role::Composition,
+            Style::Text { marker: true, .. } => Role::Marker,
+            Style::Text { code: true, .. } => Role::Code,
+            Style::Text { link: true, .. } => Role::Link,
+            Style::Text { .. } => Role::Text,
         }
     }
 }
@@ -194,6 +240,9 @@ pub struct PaintPlan {
     /// Editor viewport height in pixels. The find strip, when present, sits
     /// directly below it, so the full client height is `height + strip.height`.
     pub height: f32,
+    /// The palette this frame was built for: every color a painter needs is
+    /// resolved from it by [`Role`], never hardcoded in the backend.
+    pub palette: Palette,
     /// Visible lines, top to bottom.
     pub lines: Vec<LinePaint>,
     /// The find strip, when the find bar is open.
@@ -204,6 +253,20 @@ impl PaintPlan {
     /// The caret rectangle of the frame, if it is visible.
     pub fn caret(&self) -> Option<Rect> {
         self.lines.iter().find_map(|line| line.caret)
+    }
+
+    /// The color of one run style in this frame's palette.
+    pub fn style_color(&self, style: Style) -> Color {
+        self.palette.color(style.role())
+    }
+
+    /// The color of a find-match span in this frame's palette.
+    pub fn hit_color(&self, active: bool) -> Color {
+        if active {
+            self.palette.find_active
+        } else {
+            self.palette.find_hit
+        }
     }
 }
 
@@ -354,5 +417,54 @@ mod tests {
         assert_eq!(guarded_height(20), 20.0);
         assert_eq!(guarded_height(0), 1.0);
         assert_eq!(guarded_height(-3), 1.0);
+    }
+
+    #[test]
+    fn contrast_ratio_matches_wcag_anchors() {
+        // The two extremes: black on white is the maximum 21:1.
+        let ratio = Color::BLACK.contrast_ratio(Color::WHITE);
+        assert!((ratio - 21.0).abs() < 0.01, "{ratio}");
+        assert_eq!(Color::WHITE.contrast_ratio(Color::WHITE), 1.0);
+        // Symmetric.
+        assert_eq!(
+            Color::BLACK.contrast_ratio(Color::WHITE),
+            Color::WHITE.contrast_ratio(Color::BLACK)
+        );
+        // The known luminance of pure primaries at full intensity.
+        assert!((Color::rgb(255, 0, 0).relative_luminance() - 0.2126).abs() < 1e-4);
+        assert!((Color::rgb(0, 255, 0).relative_luminance() - 0.7152).abs() < 1e-4);
+        assert!((Color::rgb(0, 0, 255).relative_luminance() - 0.0722).abs() < 1e-4);
+    }
+
+    #[test]
+    fn every_style_maps_to_a_role() {
+        use crate::theme::{Palette, Role};
+        // Total over the style space: plain, each bit alone, combinations,
+        // widget and composition.
+        let mut styles = vec![Style::PLAIN, Style::Widget, Style::Composition];
+        for bit in [
+            StyleSet::EMPHASIS,
+            StyleSet::STRONG,
+            StyleSet::STRIKETHROUGH,
+            StyleSet::CODE,
+            StyleSet::LINK,
+            StyleSet::MARKER,
+        ] {
+            styles.push(Style::from_set(bit));
+        }
+        styles.push(Style::from_set(StyleSet::CODE | StyleSet::LINK));
+        styles.push(Style::from_set(
+            StyleSet::MARKER | StyleSet::LINK | StyleSet::CODE,
+        ));
+        let palette = Palette::LIGHT;
+        for style in styles {
+            let role = style.role();
+            // Every role is one the palette defines.
+            assert!(Role::ALL.contains(&role), "{style:?} -> {role:?}");
+            assert_eq!(palette.style_color(style), palette.color(role));
+        }
+        assert_eq!(Style::PLAIN.role(), Role::Text);
+        assert_eq!(Style::Composition.role(), Role::Composition);
+        assert_eq!(Style::Widget.role(), Role::Widget);
     }
 }

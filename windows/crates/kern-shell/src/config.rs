@@ -1,0 +1,815 @@
+//! The persisted user settings: schema, defaults, loading and atomic saving.
+//!
+//! [`Config`] is a small, versioned JSON document (unknown fields are ignored,
+//! so a newer Kern's extra settings do not break an older one):
+//!
+//! ```json
+//! {
+//!   "version": 1,
+//!   "theme": "dark",
+//!   "font_size": 16.0,
+//!   "tab_width": 4,
+//!   "readable_width": null
+//! }
+//! ```
+//!
+//! Loading never fails: a missing file is the defaults, and an unreadable or
+//! malformed one is the defaults plus a recorded [`ConfigWarning`] (the app
+//! keeps running; the host decides whether to tell the user). A valid document
+//! is parsed per field, so one bad value falls back to that field's default
+//! instead of discarding the rest. A UTF-8 BOM is tolerated; a file written by
+//! a newer Kern loads what this build knows and is marked read-only
+//! ([`LoadedConfig::read_only`]) so it is never overwritten with a lossy
+//! version.
+//!
+//! Saving is atomic through [`crate::file::write_atomic`] - a sibling temp
+//! file is written and synced before it is installed - so a crash or a failed
+//! write never truncates a good config. A save normalizes first, so it can
+//! never write a document the next load would reject, and it refuses outright
+//! to write a newer-version document.
+//!
+//! # Location
+//!
+//! [`config_path`] is the per-user location from the environment:
+//!
+//! - Windows: `%APPDATA%\Kern\config.json`
+//! - Unix: `$XDG_CONFIG_HOME/kern/config.json`, else
+//!   `$HOME/.config/kern/config.json`
+//!
+//! [`config_path_for`] is the pure selection (platform plus the three
+//! variables), so both platforms' rules are tested on any host without
+//! mutating the process environment. Empty and relative values count as unset
+//! (the XDG spec says a relative base directory is invalid), so settings never
+//! follow the current working directory.
+
+use std::fmt;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::de::{Error as DeError, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+
+use crate::theme::ThemeChoice;
+
+/// The config schema version this build writes and understands.
+pub const CONFIG_VERSION: u32 = 1;
+
+/// The default font size, in logical pixels at 96 DPI.
+pub const DEFAULT_FONT_SIZE: f32 = 16.0;
+
+/// The smallest accepted font size.
+pub const MIN_FONT_SIZE: f32 = 6.0;
+
+/// The largest accepted font size.
+pub const MAX_FONT_SIZE: f32 = 96.0;
+
+/// The default number of columns between tab stops.
+pub const DEFAULT_TAB_WIDTH: usize = 4;
+
+/// The smallest accepted tab width.
+pub const MIN_TAB_WIDTH: usize = 1;
+
+/// The largest accepted tab width.
+pub const MAX_TAB_WIDTH: usize = 32;
+
+/// The user settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// The schema version of the document.
+    pub version: u32,
+    /// The theme selection.
+    pub theme: ThemeChoice,
+    /// The font size in logical pixels at 96 DPI.
+    pub font_size: f32,
+    /// The number of columns between tab stops.
+    pub tab_width: usize,
+    /// The maximum text column width in pixels, or `None` for full width.
+    ///
+    /// Reserved: persisted and validated, but not applied to layout yet - a
+    /// centered readable column needs a layout margin concept (a later unit).
+    pub readable_width: Option<f32>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            version: CONFIG_VERSION,
+            theme: ThemeChoice::default(),
+            font_size: DEFAULT_FONT_SIZE,
+            tab_width: DEFAULT_TAB_WIDTH,
+            readable_width: None,
+        }
+    }
+}
+
+/// Why a loaded config is not exactly the file, or the file could not be used.
+///
+/// A warning is never an error: [`Config::load`] always returns a usable
+/// config, and the warnings say what was changed, dropped or ignored.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConfigWarning {
+    /// The file exists but could not be read: the defaults are used.
+    Read {
+        /// The path that failed.
+        path: PathBuf,
+        /// The operating system error.
+        error: String,
+    },
+    /// The file is not valid settings JSON: the defaults are used.
+    Parse {
+        /// The path that failed.
+        path: PathBuf,
+        /// The JSON error with its position.
+        error: String,
+    },
+    /// One field could not be parsed: it fell back to its default and every
+    /// other field was kept.
+    Field {
+        /// The field name.
+        field: &'static str,
+        /// The serde error.
+        error: String,
+    },
+    /// The file was written by a newer Kern: known settings load, unknown
+    /// ones are ignored, and the file is never saved over.
+    NewerVersion {
+        /// The version in the file.
+        found: u32,
+        /// The version this build understands.
+        supported: u32,
+    },
+    /// The font size was outside the accepted range and was clamped.
+    ClampedFontSize {
+        /// The value in the file.
+        found: f32,
+        /// The value in use.
+        used: f32,
+    },
+    /// The tab width was outside the accepted range and was clamped.
+    ClampedTabWidth {
+        /// The value in the file.
+        found: usize,
+        /// The value in use.
+        used: usize,
+    },
+    /// The readable width was not a usable positive length and was dropped.
+    DroppedReadableWidth {
+        /// The value in the file.
+        found: f32,
+    },
+}
+
+impl fmt::Display for ConfigWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read { path, error } => {
+                write!(f, "could not read {}: {error}", path.display())
+            }
+            Self::Parse { path, error } => write!(
+                f,
+                "{} is not valid settings JSON ({error}); using defaults",
+                path.display()
+            ),
+            Self::Field { field, error } => {
+                write!(f, "settings field `{field}` is invalid ({error}); using its default")
+            }
+            Self::NewerVersion { found, supported } => write!(
+                f,
+                "settings version {found} is newer than {supported}: unknown settings are ignored and the file is read-only"
+            ),
+            Self::ClampedFontSize { found, used } => {
+                write!(f, "font size {found} is out of range; using {used}")
+            }
+            Self::ClampedTabWidth { found, used } => {
+                write!(f, "tab width {found} is out of range; using {used}")
+            }
+            Self::DroppedReadableWidth { found } => {
+                write!(f, "readable width {found} is not a positive length; using full width")
+            }
+        }
+    }
+}
+
+/// The result of loading: always a usable config, plus what was changed.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LoadedConfig {
+    /// The settings in use (defaults when the file is missing or unreadable).
+    pub config: Config,
+    /// What was clamped, dropped, ignored or failed.
+    pub warnings: Vec<ConfigWarning>,
+    /// The file was written by a newer Kern: apply but never save it.
+    pub read_only: bool,
+}
+
+impl Config {
+    /// The settings with every field inside its accepted range.
+    ///
+    /// Values are clamped (never rejected) and the readable width is dropped
+    /// when it is not a finite positive length; each change is reported.
+    pub fn normalized(self) -> (Self, Vec<ConfigWarning>) {
+        let mut warnings = Vec::new();
+        let mut config = self;
+        let font_size = clamp_font_size(config.font_size);
+        if font_size != config.font_size {
+            warnings.push(ConfigWarning::ClampedFontSize {
+                found: config.font_size,
+                used: font_size,
+            });
+            config.font_size = font_size;
+        }
+        let tab_width = config.tab_width.clamp(MIN_TAB_WIDTH, MAX_TAB_WIDTH);
+        if tab_width != config.tab_width {
+            warnings.push(ConfigWarning::ClampedTabWidth {
+                found: config.tab_width,
+                used: tab_width,
+            });
+            config.tab_width = tab_width;
+        }
+        if let Some(width) = config.readable_width {
+            if !width.is_finite() || width <= 0.0 {
+                warnings.push(ConfigWarning::DroppedReadableWidth { found: width });
+                config.readable_width = None;
+            }
+        }
+        (config, warnings)
+    }
+
+    /// Load the settings at `path`.
+    ///
+    /// A missing file is the defaults with no warning (the first save creates
+    /// it). Any other failure - an unreadable file, malformed JSON - is the
+    /// defaults plus a warning. A valid file is parsed field by field (one bad
+    /// value warns and keeps its default, the rest survive), validated, and
+    /// version-checked: a newer document is marked read-only.
+    pub fn load(path: &Path) -> LoadedConfig {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return LoadedConfig::default();
+            }
+            Err(error) => {
+                return LoadedConfig {
+                    config: Config::default(),
+                    warnings: vec![ConfigWarning::Read {
+                        path: path.to_path_buf(),
+                        error: error.to_string(),
+                    }],
+                    read_only: false,
+                };
+            }
+        };
+        let bytes = match strip_bom(&bytes) {
+            Ok(bytes) => bytes,
+            Err(detail) => return malformed(path, detail),
+        };
+        // The map is read with a duplicate-key check: a repeated setting is
+        // ambiguous, so it is a document error like any other invalid JSON.
+        let document: SettingsDocument = match serde_json::from_slice(bytes) {
+            Ok(document) => document,
+            Err(error) => return malformed(path, &error.to_string()),
+        };
+        let mut warnings = Vec::new();
+        let config = Self::from_document(&document.0, &mut warnings);
+        let read_only = config.version > CONFIG_VERSION;
+        if read_only {
+            warnings.push(ConfigWarning::NewerVersion {
+                found: config.version,
+                supported: CONFIG_VERSION,
+            });
+        }
+        let (config, field_warnings) = config.normalized();
+        warnings.extend(field_warnings);
+        LoadedConfig {
+            config,
+            warnings,
+            read_only,
+        }
+    }
+
+    /// Read every known field of `document`, falling back per field.
+    fn from_document(
+        document: &serde_json::Map<String, serde_json::Value>,
+        warnings: &mut Vec<ConfigWarning>,
+    ) -> Self {
+        let mut config = Self::default();
+        macro_rules! field {
+            ($name:literal, $target:expr) => {
+                if let Some(raw) = document.get($name) {
+                    match serde_json::from_value(raw.clone()) {
+                        Ok(value) => $target = value,
+                        Err(error) => warnings.push(ConfigWarning::Field {
+                            field: $name,
+                            error: error.to_string(),
+                        }),
+                    }
+                }
+            };
+        }
+        field!("version", config.version);
+        field!("theme", config.theme);
+        field!("font_size", config.font_size);
+        field!("tab_width", config.tab_width);
+        field!("readable_width", config.readable_width);
+        config
+    }
+
+    /// Save the settings to `path` atomically, creating the parent directory.
+    ///
+    /// The document is normalized first (a save never writes values the next
+    /// load would reject), written to a sibling temp file, synced and only
+    /// then installed over the target ([`crate::file::write_atomic`]): a
+    /// failed save leaves the old file exactly as it was.
+    ///
+    /// A document from a newer Kern is refused ([`io::ErrorKind::PermissionDenied`]):
+    /// writing it would drop the fields this build does not understand while
+    /// claiming the newer version.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if self.version > CONFIG_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "settings version {} is newer than {CONFIG_VERSION}: the file is read-only",
+                    self.version
+                ),
+            ));
+        }
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        crate::file::write_atomic(path, &self.to_json())
+    }
+
+    /// The JSON document a save writes (normalized, pretty, trailing newline).
+    pub fn to_json(&self) -> String {
+        let (config, _) = self.clone().normalized();
+        let mut json = serde_json::to_string_pretty(&config).expect("a Config always serializes");
+        json.push('\n');
+        json
+    }
+}
+
+/// Clamp a font size, mapping non-finite values to the default.
+fn clamp_font_size(font_size: f32) -> f32 {
+    if font_size.is_finite() {
+        font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
+    } else {
+        DEFAULT_FONT_SIZE
+    }
+}
+
+/// Skip a UTF-8 BOM; a UTF-16 BOM is a specific error (JSON settings are
+/// UTF-8).
+fn strip_bom(bytes: &[u8]) -> Result<&[u8], &'static str> {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        Ok(&bytes[3..])
+    } else if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        Err("UTF-16 settings are not supported; save the file as UTF-8")
+    } else {
+        Ok(bytes)
+    }
+}
+
+/// The defaults plus one parse warning.
+fn malformed(path: &Path, error: &str) -> LoadedConfig {
+    LoadedConfig {
+        config: Config::default(),
+        warnings: vec![ConfigWarning::Parse {
+            path: path.to_path_buf(),
+            error: error.to_string(),
+        }],
+        read_only: false,
+    }
+}
+
+/// The settings document as a map, rejecting duplicate keys.
+///
+/// (Deserializing straight to `serde_json::Value` would silently keep the last
+/// duplicate; a repeated setting is ambiguous, so it is an error.)
+#[derive(Debug)]
+struct SettingsDocument(serde_json::Map<String, serde_json::Value>);
+
+impl<'de> Deserialize<'de> for SettingsDocument {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct DocumentVisitor;
+
+        impl<'de> Visitor<'de> for DocumentVisitor {
+            type Value = SettingsDocument;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a settings object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut entries = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if entries.contains_key(&key) {
+                        return Err(DeError::custom(format!("duplicate field `{key}`")));
+                    }
+                    entries.insert(key, map.next_value()?);
+                }
+                Ok(SettingsDocument(entries))
+            }
+        }
+
+        deserializer.deserialize_map(DocumentVisitor)
+    }
+}
+
+/// The platform whose config location rules apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    /// Windows: `%APPDATA%\Kern\config.json`.
+    Windows,
+    /// Unix: XDG config, falling back to `~/.config`.
+    Unix,
+}
+
+impl Platform {
+    /// The platform this build runs on.
+    pub const fn current() -> Self {
+        if cfg!(windows) {
+            Platform::Windows
+        } else {
+            Platform::Unix
+        }
+    }
+}
+
+/// The config path for `platform` from the given environment values.
+///
+/// Empty and relative values count as unset (an empty `XDG_CONFIG_HOME` must
+/// not resolve to a relative path, and the XDG spec says a relative base
+/// directory is invalid). Windows uses only `%APPDATA%`; Unix prefers
+/// `$XDG_CONFIG_HOME` and falls back to `$HOME/.config`. `None` when the
+/// platform's variables are unset: the caller runs with defaults and never
+/// saves.
+pub fn config_path_for(
+    platform: Platform,
+    appdata: Option<&std::ffi::OsStr>,
+    xdg_config_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    fn absolute(value: Option<&std::ffi::OsStr>) -> Option<&Path> {
+        value
+            .filter(|value| !value.is_empty())
+            .map(Path::new)
+            .filter(|path| path.is_absolute())
+    }
+    match platform {
+        Platform::Windows => {
+            absolute(appdata).map(|base| base.join(CONFIG_DIR_NAME_WINDOWS).join(CONFIG_FILE_NAME))
+        }
+        Platform::Unix => absolute(xdg_config_home)
+            .map(|base| base.join(CONFIG_DIR_NAME).join(CONFIG_FILE_NAME))
+            .or_else(|| {
+                absolute(home).map(|home| {
+                    home.join(".config")
+                        .join(CONFIG_DIR_NAME)
+                        .join(CONFIG_FILE_NAME)
+                })
+            }),
+    }
+}
+
+/// File name of the settings document.
+pub const CONFIG_FILE_NAME: &str = "config.json";
+
+/// Settings directory name under the Unix base directory.
+pub const CONFIG_DIR_NAME: &str = "kern";
+
+/// Settings directory name under `%APPDATA%` on Windows (the product name).
+pub const CONFIG_DIR_NAME_WINDOWS: &str = "Kern";
+
+/// The settings path of this process, from the environment.
+pub fn config_path() -> Option<PathBuf> {
+    config_path_for(
+        Platform::current(),
+        std::env::var_os("APPDATA").as_deref(),
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    /// Parse a document the way `load` does, without a file.
+    fn parse(json: &str) -> (Config, Vec<ConfigWarning>) {
+        let document: SettingsDocument = serde_json::from_str(json).expect("valid JSON document");
+        let mut warnings = Vec::new();
+        let config = Config::from_document(&document.0, &mut warnings);
+        let (config, field_warnings) = config.normalized();
+        warnings.extend(field_warnings);
+        (config, warnings)
+    }
+
+    #[test]
+    fn defaults_are_valid_and_stable() {
+        let config = Config::default();
+        assert_eq!(config.version, CONFIG_VERSION);
+        assert_eq!(config.theme, ThemeChoice::Light);
+        assert_eq!(config.font_size, DEFAULT_FONT_SIZE);
+        assert_eq!(config.tab_width, DEFAULT_TAB_WIDTH);
+        assert_eq!(config.readable_width, None);
+        let (normalized, warnings) = config.clone().normalized();
+        assert_eq!(normalized, config);
+        assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn unknown_fields_are_ignored() {
+        let json = r#"{"version":1,"theme":"dark","font_size":18.0,"tab_width":2,
+            "readable_width":640.0,"from_the_future":{"nested":[1,2,3]}}"#;
+        let config: Config = serde_json::from_str(json).expect("unknown fields are ignored");
+        assert_eq!(config.theme, ThemeChoice::Dark);
+        assert_eq!(config.font_size, 18.0);
+        assert_eq!(config.tab_width, 2);
+        assert_eq!(config.readable_width, Some(640.0));
+        // The field-by-field parser ignores them too.
+        assert_eq!(parse(json), (config, Vec::new()));
+    }
+
+    #[test]
+    fn missing_fields_fall_back_to_defaults() {
+        let config: Config = serde_json::from_str("{}").expect("an empty object is valid");
+        assert_eq!(config, Config::default());
+        let partial: Config = serde_json::from_str(r#"{"theme":"high-contrast"}"#)
+            .expect("a partial object is valid");
+        assert_eq!(partial.theme, ThemeChoice::HighContrast);
+        assert_eq!(partial.font_size, DEFAULT_FONT_SIZE);
+        assert_eq!(parse(r#"{"theme":"high-contrast"}"#).0, partial);
+    }
+
+    #[test]
+    fn one_bad_field_keeps_the_others() {
+        let (config, warnings) = parse(r#"{"theme":"dark","font_size":"big","tab_width":8}"#);
+        assert_eq!(config.theme, ThemeChoice::Dark, "the good field survives");
+        assert_eq!(config.font_size, DEFAULT_FONT_SIZE);
+        assert_eq!(config.tab_width, 8);
+        assert_eq!(warnings.len(), 1);
+        assert!(matches!(
+            warnings[0],
+            ConfigWarning::Field {
+                field: "font_size",
+                ..
+            }
+        ));
+
+        // An unknown enum value is one bad field, not a bad document.
+        let (config, warnings) = parse(r#"{"theme":"solarized","font_size":20.0}"#);
+        assert_eq!(config.theme, ThemeChoice::Light);
+        assert_eq!(config.font_size, 20.0);
+        assert!(matches!(
+            warnings.as_slice(),
+            [ConfigWarning::Field { field: "theme", .. }]
+        ));
+
+        // Null is invalid for a scalar but valid for the optional width.
+        let (config, warnings) = parse(r#"{"version":null,"theme":null,"readable_width":null}"#);
+        assert_eq!(config.version, CONFIG_VERSION);
+        assert_eq!(config.theme, ThemeChoice::Light);
+        assert_eq!(config.readable_width, None);
+        assert_eq!(warnings.len(), 2);
+    }
+
+    #[test]
+    fn duplicate_keys_are_rejected() {
+        let error = serde_json::from_str::<SettingsDocument>(r#"{"font_size":1,"font_size":2}"#)
+            .expect_err("a duplicate setting is ambiguous");
+        assert!(error.to_string().contains("duplicate field `font_size`"));
+    }
+
+    #[test]
+    fn json_round_trip_is_exact() {
+        for theme in ThemeChoice::ALL {
+            let config = Config {
+                theme,
+                font_size: 21.5,
+                tab_width: 8,
+                readable_width: Some(720.0),
+                ..Config::default()
+            };
+            let json = config.to_json();
+            let back: Config = serde_json::from_str(&json).expect("round trip parses");
+            assert_eq!(back, config);
+        }
+    }
+
+    #[test]
+    fn to_json_normalizes_what_load_would_reject() {
+        let config = Config {
+            font_size: f32::NAN,
+            tab_width: 0,
+            readable_width: Some(f32::INFINITY),
+            ..Config::default()
+        };
+        let json = config.to_json();
+        let back: Config = serde_json::from_str(&json).expect("the saved document loads");
+        let (expected, _) = config.normalized();
+        assert_eq!(back, expected);
+        assert_eq!(back.font_size, DEFAULT_FONT_SIZE);
+        assert_eq!(back.tab_width, MIN_TAB_WIDTH);
+        assert_eq!(back.readable_width, None);
+    }
+
+    #[test]
+    fn saving_a_newer_document_is_refused() {
+        let error = Config {
+            version: CONFIG_VERSION + 1,
+            ..Config::default()
+        }
+        .save(Path::new("never-written.json"))
+        .expect_err("a newer document is read-only");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!Path::new("never-written.json").exists());
+    }
+
+    #[test]
+    fn theme_names_are_kebab_case() {
+        for (choice, name) in [
+            (ThemeChoice::Light, "\"light\""),
+            (ThemeChoice::Dark, "\"dark\""),
+            (ThemeChoice::HighContrast, "\"high-contrast\""),
+            (ThemeChoice::Custom, "\"custom\""),
+        ] {
+            assert_eq!(serde_json::to_string(&choice).unwrap(), name);
+        }
+    }
+
+    #[test]
+    fn out_of_range_fields_are_clamped_with_warnings() {
+        let config = Config {
+            font_size: 1000.0,
+            tab_width: 0,
+            readable_width: Some(-5.0),
+            ..Config::default()
+        };
+        let (config, warnings) = config.normalized();
+        assert_eq!(config.font_size, MAX_FONT_SIZE);
+        assert_eq!(config.tab_width, MIN_TAB_WIDTH);
+        assert_eq!(config.readable_width, None);
+        assert_eq!(
+            warnings,
+            vec![
+                ConfigWarning::ClampedFontSize {
+                    found: 1000.0,
+                    used: MAX_FONT_SIZE
+                },
+                ConfigWarning::ClampedTabWidth { found: 0, used: 1 },
+                ConfigWarning::DroppedReadableWidth { found: -5.0 },
+            ]
+        );
+
+        let (config, warnings) = Config {
+            font_size: f32::NAN,
+            ..Config::default()
+        }
+        .normalized();
+        assert_eq!(config.font_size, DEFAULT_FONT_SIZE);
+        assert_eq!(warnings.len(), 1);
+        match &warnings[0] {
+            ConfigWarning::ClampedFontSize { found, used } => {
+                assert!(found.is_nan());
+                assert_eq!(*used, DEFAULT_FONT_SIZE);
+            }
+            other => panic!("unexpected warning {other:?}"),
+        }
+    }
+
+    #[test]
+    fn platform_paths_follow_the_environment() {
+        // The selection logic is platform-explicit; the path syntax that
+        // counts as absolute is the host's, so tests use host-absolute bases.
+        let base = |name: &str| {
+            if cfg!(windows) {
+                PathBuf::from(format!(r"C:\{name}"))
+            } else {
+                PathBuf::from(format!("/{name}"))
+            }
+        };
+        let appdata = base("appdata");
+        let xdg = base("xdg");
+        let home = base("home");
+
+        assert_eq!(
+            config_path_for(Platform::Windows, Some(appdata.as_os_str()), None, None),
+            Some(appdata.join("Kern").join(CONFIG_FILE_NAME))
+        );
+        // Windows ignores the Unix variables.
+        assert_eq!(
+            config_path_for(
+                Platform::Windows,
+                None,
+                Some(xdg.as_os_str()),
+                Some(home.as_os_str())
+            ),
+            None
+        );
+
+        assert_eq!(
+            config_path_for(
+                Platform::Unix,
+                Some(appdata.as_os_str()),
+                Some(xdg.as_os_str()),
+                Some(home.as_os_str())
+            ),
+            Some(xdg.join("kern").join(CONFIG_FILE_NAME))
+        );
+        // No XDG: ~/.config.
+        assert_eq!(
+            config_path_for(Platform::Unix, None, None, Some(home.as_os_str())),
+            Some(home.join(".config").join("kern").join(CONFIG_FILE_NAME))
+        );
+        // Empty values count as unset.
+        assert_eq!(
+            config_path_for(
+                Platform::Unix,
+                None,
+                Some(OsStr::new("")),
+                Some(OsStr::new(""))
+            ),
+            None
+        );
+        assert_eq!(
+            config_path_for(
+                Platform::Unix,
+                None,
+                Some(OsStr::new("")),
+                Some(home.as_os_str())
+            ),
+            Some(home.join(".config").join("kern").join(CONFIG_FILE_NAME))
+        );
+        // Relative values are invalid (XDG spec): ignored, never followed
+        // from the working directory.
+        assert_eq!(
+            config_path_for(
+                Platform::Unix,
+                None,
+                Some(OsStr::new("relative/config")),
+                Some(home.as_os_str())
+            ),
+            Some(home.join(".config").join("kern").join(CONFIG_FILE_NAME))
+        );
+        assert_eq!(
+            config_path_for(
+                Platform::Unix,
+                None,
+                None,
+                Some(OsStr::new("relative-home"))
+            ),
+            None
+        );
+        assert_eq!(
+            config_path_for(
+                Platform::Windows,
+                Some(OsStr::new("relative-appdata")),
+                None,
+                None
+            ),
+            None
+        );
+        assert_eq!(config_path_for(Platform::Unix, None, None, None), None);
+    }
+
+    #[test]
+    fn display_names_every_warning() {
+        let path = PathBuf::from("/x/config.json");
+        for warning in [
+            ConfigWarning::Read {
+                path: path.clone(),
+                error: "denied".into(),
+            },
+            ConfigWarning::Parse {
+                path,
+                error: "expected value".into(),
+            },
+            ConfigWarning::Field {
+                field: "font_size",
+                error: "invalid type".into(),
+            },
+            ConfigWarning::NewerVersion {
+                found: 2,
+                supported: 1,
+            },
+            ConfigWarning::ClampedFontSize {
+                found: 1.0,
+                used: 6.0,
+            },
+            ConfigWarning::ClampedTabWidth { found: 0, used: 1 },
+            ConfigWarning::DroppedReadableWidth { found: f32::NAN },
+        ] {
+            assert!(!warning.to_string().is_empty(), "{warning:?}");
+        }
+    }
+}

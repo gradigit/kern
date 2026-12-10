@@ -9,7 +9,12 @@ description = "Windows application shell for the Kern editor: headless app state
 
 [dependencies]
 kern-core.workspace = true
+kern-layout.workspace = true
 kern-view.workspace = true
+# Config file: the settings schema is derived, the document is JSON (both
+# already in the workspace lock through kern-bench and kern-core).
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 
 [dev-dependencies]
 # Test-support replay of shaped metrics for the shaped paint-plan golden

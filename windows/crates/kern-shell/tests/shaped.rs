@@ -14,7 +14,7 @@ use std::ops::Range;
 use kern_core::rng::SplitMix64;
 use kern_core::WidgetKind;
 use kern_layout::{Cluster, ShapedRun};
-use kern_shell::App;
+use kern_shell::{App, ConfigMetrics};
 use kern_view::{MockMetrics, TextMetrics};
 
 /// Deterministic shaping: a cluster joins a base with following combining
@@ -103,6 +103,16 @@ impl TextMetrics for ShapedMetrics {
             clusters,
             advance: (sum - residual).max(0.0),
         }
+    }
+}
+
+/// The settings seam: this double measures from its mock base, so a config
+/// change (font size) applies to the base; tab width is not part of it.
+impl ConfigMetrics for ShapedMetrics {
+    fn with_config(&self, config: &kern_shell::Config) -> Option<Self> {
+        Some(Self {
+            base: self.base.with_config(config)?,
+        })
     }
 }
 

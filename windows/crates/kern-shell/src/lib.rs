@@ -14,10 +14,13 @@
 #![warn(missing_docs)]
 
 pub mod app;
+pub mod config;
 pub mod encoding;
 pub mod file;
 pub mod ime;
+pub mod metrics;
 pub mod paint;
+pub mod theme;
 
 #[cfg(windows)]
 pub mod gdi;
@@ -28,25 +31,33 @@ pub use app::{
     shell_shortcut, App, CloseChoice, CompositionEvent, Discard, Effect, Event, FindBar, FindField,
     MouseEvent, MouseKind, ScrollBarEvent, ScrollMetrics, ShellAction,
 };
+pub use config::{
+    config_path, config_path_for, Config, ConfigWarning, LoadedConfig, Platform, CONFIG_DIR_NAME,
+    CONFIG_DIR_NAME_WINDOWS, CONFIG_FILE_NAME, CONFIG_VERSION, DEFAULT_FONT_SIZE,
+    DEFAULT_TAB_WIDTH, MAX_FONT_SIZE, MAX_TAB_WIDTH, MIN_FONT_SIZE, MIN_TAB_WIDTH,
+};
 pub use encoding::{
     decode, decode_file, detect_line_ending, encode, encode_with_encoding, DecodedFile, Encoding,
     FileMeta, LineEnding,
 };
 pub use file::{write_atomic, write_atomic_bytes};
 pub use ime::{ImeMessage, ImeState, ImeTransition};
+pub use metrics::{ConfigMetrics, TabbedMetrics};
 pub use paint::{
     Color, FindStrip, HitSpan, LinePaint, PaintPlan, Painter, SelectionSpan, Style, TextRun,
 };
+pub use theme::{Palette, Role, ThemeChoice};
 
 /// The text metrics the app measures with on this platform.
 ///
-/// On Windows the GDI metrics is wrapped in [`CachingMetrics`]: shaped runs and
-/// per-char advances are memoized across caret queries and repaints. A DPI
-/// change replaces the font, and with it the wrapped metrics and its cache.
+/// On Windows the GDI metrics is wrapped in [`CachingMetrics`] (shaped runs and
+/// per-char advances are memoized across caret queries and repaints) and in
+/// [`TabbedMetrics`] (tab stops from the config). A DPI change replaces the
+/// font, and with it the wrapped metrics and its cache.
 ///
 /// [`CachingMetrics`]: kern_view::CachingMetrics
 #[cfg(windows)]
-pub type PlatformMetrics = kern_view::CachingMetrics<gdi::GdiMetrics>;
+pub type PlatformMetrics = metrics::TabbedMetrics<kern_view::CachingMetrics<gdi::GdiMetrics>>;
 
 /// The text metrics the app measures with on this platform.
 #[cfg(not(windows))]

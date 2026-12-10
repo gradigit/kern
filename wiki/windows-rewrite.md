@@ -96,6 +96,8 @@ KU-win-025 evolved `TextMetrics` for shaping: a defaulted `shape` returning clus
 
 KU-win-026 wired the renderer to the shaped model: a public caret-stop walk shared by layout, view, and shell; per-line stop caching; `CachingMetrics` in the host; a shaped paint-plan golden; and GDI host fixes (single font, baseline draw, clipping, buffer reuse, style variants) that remain type-checked only. Review found shaped-cluster hit-span errors and non-monotone stops under a legal kerning residual; both were fixed with clustered-metrics differential tests. [S25]
 
+KU-win-027 added persistent settings and theming: a versioned JSON config (theme, font size, tab width, readable width) with platform config paths, atomic saves, per-field fallback and future-version read-only handling; light/dark/high-contrast/custom palettes; font size applied through the metrics seam; and tab width through a metrics wrapper. Review found overlay contrast as low as 1.07:1 and app/host font duplication; both were fixed (worst case now 5.05:1 text, 5.45:1 caret). [S26]
+
 ## Sources
 [S1] Local: `/tmp/opencode/kbench` benchmark run (Rust 1.94, gcc 13.3, this machine); `/tmp/opencode/md4c`
 [S2] Local: windows/crates/kern-core; .swarm/units/KU-win-001/reconciliation.md
@@ -122,3 +124,4 @@ KU-win-026 wired the renderer to the shaped model: a public caret-stop walk shar
 [S23] Local: windows/AppManifest.xml; windows/kern.rc; windows/scripts; .swarm/units/KU-win-024/reconciliation.md
 [S24] Local: windows/crates/kern-layout/src/{metrics,replay,layout}.rs; .swarm/units/KU-win-025/reconciliation.md
 [S25] Local: windows/crates/kern-layout/src/stops.rs; .swarm/units/KU-win-026/reconciliation.md
+[S26] Local: windows/crates/kern-shell/src/{config,theme,metrics}.rs; .swarm/units/KU-win-027/reconciliation.md

@@ -128,6 +128,11 @@ fn quote(text: &str) -> String {
     out
 }
 
+/// Hex form of a palette color: stable, unambiguous, complete.
+fn color_hex(color: kern_shell::Color) -> String {
+    format!("#{:02x}{:02x}{:02x}", color.r, color.g, color.b)
+}
+
 /// Stable name of a run style.
 fn style_name(style: Style) -> String {
     match style {
@@ -215,6 +220,11 @@ fn render_line(out: &mut String, paint: &LinePaint) {
 fn render_plan(plan: &PaintPlan) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "plan width={} height={}", plan.width, plan.height);
+    let colors: Vec<String> = kern_shell::Role::ALL
+        .iter()
+        .map(|role| color_hex(plan.palette.color(*role)))
+        .collect();
+    let _ = writeln!(out, "palette {}", colors.join(" "));
     match &plan.find {
         None => out.push_str("find none\n"),
         Some(find) => {

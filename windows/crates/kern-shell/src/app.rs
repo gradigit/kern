@@ -50,11 +50,14 @@ use kern_view::{
     TextMetrics, DEFAULT_MATCH_CAP,
 };
 
+use crate::config::{Config, ConfigWarning, LoadedConfig, CONFIG_VERSION};
 use crate::encoding::{
     decode_file, detect_line_ending, encode, encode_with_encoding, normalize_line_endings,
     DecodedFile, Encoding, FileMeta,
 };
+use crate::metrics::ConfigMetrics;
 use crate::paint::{FindStrip, HitSpan, LinePaint, PaintPlan, SelectionSpan, Style, TextRun};
+use crate::theme::{Palette, ThemeChoice};
 use crate::PlatformMetrics;
 
 /// One input to the app, translated from a host message.
@@ -144,6 +147,9 @@ pub enum Event {
     /// Quit now, discarding unsaved edits (the answer once the user has
     /// confirmed).
     Quit,
+    /// The user changed settings: apply them (font size through the metrics
+    /// seam, palette) and persist them.
+    SettingsChanged(Config),
 }
 
 /// One IME composition transition, translated from the host's `WM_IME_*`.
@@ -393,6 +399,9 @@ pub enum Effect {
     ConfirmClose,
     /// Close the window now.
     Close,
+    /// Write the settings to the config file (the host owns the path and the
+    /// disk; a failed save is the host's to report).
+    SaveConfig(Config),
 }
 
 /// The editor application: document, caret, scroll, file and window size.
@@ -438,6 +447,13 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
     reported_scroll: Option<ScrollMetrics>,
     /// The find bar, when open.
     find: Option<FindBar>,
+    /// The settings in use.
+    config: Config,
+    /// The settings file was written by a newer Kern: apply in memory, never
+    /// save over it.
+    config_read_only: bool,
+    /// The colors the paint plan resolves from.
+    palette: Palette,
 }
 
 /// Vertical padding of the find strip around one line of text.
@@ -495,6 +511,9 @@ impl<M: TextMetrics + Clone> App<M> {
             drag_anchor: None,
             reported_scroll,
             find: None,
+            config: Config::default(),
+            config_read_only: false,
+            palette: Palette::default(),
         }
     }
 
@@ -709,6 +728,66 @@ impl<M: TextMetrics + Clone> App<M> {
         self.dpi
     }
 
+    /// The settings in use.
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// The colors the paint plan resolves from.
+    pub fn palette(&self) -> &Palette {
+        &self.palette
+    }
+
+    /// Install a custom palette (a host with its own colors).
+    ///
+    /// It stays in effect while the theme choice is
+    /// [`ThemeChoice::Custom`]; choosing a built-in theme replaces it. A host
+    /// with retained drawing resources (the GDI painter's brushes) must
+    /// rebuild them from the new palette - the painter falls back to
+    /// frame-local brushes when they are stale, but that is a failure path,
+    /// not the intended one.
+    pub fn set_palette(&mut self, palette: Palette) {
+        self.palette = palette;
+    }
+
+    /// Install `config` without saving it: the host loads the file at
+    /// startup and applies it here (a user change is
+    /// [`Event::SettingsChanged`], which does save).
+    ///
+    /// The palette follows the theme choice; the metrics are not touched -
+    /// the host builds them from the config before constructing the app
+    /// (metrics at startup would otherwise be rebuilt twice).
+    pub fn with_config(mut self, config: Config) -> Self {
+        let (config, _warnings) = config.normalized();
+        if config.theme != ThemeChoice::Custom {
+            self.palette = Palette::for_choice(config.theme);
+        }
+        self.config = config;
+        self
+    }
+
+    /// Install a loaded settings document: its config, palette and read-only
+    /// flag (a file from a newer Kern is applied but never saved over).
+    pub fn with_loaded_config(self, loaded: LoadedConfig) -> Self {
+        let LoadedConfig {
+            config, read_only, ..
+        } = loaded;
+        let mut app = self.with_config(config);
+        app.config_read_only = read_only;
+        app
+    }
+
+    /// Whether the settings file is read-only (written by a newer Kern).
+    pub fn config_read_only(&self) -> bool {
+        self.config_read_only
+    }
+
+    /// Mark the settings read-only: changes still apply in memory, but they
+    /// are never saved over the file.
+    pub fn set_config_read_only(&mut self, read_only: bool) {
+        self.config_read_only = read_only;
+    }
+
     /// Replace the text metrics after a DPI change and re-lay out.
     ///
     /// The host re-creates its font for the new DPI and hands the new metrics
@@ -732,7 +811,15 @@ impl<M: TextMetrics + Clone> App<M> {
     // -- event handling ----------------------------------------------------
 
     /// Handle one event and return the effects the host must apply.
-    pub fn handle(&mut self, event: Event) -> Vec<Effect> {
+    ///
+    /// The `ConfigMetrics` bound is only for [`Event::SettingsChanged`]:
+    /// every other event is metrics-agnostic, and the constructors, painting
+    /// and accessors stay available for any metrics (a shaping test double,
+    /// a replay).
+    pub fn handle(&mut self, event: Event) -> Vec<Effect>
+    where
+        M: ConfigMetrics,
+    {
         let mut effects = Vec::new();
         let find_was_open = self.find.is_some();
         match event {
@@ -880,6 +967,7 @@ impl<M: TextMetrics + Clone> App<M> {
                 CloseChoice::Cancel => self.close_after_save = false,
             },
             Event::Quit => effects.push(Effect::Close),
+            Event::SettingsChanged(config) => self.apply_settings(config, &mut effects),
         }
         // The find strip follows whether the bar is open, whoever opened or
         // closed it (an event, Escape, or opening another document).
@@ -904,6 +992,52 @@ impl<M: TextMetrics + Clone> App<M> {
             effects.push(Effect::SetScrollInfo(metrics));
         }
         effects
+    }
+
+    /// Apply a settings change: metrics through the seam, palette, config.
+    ///
+    /// Normalization warnings are surfaced, not dropped. Nothing is committed
+    /// when the metrics cannot be rebuilt - the app keeps the old settings
+    /// instead of saving a config it does not measure with. Identical settings
+    /// are a no-op, and a read-only settings file (written by a newer Kern) is
+    /// applied in memory but never saved.
+    fn apply_settings(&mut self, config: Config, effects: &mut Vec<Effect>)
+    where
+        M: ConfigMetrics,
+    {
+        let (mut config, warnings) = config.normalized();
+        // The event comes from this build: what it applies is this schema.
+        config.version = CONFIG_VERSION;
+        if let Some(message) = warning_message(&warnings) {
+            effects.push(Effect::ShowWarning(message));
+        }
+        if config == self.config {
+            return;
+        }
+        let Some(metrics) = self.state.metrics().with_config(&config) else {
+            effects.push(Effect::ShowWarning(
+                "The text metrics could not be rebuilt; settings were not applied.".to_string(),
+            ));
+            return;
+        };
+        self.set_metrics(metrics);
+        // A custom palette is the host's: choosing Custom keeps it.
+        self.palette = if config.theme == ThemeChoice::Custom {
+            self.palette
+        } else {
+            Palette::for_choice(config.theme)
+        };
+        self.config = config.clone();
+        effects.push(Effect::Repaint);
+        if self.config_read_only {
+            effects.push(Effect::ShowWarning(
+                "The settings file was written by a newer Kern and is read-only; \
+                 this change will not be saved."
+                    .to_string(),
+            ));
+        } else {
+            effects.push(Effect::SaveConfig(config));
+        }
     }
 
     /// Open `path`, asking first when the document is dirty.
@@ -1919,6 +2053,7 @@ impl<M: TextMetrics + Clone> App<M> {
         PaintPlan {
             width: self.state.width(),
             height: viewport.height,
+            palette: self.palette,
             lines,
             find,
         }
@@ -2025,6 +2160,21 @@ fn sane(value: f32) -> f32 {
         value.max(0.0)
     } else {
         0.0
+    }
+}
+
+/// One message for a settings change's warnings, or `None` when there are none.
+fn warning_message(warnings: &[ConfigWarning]) -> Option<String> {
+    if warnings.is_empty() {
+        None
+    } else {
+        Some(
+            warnings
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
     }
 }
 

@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-11] unit | KU-win-027 settings + theme accepted
+- Versioned config with platform paths, atomic saves, per-field fallback and future-version read-only handling; light/dark/high-contrast/custom palettes; font size and tab width through the metrics seam. Overlay contrast (1.07:1) and app/host font duplication fixed after review. 834 tests.
+
 ## [2026-12-11] unit | KU-win-026 renderer plumbing accepted
 - Shared caret-stop walk (layout/view/shell), per-line stop cache, CachingMetrics in the host, shaped paint golden, GDI fixes (type-checked only). Shaped-cluster hit-span and non-monotone-stop bugs fixed after review. 788 tests.
 
