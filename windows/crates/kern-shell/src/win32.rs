@@ -45,18 +45,18 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetScrollInfo, GetWindowLongPtrW, IsWindow, LoadCursorW, MessageBoxW, PostQuitMessage,
-    RegisterClassW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
-    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_IBEAM, IDNO, IDYES,
-    MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO, MB_YESNOCANCEL, MSG, SB_BOTTOM, SB_LINEDOWN,
-    SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT,
-    SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE, SIF_TRACKPOS, SIZE_MINIMIZED, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_SHOW, WHEEL_DELTA, WM_CHAR, WM_CLOSE, WM_COPY, WM_CREATE, WM_CUT, WM_DESTROY,
-    WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_IME_CHAR,
-    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_PASTE, WM_QUERYENDSESSION, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_VSCROLL, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW, WS_VSCROLL,
+    GetScrollInfo, GetWindowLongPtrW, IsWindow, LoadCursorW, LoadIconW, MessageBoxW,
+    PostQuitMessage, RegisterClassW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, IDC_IBEAM,
+    IDNO, IDYES, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO, MB_YESNOCANCEL, MSG, SB_BOTTOM,
+    SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP,
+    SB_VERT, SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE, SIF_TRACKPOS, SIZE_MINIMIZED,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, WHEEL_DELTA, WM_CHAR, WM_CLOSE, WM_COPY, WM_CREATE,
+    WM_CUT, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+    WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_PASTE, WM_QUERYENDSESSION, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_VSCROLL,
+    WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VSCROLL,
 };
 
 use crate::app::{
@@ -87,6 +87,9 @@ struct Host {
     clicks: u8,
 }
 
+/// The icon resource id, matching `#define IDI_KERN` in `windows/kern.rc`.
+const IDI_KERN: usize = 101;
+
 /// Entry point of the Windows binary: create the window and run the loop.
 pub fn run() {
     let path: Option<PathBuf> = std::env::args_os().nth(1).map(PathBuf::from);
@@ -97,13 +100,16 @@ pub fn run() {
         let instance = GetModuleHandleW(ptr::null());
         let class_name = wide("KernShellWindow");
         let cursor = LoadCursorW(ptr::null_mut(), IDC_IBEAM);
+        // The embedded icon (kern.rc). If a build has no resources the load
+        // returns null and Windows falls back to the generic icon.
+        let icon = LoadIconW(instance, IDI_KERN as *const u16);
         let window_class = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(wndproc),
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: instance,
-            hIcon: ptr::null_mut(),
+            hIcon: icon,
             hCursor: cursor,
             hbrBackground: ptr::null_mut(),
             lpszMenuName: ptr::null(),

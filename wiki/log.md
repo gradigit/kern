@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-10] unit | KU-win-024 packaging accepted
+- Manifest (PerMonitorV2, long paths, common controls), multi-size ICO, single-sourced version resource, gated resource embedding, portable zip with version verification, CI artifact. Mutation-blind tests and resource-less artifact risk fixed after review (16/16 mutations now fail). Windows execution pending. 731 tests.
+
 ## [2026-12-10] unit | KU-win-023 IME + DPI accepted
 - Composition overlay (never in the document), headless IME message state machine, DPI metrics seam with caret preservation. Empty-document composition and IME double-insert risk fixed after review. 700 tests; real IME order needs a Windows host.
 

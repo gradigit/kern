@@ -11,6 +11,12 @@ description = "Windows application shell for the Kern editor: headless app state
 kern-core.workspace = true
 kern-view.workspace = true
 
+[dev-dependencies]
+# Structural packaging tests: namespace-aware manifest parsing and PNG IDAT
+# inflation. Dev-only: neither is linked into the shell binary.
+miniz_oxide = "0.9"
+roxmltree = "0.20"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",

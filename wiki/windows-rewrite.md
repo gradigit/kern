@@ -90,6 +90,8 @@ KU-win-022 added replace and replace-all: a replacement field in the find strip,
 
 KU-win-023 added IME composition and a DPI metrics seam: a source-anchored composition overlay (set/update/commit/cancel, underlined paint, never part of the document), a headless IME message state machine for `WM_CHAR`/`WM_IME_CHAR`, and `set_metrics` through the layout engine and editor state with caret preservation. Review found composition invisible on an empty document and possible IME double-insert; both were fixed. Real IME message order still needs a Windows host with a CJK IME. [S22]
 
+KU-win-024 added packaging basics: a PerMonitorV2/long-path/common-controls manifest, a generated multi-size `.ico` (DIBs for small sizes, PNG for 256), a version resource single-sourced from the crate, a resource-embedding build path that degrades to a warning without `windres`, a portable-zip script with version verification, and a CI artifact step. Review found the packaging tests were mutation-blind and CI could ship a resource-less zip; both were fixed (16/16 mutations now fail). Actual resource compilation and packaging remain Windows-only. [S23]
+
 ## Sources
 [S1] Local: `/tmp/opencode/kbench` benchmark run (Rust 1.94, gcc 13.3, this machine); `/tmp/opencode/md4c`
 [S2] Local: windows/crates/kern-core; .swarm/units/KU-win-001/reconciliation.md
@@ -113,3 +115,4 @@ KU-win-023 added IME composition and a DPI metrics seam: a source-anchored compo
 [S20] Local: windows/crates/kern-view/src/find.rs; .swarm/units/KU-win-021/reconciliation.md
 [S21] Local: windows/crates/kern-view/src/{find,state,command}.rs; .swarm/units/KU-win-022/reconciliation.md
 [S22] Local: windows/crates/kern-view/src/state.rs; windows/crates/kern-shell/src/ime.rs; .swarm/units/KU-win-023/reconciliation.md
+[S23] Local: windows/AppManifest.xml; windows/kern.rc; windows/scripts; .swarm/units/KU-win-024/reconciliation.md

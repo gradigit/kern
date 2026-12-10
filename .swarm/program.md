@@ -44,4 +44,5 @@ Goal: a Windows-native WYSIWYG Markdown editor that is the fastest WYSIWYG Markd
 | KU-win-020 | File fidelity M2: encoding detection/round-trip (UTF-8/BOM/UTF-16/Latin-1) + line endings | accepted (2694a6b) |
 | KU-win-021 | Find bar: smart-case matching, next/prev with wrap, hit paint, viewport strip | accepted (11739a7) |
 | KU-win-022 | Replace / replace-all: non-cascading, single undo step, cap handling | accepted (d21e627) |
-| KU-win-023 | IME composition + DPI metrics seam | accepted |
+| KU-win-023 | IME composition + DPI metrics seam | accepted (07c14d5) |
+| KU-win-024 | Packaging basics: manifest, icon, version resource, portable zip, CI artifact | accepted |

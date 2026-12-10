@@ -33,6 +33,10 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
 
+      # The checked-in ICO must match the appiconset plus the generator.
+      - name: Icon is up to date
+        run: python scripts/gen-icon.py --check
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -47,3 +51,24 @@ jobs:
 
       - name: Release build
         run: cargo build --release --locked
+
+      # The release exe from the step above becomes a portable zip with
+      # LICENSE, README.md and USAGE.md. The manifest, icon and version
+      # resource are embedded by kern-shell's build.rs when a resource
+      # compiler is available on this host (rc.exe from the Windows SDK);
+      # the script verifies the exe's version resource and fails instead of
+      # uploading a resource-less package.
+      - name: Package the portable zip
+        shell: pwsh
+        run: ./scripts/package-windows.ps1 -SkipBuild
+
+      - name: Upload the portable zip
+        uses: actions/upload-artifact@v7
+        with:
+          name: Kern-windows-x64
+          # Relative to the repository root: the `windows` working directory
+          # of the steps above does not apply to action inputs.
+          path: |
+            windows/target/package/*.zip
+            windows/target/package/*.sha256
+          if-no-files-found: error
