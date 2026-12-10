@@ -1,5 +1,7 @@
 //! Text measurement.
 
+use std::ops::Range;
+
 use kern_core::WidgetKind;
 
 /// Measures text for layout.
@@ -7,9 +9,17 @@ use kern_core::WidgetKind;
 /// Advances are per `char`, in pixels. A char can occupy two UTF-16 display
 /// units (an astral char); layout splits its advance so only the last unit
 /// carries it, which keeps caret x monotone and never places a caret inside a
-/// surrogate pair. A metrics implementation that shapes clusters (combining
-/// marks, ZWJ sequences) returns the cluster advance on the last char of the
-/// cluster and zero on the rest.
+/// surrogate pair.
+///
+/// A shaping backend overrides [`shape`](Self::shape), which measures a whole
+/// visible run at once and returns its clusters (the units a caret may not
+/// enter: combining sequences, ZWJ emoji, ligatures) with their advances and
+/// the exact run total. Layout consumes that result - cluster advances for
+/// wrapping and caret prefixes, the total for the run end - so cross-cluster
+/// kerning is exact. The older hooks ([`cluster_starts`](Self::cluster_starts),
+/// [`run_advance`](Self::run_advance), [`break_opportunities`]
+/// (Self::break_opportunities)) stay as small, overridable pieces of the
+/// default `shape`.
 ///
 /// A widget is an inline object, not text: its advance comes from
 /// [`widget_advance`](Self::widget_advance), never from the font's width for
@@ -32,13 +42,101 @@ pub trait TextMetrics {
     ///
     /// Tab stops are every four space advances; a tab at a stop advances a
     /// full stop. The default is deterministic for any metrics whose space
-    /// advance is positive.
+    /// advance is positive; a non-finite pen position advances a full stop.
     fn tab_advance(&self, x: f32) -> f32 {
         let stop = 4.0 * self.advance(' ');
         if !stop.is_finite() || stop <= 0.0 {
             return 0.0;
         }
+        if !x.is_finite() {
+            return stop;
+        }
         stop - x.rem_euclid(stop)
+    }
+
+    /// Byte offsets in `text` after which a line may break, sorted.
+    ///
+    /// `text` is one visible text run (a display map text entry, hidden runs
+    /// and widgets excluded), in UTF-8 bytes, so an offset is a position
+    /// between two chars of the run. Layout breaks a wrapped line after the
+    /// atom ending at an opportunity; an opportunity inside a cluster snaps
+    /// to the cluster's end.
+    ///
+    /// An opportunity at `text.len()` is a break at the end of the run and is
+    /// honored like any other: the last atom may hang past the width. Omit it
+    /// when the run must not break at its end. The default is the pre-shaping
+    /// rule: after every whitespace char.
+    fn break_opportunities(&self, text: &str) -> Vec<usize> {
+        whitespace_breaks(text)
+    }
+
+    /// Exact advance of `text` drawn as one run.
+    ///
+    /// The default sums per-char advances left to right - the pre-shaping
+    /// measurement. [`shape`](Self::shape)'s default uses it for the run
+    /// total, so a backend that only knows whole-run widths can override this
+    /// alone.
+    fn run_advance(&self, text: &str) -> f32 {
+        let mut advance = 0.0f32;
+        for ch in text.chars() {
+            advance += self.advance(ch);
+        }
+        advance
+    }
+
+    /// Byte offsets in `text` where a cluster starts.
+    ///
+    /// A cluster is the smallest unit a caret may not enter: a base with its
+    /// combining marks, a ZWJ emoji sequence, a ligature. Layout never splits a
+    /// cluster across lines and caret stops exist only at cluster boundaries.
+    /// `text` is one visible text run, as for
+    /// [`break_opportunities`](Self::break_opportunities).
+    ///
+    /// Contract: offsets are byte offsets into `text`; `0` and `text.len()`
+    /// are always implied and may be included; out-of-range, non-boundary,
+    /// duplicate or unsorted offsets are normalized away by the default
+    /// [`shape`](Self::shape). The default is every char boundary (no
+    /// clustering).
+    fn cluster_starts(&self, text: &str) -> Vec<usize> {
+        default_clusters(text)
+    }
+
+    /// Shape one visible text run.
+    ///
+    /// Returns the run's clusters - byte ranges tiling `text`, in order, each
+    /// with its exact advance - and the exact advance of the whole run. The
+    /// two differ when shaping kerns or ligates across clusters: layout adds
+    /// the difference to the last cluster's atom so the end of the run is
+    /// exactly as wide as the shaper says, while caret x inside the run uses
+    /// the cluster prefix. Tabs stay layout's business (their advance is
+    /// position dependent) and are never part of a multi-char cluster.
+    ///
+    /// Contract: clusters tile `text` with non-empty, char-boundary ranges;
+    /// every advance and the total are finite and non-negative; the method is
+    /// pure (same input, same output) - hit testing caches it per display
+    /// line. A result violating the contract is a bug: debug builds assert,
+    /// release builds fall back to per-char clusters.
+    ///
+    /// The default shapes with [`cluster_starts`](Self::cluster_starts) as
+    /// boundaries, sums per-char [`advance`](Self::advance) within each
+    /// cluster, and takes the total from [`run_advance`](Self::run_advance).
+    fn shape(&self, text: &str) -> ShapedRun {
+        let starts = normalized_clusters(self.cluster_starts(text), text);
+        let mut clusters = Vec::with_capacity(starts.len().saturating_sub(1));
+        for pair in starts.windows(2) {
+            let (start, end) = (pair[0], pair[1]);
+            let advance = text[start..end]
+                .chars()
+                .fold(0.0f32, |x, ch| x + self.advance(ch));
+            clusters.push(Cluster {
+                range: start..end,
+                advance,
+            });
+        }
+        ShapedRun {
+            clusters,
+            advance: self.run_advance(text),
+        }
     }
 
     /// A value that is equal exactly when two metrics measure identically.
@@ -47,9 +145,98 @@ pub trait TextMetrics {
     /// the full re-measure when the old and new fingerprints are equal, so an
     /// implementation may only return `Some` when equal fingerprints really
     /// promise the same advances, line height and ascent. The default `None`
-    /// means "not comparable" and always re-measures.
+    /// means "not comparable" and always re-measures; shaped metrics
+    /// ([`shape`](Self::shape) overridden) return `None` unless they can fold
+    /// every input of their shaping into the value.
     fn fingerprint(&self) -> Option<u64> {
         None
+    }
+}
+
+/// One shaped cluster: a byte range of a text run and its exact advance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cluster {
+    /// Byte range of the cluster inside the run.
+    pub range: Range<usize>,
+    /// Exact advance of the cluster.
+    pub advance: f32,
+}
+
+/// The shaped measurement of one text run, returned by
+/// [`TextMetrics::shape`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShapedRun {
+    /// Clusters tiling the run, in order.
+    pub clusters: Vec<Cluster>,
+    /// Exact advance of the whole run. It differs from the sum of cluster
+    /// advances when shaping kerns or ligates across cluster boundaries.
+    pub advance: f32,
+}
+
+impl ShapedRun {
+    /// One cluster covering `text_len` bytes at `advance`.
+    pub fn single(text_len: usize, advance: f32) -> Self {
+        Self {
+            clusters: vec![Cluster {
+                range: 0..text_len,
+                advance,
+            }],
+            advance,
+        }
+    }
+
+    /// From `(range, advance)` pairs; the total is their left-to-right sum.
+    pub fn from_clusters(clusters: impl IntoIterator<Item = (Range<usize>, f32)>) -> Self {
+        let clusters: Vec<Cluster> = clusters
+            .into_iter()
+            .map(|(range, advance)| Cluster { range, advance })
+            .collect();
+        let advance = clusters.iter().fold(0.0f32, |x, c| x + c.advance);
+        Self { clusters, advance }
+    }
+
+    /// This run with an explicit total advance (kerning across clusters).
+    pub fn with_advance(mut self, advance: f32) -> Self {
+        self.advance = advance;
+        self
+    }
+
+    /// Whether the run satisfies the [`TextMetrics::shape`] contract for
+    /// `text`: clusters tile it with non-empty char-boundary ranges, and all
+    /// advances and the total are finite and non-negative.
+    pub fn is_valid_for(&self, text: &str) -> bool {
+        let finite = |value: f32| value.is_finite() && value >= 0.0;
+        if !finite(self.advance) {
+            return false;
+        }
+        let mut offset = 0;
+        for cluster in &self.clusters {
+            if cluster.range.start != offset
+                || cluster.range.end <= cluster.range.start
+                || cluster.range.end > text.len()
+                || !text.is_char_boundary(cluster.range.start)
+                || !text.is_char_boundary(cluster.range.end)
+                || !finite(cluster.advance)
+            {
+                return false;
+            }
+            offset = cluster.range.end;
+        }
+        offset == text.len()
+    }
+
+    /// Pen x at `offset` from cluster prefixes: advances of the clusters that
+    /// end at or before it. An offset inside a cluster returns the cluster's
+    /// start x (Before semantics).
+    pub fn prefix_advance(&self, offset: usize) -> f32 {
+        let mut x = 0.0f32;
+        for cluster in &self.clusters {
+            if cluster.range.end > offset {
+                break;
+            }
+            x += cluster.advance;
+        }
+        x
     }
 }
 
@@ -216,7 +403,8 @@ fn is_wide(ch: char) -> bool {
 /// Work counters of a [`CountingMetrics`], in calls (never time).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WorkCounts {
-    /// `advance` calls, i.e. chars measured.
+    /// Chars measured: through `advance` or through a shaping hook (`shape`
+    /// counts one per char of the run it shapes, `run_advance` one per char).
     pub chars: u64,
     /// `widget_advance` calls.
     pub widgets: u64,
@@ -293,7 +481,6 @@ impl<M: TextMetrics> TextMetrics for CountingMetrics<M> {
         self.record(|counts| counts.chars += 1);
         self.inner.advance(ch)
     }
-
     fn widget_advance(&self, widget: &WidgetKind) -> f32 {
         self.record(|counts| counts.widgets += 1);
         self.inner.widget_advance(widget)
@@ -314,10 +501,70 @@ impl<M: TextMetrics> TextMetrics for CountingMetrics<M> {
         self.inner.tab_advance(x)
     }
 
+    fn break_opportunities(&self, text: &str) -> Vec<usize> {
+        // Line-break analysis, not a measurement: the counter does not
+        // record it (the shaped hooks have no work fields).
+        self.inner.break_opportunities(text)
+    }
+
+    fn run_advance(&self, text: &str) -> f32 {
+        // A run measures its chars; count them as measured so the per-char
+        // work accounting is unchanged from the pre-shaping path.
+        let chars = text.chars().count() as u64;
+        self.record(|counts| counts.chars += chars);
+        self.inner.run_advance(text)
+    }
+
+    fn cluster_starts(&self, text: &str) -> Vec<usize> {
+        self.inner.cluster_starts(text)
+    }
+
+    fn shape(&self, text: &str) -> ShapedRun {
+        // A shape measures its chars; count them once here (the inner shape's
+        // own per-char calls are the inner metrics' business) so the work
+        // accounting stays "chars measured", exactly like the pre-shaping
+        // per-char path.
+        let chars = text.chars().count() as u64;
+        self.record(|counts| counts.chars += chars);
+        self.inner.shape(text)
+    }
+
     fn fingerprint(&self) -> Option<u64> {
         // Not a measurement: the counter does not record it.
         self.inner.fingerprint()
     }
+}
+
+/// Default cluster starts: every char boundary, the end included.
+fn default_clusters(text: &str) -> Vec<usize> {
+    let mut starts: Vec<usize> = text.char_indices().map(|(offset, _)| offset).collect();
+    starts.push(text.len());
+    starts
+}
+
+/// `offsets` restricted to sorted char boundaries of `text` in `0..=len`,
+/// with `0`, `len` and both sides of every tab included.
+fn normalized_clusters(mut offsets: Vec<usize>, text: &str) -> Vec<usize> {
+    offsets.retain(|&offset| offset <= text.len() && text.is_char_boundary(offset));
+    offsets.push(0);
+    offsets.push(text.len());
+    for (offset, ch) in text.char_indices() {
+        if ch == '\t' {
+            offsets.push(offset);
+            offsets.push(offset + 1);
+        }
+    }
+    offsets.sort_unstable();
+    offsets.dedup();
+    offsets
+}
+
+/// Default break opportunities: after every whitespace char.
+fn whitespace_breaks(text: &str) -> Vec<usize> {
+    text.char_indices()
+        .filter(|(_, ch)| ch.is_whitespace())
+        .map(|(offset, ch)| offset + ch.len_utf8())
+        .collect()
 }
 
 #[cfg(test)]
@@ -392,5 +639,130 @@ mod tests {
             32.0,
             "line height does not affect tabs"
         );
+    }
+
+    #[test]
+    fn default_break_opportunities_match_the_whitespace_rule() {
+        let metrics = MockMetrics::monospace();
+        assert!(metrics.break_opportunities("").is_empty());
+        assert!(metrics.break_opportunities("abc").is_empty());
+        assert_eq!(metrics.break_opportunities("a b"), vec![2]);
+        assert_eq!(metrics.break_opportunities("a\tb c"), vec![2, 4]);
+        assert_eq!(metrics.break_opportunities("a\nb"), vec![2]);
+        assert_eq!(metrics.break_opportunities("ab "), vec![3]);
+        // U+3000 IDEOGRAPHIC SPACE is whitespace and three bytes long.
+        assert_eq!(metrics.break_opportunities("a\u{3000}b"), vec![4]);
+    }
+
+    #[test]
+    fn default_run_advance_is_the_sum_of_advances() {
+        for metrics in [MockMetrics::monospace(), MockMetrics::proportional()] {
+            for text in ["", "abc", "é中🙂", "a\tb", "x\u{0301}y"] {
+                let expected = text.chars().fold(0.0f32, |x, ch| x + metrics.advance(ch));
+                assert_eq!(
+                    metrics.run_advance(text).to_bits(),
+                    expected.to_bits(),
+                    "{text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn default_cluster_starts_are_every_char_boundary() {
+        let metrics = MockMetrics::monospace();
+        assert_eq!(metrics.cluster_starts(""), vec![0]);
+        assert_eq!(metrics.cluster_starts("ab"), vec![0, 1, 2]);
+        assert_eq!(metrics.cluster_starts("é中🙂"), vec![0, 2, 5, 9]);
+    }
+
+    #[test]
+    fn default_shape_is_one_cluster_per_char() {
+        for metrics in [MockMetrics::monospace(), MockMetrics::proportional()] {
+            for text in ["a", "a b", "é中🙂", "x\u{0301}y"] {
+                let shaped = metrics.shape(text);
+                let expected: Vec<Cluster> = text
+                    .char_indices()
+                    .map(|(offset, ch)| Cluster {
+                        range: offset..offset + ch.len_utf8(),
+                        advance: metrics.advance(ch),
+                    })
+                    .collect();
+                assert_eq!(shaped.clusters, expected, "{text:?}");
+                assert_eq!(
+                    shaped.advance.to_bits(),
+                    metrics.run_advance(text).to_bits(),
+                    "{text:?}"
+                );
+                assert!(shaped.is_valid_for(text), "{text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn shaped_run_helpers() {
+        let run = ShapedRun::from_clusters([(0..2, 8.0), (2..4, 16.0)]);
+        assert_eq!(run.advance, 24.0);
+        assert!(run.is_valid_for("abab"));
+        assert!(!run.is_valid_for("abc"), "clusters must tile the text");
+        assert_eq!(run.prefix_advance(0), 0.0);
+        assert_eq!(run.prefix_advance(1), 0.0, "inside the first cluster");
+        assert_eq!(run.prefix_advance(2), 8.0);
+        assert_eq!(run.prefix_advance(4), 24.0);
+        assert_eq!(ShapedRun::single(3, 12.0).advance, 12.0);
+        // Invalid runs are rejected: gap, non-boundary, NaN advance.
+        for invalid in [
+            ShapedRun::from_clusters([(0..1, 8.0), (2..3, 8.0)]),
+            ShapedRun::from_clusters([(0..1, 8.0), (1..2, 8.0)]).with_advance(f32::NAN),
+            ShapedRun::from_clusters([(0..1, -8.0)]),
+        ] {
+            assert!(!invalid.is_valid_for("ab"), "{invalid:?}");
+        }
+    }
+
+    /// A mock whose cluster list is deliberately messy: unsorted, duplicated,
+    /// out of range and non-boundary offsets.
+    struct OddClusters(MockMetrics);
+
+    impl TextMetrics for OddClusters {
+        fn advance(&self, ch: char) -> f32 {
+            self.0.advance(ch)
+        }
+
+        fn widget_advance(&self, widget: &WidgetKind) -> f32 {
+            self.0.widget_advance(widget)
+        }
+
+        fn line_height(&self) -> f32 {
+            self.0.line_height()
+        }
+
+        fn ascent(&self) -> f32 {
+            self.0.ascent()
+        }
+
+        fn cluster_starts(&self, _text: &str) -> Vec<usize> {
+            vec![2, 0, 1, 1, 99, 1]
+        }
+    }
+
+    #[test]
+    fn shape_normalizes_messy_cluster_lists() {
+        // For "ab": only 0, 1 and 2 survive, sorted and deduplicated.
+        let shaped = OddClusters(MockMetrics::monospace()).shape("ab");
+        assert_eq!(
+            shaped.clusters,
+            vec![
+                Cluster {
+                    range: 0..1,
+                    advance: 8.0
+                },
+                Cluster {
+                    range: 1..2,
+                    advance: 8.0
+                },
+            ]
+        );
+        assert!(shaped.is_valid_for("ab"));
     }
 }

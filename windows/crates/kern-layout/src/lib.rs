@@ -44,6 +44,9 @@ mod geometry;
 mod hit;
 mod layout;
 mod metrics;
+// Test-support replay of shaped metrics; never compiled into the library.
+#[cfg(test)]
+mod replay;
 mod summary;
 
 pub use engine::{
@@ -52,5 +55,7 @@ pub use engine::{
 };
 pub use geometry::{Point, Rect};
 pub use layout::{BlockLayout, Layout, LineBox, Viewport};
-pub use metrics::{CountingMetrics, MockFlavor, MockMetrics, TextMetrics, WorkCounts};
+pub use metrics::{
+    Cluster, CountingMetrics, MockFlavor, MockMetrics, ShapedRun, TextMetrics, WorkCounts,
+};
 pub use summary::HeightSummary;

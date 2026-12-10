@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use kern_core::{Affinity, BlockIndex, DisplayKind, DisplayLine, DisplayMap, InlineCache, Reveal};
 
-use crate::metrics::{MockMetrics, TextMetrics};
+use crate::metrics::{Cluster, MockMetrics, TextMetrics};
 use crate::summary::HeightSummary;
 
 /// Caret thickness of [`crate::Rect`] results, in pixels.
@@ -76,6 +76,7 @@ pub struct Viewport {
 pub(crate) struct BlockData {
     pub(crate) source: String,
     pub(crate) map: DisplayMap,
+    pub(crate) atoms: AtomCache,
 }
 
 /// A headless layout of a whole document at one width.
@@ -221,7 +222,11 @@ impl<M: TextMetrics> Layout<M> {
                 height,
             });
             display_base = block_display.end;
-            data.push(BlockData { source, map });
+            data.push(BlockData {
+                source,
+                map,
+                atoms: AtomCache::default(),
+            });
         }
 
         // One numeric model for heights: exact f64 prefixes, exposed as f32
@@ -570,16 +575,20 @@ pub(crate) fn wrap_display_line<M: TextMetrics>(
     out
 }
 
-/// One unbreakable piece of display content: a char (one or two UTF-16
-/// units), a widget (one unit) or a hidden run (zero units).
+/// One unbreakable piece of display content: a shaped cluster (one or more
+/// chars, one or more UTF-16 units), a widget (one unit) or a hidden run (zero
+/// units).
 #[derive(Debug, Clone)]
 pub(crate) struct Atom {
     pub(crate) source: Range<usize>,
     pub(crate) display: Range<usize>,
-    /// Advance of the last UTF-16 unit of the atom (0 for hidden runs).
+    /// Advance of the whole atom: the shaped cluster advance (the last cluster
+    /// of a run also carries the run's kerning residual), 0 for a tab (its
+    /// advance depends on the pen position) and for hidden runs.
     pub(crate) advance: f32,
     pub(crate) kind: AtomKind,
-    /// Whether a line may break after this atom (it is whitespace).
+    /// Whether a line may break after this atom: a break opportunity of the
+    /// run's metrics, not necessarily whitespace.
     pub(crate) break_after: bool,
 }
 
@@ -592,6 +601,47 @@ pub(crate) enum AtomKind {
     Hidden,
 }
 
+/// Per-display-line atom cache for hit testing.
+///
+/// Atoms are pure in `(display map, source, metrics)` and a cache owner's
+/// metrics never change while its entries are valid - a [`Layout`] is
+/// immutable, and a `BlockSlot` clears the cache whenever it is re-wrapped -
+/// so entries are keyed by display line index alone.
+#[derive(Debug, Default)]
+pub(crate) struct AtomCache {
+    lines: std::cell::RefCell<std::collections::HashMap<usize, std::rc::Rc<Vec<Atom>>>>,
+}
+
+impl AtomCache {
+    /// Atoms of display line `index`, computed once.
+    pub(crate) fn atoms<M: TextMetrics>(
+        &self,
+        map: &DisplayMap,
+        source: &str,
+        index: usize,
+        metrics: &M,
+    ) -> std::rc::Rc<Vec<Atom>> {
+        if let Some(atoms) = self.lines.borrow().get(&index) {
+            return std::rc::Rc::clone(atoms);
+        }
+        let atoms = std::rc::Rc::new(display_line_atoms(
+            map,
+            source,
+            &map.lines()[index],
+            metrics,
+        ));
+        self.lines
+            .borrow_mut()
+            .insert(index, std::rc::Rc::clone(&atoms));
+        atoms
+    }
+
+    /// Drop every entry; the owner's lines are being re-wrapped or rebuilt.
+    pub(crate) fn clear(&mut self) {
+        self.lines.borrow_mut().clear();
+    }
+}
+
 /// Advance of `atom` at pen position `x` (tabs depend on the position).
 pub(crate) fn atom_advance<M: TextMetrics>(atom: &Atom, x: f32, metrics: &M) -> f32 {
     match atom.kind {
@@ -602,9 +652,17 @@ pub(crate) fn atom_advance<M: TextMetrics>(atom: &Atom, x: f32, metrics: &M) -> 
 
 /// Split a display line's content into atoms.
 ///
-/// Text entries contribute one atom per char (a two-unit char stays one
-/// atom), widgets one atom of their own advance, hidden runs one zero-width
-/// atom each. Atoms tile the line's content in source and display order.
+/// Text entries contribute one atom per shaped cluster (a two-unit char stays
+/// one atom, a base and its marks one atom), widgets one atom of their own
+/// advance, hidden runs one zero-width atom each. Atoms tile the line's
+/// content in source and display order.
+///
+/// Clusters, their advances and the run total come from
+/// [`TextMetrics::shape`]; a text atom's end is a line-break opportunity when
+/// the metrics reports one for its run (see
+/// [`TextMetrics::break_opportunities`]). With the default hooks every char is
+/// its own cluster, only whitespace may break, and the result is exactly the
+/// pre-shaping atom stream.
 pub(crate) fn display_line_atoms<M: TextMetrics>(
     map: &DisplayMap,
     source: &str,
@@ -620,6 +678,9 @@ pub(crate) fn display_line_atoms<M: TextMetrics>(
     let Some(first) = map.entry_at_source(content_source.start) else {
         return atoms;
     };
+    // Text runs of this line, kept so break opportunities can be applied once
+    // every atom (later widgets and hidden runs included) is known.
+    let mut runs = Vec::new();
     for entry in &map.entries()[first..] {
         if entry.source.start >= content_source.end {
             break;
@@ -632,22 +693,17 @@ pub(crate) fn display_line_atoms<M: TextMetrics>(
         match &entry.kind {
             DisplayKind::Text { .. } => {
                 let prefix = &source[entry.source.start - block_start..start - block_start];
-                let mut display = entry.display.start + utf16_len(prefix);
-                let mut position = start;
-                for ch in source[start - block_start..end - block_start].chars() {
-                    let next = position + ch.len_utf8();
-                    let units = ch.len_utf16();
-                    let tab = ch == '\t';
-                    atoms.push(Atom {
-                        source: position..next,
-                        display: display..display + units,
-                        advance: if tab { 0.0 } else { metrics.advance(ch) },
-                        kind: if tab { AtomKind::Tab } else { AtomKind::Text },
-                        break_after: ch.is_whitespace(),
-                    });
-                    position = next;
-                    display += units;
-                }
+                let display = entry.display.start + utf16_len(prefix);
+                let text = &source[start - block_start..end - block_start];
+                let atom_start = atoms.len();
+                push_text_atoms(&mut atoms, text, start, display, metrics);
+                runs.push(TextRunAtoms {
+                    source_start: start,
+                    atom_start,
+                    atom_end: atoms.len(),
+                    text_len: text.len(),
+                    breaks: metrics.break_opportunities(text),
+                });
             }
             DisplayKind::Widget { widget, .. } => {
                 atoms.push(Atom {
@@ -670,17 +726,129 @@ pub(crate) fn display_line_atoms<M: TextMetrics>(
             DisplayKind::LineBreak => {}
         }
     }
+    // Apply break opportunities. An opportunity at a cluster boundary marks
+    // the atom ending there; one inside a cluster snaps to the cluster's end
+    // (a line never breaks inside a cluster).
+    for run in runs {
+        for offset in run.breaks {
+            if offset == 0 || offset > run.text_len {
+                continue;
+            }
+            let position = atoms[run.atom_start..run.atom_end]
+                .partition_point(|atom| atom.source.end - run.source_start < offset);
+            if let Some(atom) = atoms[run.atom_start..run.atom_end].get_mut(position) {
+                atom.break_after = true;
+            }
+        }
+    }
     atoms
+}
+
+/// One text run of a display line, as atom indices plus its break
+/// opportunities, so they can be applied after the whole line is atomized.
+struct TextRunAtoms {
+    /// Absolute source offset of the run's first byte.
+    source_start: usize,
+    atom_start: usize,
+    atom_end: usize,
+    /// Byte length of the run.
+    text_len: usize,
+    /// Byte offsets after which a break is allowed.
+    breaks: Vec<usize>,
+}
+
+/// Push one atom per shaped cluster of `text`.
+///
+/// [`TextMetrics::shape`] measures the whole run once: cluster advances become
+/// atom advances, and a total that differs from their sum (cross-cluster
+/// kerning or ligatures) is added to the last cluster's atom, so the end of the
+/// run is exactly as wide as the shaper says while caret x inside it is the
+/// cluster prefix. Tabs stay single atoms measured at the pen position: a
+/// shaped cluster spanning one is split back into per-char clusters, and a run
+/// containing a tab does not apply the shaped total (its geometry is
+/// position-dependent and comes from [`TextMetrics::tab_advance`]).
+fn push_text_atoms<M: TextMetrics>(
+    atoms: &mut Vec<Atom>,
+    text: &str,
+    source_start: usize,
+    display_start: usize,
+    metrics: &M,
+) {
+    let shaped = metrics.shape(text);
+    let (mut clusters, total) = if shaped.is_valid_for(text) {
+        (shaped.clusters, shaped.advance)
+    } else {
+        debug_assert!(false, "malformed shape for {text:?}: {shaped:?}");
+        (
+            text.char_indices()
+                .map(|(offset, ch)| Cluster {
+                    range: offset..offset + ch.len_utf8(),
+                    advance: metrics.advance(ch),
+                })
+                .collect(),
+            text.chars().fold(0.0f32, |x, ch| x + metrics.advance(ch)),
+        )
+    };
+    let mut has_tab = false;
+    if clusters
+        .iter()
+        .any(|cluster| text[cluster.range.clone()].contains('\t'))
+    {
+        has_tab = true;
+        clusters = clusters
+            .into_iter()
+            .flat_map(|cluster| {
+                if !text[cluster.range.clone()].contains('\t') {
+                    return vec![cluster];
+                }
+                text[cluster.range.clone()]
+                    .char_indices()
+                    .map(|(offset, ch)| Cluster {
+                        range: cluster.range.start + offset
+                            ..cluster.range.start + offset + ch.len_utf8(),
+                        advance: metrics.advance(ch),
+                    })
+                    .collect()
+            })
+            .collect();
+    }
+    let sum = clusters
+        .iter()
+        .fold(0.0f32, |x, cluster| x + cluster.advance);
+    let residual = if has_tab { 0.0 } else { total - sum };
+    let last = clusters.len().saturating_sub(1);
+    let mut display = display_start;
+    for (position, cluster) in clusters.iter().enumerate() {
+        let piece = &text[cluster.range.clone()];
+        let units: usize = piece.chars().map(char::len_utf16).sum();
+        let tab = piece == "\t";
+        let advance = if tab {
+            0.0
+        } else if position == last {
+            cluster.advance + residual
+        } else {
+            cluster.advance
+        };
+        atoms.push(Atom {
+            source: source_start + cluster.range.start..source_start + cluster.range.end,
+            display: display..display + units,
+            advance,
+            kind: if tab { AtomKind::Tab } else { AtomKind::Text },
+            break_after: false,
+        });
+        display += units;
+    }
 }
 
 /// Greedy wrap of one display line's atoms, returning atom ranges per visual
 /// line.
 ///
-/// A line breaks at the last whitespace atom that fits. A word with no break
-/// opportunity is hard-broken before the atom that overflows, and a single
-/// atom wider than the width overflows alone (an atom - a char or a widget -
-/// is never split). Whitespace never triggers the overflow check, so a
-/// trailing whitespace run may hang past the width.
+/// A line breaks at the last atom with a break opportunity that fits. A word
+/// with no break opportunity is hard-broken before the atom that overflows,
+/// and a single atom wider than the width overflows alone (an atom - a
+/// cluster or a widget - is never split). An atom with a break opportunity
+/// never triggers the overflow check, so a trailing breakable run may hang
+/// past the width.
 fn wrap_atoms<M: TextMetrics>(atoms: &[Atom], width: f32, metrics: &M) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     let mut start = 0usize;

@@ -109,6 +109,8 @@ name = "kern-layout"
 version = "0.1.0"
 dependencies = [
  "kern-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

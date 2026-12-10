@@ -68,7 +68,7 @@ use kern_core::{
 };
 
 use crate::geometry::{Point, Rect};
-use crate::layout::{wrap_display_line, BlockLayout, LineBox, Viewport, CARET_WIDTH};
+use crate::layout::{wrap_display_line, AtomCache, BlockLayout, LineBox, Viewport, CARET_WIDTH};
 use crate::metrics::{MockMetrics, TextMetrics};
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -270,6 +270,9 @@ struct BlockSlot {
     /// Display map built block-relative: source offsets from 0, display
     /// offsets from 0.
     map: DisplayMap,
+    /// Cached atoms of the map's display lines for hit testing; cleared when
+    /// the slot is re-wrapped.
+    atoms: AtomCache,
     lines: Vec<SlotLine>,
     /// Exact `f64` sum of the original line heights.
     height: f64,
@@ -1023,6 +1026,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                         // depend on either, only the wrapped lines do.
                         stats.blocks_rewrapped += 1;
                         stats.lines_removed += old_slot.lines.len();
+                        old_slot.atoms.clear();
                         old_slot.lines = slot_lines(
                             &old_slot.map,
                             &old_slot.text,
@@ -1266,6 +1270,7 @@ fn build_slot<M: TextMetrics>(
         char_range: block.range.clone(),
         text,
         map,
+        atoms: AtomCache::default(),
         height: slot_height(&lines),
         affects_definitions,
         lines,
@@ -1598,8 +1603,14 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         let display = slot.map.normalize_caret_position(display);
         let line_index = self.caret_line(block, local_source, affinity)?;
         let line = self.local_line(line_index)?;
-        let x =
-            crate::hit::x_at_display(&slot.map, &slot.text, &self.engine.metrics, &line, display);
+        let atoms = crate::hit::cached_atoms(
+            &slot.atoms,
+            &slot.map,
+            &slot.text,
+            local_source,
+            &self.engine.metrics,
+        )?;
+        let x = crate::hit::x_at_display(&atoms, &line, &self.engine.metrics, display, affinity);
         Some(Rect::new(line.x + x, line.y, CARET_WIDTH, line.height))
     }
 
@@ -1614,19 +1625,26 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         let line_index = self.line_at_y(point.y)?;
         let line = self.local_line(line_index)?;
         let slot = &self.engine.slots[line.block];
+        // Sanitized so a malformed metrics cannot make the clamp panic.
+        let max_x = if line.width.is_nan() {
+            0.0
+        } else {
+            line.width.max(0.0)
+        };
         let x = if point.x.is_nan() {
             0.0
         } else {
-            point.x.clamp(0.0, line.width)
+            point.x.clamp(0.0, max_x)
         };
-        let display = crate::hit::nearest_display(
+        let atoms = crate::hit::cached_atoms(
+            &slot.atoms,
             &slot.map,
             &slot.text,
+            line.source.start,
             &self.engine.metrics,
-            &line,
-            x,
-            affinity,
         )?;
+        let display =
+            crate::hit::nearest_display(&atoms, &line, &self.engine.metrics, x, affinity)?;
         let source = slot.map.display_to_source_with(display, affinity);
         Some(source.clamp(line.source.start, line.source.end) + slot.source.start)
     }

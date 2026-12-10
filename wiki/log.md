@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-10] unit | KU-win-025 shaping hooks accepted
+- `TextMetrics::shape` (clusters + run total) so kerning reaches line width, with defaults reproducing the old layout exactly (39 A/B entries). Replay/golden infrastructure, dev-only serde fixtures. Per-cluster run advance, text-keyed replay and a JSON panic fixed after review. 764 tests.
+
 ## [2026-12-10] unit | KU-win-024 packaging accepted
 - Manifest (PerMonitorV2, long paths, common controls), multi-size ICO, single-sourced version resource, gated resource embedding, portable zip with version verification, CI artifact. Mutation-blind tests and resource-less artifact risk fixed after review (16/16 mutations now fail). Windows execution pending. 731 tests.
 

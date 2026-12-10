@@ -8,3 +8,8 @@ description = "Portable line layout, height summary, viewport and hit testing fo
 
 [dependencies]
 kern-core.workspace = true
+
+[dev-dependencies]
+# Test-support replay of shaped metrics (src/replay.rs, cfg(test) only).
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

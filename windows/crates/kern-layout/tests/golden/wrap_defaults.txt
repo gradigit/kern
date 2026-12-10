@@ -1,0 +1,39 @@
+# KU-win-025 A/B oracle: wrapping and hit testing before the shaping hooks.
+# Captured from 60af27a; regenerate only from a known-good tree with
+# KERN_CAPTURE_AB=1 cargo test -p kern-layout --test wrap_equivalence -- --ignored
+# capture-source-hash: 0x501c440052622d24
+layout width=40 metrics=mono reveal=none 10dddfa78135f588
+hits width=40 metrics=mono reveal=none 43b68cc81889bafe
+layout width=40 metrics=mono reveal=caret100000 3e8e61a47acea348
+hits width=40 metrics=mono reveal=caret100000 8bf15e8a964223ba
+layout width=40 metrics=prop reveal=none f79b6644bf296a01
+hits width=40 metrics=prop reveal=none dc9e3fb657501d06
+layout width=40 metrics=prop reveal=caret100000 d982f89f7e0c3277
+hits width=40 metrics=prop reveal=caret100000 fe4895c68231c007
+layout width=120 metrics=mono reveal=none 169258a0258065a0
+hits width=120 metrics=mono reveal=none 157fc71bb5c369f0
+layout width=120 metrics=mono reveal=caret100000 ac039e3b8c7480b4
+hits width=120 metrics=mono reveal=caret100000 f26735b29eb908e9
+layout width=120 metrics=prop reveal=none 2381f5796541d4f4
+hits width=120 metrics=prop reveal=none 09330140e684a4b7
+layout width=120 metrics=prop reveal=caret100000 e51262d4d1206af6
+hits width=120 metrics=prop reveal=caret100000 c6551c21aa7656a9
+layout width=320 metrics=mono reveal=none a3151649b7465c3f
+hits width=320 metrics=mono reveal=none 068e87d48b08a650
+layout width=320 metrics=mono reveal=caret100000 ccef4e4974795226
+hits width=320 metrics=mono reveal=caret100000 068e87d48b08a650
+layout width=320 metrics=prop reveal=none 04caf0afd1592c6f
+hits width=320 metrics=prop reveal=none a9b911da8b95059d
+layout width=320 metrics=prop reveal=caret100000 b86ecb2e152a69a5
+hits width=320 metrics=prop reveal=caret100000 a9b911da8b95059d
+layout width=1000 metrics=mono reveal=none 89ed54813ea261b9
+hits width=1000 metrics=mono reveal=none d092f38858056187
+layout width=1000 metrics=mono reveal=caret100000 25b2dea5cb981cb7
+hits width=1000 metrics=mono reveal=caret100000 d092f38858056187
+layout width=1000 metrics=prop reveal=none b6333d79b96ad22d
+hits width=1000 metrics=prop reveal=none ad102bef15f3e51c
+layout width=1000 metrics=prop reveal=caret100000 da72f4387e5020ed
+hits width=1000 metrics=prop reveal=caret100000 ad102bef15f3e51c
+engine width=320 metrics=mono reveal=none f4d8b0c71694b84f
+engine width=120 metrics=prop reveal=none 092605c0ae527430
+engine-edited width=320 metrics=mono reveal=none a0bc81171a3fa26d
