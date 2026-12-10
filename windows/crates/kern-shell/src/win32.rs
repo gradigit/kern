@@ -35,13 +35,15 @@ use windows_sys::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::Ime::{
-    ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, ImmSetCompositionWindow, CFS_POINT,
-    COMPOSITIONFORM, GCS_COMPSTR, GCS_RESULTSTR, HIMC,
+    ImmGetCompositionStringW, ImmGetContext, ImmNotifyIME, ImmReleaseContext,
+    ImmSetCompositionWindow, CFS_POINT, COMPOSITIONFORM, CPS_CANCEL, GCS_COMPSTR, GCS_RESULTSTR,
+    HIMC, NI_COMPOSITIONSTR,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_A, VK_BACK, VK_C, VK_CONTROL,
     VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F, VK_H, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_O,
-    VK_PRIOR, VK_R, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_TAB, VK_UP, VK_V, VK_X, VK_Y, VK_Z,
+    VK_OEM_COMMA, VK_PRIOR, VK_R, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_TAB, VK_UP, VK_V, VK_X,
+    VK_Y, VK_Z,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
@@ -219,16 +221,19 @@ unsafe extern "system" fn wndproc(
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let modifiers = modifiers();
-            // While the find bar is open it owns the keys the editor keymap
-            // does not bind (Escape, Enter, Backspace...), so the app sees
-            // them before DefWindowProc would swallow them.
-            let find_open = with_host(hwnd, |host| host.app.find().is_some()).unwrap_or(false);
+            // While the find bar or the settings sheet is open it owns the
+            // keys the editor keymap does not bind (Escape, Enter, Tab...), so
+            // the app sees them before DefWindowProc would swallow them.
+            let modal_open = with_host(hwnd, |host| {
+                host.app.settings_open() || host.app.find().is_some()
+            })
+            .unwrap_or(false);
             // Letters only reach the keymap as Ctrl or Alt chords (never as
             // AltGr, whose text arrives through WM_CHAR); plain letters must
             // arrive as WM_CHAR text or they insert twice.
             if let Some(key) = key_from_vk(wparam as u16, modifiers) {
                 let event = KeyEvent { key, modifiers };
-                if find_open || shell_shortcut(event).is_some() || keymap(event).is_some() {
+                if modal_open || shell_shortcut(event).is_some() || keymap(event).is_some() {
                     dispatch(hwnd, Event::Key(event));
                     return 0;
                 }
@@ -242,6 +247,14 @@ unsafe extern "system" fn wndproc(
             if with_host(hwnd, |host| host.ime.handle(ImeMessage::Char))
                 == Some(ImeTransition::SuppressChar)
             {
+                return 0;
+            }
+            // A Ctrl or Alt chord is a shortcut, not text. TranslateMessage
+            // still posts the character for some chords (Ctrl+, is ','), and
+            // dispatching it would run the shortcut a second time. AltGr is
+            // Ctrl+Alt together and is text.
+            let modifier_state = modifiers();
+            if modifier_state.ctrl ^ modifier_state.alt {
                 return 0;
             }
             let unit = wparam as u16;
@@ -264,7 +277,7 @@ unsafe extern "system" fn wndproc(
                 // modifiers and rejects control chars, Ctrl chords and Alt.
                 let event = KeyEvent {
                     key: Key::Char(ch),
-                    modifiers: modifiers(),
+                    modifiers: modifier_state,
                 };
                 dispatch(hwnd, Event::Key(event));
             }
@@ -272,8 +285,14 @@ unsafe extern "system" fn wndproc(
         }
         WM_IME_STARTCOMPOSITION => {
             with_host(hwnd, |host| host.ime.handle(ImeMessage::StartComposition));
-            dispatch(hwnd, Event::Composition(CompositionEvent::Start));
-            position_composition_window(hwnd);
+            if sheet_open(hwnd) {
+                // The sheet owns the keyboard: drop the composition instead
+                // of showing it and discarding its text later.
+                cancel_ime_composition(hwnd);
+            } else {
+                dispatch(hwnd, Event::Composition(CompositionEvent::Start));
+                position_composition_window(hwnd);
+            }
             0
         }
         WM_IME_COMPOSITION => {
@@ -286,6 +305,12 @@ unsafe extern "system" fn wndproc(
                     commit: flags & GCS_RESULTSTR != 0,
                 })
             });
+            if sheet_open(hwnd) {
+                // A result string composed over the sheet is discarded here,
+                // never inserted after it closes.
+                cancel_ime_composition(hwnd);
+                return 0;
+            }
             match transition {
                 Some(ImeTransition::Commit) => {
                     if let Some(text) = ime_composition_string(hwnd, GCS_RESULTSTR) {
@@ -846,32 +871,37 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
             Effect::Close => {
                 DestroyWindow(hwnd);
             }
-            Effect::SaveConfig(config) => {
-                // The app already applied the settings (palette and metrics -
-                // and the app metrics own the font the painter uses). The disk
-                // write is the only step left, plus keeping the retained
-                // brushes in step with the new palette.
-                //
-                // Brushes are rebuilt before the save (and before any message
-                // box the save may show): a warning pumps messages, and a
-                // paint must never see the new plan palette with old brushes.
-                let palette = with_host(hwnd, |host| *host.app.palette());
+            Effect::SetPalette(palette) => {
+                // The app changed its palette (saved or not - a read-only
+                // config still applies in memory): the retained brushes must
+                // follow before the next paint, warning box or not.
                 let mut brushes_failed = false;
-                if let Some(palette) = palette {
-                    brushes_failed = with_host(hwnd, |host| {
-                        if host.palette == palette {
-                            return false;
+                with_host(hwnd, |host| {
+                    if host.palette == palette {
+                        return;
+                    }
+                    match GdiBrushes::new(&palette) {
+                        Some(brushes) => {
+                            host.palette = palette;
+                            host.brushes = brushes;
                         }
-                        match GdiBrushes::new(&palette) {
-                            Some(brushes) => {
-                                host.palette = palette;
-                                host.brushes = brushes;
-                                false
-                            }
-                            None => true,
-                        }
-                    }) == Some(true);
+                        None => brushes_failed = true,
+                    }
+                });
+                if brushes_failed {
+                    // GdiPainter falls back to frame-local brushes when the
+                    // retained set is stale, so the frame stays consistent;
+                    // the next palette change retries the retained set.
+                    warning_box(
+                        hwnd,
+                        "Could not rebuild the window colors; painting with per-frame colors.",
+                    );
                 }
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            Effect::SaveConfig(config) => {
+                // The app already applied the settings and synced the palette
+                // (`SetPalette`): this arm only writes the file.
                 if let Some(path) = config_path() {
                     if let Err(error) = config.save(&path) {
                         warning_box(
@@ -879,14 +909,12 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
                             &format!("Could not save settings to {}: {error}", path.display()),
                         );
                     }
-                }
-                if brushes_failed {
-                    // GdiPainter falls back to frame-local brushes when the
-                    // retained set is stale, so the frame stays consistent;
-                    // the next change retries the retained set.
+                } else {
+                    // No %APPDATA%/XDG base: the change is applied in memory
+                    // but cannot be persisted, and that must not be silent.
                     warning_box(
                         hwnd,
-                        "Could not rebuild the window colors; painting with per-frame colors.",
+                        "Could not find the settings folder; this change will not be saved.",
                     );
                 }
                 InvalidateRect(hwnd, ptr::null(), 0);
@@ -1160,6 +1188,30 @@ unsafe fn position_composition_window(hwnd: HWND) {
     ImmReleaseContext(hwnd, context);
 }
 
+/// Whether the settings sheet is open in `hwnd`'s app.
+///
+/// # Safety
+///
+/// `hwnd` must be a live window.
+unsafe fn sheet_open(hwnd: HWND) -> bool {
+    with_host(hwnd, |host| host.app.settings_open()).unwrap_or(false)
+}
+
+/// Discard the IME's live composition so its text cannot commit later.
+///
+/// # Safety
+///
+/// `hwnd` must be a live window.
+unsafe fn cancel_ime_composition(hwnd: HWND) {
+    let context = ImmGetContext(hwnd);
+    if context.is_null() {
+        return;
+    }
+    // SAFETY: `context` is a live input context acquired above.
+    unsafe { ImmNotifyIME(context, NI_COMPOSITIONSTR, CPS_CANCEL, 0) };
+    ImmReleaseContext(hwnd, context);
+}
+
 /// Translate a virtual-key code into a [`Key`], when it is a key the keymap can
 /// decide without the character message.
 ///
@@ -1187,6 +1239,7 @@ fn key_from_vk(vk: u16, modifiers: Modifiers) -> Option<Key> {
         VK_F if shortcut => Key::Char('f'),
         VK_H if shortcut => Key::Char('h'),
         VK_O if shortcut => Key::Char('o'),
+        VK_OEM_COMMA if shortcut => Key::Char(','),
         VK_R if shortcut => Key::Char('r'),
         VK_S if shortcut => Key::Char('s'),
         VK_V if shortcut => Key::Char('v'),

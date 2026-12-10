@@ -10,6 +10,7 @@ use kern_core::StyleSet;
 use kern_view::Rect;
 
 use crate::app::FindField;
+use crate::settings_sheet::SettingsRow;
 use crate::theme::{Palette, Role};
 
 /// An 8-bit sRGB color.
@@ -232,6 +233,38 @@ pub struct FindStrip {
     pub status: Option<String>,
 }
 
+/// The settings sheet overlay drawn over the editor and the find strip.
+///
+/// It is a pure overlay: the editor underneath keeps its layout and tiling,
+/// the panel is just drawn on top of it (the Win32 host paints it last).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SheetPaint {
+    /// The panel rectangle in window pixels.
+    pub rect: Rect,
+    /// One row per setting, top to bottom.
+    pub rows: Vec<SheetRowPaint>,
+    /// The hint line at the bottom of the panel.
+    pub footer: String,
+}
+
+/// One row of the settings sheet: a label, its current value and whether it is
+/// the selected row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SheetRowPaint {
+    /// Which setting this row is.
+    pub row: SettingsRow,
+    /// Left-aligned label.
+    pub label: String,
+    /// Right-aligned current value.
+    pub value: String,
+    /// Whether this row is selected (the sheet's focus).
+    pub selected: bool,
+    /// Top edge in window pixels.
+    pub y: f32,
+    /// Row height in pixels: one line of text plus the gap below it.
+    pub height: f32,
+}
+
 /// Everything one frame draws.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaintPlan {
@@ -247,6 +280,8 @@ pub struct PaintPlan {
     pub lines: Vec<LinePaint>,
     /// The find strip, when the find bar is open.
     pub find: Option<FindStrip>,
+    /// The settings sheet overlay, when it is open.
+    pub sheet: Option<SheetPaint>,
 }
 
 impl PaintPlan {

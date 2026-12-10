@@ -20,6 +20,7 @@ pub mod file;
 pub mod ime;
 pub mod metrics;
 pub mod paint;
+pub mod settings_sheet;
 pub mod theme;
 
 #[cfg(windows)]
@@ -44,8 +45,10 @@ pub use file::{write_atomic, write_atomic_bytes};
 pub use ime::{ImeMessage, ImeState, ImeTransition};
 pub use metrics::{ConfigMetrics, TabbedMetrics};
 pub use paint::{
-    Color, FindStrip, HitSpan, LinePaint, PaintPlan, Painter, SelectionSpan, Style, TextRun,
+    Color, FindStrip, HitSpan, LinePaint, PaintPlan, Painter, SelectionSpan, SheetPaint,
+    SheetRowPaint, Style, TextRun,
 };
+pub use settings_sheet::{SettingsRow, SettingsSheet};
 pub use theme::{Palette, Role, ThemeChoice};
 
 /// The text metrics the app measures with on this platform.

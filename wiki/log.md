@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-11] unit | KU-win-028 settings sheet accepted
+- Painted in-window settings sheet with modal keys and runtime switching; palette-only changes no longer rebuild metrics, brushes refresh via `SetPalette`, saves coalesce on close. 865 tests; GDI overlay type-checked only.
+
 ## [2026-12-11] unit | KU-win-027 settings + theme accepted
 - Versioned config with platform paths, atomic saves, per-field fallback and future-version read-only handling; light/dark/high-contrast/custom palettes; font size and tab width through the metrics seam. Overlay contrast (1.07:1) and app/host font duplication fixed after review. 834 tests.
 

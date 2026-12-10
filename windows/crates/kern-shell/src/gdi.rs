@@ -425,6 +425,7 @@ pub struct GdiBrushes {
     find_bar: HBRUSH,
     composition: HBRUSH,
     caret: HBRUSH,
+    marker: HBRUSH,
     /// The palette the brushes were created from: the painter checks it
     /// against the plan's palette.
     palette: Palette,
@@ -458,10 +459,11 @@ impl GdiBrushes {
             colorref(palette.find_bar),
             colorref(palette.composition),
             colorref(palette.caret),
+            colorref(palette.marker),
         ];
         // SAFETY: plain GDI object creation/deletion on owned handles.
         unsafe {
-            let mut brushes: [HBRUSH; 7] = [std::ptr::null_mut(); 7];
+            let mut brushes: [HBRUSH; 8] = [std::ptr::null_mut(); 8];
             for (brush, color) in brushes.iter_mut().zip(colors) {
                 *brush = CreateSolidBrush(color);
                 if brush.is_null() {
@@ -481,6 +483,7 @@ impl GdiBrushes {
                 find_bar: brushes[4],
                 composition: brushes[5],
                 caret: brushes[6],
+                marker: brushes[7],
                 palette: *palette,
             })
         }
@@ -500,6 +503,7 @@ impl Drop for GdiBrushes {
                 self.find_bar,
                 self.composition,
                 self.caret,
+                self.marker,
             ] {
                 if !brush.is_null() {
                     DeleteObject(brush);
@@ -529,12 +533,9 @@ impl Painter for GdiPainter<'_> {
         // The retained brushes must belong to this frame's palette: the host
         // rebuilds them on a palette change. If that failed (or a palette was
         // installed directly), paint the frame with its own brushes instead of
-        // mixing old fills with new text colors.
+        // mixing old fills with new text colors. This is a fallback, not a
+        // trap: a stale retained set must never take the editor down.
         let stale = self.brushes.palette() != plan.palette;
-        debug_assert!(
-            !stale,
-            "the host's brushes follow the plan palette; rebuild them on a palette change"
-        );
         let fallback;
         let brushes = if stale {
             fallback = GdiBrushes::new(&plan.palette);
@@ -724,11 +725,98 @@ impl Painter for GdiPainter<'_> {
                     draw_right(self.dc, right, row, "Alt+R one  Alt+A all");
                 }
             }
+            if let Some(sheet) = &plan.sheet {
+                // The sheet is the top overlay: drawn after the editor and
+                // the find strip. The panel is a secondary surface (the find
+                // bar color) with a marker-colored frame - in high contrast
+                // the panel fill equals the editor background, so the frame is
+                // what makes it read as a surface. The selected row is the
+                // selection fill, with the normal text color over both (both
+                // pairs are contrast-tested).
+                let panel = RECT {
+                    left: sheet.rect.x.round() as i32,
+                    top: sheet.rect.y.round() as i32,
+                    right: (sheet.rect.x + sheet.rect.width).round() as i32,
+                    bottom: (sheet.rect.y + sheet.rect.height).round() as i32,
+                };
+                FillRect(self.dc, &panel, brushes.find_bar);
+                frame_rect(self.dc, &panel, brushes.marker);
+                // Whatever the font actually measures, sheet text never
+                // leaves the panel: the plan elides with its metrics, this
+                // clip is the pixel-exact guarantee behind it.
+                let clipped = SaveDC(self.dc);
+                if clipped != 0 {
+                    IntersectClipRect(self.dc, panel.left, panel.top, panel.right, panel.bottom);
+                }
+                SelectObject(self.dc, self.font.handle());
+                SetTextColor(self.dc, colorref(plan.palette.text));
+                let left = panel.left + 8;
+                let right = panel.right - 8;
+                for row in &sheet.rows {
+                    if row.selected {
+                        let selected = RECT {
+                            left: panel.left + 4,
+                            top: row.y.round() as i32,
+                            right: panel.right - 4,
+                            bottom: (row.y + row.height).round() as i32,
+                        };
+                        FillRect(self.dc, &selected, brushes.selection);
+                    }
+                    let y = row.y.round() as i32;
+                    // The marker column is reserved whether or not the row is
+                    // selected so labels do not jump when the selection moves.
+                    let marker = if row.selected { "> " } else { "  " };
+                    draw_text(self.dc, left, y, &format!("{marker}{}", row.label));
+                    draw_right(self.dc, right, y, &row.value);
+                }
+                let footer_y = sheet
+                    .rows
+                    .last()
+                    .map_or(panel.top + 8, |row| (row.y + row.height).round() as i32);
+                draw_text(self.dc, left, footer_y, &sheet.footer);
+                if clipped != 0 {
+                    RestoreDC(self.dc, clipped);
+                }
+            }
             SelectObject(self.dc, previous);
             if saved != 0 {
                 RestoreDC(self.dc, saved);
             }
         }
+    }
+}
+
+/// Draw a one-pixel frame just inside `rect` with `brush`.
+fn frame_rect(dc: HDC, rect: &RECT, brush: HBRUSH) {
+    for edge in [
+        RECT {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.top + 1,
+        },
+        RECT {
+            left: rect.left,
+            top: rect.bottom - 1,
+            right: rect.right,
+            bottom: rect.bottom,
+        },
+        RECT {
+            left: rect.left,
+            top: rect.top + 1,
+            right: rect.left + 1,
+            bottom: rect.bottom - 1,
+        },
+        RECT {
+            left: rect.right - 1,
+            top: rect.top + 1,
+            right: rect.right,
+            bottom: rect.bottom - 1,
+        },
+    ] {
+        // SAFETY: `dc` is the painter's live device context and `brush` is
+        // owned by the painter's brushes for the call.
+        unsafe { FillRect(dc, &edge, brush) };
     }
 }
 

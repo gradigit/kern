@@ -39,6 +39,17 @@
 //! seals the undo run, and the scrollbar is kept in sync by
 //! [`Effect::SetScrollInfo`] whenever the document height, the viewport or the
 //! scroll offset changes.
+//!
+//! # Settings sheet
+//!
+//! Ctrl+, opens a modal, painted settings sheet over the editor
+//! ([`Event::SettingsOpen`]): Up/Down (and Tab) select a row, Left/Right (or
+//! `-`/`+`) change the value, Enter advances it and Escape closes. Every
+//! change is applied immediately through the same path as
+//! [`Event::SettingsChanged`] - palette, metrics and config - and
+//! [`Effect::SaveConfig`] is emitted only when the apply succeeded. The
+//! document shortcuts (save, save as, open) keep working while it is open;
+//! every other editor input is captured.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -56,7 +67,11 @@ use crate::encoding::{
     DecodedFile, Encoding, FileMeta,
 };
 use crate::metrics::ConfigMetrics;
-use crate::paint::{FindStrip, HitSpan, LinePaint, PaintPlan, SelectionSpan, Style, TextRun};
+use crate::paint::{
+    FindStrip, HitSpan, LinePaint, PaintPlan, SelectionSpan, SheetPaint, SheetRowPaint, Style,
+    TextRun,
+};
+use crate::settings_sheet::{self, SettingsSheet};
 use crate::theme::{Palette, ThemeChoice};
 use crate::PlatformMetrics;
 
@@ -150,6 +165,16 @@ pub enum Event {
     /// The user changed settings: apply them (font size through the metrics
     /// seam, palette) and persist them.
     SettingsChanged(Config),
+    /// Open the settings sheet (Ctrl+,).
+    SettingsOpen,
+    /// Close the settings sheet (Escape, or Ctrl+, again).
+    SettingsClose,
+    /// Move the settings sheet's selection by this many rows (Up/Down/Tab).
+    SettingsMove(i32),
+    /// Change the selected setting by this many steps (Left/Right, `-`/`+`).
+    SettingsAdjust(i32),
+    /// Activate the selected setting (Enter): advance its value one step.
+    SettingsActivate,
 }
 
 /// One IME composition transition, translated from the host's `WM_IME_*`.
@@ -252,6 +277,25 @@ pub enum CloseChoice {
 pub enum Discard {
     /// Open this file instead.
     Open(PathBuf),
+}
+
+/// When a settings change is written to the config file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveTiming {
+    /// `SaveConfig` is part of this event's effects.
+    Immediate,
+    /// The save is coalesced and emitted when the settings sheet closes.
+    OnSheetClose,
+}
+
+/// How often the read-only settings warning is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadOnlyWarning {
+    /// On every change (a settings change from outside the sheet).
+    Always,
+    /// Once per sheet session: the sheet's adjustments are key presses and
+    /// the host shows warnings as modal boxes.
+    OncePerSheet,
 }
 
 /// Which field of the find bar owns typing.
@@ -391,6 +435,10 @@ pub enum Effect {
     RequestClipboard,
     /// Update the window's vertical scrollbar.
     SetScrollInfo(ScrollMetrics),
+    /// The app palette changed: the host rebuilds whatever it retained from
+    /// the old one (the GDI brushes). Emitted for every applied palette
+    /// change, saved or not.
+    SetPalette(Palette),
     /// Ask the user before discarding unsaved work; on yes the host sends
     /// [`Event::OpenDiscarding`].
     ConfirmDiscard(Discard),
@@ -447,6 +495,15 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
     reported_scroll: Option<ScrollMetrics>,
     /// The find bar, when open.
     find: Option<FindBar>,
+    /// The settings sheet, when open.
+    sheet: Option<SettingsSheet>,
+    /// A settings change made through the sheet that is not on disk yet: the
+    /// save is coalesced and emitted when the sheet closes (or the window
+    /// does), so holding a key does not fsync per step.
+    pending_config_save: Option<Config>,
+    /// A composition was typed into the modal sheet and dropped: swallow its
+    /// commit when the IME delivers it after the sheet closed.
+    dropped_composition: bool,
     /// The settings in use.
     config: Config,
     /// The settings file was written by a newer Kern: apply in memory, never
@@ -458,6 +515,24 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
 
 /// Vertical padding of the find strip around one line of text.
 const FIND_STRIP_PADDING: f32 = 8.0;
+
+/// Margin between the settings sheet panel and the client edges.
+const SHEET_MARGIN: f32 = 16.0;
+
+/// Padding inside the settings sheet panel.
+const SHEET_PADDING: f32 = 12.0;
+
+/// Gap between settings rows: a row is one line height plus this.
+const SHEET_ROW_GAP: f32 = 4.0;
+
+/// Horizontal text margin inside the settings sheet panel.
+const SHEET_TEXT_MARGIN: f32 = 8.0;
+
+/// Maximum width of the settings sheet panel.
+const SHEET_MAX_WIDTH: f32 = 560.0;
+
+/// The hint line under the settings rows.
+const SHEET_FOOTER: &str = "Up/Down | Left/Right | Esc close";
 
 /// A write the host has not confirmed yet.
 struct PendingSave {
@@ -511,6 +586,9 @@ impl<M: TextMetrics + Clone> App<M> {
             drag_anchor: None,
             reported_scroll,
             find: None,
+            sheet: None,
+            pending_config_save: None,
+            dropped_composition: false,
             config: Config::default(),
             config_read_only: false,
             palette: Palette::default(),
@@ -701,6 +779,16 @@ impl<M: TextMetrics + Clone> App<M> {
         self.find.as_ref().map(|find| find.field)
     }
 
+    /// The settings sheet, when it is open.
+    pub fn settings_sheet(&self) -> Option<&SettingsSheet> {
+        self.sheet.as_ref()
+    }
+
+    /// Whether the settings sheet is open (and takes modal input).
+    pub fn settings_open(&self) -> bool {
+        self.sheet.is_some()
+    }
+
     /// Height of the find strip in pixels: one line of text per row (query,
     /// plus replacement when shown) and padding.
     pub fn find_strip_height(&self) -> f32 {
@@ -812,16 +900,43 @@ impl<M: TextMetrics + Clone> App<M> {
 
     /// Handle one event and return the effects the host must apply.
     ///
-    /// The `ConfigMetrics` bound is only for [`Event::SettingsChanged`]:
-    /// every other event is metrics-agnostic, and the constructors, painting
-    /// and accessors stay available for any metrics (a shaping test double,
-    /// a replay).
+    /// The `ConfigMetrics` bound is only for the settings events
+    /// ([`Event::SettingsChanged`], [`Event::SettingsAdjust`],
+    /// [`Event::SettingsActivate`]): every other event is metrics-agnostic,
+    /// and the constructors, painting and accessors stay available for any
+    /// metrics (a shaping test double, a replay).
     pub fn handle(&mut self, event: Event) -> Vec<Effect>
     where
         M: ConfigMetrics,
     {
         let mut effects = Vec::new();
         let find_was_open = self.find.is_some();
+        if self.sheet.is_some() && sheet_captures(&event) {
+            // The settings sheet is modal for editor input: keys are routed to
+            // it (document shortcuts still work), everything else is dropped.
+            // A composition typed into it is remembered so its commit cannot
+            // land in the document after the sheet closes.
+            if let Event::Composition(composition) = &event {
+                match composition {
+                    CompositionEvent::Start | CompositionEvent::Update(_) => {
+                        self.dropped_composition = true;
+                    }
+                    CompositionEvent::Commit(_) | CompositionEvent::Cancel => {
+                        self.dropped_composition = false;
+                    }
+                }
+            }
+            let resync_scroll = matches!(&event, Event::ScrollBar(_));
+            if let Event::Key(key) = event {
+                self.handle_sheet_key(key, &mut effects);
+            }
+            if resync_scroll {
+                // The native thumb already moved with the drag this event
+                // reports: put it back where the view actually is.
+                effects.push(Effect::SetScrollInfo(self.scroll_metrics()));
+            }
+            return self.report_state_changes(find_was_open, effects);
+        }
         match event {
             Event::Key(key) => self.handle_key(key, &mut effects),
             Event::Text(text) => {
@@ -950,6 +1065,9 @@ impl<M: TextMetrics + Clone> App<M> {
                 None => self.close_after_save = false,
             },
             Event::Close => {
+                // Nothing applied is lost if the window closes while the
+                // sheet is open: flush its coalesced save first.
+                self.flush_config_save(&mut effects);
                 if self.dirty {
                     effects.push(Effect::ConfirmClose);
                 } else {
@@ -966,9 +1084,27 @@ impl<M: TextMetrics + Clone> App<M> {
                 // earlier prompt started.
                 CloseChoice::Cancel => self.close_after_save = false,
             },
-            Event::Quit => effects.push(Effect::Close),
+            Event::Quit => {
+                self.flush_config_save(&mut effects);
+                effects.push(Effect::Close);
+            }
             Event::SettingsChanged(config) => self.apply_settings(config, &mut effects),
+            Event::SettingsOpen => self.open_settings(&mut effects),
+            Event::SettingsClose => self.close_settings(&mut effects),
+            Event::SettingsMove(delta) => self.move_settings(delta, &mut effects),
+            Event::SettingsAdjust(delta) => self.adjust_settings(delta, &mut effects),
+            Event::SettingsActivate => self.activate_settings(&mut effects),
         }
+        self.report_state_changes(find_was_open, effects)
+    }
+
+    /// Report the state changes every event ends with: the find strip's
+    /// visibility, the title and the scrollbar metrics.
+    fn report_state_changes(
+        &mut self,
+        find_was_open: bool,
+        mut effects: Vec<Effect>,
+    ) -> Vec<Effect> {
         // The find strip follows whether the bar is open, whoever opened or
         // closed it (an event, Escape, or opening another document).
         if find_was_open != self.find.is_some() {
@@ -994,15 +1130,35 @@ impl<M: TextMetrics + Clone> App<M> {
         effects
     }
 
-    /// Apply a settings change: metrics through the seam, palette, config.
+    /// Apply a settings change: palette, metrics (only for metric-owned
+    /// settings) and config, then save it immediately.
     ///
     /// Normalization warnings are surfaced, not dropped. Nothing is committed
-    /// when the metrics cannot be rebuilt - the app keeps the old settings
-    /// instead of saving a config it does not measure with. Identical settings
-    /// are a no-op, and a read-only settings file (written by a newer Kern) is
-    /// applied in memory but never saved.
+    /// when the metrics must be rebuilt and cannot be: the app keeps the old
+    /// settings instead of saving a config it does not measure with. A
+    /// palette-only change (theme, readable width) never touches the metrics,
+    /// so a backend that cannot rebuild them cannot block it.
     fn apply_settings(&mut self, config: Config, effects: &mut Vec<Effect>)
     where
+        M: ConfigMetrics,
+    {
+        self.apply_settings_with(
+            config,
+            SaveTiming::Immediate,
+            ReadOnlyWarning::Always,
+            effects,
+        );
+    }
+
+    /// [`App::apply_settings`] with an explicit save timing and read-only
+    /// warning policy (the sheet coalesces saves and warns once).
+    fn apply_settings_with(
+        &mut self,
+        config: Config,
+        timing: SaveTiming,
+        read_only_warning: ReadOnlyWarning,
+        effects: &mut Vec<Effect>,
+    ) where
         M: ConfigMetrics,
     {
         let (mut config, warnings) = config.normalized();
@@ -1014,29 +1170,59 @@ impl<M: TextMetrics + Clone> App<M> {
         if config == self.config {
             return;
         }
-        let Some(metrics) = self.state.metrics().with_config(&config) else {
-            effects.push(Effect::ShowWarning(
-                "The text metrics could not be rebuilt; settings were not applied.".to_string(),
-            ));
-            return;
-        };
-        self.set_metrics(metrics);
+        // Only the metric-owned settings rebuild metrics: a theme or
+        // readable-width change is pure app state, and must not pay a full
+        // re-layout (or be blocked by a backend that cannot rebuild).
+        if config.font_size != self.config.font_size || config.tab_width != self.config.tab_width {
+            let Some(metrics) = self.state.metrics().with_config(&config) else {
+                effects.push(Effect::ShowWarning(
+                    "The text metrics could not be rebuilt; settings were not applied.".to_string(),
+                ));
+                return;
+            };
+            self.set_metrics(metrics);
+        }
         // A custom palette is the host's: choosing Custom keeps it.
-        self.palette = if config.theme == ThemeChoice::Custom {
+        let palette = if config.theme == ThemeChoice::Custom {
             self.palette
         } else {
             Palette::for_choice(config.theme)
         };
-        self.config = config.clone();
+        if palette != self.palette {
+            self.palette = palette;
+            // The host owns retained brushes: it must rebuild them from the
+            // new palette even when nothing is saved (read-only config).
+            effects.push(Effect::SetPalette(palette));
+        }
+        self.config = config;
         effects.push(Effect::Repaint);
         if self.config_read_only {
-            effects.push(Effect::ShowWarning(
-                "The settings file was written by a newer Kern and is read-only; \
-                 this change will not be saved."
-                    .to_string(),
-            ));
+            let show = match read_only_warning {
+                ReadOnlyWarning::Always => true,
+                ReadOnlyWarning::OncePerSheet => self
+                    .sheet
+                    .as_mut()
+                    .is_some_and(SettingsSheet::take_read_only_warning),
+            };
+            if show {
+                effects.push(Effect::ShowWarning(
+                    "The settings file was written by a newer Kern and is read-only; \
+                     this change will not be saved."
+                        .to_string(),
+                ));
+            }
         } else {
-            effects.push(Effect::SaveConfig(config));
+            match timing {
+                SaveTiming::Immediate => {
+                    // A coalesced save from an earlier sheet change is now
+                    // obsolete: this one carries the newest config.
+                    self.pending_config_save = None;
+                    effects.push(Effect::SaveConfig(self.config.clone()));
+                }
+                SaveTiming::OnSheetClose => {
+                    self.pending_config_save = Some(self.config.clone());
+                }
+            }
         }
     }
 
@@ -1083,6 +1269,7 @@ impl<M: TextMetrics + Clone> App<M> {
             Some(ShellAction::Copy) => self.copy(effects),
             Some(ShellAction::Cut) => self.cut(effects),
             Some(ShellAction::Paste) => effects.push(Effect::RequestClipboard),
+            Some(ShellAction::Settings) => self.open_settings(effects),
             None => {
                 if let Some(command) = keymap(key) {
                     let outcome = self.state.apply(command);
@@ -1120,6 +1307,10 @@ impl<M: TextMetrics + Clone> App<M> {
             }
             Some(ShellAction::Open) => {
                 effects.push(Effect::OpenDialog);
+                return;
+            }
+            Some(ShellAction::Settings) => {
+                self.open_settings(effects);
                 return;
             }
             Some(ShellAction::Copy | ShellAction::Cut | ShellAction::Paste) => return,
@@ -1186,6 +1377,21 @@ impl<M: TextMetrics + Clone> App<M> {
             let outcome = self.state.cancel_composition();
             self.note_outcome(outcome, effects);
             return;
+        }
+        // A composition that ran while the sheet was modal was typed into the
+        // sheet: its text is discarded, including a commit the IME delivers
+        // after the sheet closed. A fresh Start ends the dropped one.
+        if self.dropped_composition {
+            match &event {
+                CompositionEvent::Start => self.dropped_composition = false,
+                CompositionEvent::Update(_) => return,
+                CompositionEvent::Commit(_) | CompositionEvent::Cancel => {
+                    self.dropped_composition = false;
+                    let outcome = self.state.cancel_composition();
+                    self.note_outcome(outcome, effects);
+                    return;
+                }
+            }
         }
         let outcome = match event {
             CompositionEvent::Start => {
@@ -1937,6 +2143,138 @@ impl<M: TextMetrics + Clone> App<M> {
         effects.push(Effect::Save { path, contents });
     }
 
+    // -- settings sheet ----------------------------------------------------
+
+    /// Open the settings sheet (Ctrl+,) if it is closed.
+    fn open_settings(&mut self, effects: &mut Vec<Effect>) {
+        if self.sheet.is_some() {
+            return;
+        }
+        // A live IME composition is editor input: end it before the sheet
+        // takes the keyboard, and remember that its result must never commit
+        // behind the sheet later.
+        if self.state.composition().is_some() {
+            self.dropped_composition = true;
+        }
+        self.state.cancel_composition();
+        self.sheet = Some(SettingsSheet::new());
+        effects.push(Effect::Repaint);
+    }
+
+    /// Close the settings sheet and flush the coalesced settings save.
+    ///
+    /// Changes were applied as they were made, so closing never reverts
+    /// anything: Escape is "stop changing", not "cancel".
+    fn close_settings(&mut self, effects: &mut Vec<Effect>) {
+        if self.sheet.take().is_some() {
+            effects.push(Effect::Repaint);
+            self.flush_config_save(effects);
+        }
+    }
+
+    /// Emit the coalesced config save, if one is waiting.
+    fn flush_config_save(&mut self, effects: &mut Vec<Effect>) {
+        if let Some(config) = self.pending_config_save.take() {
+            effects.push(Effect::SaveConfig(config));
+        }
+    }
+
+    /// Move the sheet's selection, wrapping.
+    fn move_settings(&mut self, delta: i32, effects: &mut Vec<Effect>) {
+        if delta == 0 {
+            return;
+        }
+        let Some(sheet) = &mut self.sheet else {
+            return;
+        };
+        sheet.move_selection(delta);
+        effects.push(Effect::Repaint);
+    }
+
+    /// Change the selected setting by `delta` steps and apply it.
+    ///
+    /// The change goes through [`App::apply_settings`], the same path
+    /// [`Event::SettingsChanged`] uses: the palette and (only for font size
+    /// and tab width) the metrics follow, and the settings save is coalesced
+    /// until the sheet closes. A value at its bound is not a change and emits
+    /// nothing at all.
+    fn adjust_settings(&mut self, delta: i32, effects: &mut Vec<Effect>)
+    where
+        M: ConfigMetrics,
+    {
+        let Some(row) = self.sheet.as_ref().map(SettingsSheet::selected) else {
+            return;
+        };
+        let mut config = self.config.clone();
+        if settings_sheet::adjust(&mut config, row, delta) {
+            self.apply_settings_with(
+                config,
+                SaveTiming::OnSheetClose,
+                ReadOnlyWarning::OncePerSheet,
+                effects,
+            );
+        }
+    }
+
+    /// Activate the selected row: advance its value one step (Enter).
+    fn activate_settings(&mut self, effects: &mut Vec<Effect>)
+    where
+        M: ConfigMetrics,
+    {
+        self.adjust_settings(1, effects);
+    }
+
+    /// One key press while the settings sheet is open.
+    ///
+    /// The sheet is modal: navigation and value keys go to it and every other
+    /// key is swallowed - except the document shortcuts, which keep working
+    /// (a modal sheet must never block a save or an open). Ctrl+, closes what
+    /// it opened.
+    fn handle_sheet_key(&mut self, key: KeyEvent, effects: &mut Vec<Effect>)
+    where
+        M: ConfigMetrics,
+    {
+        match shell_shortcut(key) {
+            Some(ShellAction::Save) => {
+                self.save(effects);
+                return;
+            }
+            Some(ShellAction::SaveAs) => {
+                effects.push(Effect::SaveAsDialog);
+                return;
+            }
+            Some(ShellAction::Open) => {
+                effects.push(Effect::OpenDialog);
+                return;
+            }
+            Some(ShellAction::Settings) => {
+                self.close_settings(effects);
+                return;
+            }
+            // Find, replace and the clipboard stay behind the sheet.
+            Some(_) => return,
+            None => {}
+        }
+        // Any other Ctrl or Alt chord is swallowed: it is neither a sheet key
+        // nor allowed to reach the editor behind it.
+        if key.modifiers.ctrl || key.modifiers.alt {
+            return;
+        }
+        match key.key {
+            Key::Escape => self.close_settings(effects),
+            Key::Up => self.move_settings(-1, effects),
+            Key::Down => self.move_settings(1, effects),
+            Key::Tab if key.modifiers.shift => self.move_settings(-1, effects),
+            Key::Tab => self.move_settings(1, effects),
+            Key::Left => self.adjust_settings(-1, effects),
+            Key::Right => self.adjust_settings(1, effects),
+            Key::Char('-') => self.adjust_settings(-1, effects),
+            Key::Char('+' | '=') => self.adjust_settings(1, effects),
+            Key::Enter => self.activate_settings(effects),
+            _ => {}
+        }
+    }
+
     // -- painting ----------------------------------------------------------
 
     /// The frame to draw: the visible lines, their text runs and the caret.
@@ -2056,6 +2394,75 @@ impl<M: TextMetrics + Clone> App<M> {
             palette: self.palette,
             lines,
             find,
+            sheet: self.sheet.as_ref().map(|sheet| self.sheet_paint(sheet)),
+        }
+    }
+
+    /// The settings sheet overlay: a centered panel with one row per setting
+    /// and a footer hint.
+    ///
+    /// The panel is an overlay, not a viewport consumer: the editor keeps its
+    /// full layout and paints underneath. Rows follow the current metrics line
+    /// height, so a font-size change re-lays the sheet in the same frame. Text
+    /// is elided with the frame's metrics to the panel's content width, so
+    /// nothing spills onto the editor beside it.
+    fn sheet_paint(&self, sheet: &SettingsSheet) -> SheetPaint {
+        let metrics = self.state.metrics();
+        let width = self.state.width();
+        // The sheet covers the whole client area: when the find strip is open
+        // it is part of the window, so the panel centers against it too.
+        let client_height = self.state.viewport_height()
+            + if self.find.is_some() {
+                self.find_strip_height()
+            } else {
+                0.0
+            };
+        let line_height = metrics.line_height();
+        let row_height = line_height + SHEET_ROW_GAP;
+        let rows_count = settings_sheet::SettingsRow::ALL.len() as f32;
+        let panel_width = (width - 2.0 * SHEET_MARGIN).clamp(0.0, SHEET_MAX_WIDTH);
+        let panel_height = SHEET_PADDING * 2.0 + rows_count * row_height + line_height;
+        let x = ((width - panel_width) / 2.0).max(0.0);
+        // Centered when it fits, the top margin otherwise (a short window
+        // clips the bottom rows rather than hiding the top ones).
+        let y = ((client_height - panel_height) / 2.0).max(SHEET_MARGIN);
+        let content_width = (panel_width - 2.0 * SHEET_TEXT_MARGIN).max(0.0);
+        let marker_width = metrics.run_advance("> ");
+        let gap = metrics.advance(' ').max(0.0);
+        let rows = settings_sheet::SettingsRow::ALL
+            .iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let value = elide(
+                    &settings_sheet::value(&self.config, *row),
+                    content_width,
+                    metrics,
+                );
+                let value_width = metrics.run_advance(&value);
+                let label_budget = (content_width - value_width - gap - marker_width).max(0.0);
+                SheetRowPaint {
+                    row: *row,
+                    label: elide(row.label(), label_budget, metrics),
+                    value,
+                    selected: sheet.selected() == *row,
+                    y: y + SHEET_PADDING + index as f32 * row_height,
+                    height: row_height,
+                }
+            })
+            .collect();
+        let footer = if self.config_read_only {
+            elide(
+                "Read-only settings | Up/Down | Left/Right | Esc",
+                content_width,
+                metrics,
+            )
+        } else {
+            elide(SHEET_FOOTER, content_width, metrics)
+        };
+        SheetPaint {
+            rect: kern_view::Rect::new(x, y, panel_width, panel_height),
+            rows,
+            footer,
         }
     }
 
@@ -2163,6 +2570,36 @@ fn sane(value: f32) -> f32 {
     }
 }
 
+/// `text` shortened to at most `budget` pixels with a trailing ellipsis.
+///
+/// Measured with the frame's metrics: the painter draws with the same font
+/// family, so the plan's budget is the panel's. An empty result means not even
+/// the ellipsis fits.
+fn elide<M: TextMetrics>(text: &str, budget: f32, metrics: &M) -> String {
+    if !budget.is_finite() || budget <= 0.0 {
+        return String::new();
+    }
+    if metrics.run_advance(text) <= budget {
+        return text.to_string();
+    }
+    const ELLIPSIS: &str = "…";
+    let mut width = metrics.run_advance(ELLIPSIS);
+    if width > budget {
+        return String::new();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        let advance = metrics.advance(ch);
+        if width + advance > budget {
+            break;
+        }
+        out.push(ch);
+        width += advance;
+    }
+    out.push_str(ELLIPSIS);
+    out
+}
+
 /// One message for a settings change's warnings, or `None` when there are none.
 fn warning_message(warnings: &[ConfigWarning]) -> Option<String> {
     if warnings.is_empty() {
@@ -2197,6 +2634,8 @@ pub enum ShellAction {
     Find,
     /// Show or hide the find bar's replacement row (Ctrl+H).
     Replace,
+    /// Open the settings sheet (Ctrl+,).
+    Settings,
 }
 
 /// The shell shortcut a key press is, if any (Ctrl without Alt).
@@ -2216,8 +2655,39 @@ pub fn shell_shortcut(key: KeyEvent) -> Option<ShellAction> {
         Key::Char('v' | 'V') => Some(ShellAction::Paste),
         Key::Char('f' | 'F') => Some(ShellAction::Find),
         Key::Char('h' | 'H') => Some(ShellAction::Replace),
+        Key::Char(',') => Some(ShellAction::Settings),
         _ => None,
     }
+}
+
+/// Whether an open settings sheet takes this event before the editor.
+///
+/// The sheet is modal for editor input - keys, text, composition, clipboard,
+/// mouse, scrolling and find-bar commands - while the file lifecycle (resize,
+/// focus, DPI, save confirmations, dialogs, close) keeps running.
+fn sheet_captures(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Key(_)
+            | Event::Text(_)
+            | Event::Composition(_)
+            | Event::Clipboard(_)
+            | Event::Mouse(_)
+            | Event::Wheel(_)
+            | Event::ScrollBar(_)
+            | Event::Copy
+            | Event::Cut
+            | Event::Paste
+            | Event::FindOpen
+            | Event::FindClose
+            | Event::FindQueryChanged(_)
+            | Event::FindToggleReplace
+            | Event::FindReplaceChanged(_)
+            | Event::FindReplaceOne
+            | Event::FindReplaceAll
+            | Event::FindNext
+            | Event::FindPrev
+    )
 }
 
 /// Scrollbar metrics of `state`.

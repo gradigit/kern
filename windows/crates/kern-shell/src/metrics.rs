@@ -31,8 +31,8 @@ const MOCK_ASCENT_PER_POINT: f32 = MockMetrics::ASCENT / DEFAULT_FONT_SIZE;
 /// re-lays out and preserves the caret.
 pub trait ConfigMetrics: TextMetrics + Clone {
     /// These metrics with `config` applied, or `None` when the backend cannot
-    /// represent it (the app keeps its current metrics and records nothing
-    /// silently: the config still changes).
+    /// represent it (the app then keeps its current metrics and settings
+    /// rather than claiming a config it does not measure with).
     fn with_config(&self, config: &Config) -> Option<Self>;
 }
 
