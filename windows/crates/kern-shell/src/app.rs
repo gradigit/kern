@@ -51,7 +51,7 @@
 //! document shortcuts (save, save as, open) keep working while it is open;
 //! every other editor input is captured.
 //!
-//! # Quick open
+//! # Quick open and the outline
 //!
 //! Ctrl+P opens a filterable list of the recent files
 //! ([`Event::QuickOpenRequested`]): typing filters, Up/Down (and
@@ -65,10 +65,24 @@
 //! persisted with [`Effect::SaveConfig`]. They are a plaintext record of the
 //! paths opened; [`Event::ClearRecentFiles`] forgets them.
 //!
-//! Modal stacking, top to bottom: the settings sheet, quick open, the find
-//! strip, the editor. Each layer owns the keyboard over the ones below it: the
-//! sheet swallows Ctrl+P, quick open takes focus from the find bar (which
-//! stays open, unfocused), and Ctrl+, opens the sheet above quick open.
+//! Ctrl+Shift+O opens the outline ([`Event::OutlineRequested`]) over the
+//! document's headings ([`crate::outline`]): the same list overlay, the same
+//! query and movement keys, and Enter jumps the caret to the selected
+//! heading's source offset - [`EditorState::set_caret`] scrolls it into view -
+//! instead of opening a file. The two are **pages of one overlay slot**, not
+//! two overlays: opening either replaces the other (and its query), so there
+//! is never a hidden list underneath the visible one.
+//!
+//! Ctrl+Shift+O used to be an accidental alias of Ctrl+O (both opened the file
+//! dialog); it now opens the outline. Ctrl+O still opens the dialog. The
+//! [`quick_open`](App::quick_open) accessor reports only the files page -
+//! [`picker_open`](App::picker_open) is the "any list open" question.
+//!
+//! Modal stacking, top to bottom: the settings sheet, the list overlay
+//! (quick open or the outline), the find strip, the editor. Each layer owns
+//! the keyboard over the ones below it: the sheet swallows Ctrl+P and
+//! Ctrl+Shift+O, the overlay takes focus from the find bar (which stays open,
+//! unfocused), and Ctrl+, opens the sheet above the overlay.
 //!
 //! # Status line and links
 //!
@@ -104,6 +118,7 @@ use crate::encoding::{
     DecodedFile, Encoding, FileMeta,
 };
 use crate::metrics::ConfigMetrics;
+use crate::outline::outline_rows;
 use crate::overlay::{ListItem, ListOverlay};
 use crate::paint::{
     FindStrip, HitSpan, LinePaint, OverlayPaint, OverlayRowPaint, PaintPlan, SelectionSpan,
@@ -228,21 +243,25 @@ pub enum Event {
     SettingsActivate,
     /// Open quick open (Ctrl+P): the recent files in a filterable list.
     QuickOpenRequested,
+    /// Open the outline (Ctrl+Shift+O): the document's headings in the same
+    /// filterable list.
+    OutlineRequested,
     /// Forget every recent file (a privacy action a host menu can offer).
     ClearRecentFiles,
-    /// Replace the quick-open query with this text (filtering follows).
+    /// Replace the list overlay's query with this text (filtering follows).
     OverlayQueryChanged(String),
-    /// Move the quick-open selection by this many rows (wrapping).
+    /// Move the list overlay's selection by this many rows (wrapping).
     OverlayMove(i32),
-    /// Open the selected quick-open item (Enter).
+    /// Accept the selected row: open the file (quick open) or jump to the
+    /// heading (outline).
     OverlayAccept,
-    /// Close quick open without opening anything (Escape).
+    /// Close the list overlay without accepting anything (Escape).
     OverlayCancel,
 }
 
 impl Event {
-    /// Whether this is one of quick open's dedicated events (not editor input
-    /// and not file lifecycle).
+    /// Whether this is one of the list overlay's dedicated events (not editor
+    /// input and not file lifecycle).
     ///
     /// Kept next to the enum so a new overlay event is visible here: the
     /// exhaustiveness of the app's match keeps the handler total, and
@@ -251,6 +270,7 @@ impl Event {
         matches!(
             self,
             Event::QuickOpenRequested
+                | Event::OutlineRequested
                 | Event::OverlayQueryChanged(_)
                 | Event::OverlayMove(_)
                 | Event::OverlayAccept
@@ -591,8 +611,9 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
     find: Option<FindBar>,
     /// The settings sheet, when open.
     sheet: Option<SettingsSheet>,
-    /// The quick-open list overlay; closed until Ctrl+P (its own `open` flag).
-    quick_open: ListOverlay,
+    /// The one list-overlay slot: quick open or the outline (its own `open`
+    /// flag inside the overlay).
+    picker: Picker,
     /// A settings change made through the sheet that is not on disk yet: the
     /// save is coalesced and emitted when the sheet closes (or the window
     /// does), so holding a key does not fsync per step.
@@ -633,22 +654,22 @@ const SHEET_MAX_WIDTH: f32 = 560.0;
 /// The hint line under the settings rows.
 const SHEET_FOOTER: &str = "Up/Down | Left/Right | Esc close";
 
-/// Horizontal margin between the quick-open panel and the client edges.
+/// Horizontal margin between the list overlay panel and the client edges.
 const OVERLAY_MARGIN: f32 = 16.0;
 
-/// Padding inside the quick-open panel.
+/// Padding inside the list overlay panel.
 const OVERLAY_PADDING: f32 = 10.0;
 
-/// Gap between quick-open rows (and under the query row).
+/// Gap between list overlay rows (and under the query row).
 const OVERLAY_ROW_GAP: f32 = 2.0;
 
-/// Horizontal text margin inside the quick-open panel.
+/// Horizontal text margin inside the list overlay panel.
 const OVERLAY_TEXT_MARGIN: f32 = 8.0;
 
-/// Maximum width of the quick-open panel.
+/// Maximum width of the list overlay panel.
 const OVERLAY_MAX_WIDTH: f32 = 560.0;
 
-/// Maximum number of item rows the quick-open panel shows (it scrolls).
+/// Maximum number of item rows the list overlay shows (it scrolls).
 const OVERLAY_MAX_ROWS: usize = 10;
 
 /// Share of the row width the detail text may take before the label loses.
@@ -657,7 +678,88 @@ const OVERLAY_DETAIL_SHARE: f32 = 0.5;
 /// The quick-open hint line.
 const OVERLAY_FOOTER: &str = "Up/Down | Enter open | Esc close";
 
-/// The quick-open panel's geometry for one frame.
+/// The outline hint line.
+const OUTLINE_FOOTER: &str = "Up/Down | Enter jump | Esc close";
+
+/// Which page the list overlay shows.
+///
+/// Quick open and the outline are pages of one overlay slot, never two
+/// overlays: [`Picker::overlay`] is the only list, and the kind decides what
+/// an accept does and which texts the paint plan uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickerKind {
+    /// Quick open: the recent files; accept asks the host to open a path.
+    Files,
+    /// The outline: the document's headings; accept moves the caret.
+    Outline,
+}
+
+impl PickerKind {
+    /// The message shown when the list has no rows at all or none match.
+    fn empty_message(self, has_query: bool) -> &'static str {
+        match (self, has_query) {
+            (Self::Files, false) => "No recent files",
+            (Self::Files, true) => "No matching files",
+            (Self::Outline, false) => "No headings",
+            (Self::Outline, true) => "No matching headings",
+        }
+    }
+
+    /// The hint line under the rows.
+    fn footer(self) -> &'static str {
+        match self {
+            Self::Files => OVERLAY_FOOTER,
+            Self::Outline => OUTLINE_FOOTER,
+        }
+    }
+}
+
+/// The single list-overlay slot: a [`ListOverlay`] and which page it is.
+///
+/// The overlay's own `open` flag is the lifecycle; `kind` only says what the
+/// open list is (and is stale, harmlessly, while it is closed).
+struct Picker {
+    kind: PickerKind,
+    overlay: ListOverlay,
+}
+
+impl Default for Picker {
+    fn default() -> Self {
+        Self {
+            kind: PickerKind::Files,
+            overlay: ListOverlay::default(),
+        }
+    }
+}
+
+/// What accepting the selected row does, decided by the open page.
+///
+/// The action is typed at the picker boundary instead of being re-derived from
+/// the row's string id in the app: the outline's jump offset cannot silently
+/// fail to parse (it is asserted), and a third page adds an arm here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AcceptAction {
+    /// Quick open: ask the host to open this path.
+    OpenPath(PathBuf),
+    /// The outline: move the caret to this source offset.
+    Jump(usize),
+}
+
+impl Picker {
+    /// The action of accepting `item` on the open page.
+    fn accept_action(&self, item: &ListItem) -> AcceptAction {
+        match self.kind {
+            PickerKind::Files => AcceptAction::OpenPath(PathBuf::from(&item.id)),
+            PickerKind::Outline => AcceptAction::Jump(
+                item.id
+                    .parse()
+                    .expect("outline row ids are decimal source offsets"),
+            ),
+        }
+    }
+}
+
+/// The list overlay panel's geometry for one frame.
 struct OverlayLayout {
     /// The panel rectangle in window pixels.
     rect: kern_view::Rect,
@@ -736,7 +838,7 @@ impl<M: TextMetrics + Clone> App<M> {
             reported_scroll,
             find: None,
             sheet: None,
-            quick_open: ListOverlay::default(),
+            picker: Picker::default(),
             pending_config_save: None,
             dropped_composition: false,
             config: Config::default(),
@@ -823,9 +925,9 @@ impl<M: TextMetrics + Clone> App<M> {
             self.readable_width_px(self.config.readable_width),
         );
         self.find = None;
-        // The quick-open picker's purpose is fulfilled by an open, whoever
+        // The list-overlay picker's purpose is fulfilled by an open, whoever
         // requested it; a stale overlay must not outlive its document.
-        self.quick_open.cancel();
+        self.picker.overlay.cancel();
         // The cached encoding scan belongs to the document this replaces.
         self.latin1_fits.set(None);
         // A document that opened successfully is a recent file: quick open's
@@ -967,12 +1069,50 @@ impl<M: TextMetrics + Clone> App<M> {
         self.sheet.is_some()
     }
 
+    /// Whether the list overlay is open, whichever page it shows.
+    ///
+    /// This is the one "is a list open" question for hosts: [`quick_open`] and
+    /// [`outline`] each report only their own page.
+    ///
+    /// [`quick_open`]: Self::quick_open
+    /// [`outline`]: Self::outline
+    pub fn picker_open(&self) -> bool {
+        self.picker.overlay.is_open()
+    }
+
+    /// Whether a modal layer without text input is open: the settings sheet or
+    /// the list overlay ([`picker_open`](Self::picker_open)).
+    ///
+    /// This is what blocks links and IME composition under the overlay; the
+    /// find strip is not included because it edits text.
+    pub fn modal_open(&self) -> bool {
+        self.sheet.is_some() || self.picker_open()
+    }
+
+    /// Whether any modal layer owns the keyboard:
+    /// [`modal_open`](Self::modal_open) plus the find strip.
+    pub fn keyboard_modal_open(&self) -> bool {
+        self.modal_open() || self.find.is_some()
+    }
+
     /// The quick-open list overlay, when it is open.
     ///
     /// While it is open it owns the keyboard over the editor and the find
-    /// strip (the settings sheet owns it over quick open).
+    /// strip (the settings sheet owns it over quick open). `None` while the
+    /// outline is the open page - there is one overlay slot; ask
+    /// [`picker_open`](Self::picker_open) for "any list open".
     pub fn quick_open(&self) -> Option<&ListOverlay> {
-        self.quick_open.is_open().then_some(&self.quick_open)
+        (self.picker.kind == PickerKind::Files && self.picker.overlay.is_open())
+            .then_some(&self.picker.overlay)
+    }
+
+    /// The outline list overlay, when it is open.
+    ///
+    /// Same slot and keyboard ownership as [`quick_open`](Self::quick_open);
+    /// accepting a row jumps the caret instead of opening a file.
+    pub fn outline(&self) -> Option<&ListOverlay> {
+        (self.picker.kind == PickerKind::Outline && self.picker.overlay.is_open())
+            .then_some(&self.picker.overlay)
     }
 
     /// Height of the find strip in pixels: one line of text per row (query,
@@ -1184,9 +1324,9 @@ impl<M: TextMetrics + Clone> App<M> {
         let mut effects = Vec::new();
         let find_was_open = self.find.is_some();
         // One routing table decides which modal layer owns the event (the
-        // sheet is topmost, then quick open); each layer then handles what it
-        // was given and everything else is dropped.
-        match modal_target(&event, self.sheet.is_some(), self.quick_open.is_open()) {
+        // sheet is topmost, then the list overlay); each layer then handles
+        // what it was given and everything else is dropped.
+        match modal_target(&event, self.sheet.is_some(), self.picker.overlay.is_open()) {
             Some(ModalLayer::Sheet) => {
                 // The settings sheet is modal for editor input: keys are
                 // routed to it (document shortcuts still work), everything
@@ -1204,16 +1344,17 @@ impl<M: TextMetrics + Clone> App<M> {
                 }
                 return self.report_state_changes(find_was_open, effects);
             }
-            Some(ModalLayer::QuickOpen) => {
-                // Quick open is modal too, one layer under the sheet. The
-                // query is a plain string, so a composition is dropped like
-                // the sheet's.
+            Some(ModalLayer::Picker) => {
+                // The list overlay is modal too, one layer under the sheet.
+                // The query is a plain string, so a composition is dropped
+                // like the sheet's.
                 self.track_dropped_composition(&event);
                 let resync_scroll = matches!(&event, Event::ScrollBar(_));
                 match event {
                     Event::Key(key) => self.handle_overlay_key(key, &mut effects),
                     Event::Text(text) => self.overlay_append_text(&text, &mut effects),
                     Event::QuickOpenRequested => self.open_quick_open(&mut effects),
+                    Event::OutlineRequested => self.open_outline(&mut effects),
                     Event::OverlayQueryChanged(text) => self.overlay_set_query(text, &mut effects),
                     Event::OverlayMove(delta) => self.overlay_move(delta, &mut effects),
                     Event::OverlayAccept => self.overlay_accept(&mut effects),
@@ -1403,9 +1544,10 @@ impl<M: TextMetrics + Clone> App<M> {
             Event::SettingsMove(delta) => self.move_settings(delta, &mut effects),
             Event::SettingsAdjust(delta) => self.adjust_settings(delta, &mut effects),
             Event::SettingsActivate => self.activate_settings(&mut effects),
-            // Quick open's own events are routed by `modal_target` before
-            // this match; these arms keep the match exhaustive.
+            // The list overlay's own events are routed by `modal_target`
+            // before this match; these arms keep the match exhaustive.
             Event::QuickOpenRequested
+            | Event::OutlineRequested
             | Event::OverlayQueryChanged(_)
             | Event::OverlayMove(_)
             | Event::OverlayAccept
@@ -1615,6 +1757,7 @@ impl<M: TextMetrics + Clone> App<M> {
             Some(ShellAction::Paste) => effects.push(Effect::RequestClipboard),
             Some(ShellAction::Settings) => self.open_settings(effects),
             Some(ShellAction::QuickOpen) => self.open_quick_open(effects),
+            Some(ShellAction::Outline) => self.open_outline(effects),
             None => {
                 if let Some(command) = keymap(key) {
                     let outcome = self.state.apply(command);
@@ -1660,6 +1803,10 @@ impl<M: TextMetrics + Clone> App<M> {
             }
             Some(ShellAction::QuickOpen) => {
                 self.open_quick_open(effects);
+                return;
+            }
+            Some(ShellAction::Outline) => {
+                self.open_outline(effects);
                 return;
             }
             Some(ShellAction::Copy | ShellAction::Cut | ShellAction::Paste) => return,
@@ -2765,14 +2912,14 @@ impl<M: TextMetrics + Clone> App<M> {
         }
     }
 
-    /// Open quick open over the existing recent files (Ctrl+P).
+    /// Open one page of the list overlay over `items`, replacing any open page.
     ///
-    /// The list is the configured recents that still exist, most recent first
-    /// (see [`recent_items`](Self::recent_items)); the query starts empty.
-    /// Opening ends a live composition and takes keyboard focus from the find
-    /// bar (which stays open and repaints, unfocused).
-    fn open_quick_open(&mut self, effects: &mut Vec<Effect>) {
-        if self.quick_open.is_open() {
+    /// The one open path for every picker: a page already open is left alone
+    /// (the dedicated events are idempotent; the shortcuts toggle instead);
+    /// otherwise a live composition is ended, the find bar loses keyboard
+    /// focus (it stays open), and the page opens with an empty query.
+    fn open_picker(&mut self, kind: PickerKind, items: Vec<ListItem>, effects: &mut Vec<Effect>) {
+        if self.picker.kind == kind && self.picker.overlay.is_open() {
             return;
         }
         // A live composition is editor input: end it before the overlay takes
@@ -2785,8 +2932,29 @@ impl<M: TextMetrics + Clone> App<M> {
             find.focused = false;
             find.last_replacement = None;
         }
-        self.quick_open.open_with(self.recent_items());
+        self.picker.kind = kind;
+        self.picker.overlay.open_with(items);
         effects.push(Effect::Repaint);
+    }
+
+    /// Open quick open over the existing recent files (Ctrl+P).
+    ///
+    /// The list is the configured recents that still exist, most recent first
+    /// (see [`recent_items`](Self::recent_items)); the query starts empty. It
+    /// replaces an open outline: one overlay slot, one visible list.
+    fn open_quick_open(&mut self, effects: &mut Vec<Effect>) {
+        let items = self.recent_items();
+        self.open_picker(PickerKind::Files, items, effects);
+    }
+
+    /// Open the outline over the document's headings (Ctrl+Shift+O).
+    ///
+    /// The rows are [`outline_rows`] of the live block index, indented by
+    /// level; the query starts empty. It replaces an open quick open (one
+    /// overlay slot).
+    fn open_outline(&mut self, effects: &mut Vec<Effect>) {
+        let items = outline_rows(self.state.index());
+        self.open_picker(PickerKind::Outline, items, effects);
     }
 
     /// The quick-open rows: the configured recents that still exist, most
@@ -2820,16 +2988,16 @@ impl<M: TextMetrics + Clone> App<M> {
             .collect()
     }
 
-    /// Apply one edit to the open quick-open list and repaint.
+    /// Apply one edit to the open list overlay and repaint.
     fn overlay_edit(&mut self, edit: impl FnOnce(&mut ListOverlay), effects: &mut Vec<Effect>) {
-        if !self.quick_open.is_open() {
+        if !self.picker.overlay.is_open() {
             return;
         }
-        edit(&mut self.quick_open);
+        edit(&mut self.picker.overlay);
         effects.push(Effect::Repaint);
     }
 
-    /// Replace the quick-open query ([`Event::OverlayQueryChanged`]).
+    /// Replace the overlay query ([`Event::OverlayQueryChanged`]).
     fn overlay_set_query(&mut self, text: String, effects: &mut Vec<Effect>) {
         self.overlay_edit(|overlay| overlay.set_query(text), effects);
     }
@@ -2863,57 +3031,83 @@ impl<M: TextMetrics + Clone> App<M> {
     }
 
     /// Accept the selection ([`Event::OverlayAccept`]): close the overlay and
-    /// ask the host to open the path.
+    /// act on the selected row.
     ///
-    /// The open is an [`Effect::OpenPath`], answered with
-    /// [`Event::OpenPath`] - the dialog's own round trip - so the dirty guard
-    /// and the title keep working. Enter on an empty list does nothing.
+    /// The page decides the action ([`AcceptAction`]): quick open asks the
+    /// host to open the path - an [`Effect::OpenPath`], answered with
+    /// [`Event::OpenPath`] so the dirty guard and the title keep working - and
+    /// the outline moves the caret to the row's source offset, which
+    /// [`EditorState::set_caret`] normalizes and follows with the viewport, so
+    /// the heading scrolls into view. Enter on an empty list does nothing.
     fn overlay_accept(&mut self, effects: &mut Vec<Effect>) {
-        let Some(item) = self.quick_open.accept() else {
+        let Some(item) = self.picker.overlay.accept() else {
             return;
         };
-        effects.push(Effect::OpenPath(PathBuf::from(item.id)));
+        match self.picker.accept_action(&item) {
+            AcceptAction::OpenPath(path) => effects.push(Effect::OpenPath(path)),
+            // `After`: the offset is the first visible byte, so at the boundary
+            // of a hidden marker run the caret must stay on the content side
+            // (Before would snap back into the markers).
+            AcceptAction::Jump(source) => self.state.set_caret(Caret::after(source)),
+        }
         effects.push(Effect::Repaint);
     }
 
-    /// Close quick open without opening anything ([`Event::OverlayCancel`]).
+    /// Close the list overlay without accepting anything
+    /// ([`Event::OverlayCancel`]).
     fn overlay_cancel(&mut self, effects: &mut Vec<Effect>) {
-        if self.quick_open.cancel() {
+        if self.picker.overlay.cancel() {
             effects.push(Effect::Repaint);
         }
     }
 
     /// Forget every recent file ([`Event::ClearRecentFiles`]).
     ///
-    /// The list empties, an open overlay refreshes to no rows (its query is
-    /// kept), and the change is saved unless the settings file is read-only.
-    /// The recents are the only record of opened files, so this is the
-    /// privacy action a host menu can offer.
+    /// The list empties, an open quick open refreshes to no rows (its query is
+    /// kept; the outline, a different page, is left alone), and the change is
+    /// saved unless the settings file is read-only. The recents are the only
+    /// record of opened files, so this is the privacy action a host menu can
+    /// offer.
     fn clear_recents(&mut self, effects: &mut Vec<Effect>) {
         if self.config.recent_files.is_empty() {
             return;
         }
         self.config.recent_files.clear();
-        self.quick_open.set_items(self.recent_items());
+        if self.picker.kind == PickerKind::Files {
+            self.picker.overlay.set_items(self.recent_items());
+        }
         if !self.config_read_only {
             effects.push(Effect::SaveConfig(self.config.clone()));
         }
         effects.push(Effect::Repaint);
     }
 
-    /// One key press while quick open owns the keyboard.
+    /// One key press while the list overlay owns the keyboard.
     ///
     /// Typing filters, Up/Down and PageUp/PageDown move (wrapping), Home/End
     /// jump, Backspace edits (Ctrl+Backspace by word), Enter accepts and
-    /// Escape cancels; Ctrl+P closes what it opened. The file shortcuts
-    /// (save, save as, open) keep working like under the sheet - a modal
-    /// overlay must never block them - and Ctrl+, opens the sheet above quick
-    /// open. Everything else is swallowed so it cannot edit the document
-    /// behind the overlay.
+    /// Escape cancels; Ctrl+P closes quick open, Ctrl+Shift+O closes the
+    /// outline, and each switches to the other page when it is the one open.
+    /// The file shortcuts (save, save as, open) keep working like under the
+    /// sheet - a modal overlay must never block them - and Ctrl+, opens the
+    /// sheet above the overlay. Everything else is swallowed so it cannot edit
+    /// the document behind the overlay.
     fn handle_overlay_key(&mut self, key: KeyEvent, effects: &mut Vec<Effect>) {
         match shell_shortcut(key) {
             Some(ShellAction::QuickOpen) => {
-                self.overlay_cancel(effects);
+                if self.picker.kind == PickerKind::Files {
+                    self.overlay_cancel(effects);
+                } else {
+                    self.open_quick_open(effects);
+                }
+                return;
+            }
+            Some(ShellAction::Outline) => {
+                if self.picker.kind == PickerKind::Outline {
+                    self.overlay_cancel(effects);
+                } else {
+                    self.open_outline(effects);
+                }
                 return;
             }
             Some(ShellAction::Save) => {
@@ -2966,7 +3160,8 @@ impl<M: TextMetrics + Clone> App<M> {
         }
     }
 
-    /// The quick-open panel's geometry: centered, sized to the rows that fit.
+    /// The list overlay's panel geometry: centered, sized to the rows that
+    /// fit.
     fn overlay_layout(&self) -> OverlayLayout {
         let metrics = self.state.metrics();
         let line_height = metrics.line_height().max(0.0);
@@ -2983,7 +3178,7 @@ impl<M: TextMetrics + Clone> App<M> {
         } else {
             0
         };
-        let matches = self.quick_open.len();
+        let matches = self.picker.overlay.len();
         let visible_rows = if matches == 0 {
             1.min(capacity)
         } else {
@@ -3007,7 +3202,7 @@ impl<M: TextMetrics + Clone> App<M> {
         }
     }
 
-    /// The quick-open paint section: the query row, the visible window of
+    /// The list overlay paint section: the query row, the visible window of
     /// ranked rows (the selected one flagged), the empty message and the hint.
     ///
     /// Every text is elided with the frame's metrics to the panel's content
@@ -3017,7 +3212,7 @@ impl<M: TextMetrics + Clone> App<M> {
         let layout = self.overlay_layout();
         let metrics = self.state.metrics();
         let content_width = (layout.rect.width - 2.0 * OVERLAY_TEXT_MARGIN).max(0.0);
-        let overlay = &self.quick_open;
+        let overlay = &self.picker.overlay;
         let total = overlay.items().len();
         let filtered = overlay.len();
         let count = format!("{filtered}/{total}");
@@ -3052,7 +3247,7 @@ impl<M: TextMetrics + Clone> App<M> {
                     .map_or(0.0, |detail| metrics.run_advance(detail));
                 let label_budget = (content_width - marker_width - gap - detail_width).max(0.0);
                 OverlayRowPaint {
-                    label: elide(&item.label, label_budget, metrics),
+                    label: overlay_label(self.picker.kind, item, label_budget, metrics),
                     detail,
                     selected: selected == Some(start + offset),
                     y: layout.rect.y
@@ -3068,11 +3263,12 @@ impl<M: TextMetrics + Clone> App<M> {
             // lie or overlap the footer, so the query row and hint stand alone.
             None
         } else if filtered == 0 {
-            Some(if overlay.query().is_empty() {
-                "No recent files".to_string()
-            } else {
-                "No matching files".to_string()
-            })
+            Some(
+                self.picker
+                    .kind
+                    .empty_message(!overlay.query().is_empty())
+                    .to_string(),
+            )
         } else {
             None
         };
@@ -3088,7 +3284,7 @@ impl<M: TextMetrics + Clone> App<M> {
             footer_y: layout.rect.y + layout.rect.height
                 - OVERLAY_PADDING
                 - metrics.line_height().max(0.0),
-            footer: elide(OVERLAY_FOOTER, content_width, metrics),
+            footer: elide(self.picker.kind.footer(), content_width, metrics),
         }
     }
 
@@ -3219,7 +3415,7 @@ impl<M: TextMetrics + Clone> App<M> {
             lines,
             find,
             status: Some(self.status_paint()),
-            overlay: self.quick_open.is_open().then(|| self.overlay_paint()),
+            overlay: self.picker.overlay.is_open().then(|| self.overlay_paint()),
             sheet: self.sheet.as_ref().map(|sheet| self.sheet_paint(sheet)),
         }
     }
@@ -3421,6 +3617,49 @@ fn elide<M: TextMetrics>(text: &str, budget: f32, metrics: &M) -> String {
     out
 }
 
+/// The label one overlay row paints.
+///
+/// Quick-open labels elide as a whole. An outline row's leading indentation is
+/// capped at a third of the budget and the heading text gets the rest, so a
+/// deep level in a narrow window shows some of its text instead of only spaces
+/// and `…` (F-AR-003). The result never exceeds `budget`.
+fn overlay_label<M: TextMetrics>(
+    kind: PickerKind,
+    item: &ListItem,
+    budget: f32,
+    metrics: &M,
+) -> String {
+    if kind != PickerKind::Outline {
+        return elide(&item.label, budget, metrics);
+    }
+    let indent_len = item.label.len() - item.label.trim_start_matches(' ').len();
+    let (indent, text) = item.label.split_at(indent_len);
+    let indent = fit_prefix(indent, budget / 3.0, metrics);
+    let indent_width = metrics.run_advance(&indent);
+    format!(
+        "{indent}{}",
+        elide(text, (budget - indent_width).max(0.0), metrics)
+    )
+}
+
+/// The longest prefix of `text` whose advance fits `budget`, whole chars only.
+fn fit_prefix<M: TextMetrics>(text: &str, budget: f32, metrics: &M) -> String {
+    if !budget.is_finite() || budget <= 0.0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut width = 0.0;
+    for ch in text.chars() {
+        let advance = metrics.advance(ch);
+        if width + advance > budget {
+            break;
+        }
+        out.push(ch);
+        width += advance;
+    }
+    out
+}
+
 /// One message for a settings change's warnings, or `None` when there are none.
 fn warning_message(warnings: &[ConfigWarning]) -> Option<String> {
     if warnings.is_empty() {
@@ -3459,6 +3698,8 @@ pub enum ShellAction {
     Settings,
     /// Open quick open (Ctrl+P).
     QuickOpen,
+    /// Open the outline (Ctrl+Shift+O).
+    Outline,
 }
 
 /// The shell shortcut a key press is, if any (Ctrl without Alt).
@@ -3472,6 +3713,7 @@ pub fn shell_shortcut(key: KeyEvent) -> Option<ShellAction> {
     match key.key {
         Key::Char('s' | 'S') if key.modifiers.shift => Some(ShellAction::SaveAs),
         Key::Char('s' | 'S') => Some(ShellAction::Save),
+        Key::Char('o' | 'O') if key.modifiers.shift => Some(ShellAction::Outline),
         Key::Char('o' | 'O') => Some(ShellAction::Open),
         Key::Char('c' | 'C') => Some(ShellAction::Copy),
         Key::Char('x' | 'X') => Some(ShellAction::Cut),
@@ -3660,30 +3902,31 @@ pub fn link_click_opens(modifiers: Modifiers) -> bool {
 enum ModalLayer {
     /// The settings sheet: the topmost layer.
     Sheet,
-    /// The quick-open list overlay.
-    QuickOpen,
+    /// The list overlay: quick open or the outline (one slot).
+    Picker,
 }
 
 /// The modal layer that owns `event`, if any.
 ///
 /// The single routing table (F-TR-005): the sheet is topmost, so it owns every
-/// modal event before quick open - editor input and quick open's own events
-/// alike (the sheet drops the latter). With the sheet closed, quick open's
-/// events go to the overlay (which opens the list or is a no-op when closed)
-/// and editor input goes to it while it is open.
-fn modal_target(event: &Event, sheet_open: bool, overlay_open: bool) -> Option<ModalLayer> {
+/// modal event before the list overlay - editor input and the overlay's own
+/// events alike (the sheet drops the latter). With the sheet closed, the
+/// overlay's events go to it (which opens, switches or is a no-op) and editor
+/// input goes to it while it is open. Quick open and the outline share the one
+/// overlay layer; whichever page is open owns the keyboard.
+fn modal_target(event: &Event, sheet_open: bool, picker_open: bool) -> Option<ModalLayer> {
     let overlay_event = event.is_overlay_event();
     if sheet_open && (modal_captures(event) || overlay_event) {
         return Some(ModalLayer::Sheet);
     }
-    if overlay_event || (overlay_open && modal_captures(event)) {
-        return Some(ModalLayer::QuickOpen);
+    if overlay_event || (picker_open && modal_captures(event)) {
+        return Some(ModalLayer::Picker);
     }
     None
 }
 
-/// Whether a modal overlay (the settings sheet or quick open) takes this event
-/// before the editor.
+/// Whether a modal overlay (the settings sheet or the list overlay) takes this
+/// event before the editor.
 ///
 /// Both are modal for editor input - keys, text, composition, clipboard,
 /// mouse, scrolling and find-bar commands - while the file lifecycle (resize,

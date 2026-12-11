@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-12] unit | KU-win-032 outline overlay accepted
+- Outline picker (Ctrl+Shift+O) from block headings with marker-stripped text, level indentation, filtering and jump-to-heading. Marker-start jumps and a pid-dependent test fixed after review. 1,025 tests.
+
 ## [2026-12-11] unit | KU-win-031 quick open accepted
 - Reusable list overlay, Ctrl+P quick open, persisted MRU recent files, overlay painting (type-checked). Stale reopen selection and recents-clobbering saves fixed after review. 986 tests.
 

@@ -106,6 +106,8 @@ KU-win-030 applied readable width as a centered layout column: an inset threaded
 
 KU-win-031 added quick open (Ctrl+P) on a reusable list overlay with a documented subsequence filter, plus persisted recent files (deduped, MRU, capped) and overlay painting (type-checked only). Review found a stale selection after reopening the overlay and a coalesced settings save that could clobber recents; both were fixed with repro tests. [S30]
 
+KU-win-032 added the outline overlay (Ctrl+Shift+O): headings extracted from the block index with marker-stripped display text, level indentation, shared filtering, and jump-to-heading that scrolls the caret into view. Review found jumps landed before the heading markers and a pid-dependent quick-open test; both were fixed. [S31]
+
 ## Sources
 [S1] Local: `/tmp/opencode/kbench` benchmark run (Rust 1.94, gcc 13.3, this machine); `/tmp/opencode/md4c`
 [S2] Local: windows/crates/kern-core; .swarm/units/KU-win-001/reconciliation.md
@@ -137,3 +139,4 @@ KU-win-031 added quick open (Ctrl+P) on a reusable list overlay with a documente
 [S28] Local: windows/crates/kern-shell/src/status.rs; windows/crates/kern-view/src/state.rs; .swarm/units/KU-win-029/reconciliation.md
 [S29] Local: windows/crates/kern-layout/src/{layout,engine,hit}.rs; .swarm/units/KU-win-030/reconciliation.md
 [S30] Local: windows/crates/kern-shell/src/{overlay,config,app}.rs; .swarm/units/KU-win-031/reconciliation.md
+[S31] Local: windows/crates/kern-shell/src/outline.rs; .swarm/units/KU-win-032/reconciliation.md

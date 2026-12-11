@@ -52,4 +52,5 @@ Goal: a Windows-native WYSIWYG Markdown editor that is the fastest WYSIWYG Markd
 | KU-win-028 | Settings sheet + runtime switching: painted overlay, modal keys, apply/persist | accepted (ed8cdda) |
 | KU-win-029 | Link handling + status line: link_at, Ctrl+click open, status fields, viewport strip | accepted (6990695) |
 | KU-win-030 | Readable-width insets: centered column, wrap width, hit-test line.x fix | accepted (074e708) |
-| KU-win-031 | Quick open + list overlay + recent files | accepted |
+| KU-win-031 | Quick open + list overlay + recent files | accepted (6b652e2) |
+| KU-win-032 | Outline overlay: heading extraction, indented list, jump-to-heading | accepted |

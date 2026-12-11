@@ -149,7 +149,11 @@ fn reopening_after_a_filter_starts_at_the_first_row() {
         .collect();
     let mut app = app_with_recents(&paths);
     app.handle(Event::QuickOpenRequested);
-    type_query(&mut app, "row-09");
+    // `row-09.md`, not `row-09`: the filter haystack includes the directory
+    // detail, whose scratch path embeds the process id. A pid containing a `9`
+    // completes `row-09` from `row-00.md` + the directory, matching every row;
+    // no `.md` follows the pid, so the extension keeps the query unique.
+    type_query(&mut app, "row-09.md");
     assert_eq!(app.quick_open().unwrap().filtered(), [9]);
     press(&mut app, Key::Escape);
     assert!(app.quick_open().is_none());

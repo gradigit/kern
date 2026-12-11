@@ -2,7 +2,7 @@
 //! the selection and accept/cancel.
 //!
 //! [`ListOverlay`] is the reusable headless part of every picker (quick open
-//! today; an outline or command list later): it owns no geometry and draws
+//! and the outline today; a command list later): it owns no geometry and draws
 //! nothing, it only decides *which* items are visible, in what order, and which
 //! one is selected. The app turns it into an `OverlayPaint` for the painter.
 //!
@@ -24,7 +24,9 @@
 //!    early match - a file name over its directory - comes first);
 //! 2. the label's character length (shorter names first);
 //! 3. the label (Unicode order);
-//! 4. the id (the final tie-break, so the order is total and deterministic).
+//! 4. the id (the final tie-break, so the order is total and deterministic -
+//!    a caller whose ids are decimal offsets must zero-pad them, as the
+//!    outline does, or `"16"` sorts before `"8"`).
 //!
 //! An **empty query shows every item in input order** (the caller's order - for
 //! quick open, most recent first - is not re-sorted). A query with no matches

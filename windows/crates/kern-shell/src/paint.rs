@@ -247,8 +247,8 @@ pub struct SheetPaint {
     pub footer: String,
 }
 
-/// The generic list overlay (quick open) drawn over the editor and the find
-/// strip, below the settings sheet.
+/// The generic list overlay (quick open, the outline) drawn over the editor
+/// and the find strip, below the settings sheet.
 ///
 /// Like the sheet it is a pure overlay: the editor keeps its layout underneath.
 /// Every text is already elided to the panel by the app, and every row carries
@@ -351,8 +351,8 @@ pub struct PaintPlan {
     pub find: Option<FindStrip>,
     /// The status line, when it is shown (it always is today).
     pub status: Option<StatusPaint>,
-    /// The list overlay (quick open), when it is open: drawn over the editor
-    /// and the find strip, under the settings sheet.
+    /// The list overlay (quick open or the outline), when it is open: drawn
+    /// over the editor and the find strip, under the settings sheet.
     pub overlay: Option<OverlayPaint>,
     /// The settings sheet overlay, when it is open.
     pub sheet: Option<SheetPaint>,

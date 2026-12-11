@@ -223,15 +223,11 @@ unsafe extern "system" fn wndproc(
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let modifiers = modifiers();
-            // While the find bar or the settings sheet is open it owns the
-            // keys the editor keymap does not bind (Escape, Enter, Tab...), so
-            // the app sees them before DefWindowProc would swallow them.
-            let modal_open = with_host(hwnd, |host| {
-                host.app.settings_open()
-                    || host.app.find().is_some()
-                    || host.app.quick_open().is_some()
-            })
-            .unwrap_or(false);
+            // While the find bar or a modal overlay is open it owns the keys
+            // the editor keymap does not bind (Escape, Enter, Tab...), so the
+            // app sees them before DefWindowProc would swallow them.
+            let modal_open =
+                with_host(hwnd, |host| host.app.keyboard_modal_open()).unwrap_or(false);
             // Letters only reach the keymap as Ctrl or Alt chords (never as
             // AltGr, whose text arrives through WM_CHAR); plain letters must
             // arrive as WM_CHAR text or they insert twice.
@@ -489,7 +485,7 @@ unsafe extern "system" fn wndproc(
                 let over_link = with_host(hwnd, |host| {
                     // Modal overlays capture the keyboard and the mouse:
                     // links under them are not clickable.
-                    if host.app.settings_open() || host.app.quick_open().is_some() {
+                    if host.app.modal_open() {
                         return false;
                     }
                     let mut point = POINT::default();
@@ -1256,17 +1252,14 @@ unsafe fn position_composition_window(hwnd: HWND) {
     ImmReleaseContext(hwnd, context);
 }
 
-/// Whether a modal overlay (the settings sheet or quick open) is open in
+/// Whether a modal overlay (the settings sheet or the list overlay) is open in
 /// `hwnd`'s app.
 ///
 /// # Safety
 ///
 /// `hwnd` must be a live window.
 unsafe fn modal_open(hwnd: HWND) -> bool {
-    with_host(hwnd, |host| {
-        host.app.settings_open() || host.app.quick_open().is_some()
-    })
-    .unwrap_or(false)
+    with_host(hwnd, |host| host.app.modal_open()).unwrap_or(false)
 }
 
 /// Discard the IME's live composition so its text cannot commit later.

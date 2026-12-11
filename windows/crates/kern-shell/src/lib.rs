@@ -19,6 +19,7 @@ pub mod encoding;
 pub mod file;
 pub mod ime;
 pub mod metrics;
+pub mod outline;
 pub mod overlay;
 pub mod paint;
 pub mod settings_sheet;
@@ -48,6 +49,7 @@ pub use encoding::{
 pub use file::{write_atomic, write_atomic_bytes};
 pub use ime::{ImeMessage, ImeState, ImeTransition};
 pub use metrics::{ConfigMetrics, TabbedMetrics};
+pub use outline::{outline_items, outline_rows, OutlineItem, EMPTY_HEADING};
 pub use overlay::{ListItem, ListOverlay};
 pub use paint::{
     Color, FindStrip, HitSpan, LinePaint, OverlayPaint, OverlayRowPaint, PaintPlan, Painter,

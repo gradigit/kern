@@ -785,10 +785,10 @@ impl Painter for GdiPainter<'_> {
                 }
             }
             if let Some(overlay) = &plan.overlay {
-                // Quick open: a secondary surface with the same fill/frame as
-                // the sheet, one layer under it. The query row is the header,
-                // the selected row the selection fill, the detail
-                // right-aligned.
+                // The list overlay (quick open or the outline): a secondary
+                // surface with the same fill/frame as the sheet, one layer
+                // under it. The query row is the header, the selected row the
+                // selection fill, the detail right-aligned.
                 let panel = RECT {
                     left: overlay.rect.x.round() as i32,
                     top: overlay.rect.y.round() as i32,
