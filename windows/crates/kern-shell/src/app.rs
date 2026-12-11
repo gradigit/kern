@@ -109,6 +109,7 @@
 use std::cell::Cell;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use kern_core::DisplayKind;
 use kern_view::{
@@ -125,6 +126,7 @@ use crate::encoding::{
     decode_file, detect_line_ending, encode, encode_with_encoding, normalize_line_endings,
     DecodedFile, Encoding, FileMeta,
 };
+use crate::latency::{LatencyLog, Phase};
 use crate::metrics::ConfigMetrics;
 use crate::outline::outline_rows;
 use crate::overlay::{ListItem, ListOverlay};
@@ -271,6 +273,64 @@ pub enum Event {
 }
 
 impl Event {
+    /// Static name of this event, for the latency log (and diagnostics).
+    ///
+    /// One fixed word per variant, so the log's `event` column can only ever
+    /// hold this vocabulary - never document text, a path or a query.
+    fn name(&self) -> &'static str {
+        match self {
+            Event::Key(_) => "key",
+            Event::Text(_) => "text",
+            Event::Composition(_) => "composition",
+            Event::DpiChanged(_) => "dpi_changed",
+            Event::Resize { .. } => "resize",
+            Event::Wheel(_) => "wheel",
+            Event::Mouse(_) => "mouse",
+            Event::LinkClick { .. } => "link_click",
+            Event::Clipboard(_) => "clipboard",
+            Event::Focus(_) => "focus",
+            Event::ScrollBar(_) => "scrollbar",
+            Event::Copy => "copy",
+            Event::Cut => "cut",
+            Event::Paste => "paste",
+            Event::FindOpen => "find_open",
+            Event::FindClose => "find_close",
+            Event::FindQueryChanged(_) => "find_query_changed",
+            Event::FindToggleReplace => "find_toggle_replace",
+            Event::FindReplaceChanged(_) => "find_replace_changed",
+            Event::FindReplaceOne => "find_replace_one",
+            Event::FindReplaceAll => "find_replace_all",
+            Event::FindNext => "find_next",
+            Event::FindPrev => "find_prev",
+            Event::Save => "save",
+            Event::Saved => "saved",
+            Event::SaveFailed(_) => "save_failed",
+            Event::OpenRequested => "open_requested",
+            Event::OpenPath(_) => "open_path",
+            Event::Open(_) => "open",
+            Event::OpenDiscarding(_) => "open_discarding",
+            Event::SaveAsRequested => "save_as_requested",
+            Event::SaveAsPath(_) => "save_as_path",
+            Event::Close => "close",
+            Event::CloseConfirmed(_) => "close_confirmed",
+            Event::Quit => "quit",
+            Event::SettingsChanged(_) => "settings_changed",
+            Event::SettingsOpen => "settings_open",
+            Event::SettingsClose => "settings_close",
+            Event::SettingsMove(_) => "settings_move",
+            Event::SettingsAdjust(_) => "settings_adjust",
+            Event::SettingsActivate => "settings_activate",
+            Event::QuickOpenRequested => "quick_open_requested",
+            Event::OutlineRequested => "outline_requested",
+            Event::CommandPaletteRequested => "command_palette_requested",
+            Event::ClearRecentFiles => "clear_recent_files",
+            Event::OverlayQueryChanged(_) => "overlay_query_changed",
+            Event::OverlayMove(_) => "overlay_move",
+            Event::OverlayAccept => "overlay_accept",
+            Event::OverlayCancel => "overlay_cancel",
+        }
+    }
+
     /// Whether this is one of the list overlay's dedicated events (not editor
     /// input and not file lifecycle).
     ///
@@ -640,6 +700,9 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
     config_read_only: bool,
     /// The colors the paint plan resolves from.
     palette: Palette,
+    /// The opt-in latency log (`KERN_LATENCY_LOG`): `None` is the default and
+    /// costs one branch per instrumented phase.
+    latency: Option<LatencyLog>,
 }
 
 /// Vertical padding of the find strip around one line of text.
@@ -870,6 +933,7 @@ impl<M: TextMetrics + Clone> App<M> {
             config: Config::default(),
             config_read_only: false,
             palette: Palette::default(),
+            latency: None,
         }
     }
 
@@ -899,6 +963,14 @@ impl<M: TextMetrics + Clone> App<M> {
     /// opens, repaired for display; its original bytes are kept until the
     /// first save of an edit.
     pub fn open_path(&mut self, path: impl AsRef<Path>) -> std::io::Result<()> {
+        let start = self.latency_start();
+        let result = self.open_path_inner(path);
+        self.latency_record("open_file", Phase::Open, start);
+        result
+    }
+
+    /// [`open_path`](Self::open_path) without the latency wrapper.
+    fn open_path_inner(&mut self, path: impl AsRef<Path>) -> std::io::Result<()> {
         let path = path.as_ref();
         let bytes = std::fs::read(path)?;
         let decoded = decode_file(&bytes);
@@ -918,6 +990,7 @@ impl<M: TextMetrics + Clone> App<M> {
     /// embedder calling it directly must repaint and retitle (the next
     /// [`App::handle`] also reports the title and scrollbar changes).
     pub fn open_text(&mut self, path: PathBuf, text: &str) {
+        let start = self.latency_start();
         let decoded = DecodedFile {
             text: normalize_line_endings(text),
             meta: FileMeta {
@@ -927,6 +1000,7 @@ impl<M: TextMetrics + Clone> App<M> {
             repaired: false,
         };
         self.open_decoded(path, decoded, Some(text.as_bytes().to_vec()));
+        self.latency_record("open_text", Phase::Open, start);
     }
 
     /// Install a decoded document and the bytes it came from.
@@ -1284,6 +1358,43 @@ impl<M: TextMetrics + Clone> App<M> {
         self.palette = palette;
     }
 
+    // -- latency log -------------------------------------------------------
+
+    /// Attach (or detach) the opt-in latency log.
+    ///
+    /// The log is a diagnostic instrument: attaching one never changes what
+    /// the app does, only what it records (see [`crate::latency`]).
+    pub fn with_latency_log(mut self, log: Option<LatencyLog>) -> Self {
+        self.latency = log;
+        self
+    }
+
+    /// Attach or detach the latency log on a live app.
+    pub fn set_latency_log(&mut self, log: Option<LatencyLog>) {
+        self.latency = log;
+    }
+
+    /// The attached latency log, if any.
+    pub fn latency_log(&self) -> Option<&LatencyLog> {
+        self.latency.as_ref()
+    }
+
+    /// Start an instrumented section: `None`, with no clock read, when the
+    /// log is disabled.
+    fn latency_start(&self) -> Option<Instant> {
+        self.latency.as_ref().map(|_| Instant::now())
+    }
+
+    /// Record a section unless the log is disabled.
+    ///
+    /// `start` is the [`Instant`] taken when the section began; rows nest and
+    /// are inclusive, so a caller must not sum them across phases.
+    fn latency_record(&self, event: &'static str, phase: Phase, start: Option<Instant>) {
+        if let (Some(log), Some(start)) = (&self.latency, start) {
+            log.record(event, phase, start.elapsed());
+        }
+    }
+
     /// Install `config` without saving it: the host loads the file at
     /// startup and applies it here (a user change is
     /// [`Event::SettingsChanged`], which does save).
@@ -1355,6 +1466,7 @@ impl<M: TextMetrics + Clone> App<M> {
     /// untouched. The status line and the find strip are measured in line
     /// heights, so the editor viewport is re-applied with the new metrics.
     pub fn set_metrics(&mut self, metrics: M) -> EditOutcome {
+        let start = self.latency_start();
         let mut outcome = self.state.set_metrics(metrics);
         // The status line and the find strip are measured in line heights:
         // their new heights change how much of the client is the editor.
@@ -1363,6 +1475,7 @@ impl<M: TextMetrics + Clone> App<M> {
             .apply(Command::SetViewportHeight(self.editor_viewport_height()));
         outcome.layout_rebuilt |= resize.layout_rebuilt;
         outcome.viewport_changed |= resize.viewport_changed;
+        self.latency_record("metrics", Phase::Layout, start);
         outcome
     }
 
@@ -1375,7 +1488,28 @@ impl<M: TextMetrics + Clone> App<M> {
     /// [`Event::SettingsActivate`]): every other event is metrics-agnostic,
     /// and the constructors, painting and accessors stay available for any
     /// metrics (a shaping test double, a replay).
+    ///
+    /// With a latency log attached this also records one `event` row for the
+    /// whole dispatch; it never changes the returned effects. The event row is
+    /// inclusive of the phase rows recorded inside it (see
+    /// [`crate::latency`]).
     pub fn handle(&mut self, event: Event) -> Vec<Effect>
+    where
+        M: ConfigMetrics,
+    {
+        if self.latency.is_none() {
+            return self.handle_event(event);
+        }
+        let name = event.name();
+        let start = Instant::now();
+        let effects = self.handle_event(event);
+        self.latency_record(name, Phase::Event, Some(start));
+        effects
+    }
+
+    /// [`handle`](Self::handle) without the latency wrapper: the dispatch
+    /// itself.
+    fn handle_event(&mut self, event: Event) -> Vec<Effect>
     where
         M: ConfigMetrics,
     {
@@ -1436,9 +1570,8 @@ impl<M: TextMetrics + Clone> App<M> {
                     // The buffer convention is LF: an IME or automation commit
                     // with CRLF/CR must not make a clean document disagree with
                     // the file a save writes.
-                    let outcome = self
-                        .state
-                        .apply(Command::Insert(normalize_line_endings(&text)));
+                    let outcome =
+                        self.apply_edit(Command::Insert(normalize_line_endings(&text)), "text");
                     self.note_outcome(outcome, &mut effects);
                 }
             }
@@ -1463,7 +1596,7 @@ impl<M: TextMetrics + Clone> App<M> {
                 // everything but does not make the width unknown.
                 let mut changed = false;
                 if width.is_finite() && width > 0.0 && width != self.state.width() {
-                    self.state.apply(Command::SetWidth(width));
+                    self.apply_layout(Command::SetWidth(width), "width");
                     changed = true;
                 }
                 if height.is_finite() && height >= 0.0 && self.set_client_height(height) {
@@ -1704,8 +1837,10 @@ impl<M: TextMetrics + Clone> App<M> {
             // One layout: the new metrics and the new inset are staged before
             // the single sync, so a change touching both does not re-wrap
             // twice.
+            let start = self.latency_start();
             self.state
                 .reconfigure(metrics, self.readable_width_px(config.readable_width));
+            self.latency_record("reconfigure", Phase::Layout, start);
         }
         if metrics_changed {
             // The status row and find strip are measured in line heights:
@@ -1826,7 +1961,7 @@ impl<M: TextMetrics + Clone> App<M> {
             Some(action) => self.run_shell_action(action, effects),
             None => {
                 if let Some(command) = keymap(key) {
-                    let outcome = self.state.apply(command);
+                    let outcome = self.apply_edit(command, "key");
                     self.note_outcome(outcome, effects);
                 }
             }
@@ -1883,6 +2018,23 @@ impl<M: TextMetrics + Clone> App<M> {
             }
             _ => {}
         }
+    }
+
+    /// One editor command, timed as an `edit` row when the log is enabled.
+    fn apply_edit(&mut self, command: Command, event: &'static str) -> EditOutcome {
+        let start = self.latency_start();
+        let outcome = self.state.apply(command);
+        self.latency_record(event, Phase::Edit, start);
+        outcome
+    }
+
+    /// One explicit layout sync, timed as a `layout` row when the log is
+    /// enabled.
+    fn apply_layout(&mut self, command: Command, event: &'static str) -> EditOutcome {
+        let start = self.latency_start();
+        let outcome = self.state.apply(command);
+        self.latency_record(event, Phase::Layout, start);
+        outcome
     }
 
     /// Re-derive the dirty flag after a document change and request a repaint
@@ -1954,10 +2106,13 @@ impl<M: TextMetrics + Clone> App<M> {
             CompositionEvent::Commit(text) => {
                 let text = normalize_line_endings(&text);
                 if self.state.composition().is_some() {
-                    self.state.commit_composition_with(&text)
+                    let start = self.latency_start();
+                    let outcome = self.state.commit_composition_with(&text);
+                    self.latency_record("composition", Phase::Edit, start);
+                    outcome
                 } else {
                     // The result string is trusted text even without a start.
-                    self.state.apply(Command::Insert(text))
+                    self.apply_edit(Command::Insert(text), "composition")
                 }
             }
             CompositionEvent::Cancel => self.state.cancel_composition(),
@@ -2239,7 +2394,7 @@ impl<M: TextMetrics + Clone> App<M> {
         if !payload.is_empty() {
             effects.push(Effect::SetClipboard(payload));
         }
-        let outcome = self.state.apply(Command::DeleteSelection);
+        let outcome = self.apply_edit(Command::DeleteSelection, "cut");
         self.note_outcome(outcome, effects);
     }
 
@@ -2249,9 +2404,7 @@ impl<M: TextMetrics + Clone> App<M> {
         let Some(text) = text else {
             return;
         };
-        let outcome = self
-            .state
-            .apply(Command::InsertPaste(normalize_line_endings(&text)));
+        let outcome = self.apply_edit(Command::InsertPaste(normalize_line_endings(&text)), "paste");
         self.note_outcome(outcome, effects);
     }
 
@@ -2373,9 +2526,10 @@ impl<M: TextMetrics + Clone> App<M> {
         if self.find.is_none() {
             return;
         }
-        let outcome = self
-            .state
-            .apply(Command::SetViewportHeight(self.editor_viewport_height()));
+        let outcome = self.apply_layout(
+            Command::SetViewportHeight(self.editor_viewport_height()),
+            "find_strip",
+        );
         self.note_outcome(outcome, effects);
     }
 
@@ -2385,9 +2539,10 @@ impl<M: TextMetrics + Clone> App<M> {
         let Some(find) = self.find.take() else {
             return;
         };
-        let outcome = self
-            .state
-            .apply(Command::SetViewportHeight(self.editor_viewport_height()));
+        let outcome = self.apply_layout(
+            Command::SetViewportHeight(self.editor_viewport_height()),
+            "find_strip",
+        );
         self.note_outcome(outcome, effects);
         // The saved selection is only meaningful in the document it was taken
         // from. After an edit its raw offsets can cover different text, so it
@@ -2408,6 +2563,13 @@ impl<M: TextMetrics + Clone> App<M> {
     /// a non-empty one searches the cached haystack, which is refilled only
     /// after a document edit.
     fn set_find_query(&mut self, text: String, effects: &mut Vec<Effect>) {
+        let start = self.latency_start();
+        self.set_find_query_inner(text, effects);
+        self.latency_record("find_query", Phase::Find, start);
+    }
+
+    /// [`set_find_query`](Self::set_find_query) without the latency wrapper.
+    fn set_find_query_inner(&mut self, text: String, effects: &mut Vec<Effect>) {
         if self.find.is_none() {
             return;
         }
@@ -2513,6 +2675,13 @@ impl<M: TextMetrics + Clone> App<M> {
     /// CRLF pair is replaced as matched. Afterwards the selection covers the
     /// replaced region and the active match is the first match after it.
     fn replace_one(&mut self, effects: &mut Vec<Effect>) {
+        let start = self.latency_start();
+        self.replace_one_inner(effects);
+        self.latency_record("replace_one", Phase::Find, start);
+    }
+
+    /// [`replace_one`](Self::replace_one) without the latency wrapper.
+    fn replace_one_inner(&mut self, effects: &mut Vec<Effect>) {
         if self
             .find
             .as_ref()
@@ -2562,10 +2731,13 @@ impl<M: TextMetrics + Clone> App<M> {
             Caret::before(replacement.range.start),
             Caret::after(replacement.range.end),
         ));
-        let outcome = self.state.apply(Command::ReplaceRange {
-            range: replacement.range,
-            text: replacement.text,
-        });
+        let outcome = self.apply_edit(
+            Command::ReplaceRange {
+                range: replacement.range,
+                text: replacement.text,
+            },
+            "replace_one_apply",
+        );
         self.note_outcome(outcome, effects);
         self.state.set_selection(Selection::new(
             Caret::before(inserted.start),
@@ -2583,6 +2755,13 @@ impl<M: TextMetrics + Clone> App<M> {
     /// The status reports what actually happened (an identity replacement is
     /// no edit and keeps the selection).
     fn replace_all(&mut self, effects: &mut Vec<Effect>) {
+        let start = self.latency_start();
+        self.replace_all_inner(effects);
+        self.latency_record("replace_all", Phase::Find, start);
+    }
+
+    /// [`replace_all`](Self::replace_all) without the latency wrapper.
+    fn replace_all_inner(&mut self, effects: &mut Vec<Effect>) {
         let Some(find) = &self.find else {
             return;
         };
@@ -2598,7 +2777,10 @@ impl<M: TextMetrics + Clone> App<M> {
         let query = find.state.query().clone();
         let replacement = find.replace.clone();
         let count = find.state.match_count();
-        let outcome = self.state.apply(Command::ReplaceAll { query, replacement });
+        let outcome = self.apply_edit(
+            Command::ReplaceAll { query, replacement },
+            "replace_all_apply",
+        );
         self.note_outcome(outcome, effects);
         let find = self.find.as_mut().expect("checked above");
         find.last_replacement = None;
@@ -2614,6 +2796,13 @@ impl<M: TextMetrics + Clone> App<M> {
 
     /// Select the next (`next`) or previous match, wrapping.
     fn find_step(&mut self, next: bool, effects: &mut Vec<Effect>) {
+        let start = self.latency_start();
+        self.find_step_inner(next, effects);
+        self.latency_record("find_step", Phase::Find, start);
+    }
+
+    /// [`find_step`](Self::find_step) without the latency wrapper.
+    fn find_step_inner(&mut self, next: bool, effects: &mut Vec<Effect>) {
         let caret = self.state.caret().offset;
         let Some(find) = &mut self.find else {
             return;
@@ -2642,6 +2831,18 @@ impl<M: TextMetrics + Clone> App<M> {
     /// Recompute the find matches after the document changed, keeping the
     /// active match when its exact range still exists.
     fn refresh_find(&mut self) {
+        // No find bar: there is nothing to refresh, and a no-op row would only
+        // add noise to every document change.
+        if self.find.is_none() {
+            return;
+        }
+        let start = self.latency_start();
+        self.refresh_find_inner();
+        self.latency_record("find_refresh", Phase::Find, start);
+    }
+
+    /// [`refresh_find`](Self::refresh_find) without the latency wrapper.
+    fn refresh_find_inner(&mut self) {
         let Some(find) = &mut self.find else {
             return;
         };
@@ -2681,9 +2882,10 @@ impl<M: TextMetrics + Clone> App<M> {
         let height = height.max(0.0);
         let changed = height != self.client_height;
         self.client_height = height;
-        let viewport = self
-            .state
-            .apply(Command::SetViewportHeight(self.editor_viewport_height()));
+        let viewport = self.apply_layout(
+            Command::SetViewportHeight(self.editor_viewport_height()),
+            "viewport",
+        );
         changed || viewport.viewport_changed
     }
 
@@ -2751,6 +2953,13 @@ impl<M: TextMetrics + Clone> App<M> {
     /// original bytes unchanged when they are kept, so a plain Ctrl+S never
     /// rewrites a file the user did not edit.
     fn begin_save(&mut self, path: PathBuf, effects: &mut Vec<Effect>) {
+        let start = self.latency_start();
+        self.begin_save_inner(path, effects);
+        self.latency_record("save", Phase::Save, start);
+    }
+
+    /// [`begin_save`](Self::begin_save) without the latency wrapper.
+    fn begin_save_inner(&mut self, path: PathBuf, effects: &mut Vec<Effect>) {
         if self.pending_save.is_some() {
             // One write in flight: the confirmation of the first one decides.
             return;
@@ -3416,6 +3625,14 @@ impl<M: TextMetrics + Clone> App<M> {
     /// empty document still paints one caret line - an editor always shows
     /// where typing will go.
     pub fn paint_plan(&self) -> PaintPlan {
+        let start = self.latency_start();
+        let plan = self.build_paint_plan();
+        self.latency_record("paint_plan", Phase::Decoration, start);
+        plan
+    }
+
+    /// [`paint_plan`](Self::paint_plan) without the latency wrapper.
+    fn build_paint_plan(&self) -> PaintPlan {
         let layout = self.state.layout();
         let viewport = self.state.viewport();
         let top = viewport.top;

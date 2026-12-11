@@ -110,6 +110,8 @@ KU-win-032 added the outline overlay (Ctrl+Shift+O): headings extracted from the
 
 KU-win-033 added the command palette (Ctrl+Shift+P): a static command registry with a context predicate, a third picker page, filtering over labels/details, and an exhaustive dispatch that reuses the shortcut entry points. Review found a chord-typed query could select the wrong command and several test assertions were non-discriminating; both were fixed. [S32]
 
+KU-win-034 added the bring-up readiness packet: an opt-in latency log (versioned CSV, static fields, no clock when disabled), a `shell-bench` binary with four rows and a variance gate, `windows/benchmarks/` claim rules and template, and a rewritten `BRING-UP.md`. Review found a Major parallel test flake and several latency-log honesty issues; all were fixed (0 failures in 25 repeated runs after). [S33]
+
 ## Sources
 [S1] Local: `/tmp/opencode/kbench` benchmark run (Rust 1.94, gcc 13.3, this machine); `/tmp/opencode/md4c`
 [S2] Local: windows/crates/kern-core; .swarm/units/KU-win-001/reconciliation.md
@@ -143,3 +145,4 @@ KU-win-033 added the command palette (Ctrl+Shift+P): a static command registry w
 [S30] Local: windows/crates/kern-shell/src/{overlay,config,app}.rs; .swarm/units/KU-win-031/reconciliation.md
 [S31] Local: windows/crates/kern-shell/src/outline.rs; .swarm/units/KU-win-032/reconciliation.md
 [S32] Local: windows/crates/kern-shell/src/commands.rs; .swarm/units/KU-win-033/reconciliation.md
+[S33] Local: windows/crates/kern-shell/src/latency.rs; windows/benchmarks; .swarm/units/KU-win-034/reconciliation.md

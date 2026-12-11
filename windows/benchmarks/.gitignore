@@ -1,0 +1,4 @@
+# Raw benchmark reports and claim drafts are local: attach them to a claims row instead.
+reports/
+claims.md
+baseline*.json

@@ -1,78 +1,346 @@
-# Windows bring-up checklist
+# Windows bring-up
 
-Everything in `windows/` is headless-tested on Linux and type-checked for `x86_64-pc-windows-gnu`, but the Win32 host has never run on Windows. This is the exact validation sequence for a Windows machine.
+Status: everything in `windows/` builds and is tested headlessly on Linux, and
+the whole workspace type-checks for `x86_64-pc-windows-gnu` - but the Win32 host
+has **never run on Windows**. This document is the validation sequence for the
+first Windows machine: what to run, what to expect, what is a known limitation
+instead of a bug, and how to capture evidence.
+
+Read `windows/benchmarks/README.md` before writing down any performance number:
+headless numbers are not Windows claims.
+
+## What shipped (validate all of it)
+
+- Native Win32 host: one window, GDI painting, vertical scrollbar, keyboard and
+  mouse input, IME, per-monitor DPI.
+- File lifecycle: open/save/save-as, atomic writes, save-point dirty flag,
+  close prompts, recent files.
+- File fidelity: UTF-8, UTF-8 with BOM, UTF-16 LE/BE and Latin-1; LF, CRLF and
+  CR line endings preserved on save.
+- Editing: caret/selection, motions, undo/redo, word-wise deletes, paste
+  normalization, find bar with smart-case search, next/prev with wrap, replace
+  one and replace all (one undo step).
+- Settings: Ctrl+, opens a painted settings sheet (theme, font size, tab width,
+  readable width), applied immediately and persisted on close to
+  `%APPDATA%\Kern\config.json`.
+- Navigation: quick open over recent files (Ctrl+P), outline (Ctrl+Shift+O),
+  command palette (Ctrl+Shift+P), all one overlay slot.
+- Links and status line: Ctrl+click opens http/https/mailto; other schemes are
+  refused with a message; the status row shows path, dirty marker, line:column,
+  selection, encoding and line ending.
+- Packaging: portable zip with icon, version resource and SHA-256.
 
 ## 0. Prerequisites
+
 - Windows 10/11 x64.
 - Rust stable with the MSVC toolchain: `rustup default stable-msvc`.
-- Visual Studio Build Tools with "Desktop development with C++" (linker + `rc.exe`).
-- Optional: `windres` (MSYS2) if you want to check the GNU target.
-- PowerShell 5+.
+- Visual Studio Build Tools with "Desktop development with C++" (linker and
+  `rc.exe`; without `rc.exe` the exe has no icon/version resource and packaging
+  refuses it).
+- PowerShell 5.1+.
+- Optional: the GNU target for the cross-check
+  (`rustup target add x86_64-pc-windows-gnu`).
+- Optional: CJK input methods for the IME section, and a second monitor with a
+  different scaling for the DPI section.
 
-## 1. Build
+## 1. Build, test, lint
+
+From `windows/`:
+
 ```powershell
-cd windows
 cargo build --release
 cargo test --workspace --no-fail-fast
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
 ```
-Expected: build succeeds and tests pass. The only known flake is the timing-sensitive `kern-bench cli_contract` test; rerun it alone if it fails under load.
 
-Cross-check (from Linux or Windows with the GNU target):
-```bash
+Cross-check (any host with the GNU target installed):
+
+```powershell
 cargo check --workspace --target x86_64-pc-windows-gnu
 ```
 
+Expected: build and tests pass, clippy and fmt are clean. One known flake
+under load, excluded from Windows CI and fixed by rerunning: `kern-bench
+cli_contract` (timing-sensitive). The old pid-dependent quick-open test was
+fixed in KU-win-032; the `shell_bench` fixture race was fixed in KU-win-034's
+fix round - if either fails now, it is a bug: capture it (section 12) before
+retrying.
+
+The packaged smoke script runs the same sequence plus a launch check (from
+`windows/`):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\smoke-windows.ps1
+```
+
+It builds, tests, launches `kern-shell.exe` with `stress-test.md`, expects the
+window to stay up for 3 s, closes it through `WM_CLOSE` and expects exit code 0
+(`-SkipLaunch` for a headless session). It ends with `SMOKE OK`.
+
 ## 2. Launch
+
+From `windows/` (as in section 1):
+
 ```powershell
 .\target\release\kern-shell.exe ..\test-fixtures\stress-test.md
+.\target\release\kern-shell.exe ..\test-fixtures\native-editor-benchmark.md
 ```
-(Also try `native-editor-benchmark.md` for the 3.8 MB stress case.)
 
-Expected: a window opens with the Markdown rendered WYSIWYG-style (monospace GDI for now), caret visible, title `stress-test.md - Kern`.
+(No argument starts an untitled document.)
 
-## 3. Editing matrix
-- Type text; Enter; Backspace; Delete; arrow keys; Home/End; PageUp/PageDown; Ctrl+Z/Ctrl+Y.
-- Select with mouse drag, shift-click, double-click word, triple-click line; Ctrl+C/X/V.
-- Find: Ctrl+F, type a query, Enter/Shift+Enter, Escape.
-- Replace: Ctrl+H, Tab between fields, Alt+R (one), Alt+A (all); verify one Ctrl+Z restores everything after replace-all.
-- Scroll with the wheel and the scrollbar.
+Expected: a window opens, the Markdown is painted WYSIWYG-style (GDI
+monospace for now; hidden Markdown markers revealed at the caret line), the
+caret is visible, the status line is at the bottom, and the title is
+`stress-test.md - Kern`. The 3.8 MB fixture must open without a visible stall
+and scroll smoothly.
 
-## 4. File matrix
-- Open via dialog (Ctrl+O), Save (Ctrl+S), Save As.
-- Dirty indicator: edit -> `*` in title; undo back to saved -> no `*`; close with unsaved edits -> Yes/No/Cancel prompt (test all three).
-- Encodings: open a UTF-8 file, a UTF-8-BOM file, a UTF-16 LE file, and a CRLF file; save each unmodified and confirm the bytes are unchanged (`certutil -hashfile` before/after).
-- Edit + save a UTF-16 file; confirm it stays UTF-16.
-- Open a malformed/binary file; confirm the documented warning/lossy-save path.
+## 3. Editing matrix (keyboard)
 
-## 5. IME (CJK keyboard required)
-- Type Japanese/Chinese/Korean with the IME: composition underline visible, commit inserts once (no doubling), Escape cancels, Enter commits.
-- Compose in an empty new document (the first composition must be visible).
-- Switch IME while a composition is live.
+In a scratch document:
 
-## 6. DPI
-- Run at 100%, 150%, 200%; move the window between monitors with different scaling.
-- Text, caret, selection, and the find strip must stay aligned and the caret visible.
+- [ ] Type text, Enter, Backspace, Delete, Tab.
+- [ ] Arrows, Home/End (soft line), Ctrl+Home/End (document), PageUp/PageDown.
+- [ ] Ctrl+Left/Right (words), Ctrl+Backspace/Delete (delete words).
+- [ ] Ctrl+A, then typing replaces the selection.
+- [ ] Ctrl+Z undo, Ctrl+Y and Ctrl+Shift+Z redo; undo past the save point clears
+      the dirty marker, redo sets it again.
+- [ ] Undo across an open: the history belongs to the new document only.
+- [ ] Edit a heading line: the markers (`#`, `**`, `` ` ``) appear on the caret
+      line and hide again when it moves.
+- [ ] Task list, table, quote and fenced code render as their block forms.
 
-## 7. Packaging
+## 4. Mouse
+
+- [ ] Click places the caret; drag selects; Shift+click extends; double-click
+      selects a word; triple-click selects a line.
+- [ ] Clicking the status row or find strip does not move the caret into the
+      document.
+- [ ] Wheel scrolls; the scrollbar thumb drags and tracks; PageUp/PageDown on
+      the scrollbar match the keyboard.
+- [ ] Drag past the viewport edge scrolls while selecting.
+
+## 5. Clipboard
+
+- [ ] Ctrl+C/Ctrl+X put plain text on the clipboard (paste into Notepad to
+      verify); Ctrl+V inserts, with CRLF and CR normalized to LF.
+- [ ] Copy with a collapsed selection does not wipe the clipboard.
+- [ ] Paste a large block; undo is one step.
+
+## 6. Find / replace
+
+- [ ] Ctrl+F opens the strip and focuses the query; the viewport shrinks.
+- [ ] Type a query: matches are counted, Enter/Shift+Enter walk them with wrap,
+      the active match is highlighted and scrolled into view.
+- [ ] Smart case: `Foo` is case-sensitive, `foo` is not.
+- [ ] Ctrl+H shows the replacement row; Tab switches fields; Alt+R replaces
+      one; Alt+A replaces all; one Ctrl+Z restores a replace-all.
+- [ ] Replace-all on a capped match list is refused with a message.
+- [ ] Editing while the bar is open refreshes the match count.
+- [ ] Escape restores the selection from before the bar opened (when the
+      document did not change) and restores the viewport height.
+- [ ] Ctrl+Backspace edits the query word; Escape with focus in the editor
+      still closes the bar.
+
+## 7. Pickers: quick open, outline, command palette
+
+- [ ] Ctrl+P lists the recent files (newest first, deduped). Type to filter;
+      Up/Down/PageUp/PageDown move; Enter opens the selected file (dirty guard
+      applies); Escape closes.
+- [ ] Open a file: it becomes the first recent file. Open the same file again:
+      no duplicate. Restart: the list persisted (`%APPDATA%\Kern\config.json`).
+- [ ] Ctrl+Shift+O lists the document headings, indented; filtering; Enter jumps
+      the caret to the heading and scrolls it into view.
+- [ ] Ctrl+Shift+P opens the palette; every row's chord text matches the real
+      shortcut; Enter runs the selected command exactly like its shortcut.
+      Quit from the palette prompts when dirty.
+- [ ] Page switching: with quick open showing, Ctrl+Shift+O replaces it (one
+      list, query reset), and the reverse.
+- [ ] Stacking: open the find bar, then a picker (find loses focus but stays
+      open); open Ctrl+, above the picker; Escape unwinds one layer at a time.
+- [ ] Ctrl+Shift+O is the outline, not an alias of Ctrl+O.
+- [ ] Ctrl+O without Shift still opens the file dialog.
+- [ ] Rows are keyboard-only (see limitations): clicking a row does nothing.
+
+## 8. Settings sheet
+
+- [ ] Ctrl+, opens the sheet; Up/Down/Tab move; Left/Right and `-`/`+` change;
+      Enter advances; Escape closes.
+- [ ] Theme cycles Light/Dark/High Contrast and repaints immediately.
+- [ ] Font size changes re-wrap the document immediately.
+- [ ] Tab width changes tab stops.
+- [ ] Readable width centers the column at 96 DPI and keeps its apparent width
+      at 150% DPI.
+- [ ] Changes persist after restart (config file written on close).
+- [ ] Ctrl+S/Ctrl+Shift+S/Ctrl+O still work under the sheet; Ctrl+F and the
+      pickers do not.
+- [ ] A config written by a newer version shows the read-only warning and is
+      never overwritten.
+- [ ] Corrupt `config.json`: the app starts with defaults (and possibly a
+      warning) instead of failing.
+
+## 9. Links and status line
+
+- [ ] Ctrl+click an `https://` link opens the default browser; `mailto:` opens
+      the mail client.
+- [ ] Ctrl+click a `file:` or `javascript:` link: refused, with a status
+      message, nothing launched.
+- [ ] Plain click on a link just places the caret.
+- [ ] The status row updates line/column, selection count, encoding and line
+      ending as you move and edit; the dirty `*` tracks the save point.
+- [ ] Long paths are elided in the middle, not clipped at the right edge.
+
+## 10. IME (CJK keyboard)
+
+- [ ] Composition shows the provisional string (underline) and commits once -
+      no doubled text.
+- [ ] Escape cancels a composition; Enter commits it.
+- [ ] Compose in an empty new document (the first composition must be
+      visible).
+- [ ] Switch IME in the middle of a composition.
+- [ ] Composition while the settings sheet or a picker is open is dropped, not
+      inserted into the document after the overlay closes.
+- [ ] IME text in the find query field behaves (the fields are app-drawn).
+
+## 11. DPI
+
+- [ ] Run at 100%, 150% and 200%: text, caret, selection, find strip, status
+      line and overlays stay aligned.
+- [ ] Move the window between monitors with different scaling: the font and
+      layout rescale, the caret stays visible.
+- [ ] Set a readable width, then change DPI: the column keeps its apparent
+      width.
+
+## 12. Files, encodings, close prompts
+
+Fixtures to create: UTF-8, UTF-8 with BOM, UTF-16 LE, UTF-16 BE, Latin-1, LF,
+CRLF, CR, mixed endings, and a malformed/binary file.
+
+- [ ] Open each; the status line shows the encoding and line ending.
+- [ ] Save each **unmodified**: the bytes are unchanged
+      (`certutil -hashfile <file> SHA256` before/after).
+- [ ] Edit and save a UTF-16 file: it stays UTF-16. Edit and save a CRLF file:
+      it stays CRLF.
+- [ ] Latin-1 with a character outside Latin-1: the status shows UTF-8 and the
+      save upgrades rather than loses it.
+- [ ] Malformed/binary file: it opens repaired, and saving warns that the
+      repaired text replaces the original bytes.
+- [ ] Dirty lifecycle: edit -> `*` in the title; undo to the saved text -> no
+      `*`; edit while a save is in flight -> stays dirty after the save
+      completes.
+- [ ] Close with unsaved edits: Save / Discard / Cancel all behave (Save closes
+      only after the write succeeds; a failed write keeps the window open with
+      an error).
+- [ ] `WM_QUERYENDSESSION` (logoff/shutdown) shows the same prompt.
+- [ ] Open another file while dirty: the discard prompt appears.
+- [ ] Save As while a save is in flight: the path moves only after the second
+      write succeeds.
+- [ ] Open a path that does not exist / is unreadable: an error box, the
+      previous document stays.
+
+## 13. Packaging
+
+From `windows/`:
+
 ```powershell
-.\windows\scripts\package-windows.ps1
+powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 ```
-- Inspect the zip contents and SHA-256.
-- Confirm the exe has the icon and version info in Explorer properties.
-- Run the packaged exe from a clean folder.
 
-## 8. Smoke + benchmark
+- [ ] `target\package\Kern-<version>-windows-x64.zip` and its `.sha256` exist.
+- [ ] The zip contains `kern-shell.exe`, `LICENSE`, `README.md`, `USAGE.md`.
+- [ ] Explorer properties of the exe show the Kern icon and version info.
+- [ ] Extract to a clean folder and run: the app starts, opens a file from the
+      command line, and saves.
+- [ ] SmartScreen warns on first run (unsigned - expected).
+
+## 14. Benchmarks and the latency log
+
+Headless rows (same numbers as on Linux, but record this machine):
+
 ```powershell
-powershell -ExecutionPolicy Bypass -File windows\scripts\smoke-windows.ps1
+# PowerShell 5.1's `>` writes UTF-16: use cmd's redirection (or Out-File -Encoding utf8)
+cmd /c "cargo run -p kern-bench --release -- --json > kern-bench.json"
+cmd /c "cargo run -p kern-shell --bin shell-bench --release -- --json > shell-bench.json"
 ```
-- For a latency record, use the `KERN_LATENCY_LOG` mechanism documented in the bench crate and keep the machine on AC power with a fixed refresh rate.
 
-## 9. Known gaps (not regressions)
-- Renderer is GDI monospace M0: no DirectWrite shaping, no images/math/Mermaid (widgets paint as `U+FFFC`), strikethrough not painted.
-- No settings UI, theme/dark mode, outline, or tabs.
-- Find strip is keyboard-only (no child EDIT control).
-- No installer/signing.
+These are headless numbers even on Windows (MockMetrics, no GDI): useful for a
+baseline on this machine, never for a Windows performance claim. `shell-bench`
+prints `variance_gate` and `claim_safe`; it exits 1 when the gate fails (a
+single run is never gate-safe) and reports `cv_pct: null` rather than a fake
+zero. The host-side numbers come from the latency log:
+
+```powershell
+$env:KERN_LATENCY_LOG = "C:\kern-latency.csv"
+.\target\release\kern-shell.exe ..\test-fixtures\native-editor-benchmark.md
+# verify the probe actually captured something before trusting it:
+Get-Item C:\kern-latency.csv | Select-Object Length, LastWriteTime
+```
+
+Format: a `# kern-latency v1` header, a `monotonic_us,event,phase,dur_us`
+column line, a nesting note, then rows for the instrumented phases (`event`,
+`open`, `edit`, `layout`, `find`, `decoration`, `save`). `monotonic_us` is the
+end of a section in microseconds (start = value - `dur_us`), not wall clock, and
+continues from the last timestamp in the file across sequential launches.
+Rows are inclusive: the `event` row contains the phase rows of that event, so
+never sum rows across phases. Fields are static names only (no path, query or
+document text). The file is append-only and capped at 8 MiB: at the cap it
+writes `# capped` and stops (it does not rotate under a running instance);
+rename or truncate it to start a fresh log. Keep one logging instance at a
+time. Unset the variable to turn it off.
+
+An unopenable path (typo, missing directory, permissions) is reported on
+stderr and the app runs without a log - which is why the `Get-Item` check
+above matters. The host attaches the log at startup; the GDI paint and present
+themselves are not instrumented yet (the paint-plan construction is, as
+`decoration`).
+
+To turn the log into a probe: exercise one scenario, note the wall-clock time
+of each step in a scratch file, close the app, and copy the CSV next to your
+notes. Rows are diagnostic unless the machine is quiet (see the packet's claim
+rules).
+
+## Known limitations (NOT regressions)
+
+- Renderer is GDI monospace: no DirectWrite shaping or font picker; one font.
+- Images, math and Mermaid are not rendered (widgets paint as a placeholder);
+  some inline chrome (e.g. strikethrough) is not painted yet.
+- One document per window: no tabs, no split view, no drag-and-drop open.
+- No "new document" command: the app starts untitled and opening replaces it.
+- The find fields and the picker rows are keyboard-only: the find strip is
+  app-drawn (no native EDIT control) and the overlay lists do not take mouse
+  clicks.
+- No menu bar; the command palette is the command surface.
+- Custom palettes are not persisted (built-in themes are).
+- Bidi/RTL text is logical order only: no visual RTL caret movement.
+- No accessibility tree (UIA) or screen-reader support.
+- Portable zip only: no installer, no code signing.
+- Latin-1 is a fallback decode: a save can upgrade it to UTF-8.
 - No cross-editor benchmark numbers on Windows yet.
 
-## 10. Reporting back
-Capture: Windows build, DPI, IME, the exact command, a screenshot, and the full console output. File issues with the failing command and the expected vs actual behavior so they can be added as regression tests.
+Anything outside this list that fails is a bring-up bug: capture it, do not
+explain it away as "known".
+
+## Capturing probe data
+
+For every failure or surprise, record:
+
+1. Windows build (`winver`), CPU/RAM/GPU, DPI scaling, monitor setup.
+2. Keyboard layout and IME in use.
+3. The exact command that launched the app, and the path + bytes of the file
+   (or a minimal reproduction file).
+4. What you did, step by step, and what you expected vs what happened.
+5. A screenshot of the window (before and after if it changed).
+6. The full console output, if any - start the exe from PowerShell so
+   stderr is visible.
+7. The latency log CSV (section 14) and `%APPDATA%\Kern\config.json` if the
+   issue involves timing or settings.
+8. Whether it reproduces after a restart, and on a second DPI.
+
+Keep the raw files together in one folder named after the issue.
+
+## Filing issues
+
+File one issue per distinct failure with: the title as the observable symptom,
+the environment list from above, the reproduction steps, expected vs actual,
+and the attached screenshot/log. If a headless test can express it, say so -
+every reported bug should become a regression test.

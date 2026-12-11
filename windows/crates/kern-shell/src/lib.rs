@@ -19,6 +19,7 @@ pub mod config;
 pub mod encoding;
 pub mod file;
 pub mod ime;
+pub mod latency;
 pub mod metrics;
 pub mod outline;
 pub mod overlay;
@@ -51,6 +52,10 @@ pub use encoding::{
 };
 pub use file::{write_atomic, write_atomic_bytes};
 pub use ime::{ImeMessage, ImeState, ImeTransition};
+pub use latency::{
+    setup, setup_from_env, LatencyLog, LatencySetup, Phase, DEFAULT_SIZE_CAP, LATENCY_CAP_MARKER,
+    LATENCY_COLUMNS, LATENCY_HEADER, LATENCY_LOG_ENV, LATENCY_NESTING_NOTE,
+};
 pub use metrics::{ConfigMetrics, TabbedMetrics};
 pub use outline::{outline_items, outline_rows, OutlineItem, EMPTY_HEADING};
 pub use overlay::{ListItem, ListOverlay};

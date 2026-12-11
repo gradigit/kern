@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-12] unit | KU-win-034 bring-up packet accepted
+- Opt-in latency log, shell-bench rows with a variance gate, benchmark claims rules/template, rewritten BRING-UP. Major parallel test flake and latency-log honesty issues fixed after review. 1,079 tests; interactive Windows run still pending.
+
 ## [2026-12-12] unit | KU-win-033 command palette accepted
 - Static command registry with context predicates, Ctrl+Shift+P picker page, and exhaustive dispatch reusing shortcut entry points. Chord-selection ranking and non-discriminating tests fixed after review. 1,045 tests.
 

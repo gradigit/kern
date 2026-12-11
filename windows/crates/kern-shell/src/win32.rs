@@ -71,6 +71,7 @@ use crate::config::{config_path, Config};
 use crate::file::write_atomic_bytes;
 use crate::gdi::{wide, GdiBrushes, GdiFont, GdiPainter};
 use crate::ime::{ImeMessage, ImeState, ImeTransition};
+use crate::latency::setup_from_env;
 use crate::metrics::TabbedMetrics;
 use crate::paint::Painter;
 use crate::theme::Palette;
@@ -751,7 +752,17 @@ unsafe fn create_host(hwnd: HWND) -> bool {
     let width = (client.right - client.left) as f32;
     let height = (client.bottom - client.top) as f32;
     let palette = Palette::for_choice(config.theme);
-    let app = App::new(metrics, width.max(1.0), height.max(1.0)).with_loaded_config(loaded);
+    // Opt-in latency log: KERN_LATENCY_LOG names the file. Attached before any
+    // event is dispatched so the first open is measured too. An unusable path
+    // is reported on stderr (visible from a console) and the app runs without
+    // a log - a diagnostic must never block startup.
+    let latency = setup_from_env();
+    if let Some(error) = &latency.error {
+        eprintln!("kern-shell: latency log disabled: {error}");
+    }
+    let app = App::new(metrics, width.max(1.0), height.max(1.0))
+        .with_loaded_config(loaded)
+        .with_latency_log(latency.log);
     let title = wide(&app.title());
     let scroll = app.scroll_metrics();
     // The brushes live as long as the window: a failed allocation aborts the
