@@ -19,6 +19,7 @@ pub mod encoding;
 pub mod file;
 pub mod ime;
 pub mod metrics;
+pub mod overlay;
 pub mod paint;
 pub mod settings_sheet;
 pub mod status;
@@ -35,9 +36,10 @@ pub use app::{
     MouseEvent, MouseKind, ScrollBarEvent, ScrollMetrics, ShellAction, ALLOWED_LINK_SCHEMES,
 };
 pub use config::{
-    config_path, config_path_for, Config, ConfigWarning, LoadedConfig, Platform, CONFIG_DIR_NAME,
-    CONFIG_DIR_NAME_WINDOWS, CONFIG_FILE_NAME, CONFIG_VERSION, DEFAULT_FONT_SIZE,
-    DEFAULT_TAB_WIDTH, MAX_FONT_SIZE, MAX_TAB_WIDTH, MIN_FONT_SIZE, MIN_TAB_WIDTH,
+    config_path, config_path_for, recent_key, Config, ConfigWarning, LoadedConfig, Platform,
+    CONFIG_DIR_NAME, CONFIG_DIR_NAME_WINDOWS, CONFIG_FILE_NAME, CONFIG_VERSION, DEFAULT_FONT_SIZE,
+    DEFAULT_TAB_WIDTH, MAX_FONT_SIZE, MAX_RECENT_FILES, MAX_TAB_WIDTH, MIN_FONT_SIZE,
+    MIN_TAB_WIDTH,
 };
 pub use encoding::{
     decode, decode_file, detect_line_ending, encode, encode_with_encoding, DecodedFile, Encoding,
@@ -46,9 +48,10 @@ pub use encoding::{
 pub use file::{write_atomic, write_atomic_bytes};
 pub use ime::{ImeMessage, ImeState, ImeTransition};
 pub use metrics::{ConfigMetrics, TabbedMetrics};
+pub use overlay::{ListItem, ListOverlay};
 pub use paint::{
-    Color, FindStrip, HitSpan, LinePaint, PaintPlan, Painter, SelectionSpan, SheetPaint,
-    SheetRowPaint, StatusPaint, Style, TextRun,
+    Color, FindStrip, HitSpan, LinePaint, OverlayPaint, OverlayRowPaint, PaintPlan, Painter,
+    SelectionSpan, SheetPaint, SheetRowPaint, StatusPaint, Style, TextRun,
 };
 pub use settings_sheet::{SettingsRow, SettingsSheet};
 pub use status::{caret_line_column, elide_middle, range_chars, StatusInfo, STATUS_PATH_BUDGET};

@@ -9,9 +9,14 @@
 //!   "theme": "dark",
 //!   "font_size": 16.0,
 //!   "tab_width": 4,
-//!   "readable_width": null
+//!   "readable_width": null,
+//!   "recent_files": ["C:\\notes\\todo.md"]
 //! }
 //! ```
+//!
+//! `recent_files` is quick open's source list. It is an additive field: a file
+//! without it loads with an empty list (the struct's `serde(default)`), older
+//! builds ignore it as an unknown key, and the schema version does not change.
 //!
 //! Loading never fails: a missing file is the defaults, and an unreadable or
 //! malformed one is the defaults plus a recorded [`ConfigWarning`] (the app
@@ -72,6 +77,11 @@ pub const MIN_TAB_WIDTH: usize = 1;
 /// The largest accepted tab width.
 pub const MAX_TAB_WIDTH: usize = 32;
 
+/// How many recent files are kept (quick open's list).
+///
+/// The list is most-recent-first; a new entry beyond this drops the oldest.
+pub const MAX_RECENT_FILES: usize = 20;
+
 /// The user settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -94,6 +104,28 @@ pub struct Config {
     /// when it does not fit) and wraps at the scaled width. Only a finite
     /// positive length is a column; anything else normalizes to `None`.
     pub readable_width: Option<f32>,
+    /// Recently opened or saved files, most recent first (quick open's list).
+    ///
+    /// Stored as display strings (a path that is not valid Unicode is stored
+    /// lossily). Entries are deduped by [`recent_key`], capped at
+    /// [`MAX_RECENT_FILES`] and never dropped for being missing from disk - a
+    /// file on an unmounted drive comes back with the drive. Quick open filters
+    /// the list by existence when it opens, not here.
+    ///
+    /// Identity is **lexical, not canonical** (a documented deviation from
+    /// "dedupe by canonical path"): [`recent_key`] unifies separators, drops a
+    /// trailing separator and lowercases on Windows, but never touches the
+    /// filesystem. `notes/a.md` and `/abs/notes/a.md` (or `notes/./a.md`), a
+    /// symlink and its target, or an 8.3 short name and its long name can
+    /// therefore be separate entries. Canonicalizing is I/O, fails for files
+    /// that are gone and returns `\\?\` verbatim paths that should be neither
+    /// displayed nor reopened, so it is deliberately not done here.
+    ///
+    /// **Privacy:** this is a plaintext record of every file opened or saved,
+    /// full local paths included, inside a config users may sync or share.
+    /// [`Event::ClearRecentFiles`](crate::Event::ClearRecentFiles) forgets
+    /// them; the settings sheet has no row for it yet.
+    pub recent_files: Vec<String>,
 }
 
 impl Default for Config {
@@ -104,6 +136,7 @@ impl Default for Config {
             font_size: DEFAULT_FONT_SIZE,
             tab_width: DEFAULT_TAB_WIDTH,
             readable_width: None,
+            recent_files: Vec::new(),
         }
     }
 }
@@ -210,8 +243,11 @@ pub struct LoadedConfig {
 impl Config {
     /// The settings with every field inside its accepted range.
     ///
-    /// Values are clamped (never rejected) and the readable width is dropped
-    /// when it is not a finite positive length; each change is reported.
+    /// Values are clamped (never rejected), the readable width is dropped
+    /// when it is not a finite positive length and the recent files are
+    /// deduped (first occurrence wins, so the most recent stays first), with
+    /// empty entries dropped and the list capped; each scalar change is
+    /// reported as a warning, the recents cleanup is silent.
     pub fn normalized(self) -> (Self, Vec<ConfigWarning>) {
         let mut warnings = Vec::new();
         let mut config = self;
@@ -237,6 +273,7 @@ impl Config {
                 config.readable_width = None;
             }
         }
+        config.recent_files = normalize_recent_files(std::mem::take(&mut config.recent_files));
         (config, warnings)
     }
 
@@ -316,6 +353,7 @@ impl Config {
         field!("font_size", config.font_size);
         field!("tab_width", config.tab_width);
         field!("readable_width", config.readable_width);
+        field!("recent_files", config.recent_files);
         config
     }
 
@@ -354,6 +392,82 @@ impl Config {
         json.push('\n');
         json
     }
+
+    /// Record `path` as the most recent file: it moves to the front (deduped
+    /// by [`recent_key`], so a different case or separator spelling of the
+    /// same file is not a second entry) and the list is capped at
+    /// [`MAX_RECENT_FILES`].
+    ///
+    /// Returns whether the list changed; an empty path is ignored. The file
+    /// is recorded whether or not it exists - quick open decides what to
+    /// offer.
+    pub fn remember_recent(&mut self, path: &Path) -> bool {
+        let display = path.to_string_lossy().into_owned();
+        if display.is_empty() {
+            return false;
+        }
+        let key = recent_key(&display);
+        let before = self.recent_files.clone();
+        self.recent_files
+            .retain(|existing| recent_key(existing) != key);
+        self.recent_files.insert(0, display);
+        self.recent_files.truncate(MAX_RECENT_FILES);
+        self.recent_files != before
+    }
+}
+
+/// The identity a recent file is deduped by.
+///
+/// Separators are unified to `/` (a path can be written with either on both
+/// platforms, and a query types either), a trailing separator is dropped
+/// (except after a drive or for a bare root), and on Windows letters are
+/// lowercased because its paths are case-insensitive. Unix paths keep their
+/// case: `Notes.md` and `notes.md` are different files there.
+///
+/// This is lexical: `.`/`..` segments, relative vs absolute forms, verbatim
+/// prefixes, symlinks and short names are not resolved (see
+/// [`Config::recent_files`] for why canonicalization is not done here).
+pub fn recent_key(path: &str) -> String {
+    recent_key_for(path, Platform::current())
+}
+
+/// [`recent_key`] for an explicit platform (the selection is testable on any
+/// host).
+fn recent_key_for(path: &str, platform: Platform) -> String {
+    let mut unified: String = path
+        .chars()
+        .map(|ch| if ch == '\\' { '/' } else { ch })
+        .collect();
+    while unified.len() > 1 && unified.ends_with('/') && !unified.ends_with(":/") {
+        unified.pop();
+    }
+    match platform {
+        Platform::Windows => unified.to_lowercase(),
+        Platform::Unix => unified,
+    }
+}
+
+/// Dedupe (first occurrence wins), drop empties and cap a recent-file list.
+fn normalize_recent_files(files: Vec<String>) -> Vec<String> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut kept = Vec::new();
+    for file in files {
+        if kept.len() == MAX_RECENT_FILES {
+            // A hand-edited file can be far over the cap: stop working as
+            // soon as the kept list is full.
+            break;
+        }
+        if file.is_empty() {
+            continue;
+        }
+        let key = recent_key(&file);
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        kept.push(file);
+    }
+    kept
 }
 
 /// Clamp a font size, mapping non-finite values to the default.
@@ -527,9 +641,111 @@ mod tests {
         assert_eq!(config.font_size, DEFAULT_FONT_SIZE);
         assert_eq!(config.tab_width, DEFAULT_TAB_WIDTH);
         assert_eq!(config.readable_width, None);
+        assert_eq!(config.recent_files, Vec::<String>::new());
         let (normalized, warnings) = config.clone().normalized();
         assert_eq!(normalized, config);
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn recent_files_round_trip_and_are_optional_in_the_file() {
+        // A file written before recents existed loads with an empty list.
+        let old: Config = serde_json::from_str(r#"{"version":1,"theme":"dark"}"#)
+            .expect("an old settings document is valid");
+        assert_eq!(old.recent_files, Vec::<String>::new());
+        // The list survives a save/load round trip, order included.
+        let config = Config {
+            recent_files: vec!["/notes/b.md".to_string(), "/notes/a.md".to_string()],
+            ..Config::default()
+        };
+        let json = config.to_json();
+        let back: Config = serde_json::from_str(&json).expect("round trip parses");
+        assert_eq!(back, config);
+        // And an unknown future field still does not break the parse.
+        let future: Config = serde_json::from_str(r#"{"recent_files":["/x"],"from_the_future":1}"#)
+            .expect("unknown fields are ignored");
+        assert_eq!(future.recent_files, vec!["/x".to_string()]);
+    }
+
+    #[test]
+    fn remember_recent_is_mru_deduped_and_capped() {
+        let mut config = Config::default();
+        assert!(!config.remember_recent(Path::new("")), "empty is ignored");
+        assert!(config.remember_recent(Path::new("/notes/a.md")));
+        assert!(config.remember_recent(Path::new("/notes/b.md")));
+        assert_eq!(config.recent_files, ["/notes/b.md", "/notes/a.md"]);
+        // Re-opening a file moves it to the front instead of duplicating it.
+        assert!(config.remember_recent(Path::new("/notes/a.md")));
+        assert_eq!(config.recent_files, ["/notes/a.md", "/notes/b.md"]);
+        // The same file spelled again changes nothing.
+        assert!(!config.remember_recent(Path::new("/notes/a.md")));
+        assert_eq!(config.recent_files, ["/notes/a.md", "/notes/b.md"]);
+        // The oldest entries fall off the cap.
+        for index in 0..MAX_RECENT_FILES + 3 {
+            config.remember_recent(Path::new(&format!("/notes/{index}.md")));
+        }
+        assert_eq!(config.recent_files.len(), MAX_RECENT_FILES);
+        assert_eq!(
+            config.recent_files.first().map(String::as_str),
+            Some("/notes/22.md")
+        );
+        assert!(
+            !config.recent_files.iter().any(|file| file == "/notes/a.md"),
+            "the oldest was dropped"
+        );
+    }
+
+    #[test]
+    fn recent_key_unifies_separators_and_follows_platform_case() {
+        // Separators are the same path on every platform.
+        assert_eq!(
+            recent_key_for(r"C:\notes\todo.md", Platform::Unix),
+            recent_key_for("C:/notes/todo.md", Platform::Unix)
+        );
+        // A trailing separator is not a different file...
+        assert_eq!(
+            recent_key_for("/notes/", Platform::Unix),
+            recent_key_for("/notes", Platform::Unix)
+        );
+        // ...but a root stays a root.
+        assert_eq!(recent_key_for("/", Platform::Unix), "/");
+        assert_eq!(recent_key_for("C:/", Platform::Windows), "c:/");
+        // Windows paths are case-insensitive; Unix paths are not.
+        assert_eq!(
+            recent_key_for(r"C:\Notes\TODO.md", Platform::Windows),
+            recent_key_for(r"c:\notes\todo.md", Platform::Windows)
+        );
+        assert_ne!(
+            recent_key_for("/notes/TODO.md", Platform::Unix),
+            recent_key_for("/notes/todo.md", Platform::Unix)
+        );
+    }
+
+    #[test]
+    fn normalization_cleans_loaded_recents() {
+        let config = Config {
+            recent_files: vec![
+                "/a.md".to_string(),
+                "".to_string(),
+                "/a.md".to_string(),
+                "/b.md".to_string(),
+            ],
+            ..Config::default()
+        };
+        let (config, warnings) = config.normalized();
+        assert_eq!(config.recent_files, ["/a.md", "/b.md"]);
+        assert!(warnings.is_empty(), "the cleanup is silent");
+        // A hand-edited file far over the cap is cut, first entries kept.
+        let many: Vec<String> = (0..MAX_RECENT_FILES + 5)
+            .map(|index| format!("/{index}.md"))
+            .collect();
+        let (config, _) = Config {
+            recent_files: many,
+            ..Config::default()
+        }
+        .normalized();
+        assert_eq!(config.recent_files.len(), MAX_RECENT_FILES);
+        assert_eq!(config.recent_files[0], "/0.md");
     }
 
     #[test]

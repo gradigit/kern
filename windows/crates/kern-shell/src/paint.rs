@@ -247,6 +247,57 @@ pub struct SheetPaint {
     pub footer: String,
 }
 
+/// The generic list overlay (quick open) drawn over the editor and the find
+/// strip, below the settings sheet.
+///
+/// Like the sheet it is a pure overlay: the editor keeps its layout underneath.
+/// Every text is already elided to the panel by the app, and every row carries
+/// its window-space position, so a painter only fills and draws.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayPaint {
+    /// The panel rectangle in window pixels.
+    pub rect: Rect,
+    /// The query row's top edge in window pixels.
+    pub query_y: f32,
+    /// The query text (elided to the panel, marker and count included).
+    pub query: String,
+    /// The count text, right-aligned on the query row: `filtered/total`.
+    ///
+    /// Formatted once here so the painter and the plan cannot disagree about
+    /// what is drawn.
+    pub count: String,
+    /// How many items match the query.
+    pub filtered_count: usize,
+    /// How many items the overlay holds in total.
+    pub total_count: usize,
+    /// The visible rows, top to bottom (the selected one is flagged).
+    pub rows: Vec<OverlayRowPaint>,
+    /// The message drawn in place of rows when none are shown (no matches, or
+    /// no items at all).
+    pub empty_message: Option<String>,
+    /// The hint line's top edge in window pixels.
+    pub footer_y: f32,
+    /// The hint line at the bottom of the panel.
+    pub footer: String,
+}
+
+/// One row of the list overlay: the item's label, its detail and whether it is
+/// the selected row.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayRowPaint {
+    /// The item's primary text (elided to its share of the row).
+    pub label: String,
+    /// The item's secondary text, right-aligned (elided; `None` when the item
+    /// has none or nothing fits).
+    pub detail: Option<String>,
+    /// Whether this row is selected (the overlay's focus).
+    pub selected: bool,
+    /// Top edge in window pixels.
+    pub y: f32,
+    /// Row height in pixels: one line of text plus the gap below it.
+    pub height: f32,
+}
+
 /// One row of the settings sheet: a label, its current value and whether it is
 /// the selected row.
 #[derive(Debug, Clone, PartialEq)]
@@ -300,6 +351,9 @@ pub struct PaintPlan {
     pub find: Option<FindStrip>,
     /// The status line, when it is shown (it always is today).
     pub status: Option<StatusPaint>,
+    /// The list overlay (quick open), when it is open: drawn over the editor
+    /// and the find strip, under the settings sheet.
+    pub overlay: Option<OverlayPaint>,
     /// The settings sheet overlay, when it is open.
     pub sheet: Option<SheetPaint>,
 }

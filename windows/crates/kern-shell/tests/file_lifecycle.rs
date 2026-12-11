@@ -8,7 +8,7 @@
 mod common;
 
 use common::{app, app_with, key, key_with, scratch, type_text};
-use kern_shell::{shell_shortcut, App, CloseChoice, Discard, Effect, Event, ShellAction};
+use kern_shell::{shell_shortcut, App, CloseChoice, Config, Discard, Effect, Event, ShellAction};
 use kern_view::{Key, KeyEvent, MockMetrics, Modifiers};
 
 fn ctrl(key: Key) -> KeyEvent {
@@ -326,6 +326,11 @@ fn closing_an_untitled_document_with_save_asks_for_a_path() {
         vec![
             Effect::SetTitle("close-save-as.md - Kern".into()),
             Effect::Repaint,
+            // The saved path joins the recent files, persisted immediately.
+            Effect::SaveConfig(Config {
+                recent_files: vec![path.to_string_lossy().into_owned()],
+                ..Config::default()
+            }),
             Effect::Close
         ]
     );

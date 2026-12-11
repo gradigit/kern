@@ -784,6 +784,66 @@ impl Painter for GdiPainter<'_> {
                     RestoreDC(self.dc, clipped);
                 }
             }
+            if let Some(overlay) = &plan.overlay {
+                // Quick open: a secondary surface with the same fill/frame as
+                // the sheet, one layer under it. The query row is the header,
+                // the selected row the selection fill, the detail
+                // right-aligned.
+                let panel = RECT {
+                    left: overlay.rect.x.round() as i32,
+                    top: overlay.rect.y.round() as i32,
+                    right: (overlay.rect.x + overlay.rect.width).round() as i32,
+                    bottom: (overlay.rect.y + overlay.rect.height).round() as i32,
+                };
+                FillRect(self.dc, &panel, brushes.find_bar);
+                frame_rect(self.dc, &panel, brushes.marker);
+                // The plan elides with its metrics; this clip is the
+                // pixel-exact guarantee that nothing leaves the panel.
+                let clipped = SaveDC(self.dc);
+                if clipped != 0 {
+                    IntersectClipRect(self.dc, panel.left, panel.top, panel.right, panel.bottom);
+                }
+                SelectObject(self.dc, self.font.handle());
+                SetTextColor(self.dc, colorref(plan.palette.text));
+                let left = panel.left + 8;
+                let right = panel.right - 8;
+                let query_y = overlay.query_y.round() as i32;
+                draw_text(self.dc, left, query_y, &format!("> {}", overlay.query));
+                draw_right(self.dc, right, query_y, &overlay.count);
+                for row in &overlay.rows {
+                    if row.selected {
+                        let selected = RECT {
+                            left: panel.left + 4,
+                            top: row.y.round() as i32,
+                            right: panel.right - 4,
+                            bottom: (row.y + row.height).round() as i32,
+                        };
+                        FillRect(self.dc, &selected, brushes.selection);
+                    }
+                    let y = row.y.round() as i32;
+                    // A reserved marker column keeps labels from jumping when
+                    // the selection moves (the sheet does the same).
+                    let marker = if row.selected { "> " } else { "  " };
+                    draw_text(self.dc, left, y, &format!("{marker}{}", row.label));
+                    if let Some(detail) = &row.detail {
+                        draw_right(self.dc, right, y, detail);
+                    }
+                }
+                if let Some(message) = &overlay.empty_message {
+                    // The first row slot: one line under the query row.
+                    let y = query_y + self.font.metrics().line_height().ceil() as i32 + 2;
+                    draw_text(self.dc, left, y, message);
+                }
+                draw_text(
+                    self.dc,
+                    left,
+                    overlay.footer_y.round() as i32,
+                    &overlay.footer,
+                );
+                if clipped != 0 {
+                    RestoreDC(self.dc, clipped);
+                }
+            }
             if let Some(sheet) = &plan.sheet {
                 // The sheet is the top overlay: drawn after the editor and
                 // the find strip. The panel is a secondary surface (the find

@@ -42,8 +42,8 @@ use windows_sys::Win32::UI::Input::Ime::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_A, VK_BACK, VK_C, VK_CONTROL,
     VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F, VK_H, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_O,
-    VK_OEM_COMMA, VK_PRIOR, VK_R, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_TAB, VK_UP, VK_V, VK_X,
-    VK_Y, VK_Z,
+    VK_OEM_COMMA, VK_P, VK_PRIOR, VK_R, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_TAB, VK_UP, VK_V,
+    VK_X, VK_Y, VK_Z,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -227,7 +227,9 @@ unsafe extern "system" fn wndproc(
             // keys the editor keymap does not bind (Escape, Enter, Tab...), so
             // the app sees them before DefWindowProc would swallow them.
             let modal_open = with_host(hwnd, |host| {
-                host.app.settings_open() || host.app.find().is_some()
+                host.app.settings_open()
+                    || host.app.find().is_some()
+                    || host.app.quick_open().is_some()
             })
             .unwrap_or(false);
             // Letters only reach the keymap as Ctrl or Alt chords (never as
@@ -287,9 +289,9 @@ unsafe extern "system" fn wndproc(
         }
         WM_IME_STARTCOMPOSITION => {
             with_host(hwnd, |host| host.ime.handle(ImeMessage::StartComposition));
-            if sheet_open(hwnd) {
-                // The sheet owns the keyboard: drop the composition instead
-                // of showing it and discarding its text later.
+            if modal_open(hwnd) {
+                // A modal overlay owns the keyboard: drop the composition
+                // instead of showing it and discarding its text later.
                 cancel_ime_composition(hwnd);
             } else {
                 dispatch(hwnd, Event::Composition(CompositionEvent::Start));
@@ -307,9 +309,9 @@ unsafe extern "system" fn wndproc(
                     commit: flags & GCS_RESULTSTR != 0,
                 })
             });
-            if sheet_open(hwnd) {
-                // A result string composed over the sheet is discarded here,
-                // never inserted after it closes.
+            if modal_open(hwnd) {
+                // A result string composed over a modal overlay is discarded
+                // here, never inserted after it closes.
                 cancel_ime_composition(hwnd);
                 return 0;
             }
@@ -485,8 +487,9 @@ unsafe extern "system" fn wndproc(
             let hit_test = (lparam & 0xFFFF) as u16;
             if hit_test == HTCLIENT as u16 {
                 let over_link = with_host(hwnd, |host| {
-                    // The sheet is modal: links under it are not clickable.
-                    if host.app.settings_open() {
+                    // Modal overlays capture the keyboard and the mouse:
+                    // links under them are not clickable.
+                    if host.app.settings_open() || host.app.quick_open().is_some() {
                         return false;
                     }
                     let mut point = POINT::default();
@@ -896,6 +899,11 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
                     dispatch(hwnd, Event::OpenPath(None));
                 }
             },
+            Effect::OpenPath(path) => {
+                // Quick open's accept: the same round trip as the dialog, so
+                // the app's dirty guard and title logic run unchanged.
+                dispatch(hwnd, Event::OpenPath(Some(path)));
+            }
             Effect::SaveAsDialog => {
                 let current =
                     with_host(hwnd, |host| host.app.path().map(Path::to_path_buf)).flatten();
@@ -1248,13 +1256,17 @@ unsafe fn position_composition_window(hwnd: HWND) {
     ImmReleaseContext(hwnd, context);
 }
 
-/// Whether the settings sheet is open in `hwnd`'s app.
+/// Whether a modal overlay (the settings sheet or quick open) is open in
+/// `hwnd`'s app.
 ///
 /// # Safety
 ///
 /// `hwnd` must be a live window.
-unsafe fn sheet_open(hwnd: HWND) -> bool {
-    with_host(hwnd, |host| host.app.settings_open()).unwrap_or(false)
+unsafe fn modal_open(hwnd: HWND) -> bool {
+    with_host(hwnd, |host| {
+        host.app.settings_open() || host.app.quick_open().is_some()
+    })
+    .unwrap_or(false)
 }
 
 /// Discard the IME's live composition so its text cannot commit later.
@@ -1300,6 +1312,7 @@ fn key_from_vk(vk: u16, modifiers: Modifiers) -> Option<Key> {
         VK_H if shortcut => Key::Char('h'),
         VK_O if shortcut => Key::Char('o'),
         VK_OEM_COMMA if shortcut => Key::Char(','),
+        VK_P if shortcut => Key::Char('p'),
         VK_R if shortcut => Key::Char('r'),
         VK_S if shortcut => Key::Char('s'),
         VK_V if shortcut => Key::Char('v'),

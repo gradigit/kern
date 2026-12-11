@@ -51,6 +51,25 @@
 //! document shortcuts (save, save as, open) keep working while it is open;
 //! every other editor input is captured.
 //!
+//! # Quick open
+//!
+//! Ctrl+P opens a filterable list of the recent files
+//! ([`Event::QuickOpenRequested`]): typing filters, Up/Down (and
+//! PageUp/PageDown) move, Enter opens the selected path ([`Effect::OpenPath`],
+//! answered by [`Event::OpenPath`] so the dirty guard still applies) and
+//! Escape closes. The list is the generic
+//! [`ListOverlay`](crate::overlay::ListOverlay) over the file names, with the
+//! directory as the detail. Recents live in [`Config::recent_files`]
+//! ([`MAX_RECENT_FILES`](crate::config::MAX_RECENT_FILES), most recent first,
+//! deduped, capped) and are updated on every successful open and save, then
+//! persisted with [`Effect::SaveConfig`]. They are a plaintext record of the
+//! paths opened; [`Event::ClearRecentFiles`] forgets them.
+//!
+//! Modal stacking, top to bottom: the settings sheet, quick open, the find
+//! strip, the editor. Each layer owns the keyboard over the ones below it: the
+//! sheet swallows Ctrl+P, quick open takes focus from the find bar (which
+//! stays open, unfocused), and Ctrl+, opens the sheet above quick open.
+//!
 //! # Status line and links
 //!
 //! The bottom row is a status line ([`StatusInfo`]): the file path (or
@@ -77,15 +96,18 @@ use kern_view::{
     Selection, TextMetrics, DEFAULT_MATCH_CAP,
 };
 
-use crate::config::{Config, ConfigWarning, LoadedConfig, CONFIG_VERSION};
+use crate::config::{
+    recent_key, Config, ConfigWarning, LoadedConfig, CONFIG_VERSION, MAX_RECENT_FILES,
+};
 use crate::encoding::{
     decode_file, detect_line_ending, encode, encode_with_encoding, normalize_line_endings,
     DecodedFile, Encoding, FileMeta,
 };
 use crate::metrics::ConfigMetrics;
+use crate::overlay::{ListItem, ListOverlay};
 use crate::paint::{
-    FindStrip, HitSpan, LinePaint, PaintPlan, SelectionSpan, SheetPaint, SheetRowPaint,
-    StatusPaint, Style, TextRun,
+    FindStrip, HitSpan, LinePaint, OverlayPaint, OverlayRowPaint, PaintPlan, SelectionSpan,
+    SheetPaint, SheetRowPaint, StatusPaint, Style, TextRun,
 };
 use crate::settings_sheet::{self, SettingsSheet};
 use crate::status::{caret_line_column, range_chars, StatusInfo};
@@ -204,6 +226,37 @@ pub enum Event {
     SettingsAdjust(i32),
     /// Activate the selected setting (Enter): advance its value one step.
     SettingsActivate,
+    /// Open quick open (Ctrl+P): the recent files in a filterable list.
+    QuickOpenRequested,
+    /// Forget every recent file (a privacy action a host menu can offer).
+    ClearRecentFiles,
+    /// Replace the quick-open query with this text (filtering follows).
+    OverlayQueryChanged(String),
+    /// Move the quick-open selection by this many rows (wrapping).
+    OverlayMove(i32),
+    /// Open the selected quick-open item (Enter).
+    OverlayAccept,
+    /// Close quick open without opening anything (Escape).
+    OverlayCancel,
+}
+
+impl Event {
+    /// Whether this is one of quick open's dedicated events (not editor input
+    /// and not file lifecycle).
+    ///
+    /// Kept next to the enum so a new overlay event is visible here: the
+    /// exhaustiveness of the app's match keeps the handler total, and
+    /// [`modal_target`] is the one routing table that reads this.
+    fn is_overlay_event(&self) -> bool {
+        matches!(
+            self,
+            Event::QuickOpenRequested
+                | Event::OverlayQueryChanged(_)
+                | Event::OverlayMove(_)
+                | Event::OverlayAccept
+                | Event::OverlayCancel
+        )
+    }
 }
 
 /// One IME composition transition, translated from the host's `WM_IME_*`.
@@ -474,6 +527,10 @@ pub enum Effect {
     /// Write the settings to the config file (the host owns the path and the
     /// disk; a failed save is the host's to report).
     SaveConfig(Config),
+    /// Open the file at this path (a quick-open accept). The host answers
+    /// with [`Event::OpenPath`], the same round trip as the open dialog, so
+    /// the dirty guard and the title keep working.
+    OpenPath(PathBuf),
 }
 
 /// The editor application: document, caret, scroll, file and window size.
@@ -534,6 +591,8 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
     find: Option<FindBar>,
     /// The settings sheet, when open.
     sheet: Option<SettingsSheet>,
+    /// The quick-open list overlay; closed until Ctrl+P (its own `open` flag).
+    quick_open: ListOverlay,
     /// A settings change made through the sheet that is not on disk yet: the
     /// save is coalesced and emitted when the sheet closes (or the window
     /// does), so holding a key does not fsync per step.
@@ -573,6 +632,45 @@ const SHEET_MAX_WIDTH: f32 = 560.0;
 
 /// The hint line under the settings rows.
 const SHEET_FOOTER: &str = "Up/Down | Left/Right | Esc close";
+
+/// Horizontal margin between the quick-open panel and the client edges.
+const OVERLAY_MARGIN: f32 = 16.0;
+
+/// Padding inside the quick-open panel.
+const OVERLAY_PADDING: f32 = 10.0;
+
+/// Gap between quick-open rows (and under the query row).
+const OVERLAY_ROW_GAP: f32 = 2.0;
+
+/// Horizontal text margin inside the quick-open panel.
+const OVERLAY_TEXT_MARGIN: f32 = 8.0;
+
+/// Maximum width of the quick-open panel.
+const OVERLAY_MAX_WIDTH: f32 = 560.0;
+
+/// Maximum number of item rows the quick-open panel shows (it scrolls).
+const OVERLAY_MAX_ROWS: usize = 10;
+
+/// Share of the row width the detail text may take before the label loses.
+const OVERLAY_DETAIL_SHARE: f32 = 0.5;
+
+/// The quick-open hint line.
+const OVERLAY_FOOTER: &str = "Up/Down | Enter open | Esc close";
+
+/// The quick-open panel's geometry for one frame.
+struct OverlayLayout {
+    /// The panel rectangle in window pixels.
+    rect: kern_view::Rect,
+    /// Height of the query row.
+    header_height: f32,
+    /// Height of one item row.
+    row_height: f32,
+    /// How many item rows fit (0 in a degenerate window).
+    capacity: usize,
+    /// How many item rows are painted: the matching rows up to the capacity,
+    /// or one row for the empty message.
+    visible_rows: usize,
+}
 
 /// A write the host has not confirmed yet.
 struct PendingSave {
@@ -638,6 +736,7 @@ impl<M: TextMetrics + Clone> App<M> {
             reported_scroll,
             find: None,
             sheet: None,
+            quick_open: ListOverlay::default(),
             pending_config_save: None,
             dropped_composition: false,
             config: Config::default(),
@@ -724,8 +823,16 @@ impl<M: TextMetrics + Clone> App<M> {
             self.readable_width_px(self.config.readable_width),
         );
         self.find = None;
+        // The quick-open picker's purpose is fulfilled by an open, whoever
+        // requested it; a stale overlay must not outlive its document.
+        self.quick_open.cancel();
         // The cached encoding scan belongs to the document this replaces.
         self.latin1_fits.set(None);
+        // A document that opened successfully is a recent file: quick open's
+        // list follows every open, however it was requested (dialog, command
+        // line, quick open itself). The host persists the list (see
+        // `persist_recents`).
+        self.config.remember_recent(&path);
         self.path = Some(path);
         self.dirty = false;
         self.error = None;
@@ -860,6 +967,14 @@ impl<M: TextMetrics + Clone> App<M> {
         self.sheet.is_some()
     }
 
+    /// The quick-open list overlay, when it is open.
+    ///
+    /// While it is open it owns the keyboard over the editor and the find
+    /// strip (the settings sheet owns it over quick open).
+    pub fn quick_open(&self) -> Option<&ListOverlay> {
+        self.quick_open.is_open().then_some(&self.quick_open)
+    }
+
     /// Height of the find strip in pixels: one line of text per row (query,
     /// plus replacement when shown) and padding.
     pub fn find_strip_height(&self) -> f32 {
@@ -979,7 +1094,18 @@ impl<M: TextMetrics + Clone> App<M> {
     /// the host builds them from the config before constructing the app
     /// (metrics at startup would otherwise be rebuilt twice).
     pub fn with_config(mut self, config: Config) -> Self {
-        let (config, _warnings) = config.normalized();
+        let (mut config, _warnings) = config.normalized();
+        // A constructor open (`App::open`) recorded its file before the host
+        // installed the settings: merge instead of dropping it (F-TR-007).
+        // The in-memory list is the more recent one, so it goes first; the
+        // loaded list follows, deduped by the same key and capped.
+        for recent in self.config.recent_files.iter().rev() {
+            config
+                .recent_files
+                .retain(|existing| recent_key(existing) != recent_key(recent));
+            config.recent_files.insert(0, recent.clone());
+        }
+        config.recent_files.truncate(MAX_RECENT_FILES);
         if config.theme != ThemeChoice::Custom {
             self.palette = Palette::for_choice(config.theme);
         }
@@ -1057,31 +1183,49 @@ impl<M: TextMetrics + Clone> App<M> {
     {
         let mut effects = Vec::new();
         let find_was_open = self.find.is_some();
-        if self.sheet.is_some() && sheet_captures(&event) {
-            // The settings sheet is modal for editor input: keys are routed to
-            // it (document shortcuts still work), everything else is dropped.
-            // A composition typed into it is remembered so its commit cannot
-            // land in the document after the sheet closes.
-            if let Event::Composition(composition) = &event {
-                match composition {
-                    CompositionEvent::Start | CompositionEvent::Update(_) => {
-                        self.dropped_composition = true;
-                    }
-                    CompositionEvent::Commit(_) | CompositionEvent::Cancel => {
-                        self.dropped_composition = false;
-                    }
+        // One routing table decides which modal layer owns the event (the
+        // sheet is topmost, then quick open); each layer then handles what it
+        // was given and everything else is dropped.
+        match modal_target(&event, self.sheet.is_some(), self.quick_open.is_open()) {
+            Some(ModalLayer::Sheet) => {
+                // The settings sheet is modal for editor input: keys are
+                // routed to it (document shortcuts still work), everything
+                // else is dropped. A composition typed into it is remembered
+                // so its commit cannot land in the document after it closes.
+                self.track_dropped_composition(&event);
+                let resync_scroll = matches!(&event, Event::ScrollBar(_));
+                if let Event::Key(key) = event {
+                    self.handle_sheet_key(key, &mut effects);
                 }
+                if resync_scroll {
+                    // The native thumb already moved with the drag this event
+                    // reports: put it back where the view actually is.
+                    effects.push(Effect::SetScrollInfo(self.scroll_metrics()));
+                }
+                return self.report_state_changes(find_was_open, effects);
             }
-            let resync_scroll = matches!(&event, Event::ScrollBar(_));
-            if let Event::Key(key) = event {
-                self.handle_sheet_key(key, &mut effects);
+            Some(ModalLayer::QuickOpen) => {
+                // Quick open is modal too, one layer under the sheet. The
+                // query is a plain string, so a composition is dropped like
+                // the sheet's.
+                self.track_dropped_composition(&event);
+                let resync_scroll = matches!(&event, Event::ScrollBar(_));
+                match event {
+                    Event::Key(key) => self.handle_overlay_key(key, &mut effects),
+                    Event::Text(text) => self.overlay_append_text(&text, &mut effects),
+                    Event::QuickOpenRequested => self.open_quick_open(&mut effects),
+                    Event::OverlayQueryChanged(text) => self.overlay_set_query(text, &mut effects),
+                    Event::OverlayMove(delta) => self.overlay_move(delta, &mut effects),
+                    Event::OverlayAccept => self.overlay_accept(&mut effects),
+                    Event::OverlayCancel => self.overlay_cancel(&mut effects),
+                    _ => {}
+                }
+                if resync_scroll {
+                    effects.push(Effect::SetScrollInfo(self.scroll_metrics()));
+                }
+                return self.report_state_changes(find_was_open, effects);
             }
-            if resync_scroll {
-                // The native thumb already moved with the drag this event
-                // reports: put it back where the view actually is.
-                effects.push(Effect::SetScrollInfo(self.scroll_metrics()));
-            }
-            return self.report_state_changes(find_was_open, effects);
+            None => {}
         }
         match event {
             Event::Key(key) => self.handle_key(key, &mut effects),
@@ -1155,6 +1299,7 @@ impl<M: TextMetrics + Clone> App<M> {
             Event::Save => self.save(&mut effects),
             Event::Saved => {
                 if let Some(pending) = self.pending_save.take() {
+                    let recents_before = self.config.recent_files.clone();
                     // The save point is the text the host wrote, not the text
                     // now: edits made while the write was in flight stay dirty.
                     self.saved_text = pending.text;
@@ -1172,6 +1317,10 @@ impl<M: TextMetrics + Clone> App<M> {
                     // encoding: they change with this save even when the
                     // window title does not.
                     effects.push(Effect::Repaint);
+                    // The file that was written is a recent file (Save As
+                    // included): persist the list before any close effect.
+                    self.config.remember_recent(&pending.path);
+                    self.persist_recents(recents_before, &mut effects);
                     if let Some(next) = pending.next_path {
                         // A Save As chosen during the write: write there next.
                         // The document keeps its path until that succeeds.
@@ -1254,6 +1403,14 @@ impl<M: TextMetrics + Clone> App<M> {
             Event::SettingsMove(delta) => self.move_settings(delta, &mut effects),
             Event::SettingsAdjust(delta) => self.adjust_settings(delta, &mut effects),
             Event::SettingsActivate => self.activate_settings(&mut effects),
+            // Quick open's own events are routed by `modal_target` before
+            // this match; these arms keep the match exhaustive.
+            Event::QuickOpenRequested
+            | Event::OverlayQueryChanged(_)
+            | Event::OverlayMove(_)
+            | Event::OverlayAccept
+            | Event::OverlayCancel => {}
+            Event::ClearRecentFiles => self.clear_recents(&mut effects),
         }
         self.report_state_changes(find_was_open, effects)
     }
@@ -1419,9 +1576,14 @@ impl<M: TextMetrics + Clone> App<M> {
 
     /// Open `path` through the app, reporting success or failure.
     fn load_path(&mut self, path: &Path, effects: &mut Vec<Effect>) {
+        let recents_before = self.config.recent_files.clone();
         match self.open_path(path) {
             // The title effect comes from the reconciliation in `handle`.
-            Ok(()) => effects.push(Effect::Repaint),
+            Ok(()) => {
+                effects.push(Effect::Repaint);
+                // The open recorded the file as recent: persist it now.
+                self.persist_recents(recents_before, effects);
+            }
             Err(error) => {
                 let message = format!("Could not open {}: {error}", path.display());
                 self.error = Some(message.clone());
@@ -1452,6 +1614,7 @@ impl<M: TextMetrics + Clone> App<M> {
             Some(ShellAction::Cut) => self.cut(effects),
             Some(ShellAction::Paste) => effects.push(Effect::RequestClipboard),
             Some(ShellAction::Settings) => self.open_settings(effects),
+            Some(ShellAction::QuickOpen) => self.open_quick_open(effects),
             None => {
                 if let Some(command) = keymap(key) {
                     let outcome = self.state.apply(command);
@@ -1493,6 +1656,10 @@ impl<M: TextMetrics + Clone> App<M> {
             }
             Some(ShellAction::Settings) => {
                 self.open_settings(effects);
+                return;
+            }
+            Some(ShellAction::QuickOpen) => {
+                self.open_quick_open(effects);
                 return;
             }
             Some(ShellAction::Copy | ShellAction::Cut | ShellAction::Paste) => return,
@@ -2463,9 +2630,15 @@ impl<M: TextMetrics + Clone> App<M> {
     }
 
     /// Emit the coalesced config save, if one is waiting.
+    ///
+    /// The payload is the **live** [`App::config`], not the snapshot taken when
+    /// the sheet change was applied: recents can move while the sheet is open
+    /// (an open or a save persists them immediately), and the last write must
+    /// never restore an older list (F-AR-002). Every sheet change is applied
+    /// to the live config immediately, so nothing is lost by preferring it.
     fn flush_config_save(&mut self, effects: &mut Vec<Effect>) {
-        if let Some(config) = self.pending_config_save.take() {
-            effects.push(Effect::SaveConfig(config));
+        if self.pending_config_save.take().is_some() {
+            effects.push(Effect::SaveConfig(self.config.clone()));
         }
     }
 
@@ -2562,6 +2735,360 @@ impl<M: TextMetrics + Clone> App<M> {
             Key::Char('+' | '=') => self.adjust_settings(1, effects),
             Key::Enter => self.activate_settings(effects),
             _ => {}
+        }
+    }
+
+    // -- quick open --------------------------------------------------------
+
+    /// Emit the recent-files save when the list changed since `before`.
+    ///
+    /// A read-only settings file (written by a newer Kern) keeps the in-memory
+    /// update but is never saved over.
+    fn persist_recents(&mut self, before: Vec<String>, effects: &mut Vec<Effect>) {
+        if self.config.recent_files != before && !self.config_read_only {
+            effects.push(Effect::SaveConfig(self.config.clone()));
+        }
+    }
+
+    /// Remember a composition typed into a modal overlay so its commit cannot
+    /// land in the document after the overlay closes.
+    fn track_dropped_composition(&mut self, event: &Event) {
+        if let Event::Composition(composition) = event {
+            match composition {
+                CompositionEvent::Start | CompositionEvent::Update(_) => {
+                    self.dropped_composition = true;
+                }
+                CompositionEvent::Commit(_) | CompositionEvent::Cancel => {
+                    self.dropped_composition = false;
+                }
+            }
+        }
+    }
+
+    /// Open quick open over the existing recent files (Ctrl+P).
+    ///
+    /// The list is the configured recents that still exist, most recent first
+    /// (see [`recent_items`](Self::recent_items)); the query starts empty.
+    /// Opening ends a live composition and takes keyboard focus from the find
+    /// bar (which stays open and repaints, unfocused).
+    fn open_quick_open(&mut self, effects: &mut Vec<Effect>) {
+        if self.quick_open.is_open() {
+            return;
+        }
+        // A live composition is editor input: end it before the overlay takes
+        // the keyboard, and remember that its result must never commit later.
+        if self.state.composition().is_some() {
+            self.dropped_composition = true;
+        }
+        self.state.cancel_composition();
+        if let Some(find) = &mut self.find {
+            find.focused = false;
+            find.last_replacement = None;
+        }
+        self.quick_open.open_with(self.recent_items());
+        effects.push(Effect::Repaint);
+    }
+
+    /// The quick-open rows: the configured recents that still exist, most
+    /// recent first, as file name plus directory.
+    ///
+    /// Missing files are filtered here, once when the list is built - never
+    /// per keystroke, that would be I/O in the filter - and only from the
+    /// overlay: the config keeps them, so a file on an unmounted drive comes
+    /// back with the drive.
+    fn recent_items(&self) -> Vec<ListItem> {
+        self.config
+            .recent_files
+            .iter()
+            .filter_map(|recent| {
+                let path = Path::new(recent);
+                if !path.exists() {
+                    return None;
+                }
+                let label = path.file_name().map_or_else(
+                    || path.to_string_lossy().into_owned(),
+                    |name| name.to_string_lossy().into_owned(),
+                );
+                let detail = path
+                    .parent()
+                    .map(|parent| parent.to_string_lossy().into_owned())
+                    .filter(|parent| !parent.is_empty());
+                let mut item = ListItem::new(recent.clone(), label);
+                item.detail = detail;
+                Some(item)
+            })
+            .collect()
+    }
+
+    /// Apply one edit to the open quick-open list and repaint.
+    fn overlay_edit(&mut self, edit: impl FnOnce(&mut ListOverlay), effects: &mut Vec<Effect>) {
+        if !self.quick_open.is_open() {
+            return;
+        }
+        edit(&mut self.quick_open);
+        effects.push(Effect::Repaint);
+    }
+
+    /// Replace the quick-open query ([`Event::OverlayQueryChanged`]).
+    fn overlay_set_query(&mut self, text: String, effects: &mut Vec<Effect>) {
+        self.overlay_edit(|overlay| overlay.set_query(text), effects);
+    }
+
+    /// Append text to the query (the trusted-text path; control characters,
+    /// line breaks included, are dropped - the query is one line).
+    fn overlay_append_text(&mut self, text: &str, effects: &mut Vec<Effect>) {
+        let text: String = text.chars().filter(|ch| !ch.is_control()).collect();
+        if text.is_empty() {
+            return;
+        }
+        self.overlay_edit(
+            |overlay| {
+                for ch in text.chars() {
+                    overlay.push_query(ch);
+                }
+            },
+            effects,
+        );
+    }
+
+    /// Move the selection one row ([`Event::OverlayMove`]).
+    fn overlay_move(&mut self, delta: i32, effects: &mut Vec<Effect>) {
+        self.overlay_edit(|overlay| overlay.move_by(delta), effects);
+    }
+
+    /// Move the selection one page, sized by the rows that fit.
+    fn overlay_page(&mut self, pages: i32, effects: &mut Vec<Effect>) {
+        let rows = self.overlay_layout().capacity.max(1);
+        self.overlay_edit(|overlay| overlay.move_page(pages, rows), effects);
+    }
+
+    /// Accept the selection ([`Event::OverlayAccept`]): close the overlay and
+    /// ask the host to open the path.
+    ///
+    /// The open is an [`Effect::OpenPath`], answered with
+    /// [`Event::OpenPath`] - the dialog's own round trip - so the dirty guard
+    /// and the title keep working. Enter on an empty list does nothing.
+    fn overlay_accept(&mut self, effects: &mut Vec<Effect>) {
+        let Some(item) = self.quick_open.accept() else {
+            return;
+        };
+        effects.push(Effect::OpenPath(PathBuf::from(item.id)));
+        effects.push(Effect::Repaint);
+    }
+
+    /// Close quick open without opening anything ([`Event::OverlayCancel`]).
+    fn overlay_cancel(&mut self, effects: &mut Vec<Effect>) {
+        if self.quick_open.cancel() {
+            effects.push(Effect::Repaint);
+        }
+    }
+
+    /// Forget every recent file ([`Event::ClearRecentFiles`]).
+    ///
+    /// The list empties, an open overlay refreshes to no rows (its query is
+    /// kept), and the change is saved unless the settings file is read-only.
+    /// The recents are the only record of opened files, so this is the
+    /// privacy action a host menu can offer.
+    fn clear_recents(&mut self, effects: &mut Vec<Effect>) {
+        if self.config.recent_files.is_empty() {
+            return;
+        }
+        self.config.recent_files.clear();
+        self.quick_open.set_items(self.recent_items());
+        if !self.config_read_only {
+            effects.push(Effect::SaveConfig(self.config.clone()));
+        }
+        effects.push(Effect::Repaint);
+    }
+
+    /// One key press while quick open owns the keyboard.
+    ///
+    /// Typing filters, Up/Down and PageUp/PageDown move (wrapping), Home/End
+    /// jump, Backspace edits (Ctrl+Backspace by word), Enter accepts and
+    /// Escape cancels; Ctrl+P closes what it opened. The file shortcuts
+    /// (save, save as, open) keep working like under the sheet - a modal
+    /// overlay must never block them - and Ctrl+, opens the sheet above quick
+    /// open. Everything else is swallowed so it cannot edit the document
+    /// behind the overlay.
+    fn handle_overlay_key(&mut self, key: KeyEvent, effects: &mut Vec<Effect>) {
+        match shell_shortcut(key) {
+            Some(ShellAction::QuickOpen) => {
+                self.overlay_cancel(effects);
+                return;
+            }
+            Some(ShellAction::Save) => {
+                self.save(effects);
+                return;
+            }
+            Some(ShellAction::SaveAs) => {
+                effects.push(Effect::SaveAsDialog);
+                return;
+            }
+            Some(ShellAction::Open) => {
+                effects.push(Effect::OpenDialog);
+                return;
+            }
+            Some(ShellAction::Settings) => {
+                self.open_settings(effects);
+                return;
+            }
+            // Find, replace and the clipboard stay behind the overlay.
+            Some(_) => return,
+            None => {}
+        }
+        // Ctrl without Alt is a chord; only Ctrl+Backspace edits the query.
+        if key.modifiers.ctrl && !key.modifiers.alt {
+            if key.key == Key::Backspace {
+                self.overlay_edit(ListOverlay::pop_query_word, effects);
+            }
+            return;
+        }
+        // Alt alone is reserved; Ctrl+Alt is AltGr and is text.
+        if key.modifiers.alt && !key.modifiers.ctrl {
+            return;
+        }
+        match key.key {
+            Key::Escape => self.overlay_cancel(effects),
+            Key::Enter => self.overlay_accept(effects),
+            Key::Up => self.overlay_move(-1, effects),
+            Key::Down => self.overlay_move(1, effects),
+            Key::PageUp => self.overlay_page(-1, effects),
+            Key::PageDown => self.overlay_page(1, effects),
+            Key::Home => self.overlay_edit(ListOverlay::select_first, effects),
+            Key::End => self.overlay_edit(ListOverlay::select_last, effects),
+            Key::Backspace => self.overlay_edit(ListOverlay::pop_query, effects),
+            Key::Char(ch) => {
+                if !ch.is_control() {
+                    self.overlay_edit(|overlay| overlay.push_query(ch), effects);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The quick-open panel's geometry: centered, sized to the rows that fit.
+    fn overlay_layout(&self) -> OverlayLayout {
+        let metrics = self.state.metrics();
+        let line_height = metrics.line_height().max(0.0);
+        let row_height = line_height + OVERLAY_ROW_GAP;
+        let header_height = line_height + OVERLAY_ROW_GAP;
+        let footer_height = line_height;
+        let width = self.state.width();
+        let panel_width = (width - 2.0 * OVERLAY_MARGIN).clamp(0.0, OVERLAY_MAX_WIDTH);
+        let available_height = (self.client_height - 2.0 * OVERLAY_MARGIN).max(0.0);
+        let list_space =
+            (available_height - 2.0 * OVERLAY_PADDING - header_height - footer_height).max(0.0);
+        let capacity = if row_height > 0.0 {
+            ((list_space / row_height).floor() as usize).min(OVERLAY_MAX_ROWS)
+        } else {
+            0
+        };
+        let matches = self.quick_open.len();
+        let visible_rows = if matches == 0 {
+            1.min(capacity)
+        } else {
+            matches.min(capacity)
+        };
+        let panel_height = 2.0 * OVERLAY_PADDING
+            + header_height
+            + visible_rows as f32 * row_height
+            + footer_height;
+        let x = ((width - panel_width) / 2.0).max(0.0);
+        // Centered when it fits, the top margin otherwise: a short window
+        // clips the bottom rows rather than hiding the top ones (the painter
+        // clips to the client).
+        let y = ((self.client_height - panel_height) / 2.0).max(OVERLAY_MARGIN);
+        OverlayLayout {
+            rect: kern_view::Rect::new(x, y, panel_width, panel_height),
+            header_height,
+            row_height,
+            capacity,
+            visible_rows,
+        }
+    }
+
+    /// The quick-open paint section: the query row, the visible window of
+    /// ranked rows (the selected one flagged), the empty message and the hint.
+    ///
+    /// Every text is elided with the frame's metrics to the panel's content
+    /// width, and the rows carry their window-space y, so the GDI painter only
+    /// fills and draws.
+    fn overlay_paint(&self) -> OverlayPaint {
+        let layout = self.overlay_layout();
+        let metrics = self.state.metrics();
+        let content_width = (layout.rect.width - 2.0 * OVERLAY_TEXT_MARGIN).max(0.0);
+        let overlay = &self.quick_open;
+        let total = overlay.items().len();
+        let filtered = overlay.len();
+        let count = format!("{filtered}/{total}");
+        let count_width = metrics.run_advance(&count);
+        let gap = metrics.advance(' ').max(0.0);
+        // The painter draws "> " before the query and the count right-aligned
+        // on the same row: the query's budget is what is left after all
+        // three, so they can never overlap (F-TR-001).
+        let marker_width = metrics.run_advance("> ");
+        let query = elide(
+            overlay.query(),
+            (content_width - marker_width - gap - count_width).max(0.0),
+            metrics,
+        );
+        let selected = overlay.selected();
+        let start = window_start(selected.unwrap_or(0), filtered, layout.visible_rows);
+        let rows = overlay
+            .filtered()
+            .iter()
+            .skip(start)
+            .take(layout.visible_rows)
+            .enumerate()
+            .map(|(offset, index)| {
+                let item = &overlay.items()[*index];
+                let detail = item
+                    .detail
+                    .as_deref()
+                    .map(|detail| elide(detail, content_width * OVERLAY_DETAIL_SHARE, metrics))
+                    .filter(|detail| !detail.is_empty());
+                let detail_width = detail
+                    .as_ref()
+                    .map_or(0.0, |detail| metrics.run_advance(detail));
+                let label_budget = (content_width - marker_width - gap - detail_width).max(0.0);
+                OverlayRowPaint {
+                    label: elide(&item.label, label_budget, metrics),
+                    detail,
+                    selected: selected == Some(start + offset),
+                    y: layout.rect.y
+                        + OVERLAY_PADDING
+                        + layout.header_height
+                        + offset as f32 * layout.row_height,
+                    height: layout.row_height,
+                }
+            })
+            .collect::<Vec<_>>();
+        let empty_message = if layout.visible_rows == 0 {
+            // No row slot at all in a degenerate window: a message would be a
+            // lie or overlap the footer, so the query row and hint stand alone.
+            None
+        } else if filtered == 0 {
+            Some(if overlay.query().is_empty() {
+                "No recent files".to_string()
+            } else {
+                "No matching files".to_string()
+            })
+        } else {
+            None
+        };
+        OverlayPaint {
+            rect: layout.rect,
+            query_y: layout.rect.y + OVERLAY_PADDING,
+            query,
+            count,
+            filtered_count: filtered,
+            total_count: total,
+            rows,
+            empty_message,
+            footer_y: layout.rect.y + layout.rect.height
+                - OVERLAY_PADDING
+                - metrics.line_height().max(0.0),
+            footer: elide(OVERLAY_FOOTER, content_width, metrics),
         }
     }
 
@@ -2692,6 +3219,7 @@ impl<M: TextMetrics + Clone> App<M> {
             lines,
             find,
             status: Some(self.status_paint()),
+            overlay: self.quick_open.is_open().then(|| self.overlay_paint()),
             sheet: self.sheet.as_ref().map(|sheet| self.sheet_paint(sheet)),
         }
     }
@@ -2929,6 +3457,8 @@ pub enum ShellAction {
     Replace,
     /// Open the settings sheet (Ctrl+,).
     Settings,
+    /// Open quick open (Ctrl+P).
+    QuickOpen,
 }
 
 /// The shell shortcut a key press is, if any (Ctrl without Alt).
@@ -2948,6 +3478,7 @@ pub fn shell_shortcut(key: KeyEvent) -> Option<ShellAction> {
         Key::Char('v' | 'V') => Some(ShellAction::Paste),
         Key::Char('f' | 'F') => Some(ShellAction::Find),
         Key::Char('h' | 'H') => Some(ShellAction::Replace),
+        Key::Char('p' | 'P') => Some(ShellAction::QuickOpen),
         Key::Char(',') => Some(ShellAction::Settings),
         _ => None,
     }
@@ -3124,12 +3655,41 @@ pub fn link_click_opens(modifiers: Modifiers) -> bool {
     modifiers.ctrl && !modifiers.alt && !modifiers.shift
 }
 
-/// Whether an open settings sheet takes this event before the editor.
+/// One modal layer of the app, topmost first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModalLayer {
+    /// The settings sheet: the topmost layer.
+    Sheet,
+    /// The quick-open list overlay.
+    QuickOpen,
+}
+
+/// The modal layer that owns `event`, if any.
 ///
-/// The sheet is modal for editor input - keys, text, composition, clipboard,
+/// The single routing table (F-TR-005): the sheet is topmost, so it owns every
+/// modal event before quick open - editor input and quick open's own events
+/// alike (the sheet drops the latter). With the sheet closed, quick open's
+/// events go to the overlay (which opens the list or is a no-op when closed)
+/// and editor input goes to it while it is open.
+fn modal_target(event: &Event, sheet_open: bool, overlay_open: bool) -> Option<ModalLayer> {
+    let overlay_event = event.is_overlay_event();
+    if sheet_open && (modal_captures(event) || overlay_event) {
+        return Some(ModalLayer::Sheet);
+    }
+    if overlay_event || (overlay_open && modal_captures(event)) {
+        return Some(ModalLayer::QuickOpen);
+    }
+    None
+}
+
+/// Whether a modal overlay (the settings sheet or quick open) takes this event
+/// before the editor.
+///
+/// Both are modal for editor input - keys, text, composition, clipboard,
 /// mouse, scrolling and find-bar commands - while the file lifecycle (resize,
-/// focus, DPI, save confirmations, dialogs, close) keeps running.
-fn sheet_captures(event: &Event) -> bool {
+/// focus, DPI, save confirmations, dialogs, close) keeps running. Precedence
+/// between the layers is [`modal_target`]'s.
+fn modal_captures(event: &Event) -> bool {
     matches!(
         event,
         Event::Key(_)
@@ -3153,6 +3713,15 @@ fn sheet_captures(event: &Event) -> bool {
             | Event::FindNext
             | Event::FindPrev
     )
+}
+
+/// The first row of a `window`-row slice that keeps `selected` in view:
+/// centered when possible, clamped to the ends.
+fn window_start(selected: usize, len: usize, window: usize) -> usize {
+    if window == 0 || len <= window {
+        return 0;
+    }
+    selected.saturating_sub(window / 2).min(len - window)
 }
 
 /// Scrollbar metrics of `state`.

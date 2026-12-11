@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-11] unit | KU-win-031 quick open accepted
+- Reusable list overlay, Ctrl+P quick open, persisted MRU recent files, overlay painting (type-checked). Stale reopen selection and recents-clobbering saves fixed after review. 986 tests.
+
 ## [2026-12-11] unit | KU-win-030 readable-width insets accepted
 - Centered readable column threaded through layout/engine/hit testing, logical-pixel units, single layout pass on open/settings. Inset 0 byte-identical to HEAD (independent A/B). Stale `desired_x` after inset change fixed. 942 tests.
 

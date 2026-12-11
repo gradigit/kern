@@ -659,6 +659,7 @@ fn random_config(rng: &mut SplitMix64) -> Config {
         tab_width: tab_widths[rng.below(tab_widths.len())],
         readable_width: readable[rng.below(readable.len())],
         version: versions[rng.below(versions.len())],
+        ..Config::default()
     }
 }
 
