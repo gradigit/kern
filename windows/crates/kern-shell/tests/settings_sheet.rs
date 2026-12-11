@@ -336,13 +336,14 @@ fn only_metric_owned_settings_rebuild_metrics() {
     // Theme: palette only.
     press(&mut app, Key::Right);
     assert_eq!(rebuilds.get(), 0, "a theme change must not rebuild metrics");
-    // Readable width: stored value only.
+    // Readable width: layout-affecting (it re-wraps through the view) but
+    // not metric-owned.
     app.handle(Event::SettingsMove(3));
     press(&mut app, Key::Right);
     assert_eq!(
         rebuilds.get(),
         0,
-        "a readable-width change is not metric-owned"
+        "a readable-width change must not rebuild metrics"
     );
     // Font size: metric-owned.
     app.handle(Event::SettingsMove(-2));
@@ -534,20 +535,27 @@ fn the_tab_width_row_steps_through_tabbed_metrics_and_clamps() {
 
 #[test]
 fn the_readable_width_row_cycles_presets_and_off() {
-    let mut app = app_with("x", 400.0, 300.0);
+    // Wide enough that every preset leaves a margin (400 would not).
+    let mut app = app_with("x", 1000.0, 300.0);
     open_sheet(&mut app);
     app.handle(Event::SettingsMove(3));
     assert_eq!(selected(&app), SettingsRow::ReadableWidth);
 
     let effects = press(&mut app, Key::Right);
     assert_eq!(app.config().readable_width, Some(640.0));
+    assert_eq!(app.state().inset(), 180.0, "the sheet change re-lays out");
+    for line in app.state().layout().lines() {
+        assert_eq!(line.x, 180.0);
+    }
     assert!(
         !saves(&effects),
         "the save is coalesced until the sheet closes: {effects:?}"
     );
     press(&mut app, Key::Right);
+    assert_eq!(app.state().inset(), 100.0);
     press(&mut app, Key::Right);
     assert_eq!(app.config().readable_width, Some(1000.0));
+    assert_eq!(app.state().inset(), 0.0);
     press(&mut app, Key::Right);
     assert_eq!(app.config().readable_width, None, "the cycle ends at off");
     let plan = app.paint_plan();
@@ -641,7 +649,9 @@ fn a_palette_only_change_does_not_rebuild_metrics() {
         effects.contains(&Effect::SetPalette(Palette::DARK)),
         "{effects:?}"
     );
-    // Readable width is pure too (the row is row 4).
+    // Readable width is not metric-owned either (the row is row 4): it
+    // re-wraps through the view, so a backend that cannot rebuild metrics
+    // must not block it.
     app.handle(Event::SettingsMove(3));
     assert_eq!(selected(&app), SettingsRow::ReadableWidth);
     let effects = press(&mut app, Key::Right);

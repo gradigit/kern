@@ -84,10 +84,15 @@ pub struct Config {
     pub font_size: f32,
     /// The number of columns between tab stops.
     pub tab_width: usize,
-    /// The maximum text column width in pixels, or `None` for full width.
+    /// The maximum text column width in logical pixels at 96 DPI, or `None`
+    /// for full width.
     ///
-    /// Reserved: persisted and validated, but not applied to layout yet - a
-    /// centered readable column needs a layout margin concept (a later unit).
+    /// Logical like [`font_size`](Self::font_size): the shell scales it by the
+    /// window DPI, so the column keeps its apparent width (and its character
+    /// count) across monitors. Applied as a centered content column - the
+    /// layout insets by `(window width - scaled width) / 2` per side (zero
+    /// when it does not fit) and wraps at the scaled width. Only a finite
+    /// positive length is a column; anything else normalizes to `None`.
     pub readable_width: Option<f32>,
 }
 

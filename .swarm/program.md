@@ -50,4 +50,5 @@ Goal: a Windows-native WYSIWYG Markdown editor that is the fastest WYSIWYG Markd
 | KU-win-026 | Renderer R1a: public stop walk, caching metrics, shaped paint golden, GDI polish | accepted (35d52d9) |
 | KU-win-027 | Settings + theme model: Config persistence, palettes, font size via metrics seam | accepted (7568171) |
 | KU-win-028 | Settings sheet + runtime switching: painted overlay, modal keys, apply/persist | accepted (ed8cdda) |
-| KU-win-029 | Link handling + status line: link_at, Ctrl+click open, status fields, viewport strip | accepted |
+| KU-win-029 | Link handling + status line: link_at, Ctrl+click open, status fields, viewport strip | accepted (6990695) |
+| KU-win-030 | Readable-width insets: centered column, wrap width, hit-test line.x fix | accepted |

@@ -13,8 +13,9 @@
 //! - **Display**: absolute UTF-16 code units, chained across blocks by the
 //!   `display_base` a [`DisplayMap`](kern_core::DisplayMap) is built at.
 //! - **Layout**: pixels from the top-left of the document, `y` growing
-//!   downwards. Every line box starts at `x = 0` until block indentation is
-//!   modelled.
+//!   downwards. Every line box starts at `x = inset` (0 without a content
+//!   inset) and wraps at `content_width(width, inset)`; the inset centers a
+//!   readable column without changing the document's coordinate space.
 //!
 //! # Invariants
 //!
@@ -64,7 +65,9 @@ pub use engine::{
     LayoutView, SyncStats,
 };
 pub use geometry::{Point, Rect};
-pub use layout::{text_advance, BlockLayout, Layout, LineBox, Viewport};
+pub use layout::{
+    centered_inset, content_width, text_advance, BlockLayout, Layout, LineBox, Viewport,
+};
 pub use metrics::{
     CacheCounts, CachingMetrics, Cluster, CountingMetrics, MockFlavor, MockMetrics, ShapedRun,
     TextMetrics, WorkCounts,

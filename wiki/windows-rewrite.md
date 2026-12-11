@@ -102,6 +102,8 @@ KU-win-028 added an in-window settings sheet (Ctrl+comma) with modal key routing
 
 KU-win-029 added link handling and a status line: enclosing-link resolution at a source offset, Ctrl+click open with a URL scheme policy, a bottom status strip (path, dirty, line:column, selection, encoding, line ending) that shrinks the viewport, and Win32 `ShellExecuteW`/hand-cursor/status painting (type-checked only). Review found status-row clicks leaking into the document, a missing repaint after save, and a loose URL policy; all were fixed, and per-block link and encoding scans are now cached. [S28]
 
+KU-win-030 applied readable width as a centered layout column: an inset threaded through layout and the incremental engine, reduced wrap width, hit testing corrected for `line.x`, logical-pixel units scaled by DPI, and a single layout pass on open/settings changes. Inset 0 is byte-identical to HEAD (independently A/B-verified). Review found a stale `desired_x` column after inset changes; it was fixed with the exact repro. [S29]
+
 ## Sources
 [S1] Local: `/tmp/opencode/kbench` benchmark run (Rust 1.94, gcc 13.3, this machine); `/tmp/opencode/md4c`
 [S2] Local: windows/crates/kern-core; .swarm/units/KU-win-001/reconciliation.md
@@ -131,3 +133,4 @@ KU-win-029 added link handling and a status line: enclosing-link resolution at a
 [S26] Local: windows/crates/kern-shell/src/{config,theme,metrics}.rs; .swarm/units/KU-win-027/reconciliation.md
 [S27] Local: windows/crates/kern-shell/src/settings_sheet.rs; .swarm/units/KU-win-028/reconciliation.md
 [S28] Local: windows/crates/kern-shell/src/status.rs; windows/crates/kern-view/src/state.rs; .swarm/units/KU-win-029/reconciliation.md
+[S29] Local: windows/crates/kern-layout/src/{layout,engine,hit}.rs; .swarm/units/KU-win-030/reconciliation.md

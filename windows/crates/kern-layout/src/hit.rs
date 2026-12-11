@@ -90,10 +90,13 @@ impl<M: TextMetrics> Layout<M> {
         } else {
             line.width.max(0.0)
         };
+        // Pen positions are line-local and the line starts at `line.x` (the
+        // content inset): a click in the margin clamps to the line's
+        // start/end, never to a pen x of it.
         let x = if point.x.is_nan() {
             0.0
         } else {
-            point.x.clamp(0.0, max_x)
+            (point.x - line.x).clamp(0.0, max_x)
         };
         let stops = cached_stops(
             &data.atoms,

@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-11] unit | KU-win-030 readable-width insets accepted
+- Centered readable column threaded through layout/engine/hit testing, logical-pixel units, single layout pass on open/settings. Inset 0 byte-identical to HEAD (independent A/B). Stale `desired_x` after inset change fixed. 942 tests.
+
 ## [2026-12-11] unit | KU-win-029 links + status accepted
 - Enclosing-link resolution, Ctrl+click open with a URL policy table, status strip (path/dirty/line:col/selection/encoding/EOL) shrinking the viewport. Status-row click leak, missing save repaint and loose URL policy fixed after review; link/encoding scans cached. 909 tests.
 

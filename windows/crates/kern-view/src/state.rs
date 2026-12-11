@@ -36,8 +36,8 @@ use crate::history::{AppliedEdit, EditRecord, GroupKind, History};
 /// markers reveal per node range, so even two offsets on one line can
 /// decorate differently - and only the affected blocks are measured again. A
 /// command that does not move the caret (scrolling, viewport resize) does no
-/// layout work; a width change rewraps every block but reuses their display
-/// maps.
+/// layout work; a width or readable-width change rewraps every block but
+/// reuses their display maps.
 ///
 /// The engine decorates with a [`DefinitionMap`] retained across edits: after
 /// every primitive edit the map is rebased by the edit envelope
@@ -81,6 +81,12 @@ pub struct EditorState<M: TextMetrics = MockMetrics> {
     index: BlockIndex,
     engine: LayoutEngine<M>,
     width: f32,
+    /// The readable column width, if one is set: the layout centers a column
+    /// of this width inside [`width`](Self::width).
+    readable_width: Option<f32>,
+    /// The horizontal content inset derived from `width` and `readable_width`
+    /// (`(width - readable) / 2`, clamped at zero).
+    inset: f32,
     caret: Caret,
     selection: Selection,
     scroll: f32,
@@ -96,7 +102,7 @@ pub struct EditorState<M: TextMetrics = MockMetrics> {
     /// The layout no longer matches the document or the width.
     ///
     /// The layout contract is: the engine has been synced at
-    /// `(index, width, Reveal::caret(revealed_caret))`.
+    /// `(index, width, inset, Reveal::caret(revealed_caret))`.
     layout_dirty: bool,
     /// Retained definition map, kept in the document's current byte
     /// coordinates by [`EditorState::note_edit`].
@@ -180,10 +186,25 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// The caret starts at the first block's start (or the document start for
     /// an empty document) and the layout is built with that caret revealed.
     pub fn new(index: BlockIndex, width: f32, viewport_height: f32, metrics: M) -> Self {
+        Self::new_with_readable_width(index, width, viewport_height, metrics, None)
+    }
+
+    /// [`new`](Self::new) with a readable column already set, so the document
+    /// is laid out once at its inset instead of once at full width and once
+    /// more after a re-wrap.
+    pub fn new_with_readable_width(
+        index: BlockIndex,
+        width: f32,
+        viewport_height: f32,
+        metrics: M,
+        readable: Option<f32>,
+    ) -> Self {
+        let readable = readable.filter(|width| width.is_finite() && *width > 0.0);
+        let inset = kern_layout::centered_inset(width, readable);
         let caret = Caret::before(index.blocks().first().map_or(0, |block| {
             index.text_buffer().char_to_byte(block.range.start)
         }));
-        let mut engine = LayoutEngine::new(&index, width, metrics);
+        let mut engine = LayoutEngine::new_with_inset(&index, width, metrics, inset);
         // The engine builds the definition map only when the document can hold
         // one (a `]:` marker exists); an empty map is provably correct
         // otherwise, so the view never forces the parse the engine skipped.
@@ -195,6 +216,8 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             index,
             engine,
             width,
+            readable_width: readable,
+            inset,
             caret,
             selection: Selection::caret(caret),
             scroll: 0.0,
@@ -248,9 +271,21 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         self.viewport_height
     }
 
-    /// The wrap width in pixels.
+    /// The full layout width in pixels: the coordinate space lines live in.
+    /// Text wraps at `content_width(width, inset)`.
     pub fn width(&self) -> f32 {
         self.width
+    }
+
+    /// The readable column width in pixels, if one is set.
+    pub fn readable_width(&self) -> Option<f32> {
+        self.readable_width
+    }
+
+    /// The horizontal content inset in pixels: the left edge of every line
+    /// box (`(width - readable_width) / 2`, or 0 for full width).
+    pub fn inset(&self) -> f32 {
+        self.inset
     }
 
     /// The desired column of the current vertical run, if any.
@@ -359,8 +394,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// first line break is painted, while a commit inserts the whole string.
     ///
     /// On an empty document the layout has no lines; the piece then describes
-    /// the shell's synthetic caret line (line 0, x 0) so the first composition
-    /// in a new file is visible.
+    /// the shell's synthetic caret line (line 0, at the content inset) so the
+    /// first composition in a new file is visible, inside the readable column
+    /// when one is set.
     pub fn composition_paint(&self) -> Option<CompositionPaint> {
         let composition = self.composition.as_ref()?;
         let text: String = composition
@@ -374,8 +410,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let anchor = composition.range.start.min(self.doc_end());
         let layout = self.engine.layout();
         let (line, x) = if layout.line_count() == 0 {
-            // Empty document: the shell paints one synthetic caret line.
-            (0, 0.0)
+            // Empty document: the shell paints one synthetic caret line at
+            // the content inset.
+            (0, self.inset)
         } else {
             let line_index = layout.line_at_source(anchor)?;
             let caret = self.caret_on_line(anchor, line_index, Affinity::After);
@@ -586,11 +623,25 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         self.apply(Command::SetViewportHeight(height));
     }
 
-    /// Change the wrap width, rewrap and keep the caret in view.
+    /// Change the full layout width, rewrap (recentering a readable column)
+    /// and keep the caret in view.
     ///
     /// Equivalent to [`Command::SetWidth`].
     pub fn set_width(&mut self, width: f32) {
         self.apply(Command::SetWidth(width));
+    }
+
+    /// Set (or clear) the readable column width, re-wrap and keep the caret
+    /// in view.
+    ///
+    /// The width is in layout pixels - a host holding a logical (96 DPI)
+    /// setting scales it by its DPI before calling. The column is centered in
+    /// the current width, so a later [`set_width`](Self::set_width) re-derives
+    /// the inset. A non-finite or non-positive value clears it (full width),
+    /// like the config's normalization. Equivalent to
+    /// [`Command::SetReadableWidth`].
+    pub fn set_readable_width(&mut self, readable: Option<f32>) {
+        self.apply(Command::SetReadableWidth(readable));
     }
 
     /// Replace the text metrics (a DPI change) and re-lay out the document.
@@ -601,15 +652,41 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// selection ends are clamped the same way, and the scroll offset is
     /// re-clamped with the caret brought back into view.
     pub fn set_metrics(&mut self, metrics: M) -> EditOutcome {
+        self.reconfigure(Some(metrics), self.readable_width)
+    }
+
+    /// Apply a metrics change and/or a readable-width change with one layout.
+    ///
+    /// `metrics` replaces the text metrics when `Some`; `readable` is the
+    /// desired readable width (`None` is full width) and is applied only when
+    /// it differs. Both are staged on the engine before the single sync, so a
+    /// settings change that touches font size and readable width together
+    /// re-wraps once instead of twice. The caret/selection handling is
+    /// [`set_metrics`](Self::set_metrics)'s.
+    pub fn reconfigure(&mut self, metrics: Option<M>, readable: Option<f32>) -> EditOutcome {
         let mut outcome = EditOutcome::default();
-        self.engine.set_metrics(metrics);
+        let readable = readable.filter(|width| width.is_finite() && *width > 0.0);
+        let readable_changed = readable != self.readable_width;
+        let metrics_changed = metrics.is_some();
+        if let Some(metrics) = metrics {
+            self.engine.set_metrics(metrics);
+        }
+        if readable_changed {
+            self.readable_width = readable;
+            self.refresh_inset();
+        }
+        if !metrics_changed && !readable_changed {
+            return outcome;
+        }
+        // A layout-input change ends the open undo run, exactly like the
+        // `SetWidth`/`SetReadableWidth` commands do.
+        self.history.seal();
         // The document did not change, so the retained definitions stay
-        // valid; the engine's metrics flag defeats its idle early-outs (an
-        // identical metrics fingerprint makes it a no-op instead).
+        // valid; the engine's metrics/inset flags defeat its idle early-outs.
         self.rebuild_layout(&mut outcome);
-        // Metrics do not change the display map, so caret and anchor stay
-        // legal; normalizing is defensive (a stored position can still be a
-        // non-fixed point) and any move is reported, never silent.
+        // Neither metrics nor the inset change the display map, so caret and
+        // anchor stay legal; normalizing is defensive (a stored position can
+        // still be a non-fixed point) and any move is reported, never silent.
         let caret = self.normalize_caret_fixed(self.caret);
         let caret_moved = caret != self.caret;
         if caret_moved {
@@ -684,6 +761,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 | Command::Undo
                 | Command::Redo
                 | Command::SetWidth(_)
+                | Command::SetReadableWidth(_)
                 | Command::SetViewportHeight(_)
         );
         match command {
@@ -742,6 +820,14 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             Command::SetWidth(width) => {
                 self.width = width;
                 self.layout_dirty = true;
+                self.refresh_inset();
+            }
+            Command::SetReadableWidth(readable) => {
+                let readable = readable.filter(|width| width.is_finite() && *width > 0.0);
+                if readable != self.readable_width {
+                    self.readable_width = readable;
+                    self.refresh_inset();
+                }
             }
             Command::SetComposition(composition) => {
                 self.set_composition_in(composition, &mut outcome)
@@ -837,6 +923,26 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     fn sync_layout(&mut self, outcome: &mut EditOutcome) {
         if self.layout_dirty || self.caret.offset != self.revealed_caret {
             self.rebuild_layout(outcome);
+        }
+    }
+
+    /// Re-derive the content inset from the width and the readable width.
+    ///
+    /// The engine keeps the inset as part of its layout state: changing it
+    /// re-wraps every block (like a width change) on the next sync. A readable
+    /// width that does not fit the window is no margin, never a negative one.
+    fn refresh_inset(&mut self) {
+        let inset = kern_layout::centered_inset(self.width, self.readable_width);
+        if inset != self.inset {
+            self.inset = inset;
+            self.engine.set_inset(inset);
+            self.layout_dirty = true;
+            // `desired_x` is an absolute client column captured for a run of
+            // vertical motions. The text origin just moved, so the stored x no
+            // longer names the same text column: drop it and let the next
+            // motion re-capture from the caret (the same reason `set_metrics`
+            // clears it). F-TR-001/F-AR-001.
+            self.desired_x = None;
         }
     }
 
@@ -2379,6 +2485,26 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 out.push(format!(
                     "block {position} source {:?} differs from index {expected:?}",
                     laid.source
+                ));
+            }
+        }
+        // The inset is derived state: it must always be the centered column
+        // of the current width, and the synced layout must carry it. (While
+        // the layout is dirty the engine may still hold the previous inset:
+        // the contract is about the synced state.)
+        let expected_inset = kern_layout::centered_inset(self.width, self.readable_width);
+        if self.inset != expected_inset {
+            out.push(format!(
+                "inset {} is not centered_inset({}, {:?}) = {expected_inset}",
+                self.inset, self.width, self.readable_width
+            ));
+        }
+        if !self.layout_dirty {
+            let synced = self.engine.layout().inset();
+            if synced != self.inset {
+                out.push(format!(
+                    "layout inset {synced} differs from state inset {}",
+                    self.inset
                 ));
             }
         }

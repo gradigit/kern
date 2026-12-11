@@ -713,7 +713,16 @@ impl<M: TextMetrics + Clone> App<M> {
         // the whole area above the status line.
         let height = (self.client_height - self.status_height()).max(0.0);
         let metrics = self.state.metrics().clone();
-        self.state = EditorState::new(BlockIndex::new(&decoded.text), width, height, metrics);
+        // The readable column is a setting of the app, not of the document:
+        // pass it to the constructor so the new document is laid out once at
+        // its inset instead of full width and then re-wrapped.
+        self.state = EditorState::new_with_readable_width(
+            BlockIndex::new(&decoded.text),
+            width,
+            height,
+            metrics,
+            self.readable_width_px(self.config.readable_width),
+        );
         self.find = None;
         // The cached encoding scan belongs to the document this replaces.
         self.latin1_fits.set(None);
@@ -975,7 +984,22 @@ impl<M: TextMetrics + Clone> App<M> {
             self.palette = Palette::for_choice(config.theme);
         }
         self.config = config;
+        // Readable width is layout state, not just a stored value: applying it
+        // here centers the column at the current width (a no-op at full
+        // width). Later width changes re-derive the inset in the view.
+        self.state
+            .set_readable_width(self.readable_width_px(self.config.readable_width));
         self
+    }
+
+    /// The readable width in layout pixels.
+    ///
+    /// `readable_width` is persisted in logical pixels at 96 DPI (like
+    /// `font_size`), while the layout works in window pixels: scale by the
+    /// window DPI so the column keeps its apparent width (and its character
+    /// count) across monitors.
+    fn readable_width_px(&self, readable: Option<f32>) -> Option<f32> {
+        readable.map(|width| width * self.dpi as f32 / 96.0)
     }
 
     /// Install a loaded settings document: its config, palette and read-only
@@ -1081,6 +1105,13 @@ impl<M: TextMetrics + Clone> App<M> {
                 // The host owns the font and already re-laid out through
                 // `set_metrics`; the app records the scale and repaints.
                 self.dpi = dpi;
+                // A readable column is stored in logical pixels: its physical
+                // width follows the DPI, so it is re-applied at the new scale
+                // (a no-op without a column or when the inset is unchanged).
+                if self.config.readable_width.is_some() {
+                    self.state
+                        .set_readable_width(self.readable_width_px(self.config.readable_width));
+                }
                 effects.push(Effect::Repaint);
             }
             Event::Resize { width, height } => {
@@ -1265,8 +1296,10 @@ impl<M: TextMetrics + Clone> App<M> {
     /// Normalization warnings are surfaced, not dropped. Nothing is committed
     /// when the metrics must be rebuilt and cannot be: the app keeps the old
     /// settings instead of saving a config it does not measure with. A
-    /// palette-only change (theme, readable width) never touches the metrics,
-    /// so a backend that cannot rebuild them cannot block it.
+    /// palette-only change (theme) never touches the metrics, so a backend
+    /// that cannot rebuild them cannot block it; a readable-width change is
+    /// layout-affecting but not metric-owned - it re-wraps through the view
+    /// without rebuilding metrics.
     fn apply_settings(&mut self, config: Config, effects: &mut Vec<Effect>)
     where
         M: ConfigMetrics,
@@ -1299,17 +1332,37 @@ impl<M: TextMetrics + Clone> App<M> {
         if config == self.config {
             return;
         }
-        // Only the metric-owned settings rebuild metrics: a theme or
-        // readable-width change is pure app state, and must not pay a full
-        // re-layout (or be blocked by a backend that cannot rebuild).
-        if config.font_size != self.config.font_size || config.tab_width != self.config.tab_width {
+        // Only the metric-owned settings rebuild metrics: a theme change is
+        // pure app state and must not be blocked by a backend that cannot
+        // rebuild them. Readable width is not metric-owned either, but it is
+        // layout-affecting: it changes the content inset and the wrap width.
+        let metrics_changed =
+            config.font_size != self.config.font_size || config.tab_width != self.config.tab_width;
+        let readable_changed = config.readable_width != self.config.readable_width;
+        let metrics = if metrics_changed {
             let Some(metrics) = self.state.metrics().with_config(&config) else {
                 effects.push(Effect::ShowWarning(
                     "The text metrics could not be rebuilt; settings were not applied.".to_string(),
                 ));
                 return;
             };
-            self.set_metrics(metrics);
+            Some(metrics)
+        } else {
+            None
+        };
+        if metrics.is_some() || readable_changed {
+            // One layout: the new metrics and the new inset are staged before
+            // the single sync, so a change touching both does not re-wrap
+            // twice.
+            self.state
+                .reconfigure(metrics, self.readable_width_px(config.readable_width));
+        }
+        if metrics_changed {
+            // The status row and find strip are measured in line heights:
+            // re-apply the editor viewport for the new metrics (the
+            // reconfigure above did not touch the viewport height).
+            self.state
+                .apply(Command::SetViewportHeight(self.editor_viewport_height()));
         }
         // A custom palette is the host's: choosing Custom keeps it.
         let palette = if config.theme == ThemeChoice::Custom {
@@ -2590,9 +2643,12 @@ impl<M: TextMetrics + Clone> App<M> {
         }
         if lines.is_empty() && viewport.height > 0.0 && layout.line_count() == 0 {
             let height = self.state.metrics().line_height();
+            // No line box exists to carry the inset: the synthetic caret line
+            // starts at the content inset itself.
+            let inset = self.state.inset();
             let caret = self
                 .focused
-                .then(|| kern_view::Rect::new(0.0, 0.0, 1.0, height));
+                .then(|| kern_view::Rect::new(inset, 0.0, 1.0, height));
             lines.push(LinePaint {
                 line: 0,
                 y: 0.0,
@@ -2602,7 +2658,8 @@ impl<M: TextMetrics + Clone> App<M> {
                 hits: Vec::new(),
                 selection: Vec::new(),
                 // The view synthesizes the composition piece for the empty
-                // document (line 0, x 0), exactly like the caret.
+                // document (line 0, at the content inset), exactly like the
+                // caret.
                 composition: composition.as_ref().map(|piece| TextRun {
                     x: piece.x,
                     width: piece.width,

@@ -26,7 +26,7 @@ pub struct LineBox {
     pub content_source: Range<usize>,
     /// Drawable display range: `display` without the line break.
     pub content_display: Range<usize>,
-    /// Left edge (0 until block indentation is modelled).
+    /// Left edge: the layout's content inset (0 without one).
     pub x: f32,
     /// Top edge, assigned from the height summary.
     pub y: f32,
@@ -86,6 +86,9 @@ pub(crate) struct BlockData {
 /// measured, so hit testing needs no index and no reparse.
 pub struct Layout<M: TextMetrics = MockMetrics> {
     pub(crate) width: f32,
+    /// Horizontal inset of the content column: every line starts at `x =
+    /// inset` and wraps at `content_width(width, inset)`.
+    pub(crate) inset: f32,
     pub(crate) metrics: M,
     pub(crate) blocks: Vec<BlockLayout>,
     pub(crate) lines: Vec<LineBox>,
@@ -126,6 +129,47 @@ impl Layout<MockMetrics> {
     }
 }
 
+/// The width text wraps at inside a symmetric `inset` content column:
+/// `width - 2*inset`, clamped at zero.
+///
+/// `inset == 0` returns `width` unchanged - the pre-inset path, exact for
+/// every width, negative and infinite ones included. A non-finite inset is
+/// no inset (see [`sanitized_inset`]).
+pub fn content_width(width: f32, inset: f32) -> f32 {
+    let inset = sanitized_inset(inset);
+    if inset == 0.0 {
+        width
+    } else {
+        (width - 2.0 * inset).max(0.0)
+    }
+}
+
+/// The horizontal inset that centers a readable column of `readable` pixels
+/// in `width`: `(width - readable) / 2`, or zero when there is no column, it
+/// does not fit, or the width is not a usable length.
+///
+/// Never negative and never non-finite: a window narrower than the readable
+/// width gets no margin (the text uses the full width).
+pub fn centered_inset(width: f32, readable: Option<f32>) -> f32 {
+    let Some(readable) = readable else {
+        return 0.0;
+    };
+    if !width.is_finite() || width <= 0.0 || !readable.is_finite() || readable <= 0.0 {
+        return 0.0;
+    }
+    ((width - readable) / 2.0).max(0.0)
+}
+
+/// Clamp an inset to a finite, non-negative margin: `NaN` and infinities are
+/// no inset.
+pub(crate) fn sanitized_inset(inset: f32) -> f32 {
+    if inset.is_finite() {
+        inset.max(0.0)
+    } else {
+        0.0
+    }
+}
+
 impl<M: TextMetrics> Layout<M> {
     /// Lay out `index` at `width` with `metrics`.
     ///
@@ -157,7 +201,30 @@ impl<M: TextMetrics> Layout<M> {
         metrics: M,
         reveal: Reveal,
     ) -> Self {
+        Self::build_with_inset(index, width, metrics, reveal, 0.0)
+    }
+
+    /// Lay out `index` in a content column inset by `inset` pixels on both
+    /// sides, with `metrics` and `reveal`.
+    ///
+    /// Every line box starts at `x = inset` and text wraps at
+    /// [`content_width(width, inset)`](content_width): the full `width` stays
+    /// the layout's (and the caller's) coordinate space, the column is just
+    /// narrower. `inset` is clamped to a finite non-negative margin; a
+    /// non-finite one is no inset.
+    ///
+    /// `inset == 0` is exactly the uninset layout: the wrapping width is
+    /// passed through unchanged.
+    pub fn build_with_inset(
+        index: &BlockIndex,
+        width: f32,
+        metrics: M,
+        reveal: Reveal,
+        inset: f32,
+    ) -> Self {
         let width = if width.is_nan() { 0.0 } else { width };
+        let inset = sanitized_inset(inset);
+        let wrap_width = content_width(width, inset);
         let line_height = metrics.line_height();
         let ascent = metrics.ascent();
         let block_count = index.blocks().len();
@@ -188,7 +255,7 @@ impl<M: TextMetrics> Layout<M> {
                     display: block_display.clone(),
                     content_source: block_range.clone(),
                     content_display: block_display.clone(),
-                    x: 0.0,
+                    x: inset,
                     y: 0.0,
                     width: 0.0,
                     height: line_height,
@@ -199,7 +266,8 @@ impl<M: TextMetrics> Layout<M> {
                     map: &map,
                     source: &source,
                     metrics: &metrics,
-                    width,
+                    width: wrap_width,
+                    inset,
                     block: block_index,
                     line_height,
                     ascent,
@@ -257,6 +325,7 @@ impl<M: TextMetrics> Layout<M> {
 
         Self {
             width,
+            inset,
             metrics,
             blocks,
             lines,
@@ -266,9 +335,21 @@ impl<M: TextMetrics> Layout<M> {
         }
     }
 
-    /// The wrap width in pixels.
+    /// The full layout width in pixels (the coordinate space lines live in,
+    /// inset included).
     pub fn width(&self) -> f32 {
         self.width
+    }
+
+    /// The horizontal content inset in pixels (0 without one).
+    pub fn inset(&self) -> f32 {
+        self.inset
+    }
+
+    /// The width text wraps at: `width - 2*inset`, clamped at zero (see
+    /// [`content_width`]).
+    pub fn content_width(&self) -> f32 {
+        content_width(self.width, self.inset)
     }
 
     /// The metrics the layout was measured with.
@@ -505,6 +586,7 @@ struct LineBuilder<'a, M: TextMetrics> {
     source: &'a str,
     metrics: &'a M,
     width: f32,
+    inset: f32,
     block: usize,
     line_height: f32,
     ascent: f32,
@@ -528,7 +610,7 @@ impl<M: TextMetrics> LineBuilder<'_, M> {
                 display: wrapped.display,
                 content_source: wrapped.content_source,
                 content_display: wrapped.content_display,
-                x: 0.0,
+                x: self.inset,
                 y: 0.0,
                 width: wrapped.width,
                 height: self.line_height,

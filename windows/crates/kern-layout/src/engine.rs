@@ -26,6 +26,12 @@
 //!   definition block (see [`definitions_stamp`]). It changes whenever a
 //!   definition is added, removed, moved or edited, and only then.
 //!
+//! The per-slot key is not the whole reuse condition: the engine-wide wrap
+//! width, content inset and text metrics also invalidate every slot's wrapped
+//! lines (never its display map). A width, inset or metrics change re-wraps
+//! every block, as [`SyncStats::width_changed`], [`SyncStats::inset_changed`]
+//! and [`SyncStats::metrics_changed`] record.
+//!
 //! # Numeric model
 //!
 //! Slots store original line heights (the metrics' `line_height`) and exact
@@ -68,7 +74,10 @@ use kern_core::{
 };
 
 use crate::geometry::{Point, Rect};
-use crate::layout::{wrap_display_line, AtomCache, BlockLayout, LineBox, Viewport, CARET_WIDTH};
+use crate::layout::{
+    content_width, sanitized_inset, wrap_display_line, AtomCache, BlockLayout, LineBox, Viewport,
+    CARET_WIDTH,
+};
 use crate::metrics::{MockMetrics, TextMetrics};
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -290,6 +299,9 @@ struct BlockSlot {
 pub struct SyncStats {
     /// The requested width differed from the engine's.
     pub width_changed: bool,
+    /// The content inset changed since the last sync
+    /// ([`LayoutEngine::set_inset`]): every block was re-wrapped.
+    pub inset_changed: bool,
     /// The metrics changed since the last sync ([`LayoutEngine::set_metrics`]):
     /// every block was re-measured even where its reuse key matched.
     pub metrics_changed: bool,
@@ -338,6 +350,7 @@ impl SyncStats {
             && self.summary_updates == 0
             && !self.summary_rebuilt
             && !self.width_changed
+            && !self.inset_changed
             && !self.metrics_changed
             && !self.definitions_changed
     }
@@ -477,6 +490,18 @@ pub struct LayoutEngine<M: TextMetrics = MockMetrics> {
     /// the next sync re-measures every block even when nothing else changed.
     metrics_dirty: bool,
     width: f32,
+    /// Horizontal inset of the content column *at the last sync*: every
+    /// materialized line starts at this x and was wrapped at
+    /// `content_width(width, inset)`. [`set_inset`](Self::set_inset) only
+    /// stages a new value, so a [`LayoutView`] never mixes a new origin with
+    /// old wrapping.
+    inset: f32,
+    /// The inset the next sync will apply (equal to `inset` when none is
+    /// pending).
+    requested_inset: f32,
+    /// The staged inset differs from the synced one: the next sync re-wraps
+    /// every block.
+    inset_dirty: bool,
     slots: Vec<BlockSlot>,
     heights: BlockHeights,
     /// Block start line indices; `line_starts[block]` is the first flat line,
@@ -538,6 +563,14 @@ impl<M: TextMetrics> LayoutEngine<M> {
     /// Equivalent to an empty engine followed by one
     /// [`sync`](Self::sync) with [`Reveal::NONE`].
     pub fn new(index: &BlockIndex, width: f32, metrics: M) -> Self {
+        Self::new_with_inset(index, width, metrics, 0.0)
+    }
+
+    /// [`new`](Self::new) with a content inset applied before the first sync:
+    /// one layout of the column instead of a full-width layout followed by a
+    /// re-wrap.
+    pub fn new_with_inset(index: &BlockIndex, width: f32, metrics: M, inset: f32) -> Self {
+        let inset = sanitized_inset(inset);
         let definitions_context = definition_context_stamp(index);
         // No `]:` marker anywhere proves there is no definition: skip the
         // full-document definition parse.
@@ -551,6 +584,9 @@ impl<M: TextMetrics> LayoutEngine<M> {
             metrics,
             metrics_dirty: false,
             width: f32::NAN,
+            inset,
+            requested_inset: inset,
+            inset_dirty: false,
             slots: Vec::new(),
             heights: BlockHeights::default(),
             line_starts: vec![0],
@@ -598,9 +634,33 @@ impl<M: TextMetrics> LayoutEngine<M> {
         }
     }
 
-    /// The wrap width.
+    /// The full layout width.
     pub fn width(&self) -> f32 {
         self.width
+    }
+
+    /// The horizontal content inset of the last sync (0 without one).
+    ///
+    /// [`set_inset`](Self::set_inset) stages a new value; it is applied by the
+    /// next sync. [`LayoutView`] always reports the synced value, never the
+    /// staged one.
+    pub fn inset(&self) -> f32 {
+        self.inset
+    }
+
+    /// Stage a content inset: the next sync re-wraps every block at
+    /// `content_width(width, inset)` and every line starts at `x = inset`.
+    ///
+    /// Like a width change this reuses every display map - only the wrapped
+    /// lines change. A non-finite or negative inset is no inset, and a value
+    /// equal to the staged one is a no-op. The view keeps reporting the last
+    /// synced inset until the sync runs.
+    pub fn set_inset(&mut self, inset: f32) {
+        let inset = sanitized_inset(inset);
+        if inset != self.requested_inset {
+            self.requested_inset = inset;
+            self.inset_dirty = self.requested_inset != self.inset;
+        }
     }
 
     /// Number of blocks currently laid out.
@@ -687,11 +747,12 @@ impl<M: TextMetrics> LayoutEngine<M> {
     /// restart per document and reuse is keyed by them. Debug builds check
     /// every derived byte range against the rope.
     ///
-    /// `width` is the wrap width (`NaN` is treated as `0`, like
-    /// [`Layout`](crate::Layout)); `reveal` is the global caret reveal the
-    /// document needs. Blocks whose reuse key matches are not measured again;
-    /// everything else is re-laid out. Returns the deterministic counters of
-    /// the work done.
+    /// `width` is the full layout width (the coordinate space lines live in);
+    /// text wraps at `content_width(width, inset)` for the engine's current
+    /// inset (`NaN` is treated as `0`, like [`Layout`](crate::Layout)).
+    /// `reveal` is the global caret reveal the document needs. Blocks whose
+    /// reuse key matches are not measured again; everything else is re-laid
+    /// out. Returns the deterministic counters of the work done.
     pub fn sync(&mut self, index: &BlockIndex, width: f32, reveal: Reveal) -> SyncStats {
         self.sync_inner(index, width, reveal, None)
     }
@@ -748,6 +809,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
         // rest - see the module docs.)
         if external_is_current
             && !self.metrics_dirty
+            && !self.inset_dirty
             && width == self.width
             && reveal == self.last_reveal
             && index.revision() == self.last_revision
@@ -771,6 +833,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
         // measurement-free, unlike the full path below.
         if external_is_current
             && !self.metrics_dirty
+            && !self.inset_dirty
             && width == self.width
             && reveal == self.last_reveal
             && text_chars == self.text_chars
@@ -795,10 +858,17 @@ impl<M: TextMetrics> LayoutEngine<M> {
 
         let mut stats = SyncStats {
             width_changed: width != self.width,
+            inset_changed: std::mem::take(&mut self.inset_dirty),
             metrics_changed: std::mem::take(&mut self.metrics_dirty),
             ..SyncStats::default()
         };
         self.width = width;
+        // The staged inset becomes the synced one: every line the view
+        // materializes from now on belongs to the new column.
+        self.inset = self.requested_inset;
+        // The wrap width of the content column: the full width stays the
+        // engine's coordinate space, only wrapping shrinks.
+        let wrap_width = content_width(width, self.inset);
         self.last_reveal = reveal;
 
         let old_len = self.slots.len();
@@ -1014,7 +1084,11 @@ impl<M: TextMetrics> LayoutEngine<M> {
                         && old_slot.definition_overlap == overlap
                         && old_slot.leaf == block.leaf
                         && old_slot.containers.as_slice() == block.container_path();
-                    if key_matches && !stats.width_changed && !stats.metrics_changed {
+                    if key_matches
+                        && !stats.width_changed
+                        && !stats.inset_changed
+                        && !stats.metrics_changed
+                    {
                         stats.blocks_reused += 1;
                         stats.lines_reused += old_slot.lines.len();
                         if candidates[position] != Some(position) {
@@ -1031,7 +1105,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                             &old_slot.map,
                             &old_slot.text,
                             &self.metrics,
-                            width,
+                            wrap_width,
                             self.metrics.line_height(),
                             self.metrics.ascent(),
                         );
@@ -1055,7 +1129,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                             overlap,
                             &self.definitions,
                             &self.metrics,
-                            width,
+                            wrap_width,
                             &mut next_generation,
                             &mut stats,
                         )
@@ -1075,7 +1149,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                         overlap,
                         &self.definitions,
                         &self.metrics,
-                        width,
+                        wrap_width,
                         &mut next_generation,
                         &mut stats,
                     )
@@ -1367,6 +1441,17 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         &self.engine.metrics
     }
 
+    /// The horizontal content inset (0 without one): the left edge of every
+    /// line box.
+    pub fn inset(&self) -> f32 {
+        self.engine.inset
+    }
+
+    /// The width text wraps at: `content_width(width, inset)`.
+    pub fn content_width(&self) -> f32 {
+        content_width(self.engine.width, self.engine.inset)
+    }
+
     /// The document's absolute display range (UTF-16 units).
     pub fn display(&self) -> Range<usize> {
         0..self.engine.display_starts.last().copied().unwrap_or(0)
@@ -1390,7 +1475,7 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
                 ..source_base + slot_line.content_source.end,
             content_display: display_base + slot_line.content_display.start
                 ..display_base + slot_line.content_display.end,
-            x: 0.0,
+            x: self.engine.inset,
             y: top,
             width: slot_line.width,
             height: end - top,
@@ -1667,10 +1752,12 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         } else {
             line.width.max(0.0)
         };
+        // The line starts at `line.x` (the content inset): a click in the
+        // margin clamps to the line's start/end, never to a pen x of it.
         let x = if point.x.is_nan() {
             0.0
         } else {
-            point.x.clamp(0.0, max_x)
+            (point.x - line.x).clamp(0.0, max_x)
         };
         let key = line_index - self.engine.line_starts[line.block];
         let stops = crate::hit::cached_stops(

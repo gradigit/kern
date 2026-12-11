@@ -144,8 +144,18 @@ pub enum Command {
     ScrollTo(f32),
     /// Change the viewport height in pixels.
     SetViewportHeight(f32),
-    /// Change the wrap width in pixels and rewrap.
+    /// Change the full layout width in pixels and rewrap.
+    ///
+    /// Text wraps at `content_width(width, inset)`: any readable column is
+    /// recentered in the new width.
     SetWidth(f32),
+    /// Set (or clear) the readable column width in pixels.
+    ///
+    /// The content is centered: the inset is `(width - readable) / 2`,
+    /// clamped to zero when the column does not fit, and re-derived on every
+    /// width change. Layout-affecting: it re-wraps and keeps the caret in
+    /// view, without touching the document.
+    SetReadableWidth(Option<f32>),
     /// Store (or clear) the provisional composition.
     SetComposition(Option<Composition>),
     /// Replace the provisional composition's text, keeping its anchored

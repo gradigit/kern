@@ -1229,8 +1229,12 @@ unsafe fn position_composition_window(hwnd: HWND) {
             let scroll = with_host(hwnd, |host| host.app.state().scroll()).unwrap_or(0.0);
             (rect.x, rect.y - scroll)
         }
-        // Empty document: the synthetic caret line sits at the origin.
-        None => (0.0, 0.0),
+        // Empty document: no line box exists, but the synthetic caret line
+        // starts at the content inset, not the origin.
+        None => (
+            with_host(hwnd, |host| host.app.state().inset()).unwrap_or(0.0),
+            0.0,
+        ),
     };
     let form = COMPOSITIONFORM {
         dwStyle: CFS_POINT,

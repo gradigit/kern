@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 use common::{app_with, key_with};
 use kern_layout::{FixtureCluster, MetricsFixture, ReplayMetrics};
-use kern_shell::{App, Event, LinePaint, PaintPlan, Style};
+use kern_shell::{App, Config, Event, LinePaint, MouseEvent, MouseKind, PaintPlan, Style};
 use kern_view::{Caret, Composition, Key, MockMetrics, Modifiers, Selection};
 
 /// Fixture document the plan is recorded for.
@@ -280,7 +280,50 @@ fn scenarios() -> Vec<(&'static str, App<MockMetrics>)> {
     key_with(&mut find, Key::Char('f'), Modifiers::CTRL);
     find.handle(Event::Text("Kern".into()));
 
-    vec![("showcase", showcase), ("find", find)]
+    // A readable column pins the four window-space `line.x` paint sites: runs,
+    // find hits, selection spans, the composition overlay and the caret. The
+    // shift+click in the left margin clamps to the line start (the caret lands
+    // at the column's left edge) while keeping the selection.
+    let column_config = Config {
+        readable_width: Some(300.0),
+        ..Config::default()
+    };
+    let mut column = app_with(&text, 480.0, 400.0).with_config(column_config.clone());
+    let start = text.find("WYSIWYG editing").expect("fixture section");
+    let end = text.find("Rich Markdown blocks").expect("fixture section");
+    column
+        .state_mut()
+        .set_selection(Selection::new(Caret::before(start), Caret::before(end)));
+    key_with(&mut column, Key::Char('f'), Modifiers::CTRL);
+    column.handle(Event::Text("Kern".into()));
+    column.handle(Event::Mouse(MouseEvent {
+        kind: MouseKind::Down,
+        x: 20.0,
+        y: 5.0,
+        modifiers: Modifiers::SHIFT,
+    }));
+    let caret = column.state().caret().offset;
+    column.state_mut().set_composition(Some(Composition {
+        range: caret..caret,
+        text: "AB".to_string(),
+    }));
+
+    // A plain margin click: the caret clamps to the first line's start, which
+    // paints at the inset, not at x 0.
+    let mut margin = app_with(&text, 480.0, 400.0).with_config(column_config);
+    margin.handle(Event::Mouse(MouseEvent {
+        kind: MouseKind::Down,
+        x: 20.0,
+        y: 5.0,
+        modifiers: Modifiers::NONE,
+    }));
+
+    vec![
+        ("showcase", showcase),
+        ("find", find),
+        ("column", column),
+        ("column_margin_click", margin),
+    ]
 }
 
 /// The whole golden: one section per scenario.
