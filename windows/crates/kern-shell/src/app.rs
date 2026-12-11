@@ -51,7 +51,7 @@
 //! document shortcuts (save, save as, open) keep working while it is open;
 //! every other editor input is captured.
 //!
-//! # Quick open and the outline
+//! # Pickers: quick open, the outline and the command palette
 //!
 //! Ctrl+P opens a filterable list of the recent files
 //! ([`Event::QuickOpenRequested`]): typing filters, Up/Down (and
@@ -69,9 +69,15 @@
 //! document's headings ([`crate::outline`]): the same list overlay, the same
 //! query and movement keys, and Enter jumps the caret to the selected
 //! heading's source offset - [`EditorState::set_caret`] scrolls it into view -
-//! instead of opening a file. The two are **pages of one overlay slot**, not
-//! two overlays: opening either replaces the other (and its query), so there
-//! is never a hidden list underneath the visible one.
+//! instead of opening a file.
+//!
+//! Ctrl+Shift+P opens the command palette ([`Event::CommandPaletteRequested`]):
+//! the commands available in the current context ([`crate::commands`]) in the
+//! same list, filtered by label and shortcut detail, and Enter runs the
+//! selected one through the same entry points as its shortcut (see
+//! [`App::run_command`]). The three are **pages of one overlay slot**, not
+//! three overlays: opening one replaces the others (and their query), so
+//! there is never a hidden list underneath the visible one.
 //!
 //! Ctrl+Shift+O used to be an accidental alias of Ctrl+O (both opened the file
 //! dialog); it now opens the outline. Ctrl+O still opens the dialog. The
@@ -79,10 +85,11 @@
 //! [`picker_open`](App::picker_open) is the "any list open" question.
 //!
 //! Modal stacking, top to bottom: the settings sheet, the list overlay
-//! (quick open or the outline), the find strip, the editor. Each layer owns
-//! the keyboard over the ones below it: the sheet swallows Ctrl+P and
-//! Ctrl+Shift+O, the overlay takes focus from the find bar (which stays open,
-//! unfocused), and Ctrl+, opens the sheet above the overlay.
+//! (quick open, the outline or the command palette), the find strip, the
+//! editor. Each layer owns
+//! the keyboard over the ones below it: the sheet swallows Ctrl+P,
+//! Ctrl+Shift+O and Ctrl+Shift+P, the overlay takes focus from the find bar
+//! (which stays open, unfocused), and Ctrl+, opens the sheet above the overlay.
 //!
 //! # Status line and links
 //!
@@ -110,6 +117,7 @@ use kern_view::{
     Selection, TextMetrics, DEFAULT_MATCH_CAP,
 };
 
+use crate::commands::{self, Action, CommandContext};
 use crate::config::{
     recent_key, Config, ConfigWarning, LoadedConfig, CONFIG_VERSION, MAX_RECENT_FILES,
 };
@@ -246,14 +254,17 @@ pub enum Event {
     /// Open the outline (Ctrl+Shift+O): the document's headings in the same
     /// filterable list.
     OutlineRequested,
+    /// Open the command palette (Ctrl+Shift+P): the available commands in the
+    /// same filterable list.
+    CommandPaletteRequested,
     /// Forget every recent file (a privacy action a host menu can offer).
     ClearRecentFiles,
     /// Replace the list overlay's query with this text (filtering follows).
     OverlayQueryChanged(String),
     /// Move the list overlay's selection by this many rows (wrapping).
     OverlayMove(i32),
-    /// Accept the selected row: open the file (quick open) or jump to the
-    /// heading (outline).
+    /// Accept the selected row: open the file (quick open), jump to the
+    /// heading (outline) or run the command (command palette).
     OverlayAccept,
     /// Close the list overlay without accepting anything (Escape).
     OverlayCancel,
@@ -271,6 +282,7 @@ impl Event {
             self,
             Event::QuickOpenRequested
                 | Event::OutlineRequested
+                | Event::CommandPaletteRequested
                 | Event::OverlayQueryChanged(_)
                 | Event::OverlayMove(_)
                 | Event::OverlayAccept
@@ -611,8 +623,8 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
     find: Option<FindBar>,
     /// The settings sheet, when open.
     sheet: Option<SettingsSheet>,
-    /// The one list-overlay slot: quick open or the outline (its own `open`
-    /// flag inside the overlay).
+    /// The one list-overlay slot: quick open, the outline or the command
+    /// palette (its own `open` flag inside the overlay).
     picker: Picker,
     /// A settings change made through the sheet that is not on disk yet: the
     /// save is coalesced and emitted when the sheet closes (or the window
@@ -681,20 +693,25 @@ const OVERLAY_FOOTER: &str = "Up/Down | Enter open | Esc close";
 /// The outline hint line.
 const OUTLINE_FOOTER: &str = "Up/Down | Enter jump | Esc close";
 
+/// The command palette hint line.
+const COMMANDS_FOOTER: &str = "Up/Down | Enter run | Esc close";
+
 /// Which page the list overlay shows.
 ///
-/// Quick open and the outline are pages of one overlay slot, never two
-/// overlays: [`Picker::overlay`] is the only list, and the kind decides what
-/// an accept does and which texts the paint plan uses.
+/// Quick open, the outline and the command palette are pages of one overlay
+/// slot, never several overlays: [`Picker::overlay`] is the only list, and the
+/// page decides what an accept does and which texts the paint plan uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PickerKind {
+pub enum PickerPage {
     /// Quick open: the recent files; accept asks the host to open a path.
     Files,
     /// The outline: the document's headings; accept moves the caret.
     Outline,
+    /// The command palette: the available commands; accept runs one.
+    Commands,
 }
 
-impl PickerKind {
+impl PickerPage {
     /// The message shown when the list has no rows at all or none match.
     fn empty_message(self, has_query: bool) -> &'static str {
         match (self, has_query) {
@@ -702,6 +719,8 @@ impl PickerKind {
             (Self::Files, true) => "No matching files",
             (Self::Outline, false) => "No headings",
             (Self::Outline, true) => "No matching headings",
+            (Self::Commands, false) => "No commands",
+            (Self::Commands, true) => "No matching commands",
         }
     }
 
@@ -710,6 +729,7 @@ impl PickerKind {
         match self {
             Self::Files => OVERLAY_FOOTER,
             Self::Outline => OUTLINE_FOOTER,
+            Self::Commands => COMMANDS_FOOTER,
         }
     }
 }
@@ -719,14 +739,14 @@ impl PickerKind {
 /// The overlay's own `open` flag is the lifecycle; `kind` only says what the
 /// open list is (and is stale, harmlessly, while it is closed).
 struct Picker {
-    kind: PickerKind,
+    kind: PickerPage,
     overlay: ListOverlay,
 }
 
 impl Default for Picker {
     fn default() -> Self {
         Self {
-            kind: PickerKind::Files,
+            kind: PickerPage::Files,
             overlay: ListOverlay::default(),
         }
     }
@@ -736,24 +756,30 @@ impl Default for Picker {
 ///
 /// The action is typed at the picker boundary instead of being re-derived from
 /// the row's string id in the app: the outline's jump offset cannot silently
-/// fail to parse (it is asserted), and a third page adds an arm here.
+/// fail to parse (it is asserted), a command row maps back to its action, and
+/// a fourth page adds an arm here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AcceptAction {
     /// Quick open: ask the host to open this path.
     OpenPath(PathBuf),
     /// The outline: move the caret to this source offset.
     Jump(usize),
+    /// The command palette: run this command.
+    Run(Action),
 }
 
 impl Picker {
     /// The action of accepting `item` on the open page.
     fn accept_action(&self, item: &ListItem) -> AcceptAction {
         match self.kind {
-            PickerKind::Files => AcceptAction::OpenPath(PathBuf::from(&item.id)),
-            PickerKind::Outline => AcceptAction::Jump(
+            PickerPage::Files => AcceptAction::OpenPath(PathBuf::from(&item.id)),
+            PickerPage::Outline => AcceptAction::Jump(
                 item.id
                     .parse()
                     .expect("outline row ids are decimal source offsets"),
+            ),
+            PickerPage::Commands => AcceptAction::Run(
+                Action::from_id(&item.id).expect("command row ids are Action::id()"),
             ),
         }
     }
@@ -1071,11 +1097,13 @@ impl<M: TextMetrics + Clone> App<M> {
 
     /// Whether the list overlay is open, whichever page it shows.
     ///
-    /// This is the one "is a list open" question for hosts: [`quick_open`] and
-    /// [`outline`] each report only their own page.
+    /// This is the one "is a list open" question for hosts: [`quick_open`],
+    /// [`outline`] and [`command_palette`] each report only their own page,
+    /// and [`picker`](Self::picker) returns the page with the list.
     ///
     /// [`quick_open`]: Self::quick_open
     /// [`outline`]: Self::outline
+    /// [`command_palette`]: Self::command_palette
     pub fn picker_open(&self) -> bool {
         self.picker.overlay.is_open()
     }
@@ -1095,15 +1123,38 @@ impl<M: TextMetrics + Clone> App<M> {
         self.modal_open() || self.find.is_some()
     }
 
+    /// The open list overlay and which page it shows, if any.
+    ///
+    /// The one page-aware accessor: [`quick_open`], [`outline`] and
+    /// [`command_palette`] are thin filters over it, so a fourth picker page
+    /// needs no fourth method.
+    ///
+    /// [`quick_open`]: Self::quick_open
+    /// [`outline`]: Self::outline
+    /// [`command_palette`]: Self::command_palette
+    pub fn picker(&self) -> Option<(PickerPage, &ListOverlay)> {
+        self.picker
+            .overlay
+            .is_open()
+            .then_some((self.picker.kind, &self.picker.overlay))
+    }
+
+    /// The open overlay if it shows `page`.
+    fn page(&self, page: PickerPage) -> Option<&ListOverlay> {
+        self.picker()
+            .filter(|(open, _)| *open == page)
+            .map(|(_, overlay)| overlay)
+    }
+
     /// The quick-open list overlay, when it is open.
     ///
     /// While it is open it owns the keyboard over the editor and the find
-    /// strip (the settings sheet owns it over quick open). `None` while the
-    /// outline is the open page - there is one overlay slot; ask
-    /// [`picker_open`](Self::picker_open) for "any list open".
+    /// strip (the settings sheet owns it over quick open). `None` while
+    /// another page (the outline, the command palette) is the open one - there
+    /// is one overlay slot; ask [`picker_open`](Self::picker_open) for "any
+    /// list open", or [`picker`](Self::picker) for the page and the list.
     pub fn quick_open(&self) -> Option<&ListOverlay> {
-        (self.picker.kind == PickerKind::Files && self.picker.overlay.is_open())
-            .then_some(&self.picker.overlay)
+        self.page(PickerPage::Files)
     }
 
     /// The outline list overlay, when it is open.
@@ -1111,8 +1162,15 @@ impl<M: TextMetrics + Clone> App<M> {
     /// Same slot and keyboard ownership as [`quick_open`](Self::quick_open);
     /// accepting a row jumps the caret instead of opening a file.
     pub fn outline(&self) -> Option<&ListOverlay> {
-        (self.picker.kind == PickerKind::Outline && self.picker.overlay.is_open())
-            .then_some(&self.picker.overlay)
+        self.page(PickerPage::Outline)
+    }
+
+    /// The command palette list overlay, when it is open.
+    ///
+    /// Same slot and keyboard ownership as [`quick_open`](Self::quick_open);
+    /// accepting a row runs its command instead.
+    pub fn command_palette(&self) -> Option<&ListOverlay> {
+        self.page(PickerPage::Commands)
     }
 
     /// Height of the find strip in pixels: one line of text per row (query,
@@ -1355,6 +1413,7 @@ impl<M: TextMetrics + Clone> App<M> {
                     Event::Text(text) => self.overlay_append_text(&text, &mut effects),
                     Event::QuickOpenRequested => self.open_quick_open(&mut effects),
                     Event::OutlineRequested => self.open_outline(&mut effects),
+                    Event::CommandPaletteRequested => self.open_commands(&mut effects),
                     Event::OverlayQueryChanged(text) => self.overlay_set_query(text, &mut effects),
                     Event::OverlayMove(delta) => self.overlay_move(delta, &mut effects),
                     Event::OverlayAccept => self.overlay_accept(&mut effects),
@@ -1514,16 +1573,7 @@ impl<M: TextMetrics + Clone> App<M> {
                 // save-as is abandoned with it.
                 None => self.close_after_save = false,
             },
-            Event::Close => {
-                // Nothing applied is lost if the window closes while the
-                // sheet is open: flush its coalesced save first.
-                self.flush_config_save(&mut effects);
-                if self.dirty {
-                    effects.push(Effect::ConfirmClose);
-                } else {
-                    effects.push(Effect::Close);
-                }
-            }
+            Event::Close => self.request_close(&mut effects),
             Event::CloseConfirmed(choice) => match choice {
                 CloseChoice::Save => {
                     self.close_after_save = true;
@@ -1548,6 +1598,7 @@ impl<M: TextMetrics + Clone> App<M> {
             // before this match; these arms keep the match exhaustive.
             Event::QuickOpenRequested
             | Event::OutlineRequested
+            | Event::CommandPaletteRequested
             | Event::OverlayQueryChanged(_)
             | Event::OverlayMove(_)
             | Event::OverlayAccept
@@ -1734,6 +1785,31 @@ impl<M: TextMetrics + Clone> App<M> {
         }
     }
 
+    /// Run one shell shortcut action.
+    ///
+    /// The one mapping from the key table's vocabulary ([`ShellAction`]) to
+    /// app behavior: [`handle_key`](Self::handle_key) runs every shortcut
+    /// through it, the find bar, the overlay and the sheet reuse it for the
+    /// actions they do not swallow, and
+    /// [`run_command`](Self::run_command) delegates the palette actions both
+    /// vocabularies share - so a shortcut and its palette row cannot drift.
+    fn run_shell_action(&mut self, action: ShellAction, effects: &mut Vec<Effect>) {
+        match action {
+            ShellAction::Save => self.save(effects),
+            ShellAction::SaveAs => effects.push(Effect::SaveAsDialog),
+            ShellAction::Open => effects.push(Effect::OpenDialog),
+            ShellAction::Copy => self.copy(effects),
+            ShellAction::Cut => self.cut(effects),
+            ShellAction::Paste => effects.push(Effect::RequestClipboard),
+            ShellAction::Find => self.open_find(effects),
+            ShellAction::Replace => self.toggle_replace(effects),
+            ShellAction::Settings => self.open_settings(effects),
+            ShellAction::QuickOpen => self.open_quick_open(effects),
+            ShellAction::Outline => self.open_outline(effects),
+            ShellAction::Commands => self.open_commands(effects),
+        }
+    }
+
     /// One key press: the shell's own shortcuts first, then the pure keymap.
     fn handle_key(&mut self, key: KeyEvent, effects: &mut Vec<Effect>) {
         // Escape closes the bar wherever focus is: it is the bar's cancel, not
@@ -1747,17 +1823,7 @@ impl<M: TextMetrics + Clone> App<M> {
             return;
         }
         match shell_shortcut(key) {
-            Some(ShellAction::Find) => self.open_find(effects),
-            Some(ShellAction::Replace) => self.toggle_replace(effects),
-            Some(ShellAction::Save) => self.save(effects),
-            Some(ShellAction::SaveAs) => effects.push(Effect::SaveAsDialog),
-            Some(ShellAction::Open) => effects.push(Effect::OpenDialog),
-            Some(ShellAction::Copy) => self.copy(effects),
-            Some(ShellAction::Cut) => self.cut(effects),
-            Some(ShellAction::Paste) => effects.push(Effect::RequestClipboard),
-            Some(ShellAction::Settings) => self.open_settings(effects),
-            Some(ShellAction::QuickOpen) => self.open_quick_open(effects),
-            Some(ShellAction::Outline) => self.open_outline(effects),
+            Some(action) => self.run_shell_action(action, effects),
             None => {
                 if let Some(command) = keymap(key) {
                     let outcome = self.state.apply(command);
@@ -1777,39 +1843,12 @@ impl<M: TextMetrics + Clone> App<M> {
     /// behind the bar.
     fn handle_find_key(&mut self, key: KeyEvent, effects: &mut Vec<Effect>) {
         match shell_shortcut(key) {
-            Some(ShellAction::Find) => {
-                self.find_focus_with(false, effects);
-                return;
-            }
-            Some(ShellAction::Replace) => {
-                self.toggle_replace(effects);
-                return;
-            }
-            Some(ShellAction::Save) => {
-                self.save(effects);
-                return;
-            }
-            Some(ShellAction::SaveAs) => {
-                effects.push(Effect::SaveAsDialog);
-                return;
-            }
-            Some(ShellAction::Open) => {
-                effects.push(Effect::OpenDialog);
-                return;
-            }
-            Some(ShellAction::Settings) => {
-                self.open_settings(effects);
-                return;
-            }
-            Some(ShellAction::QuickOpen) => {
-                self.open_quick_open(effects);
-                return;
-            }
-            Some(ShellAction::Outline) => {
-                self.open_outline(effects);
-                return;
-            }
+            // The clipboard stays the editor's while the bar owns the keys.
             Some(ShellAction::Copy | ShellAction::Cut | ShellAction::Paste) => return,
+            Some(action) => {
+                self.run_shell_action(action, effects);
+                return;
+            }
             None => {}
         }
         match key.key {
@@ -2293,6 +2332,19 @@ impl<M: TextMetrics + Clone> App<M> {
         };
         self.resize_find_strip(effects);
         effects.push(Effect::Repaint);
+    }
+
+    /// Show the replacement row and focus it (the palette's Replace command).
+    ///
+    /// Unlike Ctrl+H ([`toggle_replace`]) this never hides an already visible
+    /// row: a command named "Replace" reads as "show replace", not as a
+    /// toggle.
+    fn show_replace(&mut self, effects: &mut Vec<Effect>) {
+        if self.find.is_none() {
+            self.open_find_with(true, effects);
+        } else {
+            self.find_focus_with(true, effects);
+        }
     }
 
     /// Move typing between the query and replacement fields (Tab), showing the
@@ -2845,23 +2897,16 @@ impl<M: TextMetrics + Clone> App<M> {
         M: ConfigMetrics,
     {
         match shell_shortcut(key) {
-            Some(ShellAction::Save) => {
-                self.save(effects);
-                return;
-            }
-            Some(ShellAction::SaveAs) => {
-                effects.push(Effect::SaveAsDialog);
-                return;
-            }
-            Some(ShellAction::Open) => {
-                effects.push(Effect::OpenDialog);
-                return;
-            }
             Some(ShellAction::Settings) => {
                 self.close_settings(effects);
                 return;
             }
-            // Find, replace and the clipboard stay behind the sheet.
+            // The file shortcuts keep working under the sheet; find, replace,
+            // the pickers and the clipboard stay behind it.
+            Some(action @ (ShellAction::Save | ShellAction::SaveAs | ShellAction::Open)) => {
+                self.run_shell_action(action, effects);
+                return;
+            }
             Some(_) => return,
             None => {}
         }
@@ -2918,7 +2963,7 @@ impl<M: TextMetrics + Clone> App<M> {
     /// (the dedicated events are idempotent; the shortcuts toggle instead);
     /// otherwise a live composition is ended, the find bar loses keyboard
     /// focus (it stays open), and the page opens with an empty query.
-    fn open_picker(&mut self, kind: PickerKind, items: Vec<ListItem>, effects: &mut Vec<Effect>) {
+    fn open_picker(&mut self, kind: PickerPage, items: Vec<ListItem>, effects: &mut Vec<Effect>) {
         if self.picker.kind == kind && self.picker.overlay.is_open() {
             return;
         }
@@ -2944,7 +2989,7 @@ impl<M: TextMetrics + Clone> App<M> {
     /// replaces an open outline: one overlay slot, one visible list.
     fn open_quick_open(&mut self, effects: &mut Vec<Effect>) {
         let items = self.recent_items();
-        self.open_picker(PickerKind::Files, items, effects);
+        self.open_picker(PickerPage::Files, items, effects);
     }
 
     /// Open the outline over the document's headings (Ctrl+Shift+O).
@@ -2954,7 +2999,78 @@ impl<M: TextMetrics + Clone> App<M> {
     /// overlay slot).
     fn open_outline(&mut self, effects: &mut Vec<Effect>) {
         let items = outline_rows(self.state.index());
-        self.open_picker(PickerKind::Outline, items, effects);
+        self.open_picker(PickerPage::Outline, items, effects);
+    }
+
+    /// Open the command palette (Ctrl+Shift+P).
+    ///
+    /// The page opens first and its rows are built from the state it is open
+    /// in ([`rebuild_commands`](Self::rebuild_commands)): the context then
+    /// sees the palette itself as the open picker, which is what makes
+    /// picker-scoped commands (`Close picker`) listable. An already-open
+    /// palette is left alone by `open_picker` and just refreshed.
+    fn open_commands(&mut self, effects: &mut Vec<Effect>) {
+        self.open_picker(PickerPage::Commands, Vec::new(), effects);
+        self.rebuild_commands(effects);
+    }
+
+    /// Rebuild the command palette's rows from the current context.
+    ///
+    /// `set_items` keeps the query and the selected command by id, so a
+    /// rebuild never disturbs what the user typed.
+    fn rebuild_commands(&mut self, effects: &mut Vec<Effect>) {
+        let items = commands::rows(&commands::available(self.command_context()));
+        self.picker.overlay.set_items(items);
+        effects.push(Effect::Repaint);
+    }
+
+    /// The context command availability is decided by.
+    fn command_context(&self) -> CommandContext {
+        CommandContext {
+            // Every app has a document: an untitled empty buffer is one.
+            has_document: true,
+            has_path: self.path.is_some(),
+            is_dirty: self.dirty,
+            picker_open: self.picker.overlay.is_open(),
+            has_recents: !self.config.recent_files.is_empty(),
+            read_only_config: self.config_read_only,
+        }
+    }
+
+    /// Run one command through the same entry points its shortcut uses.
+    ///
+    /// The match is exhaustive over [`Action`]: a new command is a compile
+    /// error until it is wired here, and the palette's accept is the one
+    /// caller. Actions that exist as a shortcut delegate to
+    /// [`run_shell_action`](Self::run_shell_action), the same bridge the key
+    /// handlers use, so the two surfaces cannot drift; `Replace` uses
+    /// [`show_replace`](Self::show_replace) instead of Ctrl+H's toggle.
+    fn run_command(&mut self, action: Action, effects: &mut Vec<Effect>) {
+        match action {
+            Action::OpenFile => self.run_shell_action(ShellAction::Open, effects),
+            Action::Save => self.run_shell_action(ShellAction::Save, effects),
+            Action::SaveAs => self.run_shell_action(ShellAction::SaveAs, effects),
+            Action::Find => self.run_shell_action(ShellAction::Find, effects),
+            Action::Replace => self.show_replace(effects),
+            Action::QuickOpen => self.run_shell_action(ShellAction::QuickOpen, effects),
+            Action::Outline => self.run_shell_action(ShellAction::Outline, effects),
+            Action::Settings => self.run_shell_action(ShellAction::Settings, effects),
+            Action::ClearRecents => self.clear_recents(effects),
+            Action::ClosePicker => self.overlay_cancel(effects),
+            Action::Quit => self.request_close(effects),
+        }
+    }
+
+    /// Ask to close the window (the `WM_CLOSE` path and the Quit command):
+    /// flush the coalesced settings save first, then prompt when the document
+    /// is dirty instead of discarding it.
+    fn request_close(&mut self, effects: &mut Vec<Effect>) {
+        self.flush_config_save(effects);
+        if self.dirty {
+            effects.push(Effect::ConfirmClose);
+        } else {
+            effects.push(Effect::Close);
+        }
     }
 
     /// The quick-open rows: the configured recents that still exist, most
@@ -3049,6 +3165,7 @@ impl<M: TextMetrics + Clone> App<M> {
             // of a hidden marker run the caret must stay on the content side
             // (Before would snap back into the markers).
             AcceptAction::Jump(source) => self.state.set_caret(Caret::after(source)),
+            AcceptAction::Run(action) => self.run_command(action, effects),
         }
         effects.push(Effect::Repaint);
     }
@@ -3073,7 +3190,7 @@ impl<M: TextMetrics + Clone> App<M> {
             return;
         }
         self.config.recent_files.clear();
-        if self.picker.kind == PickerKind::Files {
+        if self.picker.kind == PickerPage::Files {
             self.picker.overlay.set_items(self.recent_items());
         }
         if !self.config_read_only {
@@ -3086,16 +3203,16 @@ impl<M: TextMetrics + Clone> App<M> {
     ///
     /// Typing filters, Up/Down and PageUp/PageDown move (wrapping), Home/End
     /// jump, Backspace edits (Ctrl+Backspace by word), Enter accepts and
-    /// Escape cancels; Ctrl+P closes quick open, Ctrl+Shift+O closes the
-    /// outline, and each switches to the other page when it is the one open.
-    /// The file shortcuts (save, save as, open) keep working like under the
-    /// sheet - a modal overlay must never block them - and Ctrl+, opens the
-    /// sheet above the overlay. Everything else is swallowed so it cannot edit
-    /// the document behind the overlay.
+    /// Escape cancels; Ctrl+P, Ctrl+Shift+O and Ctrl+Shift+P close the page
+    /// they opened and switch to it from another one. The file shortcuts
+    /// (save, save as, open) keep working like under the sheet - a modal
+    /// overlay must never block them - and Ctrl+, opens the sheet above the
+    /// overlay. Everything else is swallowed so it cannot edit the document
+    /// behind the overlay.
     fn handle_overlay_key(&mut self, key: KeyEvent, effects: &mut Vec<Effect>) {
         match shell_shortcut(key) {
             Some(ShellAction::QuickOpen) => {
-                if self.picker.kind == PickerKind::Files {
+                if self.picker.kind == PickerPage::Files {
                     self.overlay_cancel(effects);
                 } else {
                     self.open_quick_open(effects);
@@ -3103,31 +3220,33 @@ impl<M: TextMetrics + Clone> App<M> {
                 return;
             }
             Some(ShellAction::Outline) => {
-                if self.picker.kind == PickerKind::Outline {
+                if self.picker.kind == PickerPage::Outline {
                     self.overlay_cancel(effects);
                 } else {
                     self.open_outline(effects);
                 }
                 return;
             }
-            Some(ShellAction::Save) => {
-                self.save(effects);
-                return;
-            }
-            Some(ShellAction::SaveAs) => {
-                effects.push(Effect::SaveAsDialog);
-                return;
-            }
-            Some(ShellAction::Open) => {
-                effects.push(Effect::OpenDialog);
-                return;
-            }
-            Some(ShellAction::Settings) => {
-                self.open_settings(effects);
+            Some(ShellAction::Commands) => {
+                if self.picker.kind == PickerPage::Commands {
+                    self.overlay_cancel(effects);
+                } else {
+                    self.open_commands(effects);
+                }
                 return;
             }
             // Find, replace and the clipboard stay behind the overlay.
-            Some(_) => return,
+            Some(
+                ShellAction::Find
+                | ShellAction::Replace
+                | ShellAction::Copy
+                | ShellAction::Cut
+                | ShellAction::Paste,
+            ) => return,
+            Some(action) => {
+                self.run_shell_action(action, effects);
+                return;
+            }
             None => {}
         }
         // Ctrl without Alt is a chord; only Ctrl+Backspace edits the query.
@@ -3624,12 +3743,12 @@ fn elide<M: TextMetrics>(text: &str, budget: f32, metrics: &M) -> String {
 /// deep level in a narrow window shows some of its text instead of only spaces
 /// and `…` (F-AR-003). The result never exceeds `budget`.
 fn overlay_label<M: TextMetrics>(
-    kind: PickerKind,
+    kind: PickerPage,
     item: &ListItem,
     budget: f32,
     metrics: &M,
 ) -> String {
-    if kind != PickerKind::Outline {
+    if kind != PickerPage::Outline {
         return elide(&item.label, budget, metrics);
     }
     let indent_len = item.label.len() - item.label.trim_start_matches(' ').len();
@@ -3700,6 +3819,8 @@ pub enum ShellAction {
     QuickOpen,
     /// Open the outline (Ctrl+Shift+O).
     Outline,
+    /// Open the command palette (Ctrl+Shift+P).
+    Commands,
 }
 
 /// The shell shortcut a key press is, if any (Ctrl without Alt).
@@ -3720,6 +3841,7 @@ pub fn shell_shortcut(key: KeyEvent) -> Option<ShellAction> {
         Key::Char('v' | 'V') => Some(ShellAction::Paste),
         Key::Char('f' | 'F') => Some(ShellAction::Find),
         Key::Char('h' | 'H') => Some(ShellAction::Replace),
+        Key::Char('p' | 'P') if key.modifiers.shift => Some(ShellAction::Commands),
         Key::Char('p' | 'P') => Some(ShellAction::QuickOpen),
         Key::Char(',') => Some(ShellAction::Settings),
         _ => None,
@@ -3902,7 +4024,8 @@ pub fn link_click_opens(modifiers: Modifiers) -> bool {
 enum ModalLayer {
     /// The settings sheet: the topmost layer.
     Sheet,
-    /// The list overlay: quick open or the outline (one slot).
+    /// The list overlay: quick open, the outline or the command palette (one
+    /// slot).
     Picker,
 }
 
@@ -4066,4 +4189,30 @@ fn push_text(runs: &mut Vec<TextRun>, x: f32, text: &str, advance: f32, style: S
         text: text.to_string(),
         style,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kern_view::MockMetrics;
+
+    /// The `ClosePicker` command really closes an open overlay.
+    ///
+    /// The palette's accept already closes the page before the command runs,
+    /// so a test through the palette cannot tell a working arm from a deleted
+    /// one - this dispatches directly while the overlay is still open.
+    #[test]
+    fn close_picker_command_closes_an_open_overlay() {
+        let mut app = App::from_text(MockMetrics::monospace(), "hello", 400.0, 240.0);
+        app.handle(Event::CommandPaletteRequested);
+        assert!(app.picker_open(), "the palette is open");
+        let mut effects = Vec::new();
+        app.run_command(Action::ClosePicker, &mut effects);
+        assert!(!app.picker_open(), "the command closed the overlay");
+        assert!(effects.contains(&Effect::Repaint), "{effects:?}");
+        // Nothing left to close: a second dispatch is a no-op, not a panic.
+        let mut effects = Vec::new();
+        app.run_command(Action::ClosePicker, &mut effects);
+        assert!(effects.is_empty(), "{effects:?}");
+    }
 }

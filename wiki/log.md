@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-12] unit | KU-win-033 command palette accepted
+- Static command registry with context predicates, Ctrl+Shift+P picker page, and exhaustive dispatch reusing shortcut entry points. Chord-selection ranking and non-discriminating tests fixed after review. 1,045 tests.
+
 ## [2026-12-12] unit | KU-win-032 outline overlay accepted
 - Outline picker (Ctrl+Shift+O) from block headings with marker-stripped text, level indentation, filtering and jump-to-heading. Marker-start jumps and a pid-dependent test fixed after review. 1,025 tests.
 

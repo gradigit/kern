@@ -1,8 +1,8 @@
 //! The generic list overlay: items, a filter query, the ranked visible order,
 //! the selection and accept/cancel.
 //!
-//! [`ListOverlay`] is the reusable headless part of every picker (quick open
-//! and the outline today; a command list later): it owns no geometry and draws
+//! [`ListOverlay`] is the reusable headless part of every picker (quick open,
+//! the outline and the command palette): it owns no geometry and draws
 //! nothing, it only decides *which* items are visible, in what order, and which
 //! one is selected. The app turns it into an `OverlayPaint` for the painter.
 //!
@@ -20,11 +20,15 @@
 //!
 //! Matching items are ranked by, in order:
 //!
-//! 1. the character index of the first matched character in the haystack (an
+//! 1. an exact (case-insensitive) match of the item's detail: typing the
+//!    shortcut chord a row shows (`ctrl+s`) selects the row whose detail is
+//!    exactly that chord before rows that merely contain the same characters
+//!    scattered over their label and detail;
+//! 2. the character index of the first matched character in the haystack (an
 //!    early match - a file name over its directory - comes first);
-//! 2. the label's character length (shorter names first);
-//! 3. the label (Unicode order);
-//! 4. the id (the final tie-break, so the order is total and deterministic -
+//! 3. the label's character length (shorter names first);
+//! 4. the label (Unicode order);
+//! 5. the id (the final tie-break, so the order is total and deterministic -
 //!    a caller whose ids are decimal offsets must zero-pad them, as the
 //!    outline does, or `"16"` sorts before `"8"`).
 //!
@@ -321,13 +325,22 @@ pub fn filter(items: &[ListItem], query: &str) -> Vec<usize> {
     if query.is_empty() {
         return (0..items.len()).collect();
     }
-    let mut matched: Vec<(usize, usize, usize, &str, &str)> = items
+    let query_lower = query.to_lowercase();
+    let mut matched: Vec<(usize, usize, usize, usize, &str, &str)> = items
         .iter()
         .enumerate()
         .filter_map(|(index, item)| {
             let start = subsequence_match(query, &item.haystack())?;
+            // The detail is secondary text (a shortcut chord, a directory):
+            // a row whose whole detail is the query is the one the user is
+            // naming, even if another row's label scatters the same letters.
+            let exact_detail = match item.detail.as_deref() {
+                Some(detail) if detail.to_lowercase() == query_lower => 0,
+                _ => 1,
+            };
             Some((
                 index,
+                exact_detail,
                 start,
                 item.label.chars().count(),
                 item.label.as_str(),
@@ -335,7 +348,7 @@ pub fn filter(items: &[ListItem], query: &str) -> Vec<usize> {
             ))
         })
         .collect();
-    matched.sort_by(|a, b| (a.1, a.2, a.3, a.4).cmp(&(b.1, b.2, b.3, b.4)));
+    matched.sort_by(|a, b| (a.1, a.2, a.3, a.4, a.5).cmp(&(b.1, b.2, b.3, b.4, b.5)));
     matched.into_iter().map(|row| row.0).collect()
 }
 
@@ -442,6 +455,23 @@ mod tests {
         assert_eq!(filter(&list, "docs"), [1, 0]);
         // A query that only exists in the detail still matches the item.
         assert_eq!(filter(&list[..1], "c:/docs"), [0]);
+    }
+
+    #[test]
+    fn an_exact_detail_match_outranks_a_scattered_one() {
+        // Typing the chord a row shows selects that row: the detail is
+        // secondary text, but an exact detail match is the user naming it -
+        // even when its row is long and another row matches earlier.
+        let list = vec![
+            ListItem::new("outline", "Outline").with_detail("Ctrl+Shift+O"),
+            ListItem::new("save-as", "Save as").with_detail("Ctrl+Shift+S"),
+            ListItem::new("save", "A very long label for a save command").with_detail("Ctrl+S"),
+        ];
+        assert_eq!(filter(&list, "ctrl+s"), [2, 0, 1]);
+        // Case-insensitive, like the match itself.
+        assert_eq!(filter(&list, "CTRL+S"), [2, 0, 1]);
+        // A partial chord has no exact match: the old keys decide.
+        assert_eq!(filter(&list, "ctrl+"), [0, 1, 2]);
     }
 
     #[test]
@@ -764,14 +794,20 @@ mod tests {
 
                 // The filtered order is exactly the oracle's, ranked by the
                 // documented key (recomputed here from scratch).
-                let mut expected: Vec<(usize, usize, usize, String, String)> = items
+                let query_lower = query.to_lowercase();
+                let mut expected: Vec<(usize, usize, usize, usize, String, String)> = items
                     .iter()
                     .enumerate()
                     .filter_map(|(index, item)| {
                         let haystack = item.haystack();
                         let start = oracle_match(&query, &haystack)?;
+                        let exact_detail = match item.detail.as_deref() {
+                            Some(detail) if detail.to_lowercase() == query_lower => 0,
+                            _ => 1,
+                        };
                         Some((
                             index,
+                            exact_detail,
                             start,
                             item.label.chars().count(),
                             item.label.clone(),
@@ -782,7 +818,9 @@ mod tests {
                 if query.is_empty() {
                     expected.sort_by_key(|row| row.0);
                 } else {
-                    expected.sort_by(|a, b| (a.1, a.2, &a.3, &a.4).cmp(&(b.1, b.2, &b.3, &b.4)));
+                    expected.sort_by(|a, b| {
+                        (a.1, a.2, a.3, &a.4, &a.5).cmp(&(b.1, b.2, b.3, &b.4, &b.5))
+                    });
                 }
                 let expected: Vec<usize> = expected.into_iter().map(|row| row.0).collect();
                 assert_eq!(

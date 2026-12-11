@@ -108,6 +108,8 @@ KU-win-031 added quick open (Ctrl+P) on a reusable list overlay with a documente
 
 KU-win-032 added the outline overlay (Ctrl+Shift+O): headings extracted from the block index with marker-stripped display text, level indentation, shared filtering, and jump-to-heading that scrolls the caret into view. Review found jumps landed before the heading markers and a pid-dependent quick-open test; both were fixed. [S31]
 
+KU-win-033 added the command palette (Ctrl+Shift+P): a static command registry with a context predicate, a third picker page, filtering over labels/details, and an exhaustive dispatch that reuses the shortcut entry points. Review found a chord-typed query could select the wrong command and several test assertions were non-discriminating; both were fixed. [S32]
+
 ## Sources
 [S1] Local: `/tmp/opencode/kbench` benchmark run (Rust 1.94, gcc 13.3, this machine); `/tmp/opencode/md4c`
 [S2] Local: windows/crates/kern-core; .swarm/units/KU-win-001/reconciliation.md
@@ -140,3 +142,4 @@ KU-win-032 added the outline overlay (Ctrl+Shift+O): headings extracted from the
 [S29] Local: windows/crates/kern-layout/src/{layout,engine,hit}.rs; .swarm/units/KU-win-030/reconciliation.md
 [S30] Local: windows/crates/kern-shell/src/{overlay,config,app}.rs; .swarm/units/KU-win-031/reconciliation.md
 [S31] Local: windows/crates/kern-shell/src/outline.rs; .swarm/units/KU-win-032/reconciliation.md
+[S32] Local: windows/crates/kern-shell/src/commands.rs; .swarm/units/KU-win-033/reconciliation.md

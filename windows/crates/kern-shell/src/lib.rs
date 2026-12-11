@@ -14,6 +14,7 @@
 #![warn(missing_docs)]
 
 pub mod app;
+pub mod commands;
 pub mod config;
 pub mod encoding;
 pub mod file;
@@ -34,8 +35,10 @@ pub mod win32;
 pub use app::{
     link_click_opens, link_policy, link_scheme, link_scheme_allowed, open_url_for, shell_shortcut,
     App, CloseChoice, CompositionEvent, Discard, Effect, Event, FindBar, FindField, LinkPolicy,
-    MouseEvent, MouseKind, ScrollBarEvent, ScrollMetrics, ShellAction, ALLOWED_LINK_SCHEMES,
+    MouseEvent, MouseKind, PickerPage, ScrollBarEvent, ScrollMetrics, ShellAction,
+    ALLOWED_LINK_SCHEMES,
 };
+pub use commands::{available, command_for, Action, Command, CommandContext, COMMANDS};
 pub use config::{
     config_path, config_path_for, recent_key, Config, ConfigWarning, LoadedConfig, Platform,
     CONFIG_DIR_NAME, CONFIG_DIR_NAME_WINDOWS, CONFIG_FILE_NAME, CONFIG_VERSION, DEFAULT_FONT_SIZE,
