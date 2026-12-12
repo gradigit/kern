@@ -9,7 +9,7 @@ Agent-facing knowledge base for the Kern repository and the Windows rewrite prog
 - [Windows Rewrite Stack Decision](windows-rewrite.md) — Rust with Win32, DirectWrite shaping, Direct2D rendering, a rope buffer, and MD4C is the recommended stack for the fastest WYSIWYG Markdown editor on Windows.
 - [Windows Benchmark Roster](windows-benchmark-roster.md) — Windows benchmark brackets and rivals: Zed as the headline rival, Sublime as the speed check, VS Code as the mass baseline, and Typora plus Obsidian as WYSIWYG peers.
 - [Windows Benchmark Harness](windows-benchmark-harness.md) — kern-bench v2 claim-safe harness with fixture hashing, environment capture, R-7 percentiles, a variance gate, noise-aware baseline regression, and a versioned JSON schema.
-- [Windows Bring-Up Evidence](windows-bring-up.md) — First real Windows run of Kern on 2026-12-12: MSVC build, launched window, verified typing and backspace by pixels and title, clean exit, native shell test suite.
+- [Windows Bring-Up Evidence](windows-bring-up.md) — First real Windows run of Kern on 2026-12-12 - MSVC build, launched window, verified typing and backspace by pixels and title, clean exit, native shell test suite.
 - [Swarm Orchestration Program](orchestration-program.md) — Per-work-unit swarm protocol with parallel research, single-writer builds, independent adversarial, technical, and regression reviews, and evidence-gated completion.
 - [Evaluation Program](evaluation-program.md) — Pre-registered A/B designs for measuring whether the OKF knowledge base and agent skills actually help, with canaries, blinded judging, and kill criteria.
 
