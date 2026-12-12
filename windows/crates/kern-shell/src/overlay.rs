@@ -54,7 +54,8 @@
 //! [`ListOverlay::move_by`] **wraps** at both ends (Down on the last row is the
 //! first, Up on the first is the last); [`ListOverlay::move_page`] is the
 //! viewport step: it **clamps** at the ends and does nothing when the whole
-//! list already fits one page.
+//! list already fits one page. [`ListOverlay::move_clamped`] (the wheel) and
+//! [`ListOverlay::select`] (a mouse row) are clamped direct positioning.
 
 /// One row of a list overlay.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -229,6 +230,41 @@ impl ListOverlay {
     /// nothing matches.
     pub fn move_by(&mut self, delta: i32) {
         self.move_by_i64(i64::from(delta));
+    }
+
+    /// Move the selection `delta` rows, **clamping** at both ends instead of
+    /// wrapping: the wheel gesture, where running off the end must stop rather
+    /// than jump to the other end of the list.
+    ///
+    /// Returns whether the selection moved. No-op (and `false`) when nothing
+    /// matches or the selection is already at the end it would move toward.
+    pub fn move_clamped(&mut self, delta: i32) -> bool {
+        if self.filtered.is_empty() || delta == 0 {
+            return false;
+        }
+        let last = (self.filtered.len() - 1) as i64;
+        let next = (self.selected as i64)
+            .saturating_add(i64::from(delta))
+            .clamp(0, last) as usize;
+        let moved = next != self.selected;
+        self.selected = next;
+        moved
+    }
+
+    /// Select the row at `position` in the filtered order, clamped to the
+    /// last row (a mouse hit test resolves a position, the list may have
+    /// shrunk since).
+    ///
+    /// Returns whether the selection changed. No-op (and `false`) when
+    /// nothing matches.
+    pub fn select(&mut self, position: usize) -> bool {
+        if self.filtered.is_empty() {
+            return false;
+        }
+        let position = position.min(self.filtered.len() - 1);
+        let changed = position != self.selected;
+        self.selected = position;
+        changed
     }
 
     /// Move the selection `pages` whole pages of `page_rows` rows.
@@ -559,6 +595,50 @@ mod tests {
         let before = overlay.selected();
         overlay.move_page(0, 10);
         assert_eq!(overlay.selected(), before);
+    }
+
+    #[test]
+    fn clamped_movement_stops_at_the_ends() {
+        // The wheel gesture: never wraps, always stays in range.
+        let mut overlay = ListOverlay::new(items(&["a", "b", "c"]));
+        assert!(!overlay.move_clamped(-1), "already at the first row");
+        assert_eq!(overlay.selected(), Some(0));
+        assert!(overlay.move_clamped(2));
+        assert_eq!(overlay.selected(), Some(2));
+        assert!(!overlay.move_clamped(1), "clamped at the last row");
+        assert_eq!(overlay.selected(), Some(2));
+        assert!(overlay.move_clamped(-3));
+        assert_eq!(overlay.selected(), Some(0));
+        // Huge deltas saturate instead of overflowing.
+        assert!(overlay.move_clamped(i32::MAX));
+        assert_eq!(overlay.selected(), Some(2));
+        assert!(overlay.move_clamped(i32::MIN));
+        assert_eq!(overlay.selected(), Some(0));
+        // No matches: nothing to move.
+        overlay.set_query("zzz");
+        assert!(!overlay.move_clamped(1));
+        assert_eq!(overlay.selected(), None);
+    }
+
+    #[test]
+    fn select_clamps_to_the_rows() {
+        let mut overlay = ListOverlay::new(items(&["a", "b", "c"]));
+        assert!(!overlay.select(0), "already selected");
+        assert!(overlay.select(2));
+        assert_eq!(overlay.selected_item().unwrap().label, "c");
+        assert!(!overlay.select(99), "clamped to the last row");
+        assert_eq!(overlay.selected(), Some(2));
+        // A filter re-ranks: the position is in the filtered order. `a` is
+        // already selected (the selection survives by id), so selecting its
+        // position changes nothing.
+        overlay.set_query("a");
+        assert_eq!(overlay.filtered(), [0]);
+        assert!(!overlay.select(0));
+        assert_eq!(overlay.selected_item().unwrap().label, "a");
+        // No matches: nothing to select.
+        overlay.set_query("zzz");
+        assert!(!overlay.select(0));
+        assert_eq!(overlay.selected(), None);
     }
 
     #[test]

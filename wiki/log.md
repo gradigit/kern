@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-12] unit | KU-win-036 overlay mouse accepted
+- Mouse interaction for quick open, outline and command palette: shared row hit testing, select/accept/cancel, clamped wheel. Double-click wrong-target bug and click-sequence leaks fixed after review. 1,151 tests.
+
 ## [2026-12-12] unit | KU-win-035 DirectWrite pure half accepted
 - Style-aware shape seam threaded from decoration into layout, UTF-16 cluster converter with error taxonomy and bidi level, v2 replay fixtures with provenance, fallback-family table. Defaults bitwise identical (1,008-pair A/B). Style seam not consumed end-to-end fixed after review. 1,124 tests.
 

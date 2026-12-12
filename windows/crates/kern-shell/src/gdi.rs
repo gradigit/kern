@@ -31,7 +31,10 @@ use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use crate::app::FindField;
 use crate::config::{Config, DEFAULT_FONT_SIZE};
 use crate::metrics::ConfigMetrics;
-use crate::paint::{baseline_top, guarded_height, scale_for_dpi, Color, PaintPlan, Painter, Style};
+use crate::paint::{
+    baseline_top, guarded_height, scale_for_dpi, Color, PaintPlan, Painter, Style,
+    OVERLAY_TEXT_MARGIN,
+};
 use crate::theme::Palette;
 
 /// One font variant a run style can select.
@@ -789,12 +792,15 @@ impl Painter for GdiPainter<'_> {
                 // palette): a secondary surface with the same fill/frame as
                 // the sheet, one layer under it. The query row is the header,
                 // the selected row the selection fill, the detail
-                // right-aligned.
+                // right-aligned. Panel and row bands come from the plan's
+                // whole-pixel geometry - the same numbers the mouse hit test
+                // compares.
+                let panel_rect = overlay.panel_rect();
                 let panel = RECT {
-                    left: overlay.rect.x.round() as i32,
-                    top: overlay.rect.y.round() as i32,
-                    right: (overlay.rect.x + overlay.rect.width).round() as i32,
-                    bottom: (overlay.rect.y + overlay.rect.height).round() as i32,
+                    left: panel_rect.x as i32,
+                    top: panel_rect.y as i32,
+                    right: panel_rect.right() as i32,
+                    bottom: panel_rect.bottom() as i32,
                 };
                 FillRect(self.dc, &panel, brushes.find_bar);
                 frame_rect(self.dc, &panel, brushes.marker);
@@ -806,18 +812,19 @@ impl Painter for GdiPainter<'_> {
                 }
                 SelectObject(self.dc, self.font.handle());
                 SetTextColor(self.dc, colorref(plan.palette.text));
-                let left = panel.left + 8;
-                let right = panel.right - 8;
+                let left = panel.left + OVERLAY_TEXT_MARGIN as i32;
+                let right = panel.right - OVERLAY_TEXT_MARGIN as i32;
                 let query_y = overlay.query_y.round() as i32;
                 draw_text(self.dc, left, query_y, &format!("> {}", overlay.query));
                 draw_right(self.dc, right, query_y, &overlay.count);
-                for row in &overlay.rows {
+                for (offset, row) in overlay.rows.iter().enumerate() {
                     if row.selected {
+                        let band = overlay.row_rect(offset).expect("the row exists");
                         let selected = RECT {
-                            left: panel.left + 4,
-                            top: row.y.round() as i32,
-                            right: panel.right - 4,
-                            bottom: (row.y + row.height).round() as i32,
+                            left: band.x as i32,
+                            top: band.y as i32,
+                            right: band.right() as i32,
+                            bottom: band.bottom() as i32,
                         };
                         FillRect(self.dc, &selected, brushes.selection);
                     }
@@ -831,8 +838,8 @@ impl Painter for GdiPainter<'_> {
                     }
                 }
                 if let Some(message) = &overlay.empty_message {
-                    // The first row slot: one line under the query row.
-                    let y = query_y + self.font.metrics().line_height().ceil() as i32 + 2;
+                    // The first row slot: one header height under the query.
+                    let y = (overlay.query_y + overlay.header_height).round() as i32;
                     draw_text(self.dc, left, y, message);
                 }
                 draw_text(

@@ -90,6 +90,12 @@
 //! the keyboard over the ones below it: the sheet swallows Ctrl+P,
 //! Ctrl+Shift+O and Ctrl+Shift+P, the overlay takes focus from the find bar
 //! (which stays open, unfocused), and Ctrl+, opens the sheet above the overlay.
+//! The mouse follows the same stack: while the sheet is open it swallows every
+//! mouse event, and while a picker is open the picker owns clicks and the
+//! wheel - a click selects a row, a click on the selected row (or a double
+//! click) accepts it, a click outside the panel cancels, and the wheel moves
+//! the selection by whole rows, clamped at both ends. Only when no overlay is
+//! open do clicks reach the editor.
 //!
 //! # Status line and links
 //!
@@ -132,7 +138,7 @@ use crate::outline::outline_rows;
 use crate::overlay::{ListItem, ListOverlay};
 use crate::paint::{
     FindStrip, HitSpan, LinePaint, OverlayPaint, OverlayRowPaint, PaintPlan, SelectionSpan,
-    SheetPaint, SheetRowPaint, StatusPaint, Style, TextRun,
+    SheetPaint, SheetRowPaint, StatusPaint, Style, TextRun, OVERLAY_TEXT_MARGIN,
 };
 use crate::settings_sheet::{self, SettingsSheet};
 use crate::status::{caret_line_column, range_chars, StatusInfo};
@@ -703,6 +709,11 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
     /// The opt-in latency log (`KERN_LATENCY_LOG`): `None` is the default and
     /// costs one branch per instrumented phase.
     latency: Option<LatencyLog>,
+    /// A picker gesture ended by accepting or dismissing: the remaining mouse
+    /// messages Windows derives from it (the button-up, and the next
+    /// double-click for a triple click) must not reach the editor behind the
+    /// closed overlay. Cleared by the next press, which starts a new gesture.
+    suppress_gesture: bool,
 }
 
 /// Vertical padding of the find strip around one line of text.
@@ -738,9 +749,6 @@ const OVERLAY_PADDING: f32 = 10.0;
 /// Gap between list overlay rows (and under the query row).
 const OVERLAY_ROW_GAP: f32 = 2.0;
 
-/// Horizontal text margin inside the list overlay panel.
-const OVERLAY_TEXT_MARGIN: f32 = 8.0;
-
 /// Maximum width of the list overlay panel.
 const OVERLAY_MAX_WIDTH: f32 = 560.0;
 
@@ -749,6 +757,12 @@ const OVERLAY_MAX_ROWS: usize = 10;
 
 /// Share of the row width the detail text may take before the label loses.
 const OVERLAY_DETAIL_SHARE: f32 = 0.5;
+
+/// How far a derived double click may land from its press and still count as
+/// the same gesture, in pixels. Windows only synthesizes the double click for
+/// a second click at (nearly) the first point, so this only tolerates rounding
+/// between the two messages.
+const DOUBLE_CLICK_SLOP: f32 = 4.0;
 
 /// The quick-open hint line.
 const OVERLAY_FOOTER: &str = "Up/Down | Enter open | Esc close";
@@ -804,6 +818,27 @@ impl PickerPage {
 struct Picker {
     kind: PickerPage,
     overlay: ListOverlay,
+    /// The row the last mouse press landed on: a release on a row that was
+    /// already selected accepts it, and a derived double click belongs to it
+    /// (the press is kept across a non-accepting release).
+    press: Option<OverlayPress>,
+    /// Fractional wheel rows carried to the next wheel event (a precision
+    /// touchpad sends deltas smaller than one row).
+    wheel_rows: f32,
+}
+
+/// One mouse press on an overlay row.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct OverlayPress {
+    /// The filtered position pressed.
+    position: usize,
+    /// Whether it was already the selected row when it was pressed: only then
+    /// does the release accept (one click selects, the next accepts).
+    was_selected: bool,
+    /// Where the press happened: a derived double click is only the same
+    /// gesture when it lands at (nearly) the same point.
+    x: f32,
+    y: f32,
 }
 
 impl Default for Picker {
@@ -811,6 +846,8 @@ impl Default for Picker {
         Self {
             kind: PickerPage::Files,
             overlay: ListOverlay::default(),
+            press: None,
+            wheel_rows: 0.0,
         }
     }
 }
@@ -934,6 +971,7 @@ impl<M: TextMetrics + Clone> App<M> {
             config_read_only: false,
             palette: Palette::default(),
             latency: None,
+            suppress_gesture: false,
         }
     }
 
@@ -1513,6 +1551,20 @@ impl<M: TextMetrics + Clone> App<M> {
     where
         M: ConfigMetrics,
     {
+        // The remaining messages of a gesture that accepted or dismissed a
+        // picker belong to that gesture, not to the editor behind it: after a
+        // double click Windows still sends the matching button-up and, for a
+        // triple click, another double-click and up. Swallow every mouse event
+        // up to the next press (the start of a new gesture).
+        if let Event::Mouse(mouse) = &event {
+            if self.suppress_gesture {
+                if mouse.kind == MouseKind::Down {
+                    self.suppress_gesture = false;
+                } else {
+                    return Vec::new();
+                }
+            }
+        }
         let mut effects = Vec::new();
         let find_was_open = self.find.is_some();
         // One routing table decides which modal layer owns the event (the
@@ -1545,6 +1597,8 @@ impl<M: TextMetrics + Clone> App<M> {
                 match event {
                     Event::Key(key) => self.handle_overlay_key(key, &mut effects),
                     Event::Text(text) => self.overlay_append_text(&text, &mut effects),
+                    Event::Mouse(mouse) => self.handle_overlay_mouse(mouse, &mut effects),
+                    Event::Wheel(delta) => self.handle_overlay_wheel(delta, &mut effects),
                     Event::QuickOpenRequested => self.open_quick_open(&mut effects),
                     Event::OutlineRequested => self.open_outline(&mut effects),
                     Event::CommandPaletteRequested => self.open_commands(&mut effects),
@@ -3022,6 +3076,9 @@ impl<M: TextMetrics + Clone> App<M> {
             self.dropped_composition = true;
         }
         self.state.cancel_composition();
+        // The sheet takes the mouse: a pending overlay press dies here, so
+        // its release cannot accept after a sheet round trip.
+        self.picker.press = None;
         self.sheet = Some(SettingsSheet::new());
         effects.push(Effect::Repaint);
     }
@@ -3188,6 +3245,10 @@ impl<M: TextMetrics + Clone> App<M> {
         }
         self.picker.kind = kind;
         self.picker.overlay.open_with(items);
+        // A new page is a new session: no press from the old list, no wheel
+        // remainder from the old row height.
+        self.picker.press = None;
+        self.picker.wheel_rows = 0.0;
         effects.push(Effect::Repaint);
     }
 
@@ -3314,10 +3375,15 @@ impl<M: TextMetrics + Clone> App<M> {
     }
 
     /// Apply one edit to the open list overlay and repaint.
+    ///
+    /// Any keyboard edit between a press and its release ends the click
+    /// gesture: the rows (or their order) may move, so the press no longer
+    /// names the row under the pointer.
     fn overlay_edit(&mut self, edit: impl FnOnce(&mut ListOverlay), effects: &mut Vec<Effect>) {
         if !self.picker.overlay.is_open() {
             return;
         }
+        self.picker.press = None;
         edit(&mut self.picker.overlay);
         effects.push(Effect::Repaint);
     }
@@ -3365,6 +3431,7 @@ impl<M: TextMetrics + Clone> App<M> {
     /// [`EditorState::set_caret`] normalizes and follows with the viewport, so
     /// the heading scrolls into view. Enter on an empty list does nothing.
     fn overlay_accept(&mut self, effects: &mut Vec<Effect>) {
+        self.picker.press = None;
         let Some(item) = self.picker.overlay.accept() else {
             return;
         };
@@ -3382,6 +3449,7 @@ impl<M: TextMetrics + Clone> App<M> {
     /// Close the list overlay without accepting anything
     /// ([`Event::OverlayCancel`]).
     fn overlay_cancel(&mut self, effects: &mut Vec<Effect>) {
+        self.picker.press = None;
         if self.picker.overlay.cancel() {
             effects.push(Effect::Repaint);
         }
@@ -3485,6 +3553,137 @@ impl<M: TextMetrics + Clone> App<M> {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// One mouse event while the list overlay owns the mouse.
+    ///
+    /// The overlay is a list, not a text surface: a press on a row selects it;
+    /// a release on the row that was already selected at press time accepts it
+    /// (one click selects, the next accepts); a double click accepts the row
+    /// the gesture started on (the press row, even after the window
+    /// recentered) or, with no press, the row under it; a press outside the
+    /// panel cancels (click away). The query row, the footer and the
+    /// empty-message slot are inert: a press there does nothing. Dragging does
+    /// not select rows - there is no drag selection in the overlay - and a drag
+    /// off the pressed row ends the press.
+    ///
+    /// The hit test is [`OverlayPaint::row_at`] over the current paint plan,
+    /// so a click can only land on a row that is really drawn.
+    fn handle_overlay_mouse(&mut self, mouse: MouseEvent, effects: &mut Vec<Effect>) {
+        let paint = self.overlay_paint();
+        let hit = paint.row_at(mouse.x, mouse.y);
+        match mouse.kind {
+            MouseKind::Down => {
+                let was_selected = hit.is_some() && self.picker.overlay.selected() == hit;
+                self.picker.press = hit.map(|position| OverlayPress {
+                    position,
+                    was_selected,
+                    x: mouse.x,
+                    y: mouse.y,
+                });
+                match hit {
+                    Some(position) => {
+                        if self.picker.overlay.select(position) {
+                            effects.push(Effect::Repaint);
+                        }
+                    }
+                    None if !paint.is_inside_panel(mouse.x, mouse.y) => {
+                        // Click-away: the press is consumed, and so is the
+                        // rest of its gesture (see `suppress_gesture`).
+                        self.overlay_cancel(effects);
+                        self.suppress_gesture = true;
+                    }
+                    None => {}
+                }
+            }
+            MouseKind::Up => {
+                let Some(press) = self.picker.press else {
+                    return;
+                };
+                // Only a row that was selected before the press accepts, and
+                // only while it is still the row under the pointer and the
+                // selection: a press that moved the selection is a select.
+                if press.was_selected
+                    && hit == Some(press.position)
+                    && self.picker.overlay.selected() == Some(press.position)
+                {
+                    self.picker.press = None;
+                    self.overlay_accept(effects);
+                    self.suppress_gesture = true;
+                }
+                // Otherwise the press stays: the double click that may follow
+                // belongs to the same gesture (see `DoubleClick`).
+            }
+            MouseKind::DoubleClick => {
+                // The first click may have scrolled the row window, so the row
+                // under the pointer is not necessarily the row the gesture
+                // started on: prefer the press, captured at press time, when
+                // this is still the same gesture (same point, no intervening
+                // wheel/edit/modal).
+                let pressed = self.picker.press.take().filter(|press| {
+                    (mouse.x - press.x).abs() <= DOUBLE_CLICK_SLOP
+                        && (mouse.y - press.y).abs() <= DOUBLE_CLICK_SLOP
+                });
+                let position = pressed.map(|press| press.position).or(hit);
+                if let Some(position) = position {
+                    if self.picker.overlay.select(position) {
+                        effects.push(Effect::Repaint);
+                    }
+                    self.overlay_accept(effects);
+                    self.suppress_gesture = true;
+                } else if !paint.is_inside_panel(mouse.x, mouse.y) {
+                    self.overlay_cancel(effects);
+                    self.suppress_gesture = true;
+                }
+            }
+            MouseKind::Drag => {
+                // A drag that leaves the pressed row ends the click gesture:
+                // dragging back does not resurrect it.
+                if let Some(press) = self.picker.press {
+                    if hit != Some(press.position) {
+                        self.picker.press = None;
+                    }
+                }
+            }
+            MouseKind::TripleClick => {}
+        }
+    }
+
+    /// One wheel event while the list overlay owns the mouse: move the
+    /// selection by whole rows, **clamped** at both ends.
+    ///
+    /// The painted window is derived from the selection
+    /// ([`window_start`](crate::paint::OverlayPaint::window_start) centers
+    /// it), so moving the selection keeps it visible by construction. The
+    /// event is in pixels; one line of text is one row, so a host notch of
+    /// three lines is three rows. A fractional remainder (a precision
+    /// touchpad) is kept for the next event instead of being lost - except
+    /// at a clamped end, where the unapplied remainder is dropped so a
+    /// reversal responds immediately. A non-finite delta or zero line height
+    /// is ignored.
+    fn handle_overlay_wheel(&mut self, delta: f32, effects: &mut Vec<Effect>) {
+        if !delta.is_finite() {
+            return;
+        }
+        let line_height = self.state.metrics().line_height();
+        if line_height <= 0.0 {
+            return;
+        }
+        let rows = self.picker.wheel_rows + delta / line_height;
+        let whole = rows.trunc();
+        self.picker.wheel_rows = rows - whole;
+        let whole = whole as i32;
+        if whole == 0 {
+            return;
+        }
+        // The pointer's row may move under a still cursor: the pending press
+        // is no longer a click on one row.
+        self.picker.press = None;
+        if self.picker.overlay.move_clamped(whole) {
+            effects.push(Effect::Repaint);
+        } else {
+            self.picker.wheel_rows = 0.0;
         }
     }
 
@@ -3603,10 +3802,12 @@ impl<M: TextMetrics + Clone> App<M> {
         OverlayPaint {
             rect: layout.rect,
             query_y: layout.rect.y + OVERLAY_PADDING,
+            header_height: layout.header_height,
             query,
             count,
             filtered_count: filtered,
             total_count: total,
+            window_start: start,
             rows,
             empty_message,
             footer_y: layout.rect.y + layout.rect.height

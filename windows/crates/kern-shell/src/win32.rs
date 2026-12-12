@@ -389,6 +389,9 @@ unsafe extern "system" fn wndproc(
             0
         }
         WM_MOUSEWHEEL => {
+            // Forwarded whatever is open: the app routes the wheel by modal
+            // layer (the list overlay scrolls its rows, the settings sheet
+            // ignores it, the editor scrolls the document).
             let delta = ((wparam >> 16) & 0xFFFF) as u16 as i16 as f32;
             let effects = with_host(hwnd, |host| {
                 let line_height = host.app.state().metrics().line_height();
@@ -402,6 +405,9 @@ unsafe extern "system" fn wndproc(
             0
         }
         WM_LBUTTONDOWN => {
+            // Every press is forwarded: the app routes it by modal layer (a
+            // list-overlay row selects, a click away cancels, otherwise the
+            // editor places the caret).
             let (x, y) = mouse_position(lparam);
             SetFocus(hwnd);
             SetCapture(hwnd);
@@ -420,6 +426,8 @@ unsafe extern "system" fn wndproc(
         WM_LBUTTONDBLCLK => {
             // Windows sends this message for the second click and again for
             // the third: the counter distinguishes a double from a triple.
+            // Forwarded like a press: a double click accepts the list-overlay
+            // row under it (or selects a word in the editor).
             let (x, y) = mouse_position(lparam);
             // The first click's button-up released the capture; take it again
             // so a double-click drag extends the word selection.

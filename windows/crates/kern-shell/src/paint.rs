@@ -247,18 +247,37 @@ pub struct SheetPaint {
     pub footer: String,
 }
 
-/// The generic list overlay (quick open, the outline) drawn over the editor
-/// and the find strip, below the settings sheet.
+/// Horizontal inset of a list overlay row's painted band from the panel
+/// edges: the selection fill spans the row inset by this much, the text is
+/// inset further. The hit test uses the same band, so a click can only land
+/// where the row is painted.
+pub const OVERLAY_ROW_INSET: f32 = 4.0;
+
+/// Horizontal margin of the overlay text from the panel edges. The app elides
+/// to the panel width minus twice this, and the painter draws at the same
+/// inset.
+pub const OVERLAY_TEXT_MARGIN: f32 = 8.0;
+
+/// The generic list overlay (quick open, the outline or the command palette)
+/// drawn over the editor and the find strip, below the settings sheet.
 ///
 /// Like the sheet it is a pure overlay: the editor keeps its layout underneath.
 /// Every text is already elided to the panel by the app, and every row carries
 /// its window-space position, so a painter only fills and draws.
+///
+/// The same geometry is the mouse hit test ([`row_at`](Self::row_at),
+/// [`is_inside_panel`](Self::is_inside_panel)): both compare the same
+/// whole-pixel rectangles ([`panel_rect`](Self::panel_rect),
+/// [`row_rect`](Self::row_rect)) the painter draws with.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OverlayPaint {
     /// The panel rectangle in window pixels.
     pub rect: Rect,
     /// The query row's top edge in window pixels.
     pub query_y: f32,
+    /// Height of the query row: the first list slot starts at
+    /// `query_y + header_height`.
+    pub header_height: f32,
     /// The query text (elided to the panel, marker and count included).
     pub query: String,
     /// The count text, right-aligned on the query row: `filtered/total`.
@@ -270,6 +289,8 @@ pub struct OverlayPaint {
     pub filtered_count: usize,
     /// How many items the overlay holds in total.
     pub total_count: usize,
+    /// The filtered position of `rows[0]`: the window is scrolled to it.
+    pub window_start: usize,
     /// The visible rows, top to bottom (the selected one is flagged).
     pub rows: Vec<OverlayRowPaint>,
     /// The message drawn in place of rows when none are shown (no matches, or
@@ -296,6 +317,81 @@ pub struct OverlayRowPaint {
     pub y: f32,
     /// Row height in pixels: one line of text plus the gap below it.
     pub height: f32,
+}
+
+impl OverlayRowPaint {
+    /// This row's hit rectangle for a panel: the painted selection band - the
+    /// panel inset by [`OVERLAY_ROW_INSET`] horizontally and the row's own
+    /// vertical band - snapped to whole pixels exactly like the painter.
+    ///
+    /// The band is exactly what the painter fills for a selected row, so a
+    /// click resolves against the drawn geometry, not a float approximation
+    /// of it.
+    pub fn rect(&self, panel: Rect) -> Rect {
+        let left = (panel.x + OVERLAY_ROW_INSET).round();
+        let right = (panel.right() - OVERLAY_ROW_INSET).round();
+        let top = self.y.round();
+        let bottom = (self.y + self.height).round();
+        Rect::new(left, top, (right - left).max(0.0), (bottom - top).max(0.0))
+    }
+}
+
+impl OverlayPaint {
+    /// The panel rectangle snapped to whole pixels: the painter's frame and
+    /// clip, and the hit test's outer bound.
+    ///
+    /// GDI addresses device pixels as integers, so the paint plan is the one
+    /// place that rounds: the painter casts these numbers and the hit test
+    /// compares them, and the two cannot disagree.
+    pub fn panel_rect(&self) -> Rect {
+        let left = self.rect.x.round();
+        let top = self.rect.y.round();
+        let right = self.rect.right().round();
+        let bottom = self.rect.bottom().round();
+        Rect::new(left, top, (right - left).max(0.0), (bottom - top).max(0.0))
+    }
+
+    /// Whether a client point is inside the painted panel.
+    ///
+    /// The right and bottom edges are exclusive, like a Win32 `RECT`; a
+    /// non-finite coordinate is never inside.
+    pub fn is_inside_panel(&self, x: f32, y: f32) -> bool {
+        let panel = self.panel_rect();
+        x >= panel.x && x < panel.right() && y >= panel.y && y < panel.bottom()
+    }
+
+    /// The rectangle of the `offset`-th painted row, or `None` when the window
+    /// has fewer rows.
+    pub fn row_rect(&self, offset: usize) -> Option<Rect> {
+        self.rows.get(offset).map(|row| row.rect(self.panel_rect()))
+    }
+
+    /// The filtered position of the row under a client point, or `None` on the
+    /// query row, the footer, the empty-message slot or outside the painted
+    /// row bands.
+    ///
+    /// The position is in the filtered order (what `move_by` and `select`
+    /// take): the visible offset plus [`window_start`](Self::window_start).
+    pub fn row_at(&self, x: f32, y: f32) -> Option<usize> {
+        if !self.is_inside_panel(x, y) {
+            return None;
+        }
+        let panel = self.panel_rect();
+        self.rows
+            .iter()
+            .position(|row| {
+                let rect = row.rect(panel);
+                x >= rect.x && x < rect.right() && y >= rect.y && y < rect.bottom()
+            })
+            .map(|offset| self.window_start + offset)
+    }
+
+    /// The painted offset of a filtered position, when it is in the window.
+    pub fn offset_of(&self, position: usize) -> Option<usize> {
+        position
+            .checked_sub(self.window_start)
+            .filter(|offset| *offset < self.rows.len())
+    }
 }
 
 /// One row of the settings sheet: a label, its current value and whether it is
@@ -544,6 +640,126 @@ mod tests {
         assert!((Color::rgb(255, 0, 0).relative_luminance() - 0.2126).abs() < 1e-4);
         assert!((Color::rgb(0, 255, 0).relative_luminance() - 0.7152).abs() < 1e-4);
         assert!((Color::rgb(0, 0, 255).relative_luminance() - 0.0722).abs() < 1e-4);
+    }
+
+    /// An overlay paint with 20px rows at `ys` (a gap between them when they
+    /// are not contiguous) and a known window start.
+    fn sample_overlay(ys: &[f32], window_start: usize) -> OverlayPaint {
+        OverlayPaint {
+            rect: Rect::new(100.0, 50.0, 200.0, 120.0),
+            query_y: 60.0,
+            header_height: 22.0,
+            query: "q".into(),
+            count: "3/3".into(),
+            filtered_count: 3,
+            total_count: 3,
+            window_start,
+            rows: ys
+                .iter()
+                .enumerate()
+                .map(|(offset, y)| OverlayRowPaint {
+                    label: format!("row-{offset}"),
+                    detail: None,
+                    selected: offset == 0,
+                    y: *y,
+                    height: 20.0,
+                })
+                .collect(),
+            empty_message: None,
+            footer_y: 160.0,
+            footer: "footer".into(),
+        }
+    }
+
+    #[test]
+    fn the_panel_hit_test_uses_the_painted_rect_edges() {
+        let paint = sample_overlay(&[80.0, 105.0, 130.0], 7);
+        // Inside, including the top-left corner.
+        assert!(paint.is_inside_panel(100.0, 50.0));
+        assert!(paint.is_inside_panel(150.0, 100.0));
+        assert!(paint.is_inside_panel(299.9, 169.9));
+        // The right and bottom edges are exclusive, like a RECT.
+        assert!(!paint.is_inside_panel(300.0, 100.0));
+        assert!(!paint.is_inside_panel(150.0, 170.0));
+        assert!(!paint.is_inside_panel(99.9, 100.0));
+        assert!(!paint.is_inside_panel(150.0, 49.9));
+        // Non-finite coordinates are never inside.
+        assert!(!paint.is_inside_panel(f32::NAN, 100.0));
+        assert!(!paint.is_inside_panel(150.0, f32::INFINITY));
+    }
+
+    #[test]
+    fn row_at_returns_the_filtered_position_of_the_painted_row() {
+        // The window starts at filtered position 7: the first painted row is
+        // 7, not 0.
+        let paint = sample_overlay(&[80.0, 105.0, 130.0], 7);
+        assert_eq!(paint.row_at(150.0, 80.0), Some(7));
+        assert_eq!(paint.row_at(150.0, 99.9), Some(7));
+        assert_eq!(paint.row_at(150.0, 105.0), Some(8));
+        assert_eq!(paint.row_at(150.0, 149.9), Some(9));
+        // A gap between rows, the query row, the footer and the edges are not
+        // rows.
+        assert_eq!(paint.row_at(150.0, 102.0), None);
+        assert_eq!(paint.row_at(150.0, 60.0), None);
+        assert_eq!(paint.row_at(150.0, 160.0), None);
+        assert_eq!(paint.row_at(99.0, 80.0), None);
+        assert_eq!(paint.row_at(150.0, 150.0), None);
+        // Inside the panel but in the row band's horizontal inset: not a row.
+        assert_eq!(paint.row_at(101.0, 80.0), None);
+        // No rows painted (no matches): nothing to hit.
+        let empty = sample_overlay(&[], 0);
+        assert_eq!(empty.row_at(150.0, 80.0), None);
+    }
+
+    #[test]
+    fn row_rects_and_offsets_agree_with_the_rows() {
+        let paint = sample_overlay(&[80.0, 105.0], 7);
+        assert_eq!(paint.row_rect(0), Some(Rect::new(104.0, 80.0, 192.0, 20.0)));
+        assert_eq!(
+            paint.row_rect(1),
+            Some(Rect::new(104.0, 105.0, 192.0, 20.0))
+        );
+        assert_eq!(paint.row_rect(2), None);
+        // The inverse of row_at: an offset is in the window exactly when its
+        // filtered position is.
+        assert_eq!(paint.offset_of(7), Some(0));
+        assert_eq!(paint.offset_of(8), Some(1));
+        assert_eq!(paint.offset_of(6), None);
+        assert_eq!(paint.offset_of(9), None);
+        for offset in 0..paint.rows.len() {
+            let rect = paint.row_rect(offset).unwrap();
+            assert_eq!(
+                paint.row_at(rect.x + rect.width / 2.0, rect.y + rect.height / 2.0),
+                Some(paint.window_start + offset)
+            );
+        }
+    }
+
+    #[test]
+    fn rounded_geometry_is_the_single_source_for_paint_and_hit_testing() {
+        // A fractional panel origin (a centered overlay in an odd-sized
+        // window) and a fractional row height (DirectWrite metrics): the plan
+        // rounds once and the painter and the hit test consume the same
+        // whole-pixel band.
+        let mut paint = sample_overlay(&[80.4], 0);
+        paint.rect = Rect::new(100.4, 50.4, 200.3, 120.3);
+        paint.rows[0].height = 20.2;
+        let panel = paint.panel_rect();
+        assert_eq!(panel, Rect::new(100.0, 50.0, 201.0, 121.0));
+        let band = paint.row_rect(0).unwrap();
+        assert_eq!(band, Rect::new(104.0, 80.0, 193.0, 21.0));
+
+        // The hit test agrees with the rounded band at every edge, including
+        // the half pixel the float geometry would have disagreed on.
+        assert!(paint.is_inside_panel(100.0, 50.0));
+        assert!(paint.is_inside_panel(300.9, 170.9));
+        assert!(!paint.is_inside_panel(301.0, 100.0));
+        assert!(!paint.is_inside_panel(100.0, 171.0));
+        assert_eq!(paint.row_at(104.0, 80.0), Some(0));
+        assert_eq!(paint.row_at(103.9, 80.0), None);
+        assert_eq!(paint.row_at(296.9, 100.9), Some(0));
+        assert_eq!(paint.row_at(297.0, 100.0), None);
+        assert_eq!(paint.row_at(104.0, 101.0), None);
     }
 
     #[test]

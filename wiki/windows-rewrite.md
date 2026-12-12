@@ -114,6 +114,8 @@ KU-win-034 added the bring-up readiness packet: an opt-in latency log (versioned
 
 KU-win-035 added the DirectWrite pure half: style-aware `shape_styled`, `ShapeStyle` threaded from decoration into layout/hit-test/engine, a UTF-16 cluster converter with a dedicated error taxonomy and optional bidi level, a v2 replay fixture with provenance fields, and a fallback-family table. Defaults are bitwise identical to before (1,008-pair A/B). Review found the style seam wasn't consumed end-to-end (`TabbedMetrics`, layout); it now is. [S34]
 
+KU-win-036 made the list overlays mouse-interactive (quick open, outline, command palette): shared row hit testing from the paint geometry, click-to-select, click-again/double-click to accept, click-away to cancel, and wheel scrolling with clamping. Review reproduced a double-click wrong-target bug in long lists and click-sequence leaks into the editor; both were fixed by press-time row capture and a gesture-suppression latch. [S35]
+
 ## Sources
 [S1] Local: `/tmp/opencode/kbench` benchmark run (Rust 1.94, gcc 13.3, this machine); `/tmp/opencode/md4c`
 [S2] Local: windows/crates/kern-core; .swarm/units/KU-win-001/reconciliation.md
@@ -149,3 +151,4 @@ KU-win-035 added the DirectWrite pure half: style-aware `shape_styled`, `ShapeSt
 [S32] Local: windows/crates/kern-shell/src/commands.rs; .swarm/units/KU-win-033/reconciliation.md
 [S33] Local: windows/crates/kern-shell/src/latency.rs; windows/benchmarks; .swarm/units/KU-win-034/reconciliation.md
 [S34] Local: windows/crates/kern-layout/src/{metrics,utf16,fallback,replay}.rs; .swarm/units/KU-win-035/reconciliation.md
+[S35] Local: windows/crates/kern-shell/src/{app,paint,overlay}.rs; .swarm/units/KU-win-036/reconciliation.md
