@@ -44,6 +44,18 @@ Automated on Windows with `PrintWindow` captures and real input (PostMessage tex
 
 The app exited 0 afterwards.
 
+### Extended matrix (third pass): replace, outline jump, palette, settings, theme, New, dialogs
+| Flow | Evidence |
+|---|---|
+| Ctrl+H + query + Tab + replacement + Alt+A (replace all) | frame changed 7.18%, title became dirty |
+| Ctrl+Z while the find strip is focused | 0 px - undo is swallowed by design while the strip owns the keyboard (documented) |
+| Ctrl+Shift+O, Down x2, Enter (outline jump) | 6.82% changed |
+| Ctrl+Shift+P, "settings", Enter | settings sheet opened (12%) |
+| Right (cycle theme), Escape | theme changed (90.97% of the frame), sheet closed, theme persisted |
+| Ctrl+N on a dirty document | modal "Kern" dialog; Cancel kept the document; discard closed cleanly (exit 0) |
+
+Config after the session (`%APPDATA%\Kern\config.json`): `"theme": "dark"` (the sheet change persisted) and six deduped `recent_files` entries. This is runtime proof of settings persistence and recents, not just headless tests.
+
 ## Cross-editor open benchmark (real Windows, 3.8 MB fixture, warm, p50 of 5)
 Metric: process start -> main window visible. Zed and Sublime are not installed on this machine, so they are not claimed.
 
