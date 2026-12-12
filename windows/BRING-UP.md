@@ -10,7 +10,7 @@ needs a Windows machine.
 - `cargo build --release -p kern-shell` succeeded (15.5 s). The app launched a 900x700 window titled `fixture.md - Kern` and was responsive.
 - Typing `hello` (WM_CHAR) set the dirty title `*fixture.md - Kern` and changed 3,238 pixels; five backspaces restored the title and the frame pixel-for-pixel (0 differing pixels). Closing via WM_CLOSE exited 0 with no panic log.
 - The `kern-shell` test suites pass natively on Windows (the encoding suite needs the repo fixture copied into the Windows tree; 30/30 after).
-- Not yet driven on Windows: mouse, find, outline, quick open, palette, settings, IME, DPI, file dialogs, packaging. No visual judgment was made; the checks were pixel-change and pixel-restore measurements.
+- Driven on Windows so far: launch/paint, typing, backspace, find, quick open, outline, command palette, settings sheet, mouse click, wheel scroll, and Ctrl+S save (verified in the file). Not yet driven: IME, DPI changes, native file dialogs, and packaging. Input was synthetic (posted messages and `keybd_event`), and no visual judgment was made; the checks were pixel-change and pixel-restore measurements.
 - Full record: `wiki/windows-bring-up.md` in the repository knowledge base.
 
 This document is the validation sequence for the next Windows session: what to
