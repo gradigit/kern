@@ -691,6 +691,15 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
     /// What a save requested from a prompt does once it confirms: close the
     /// window or start a new document. `None` when no prompt is waiting.
     after_save: Option<AfterSave>,
+    /// The document generation: bumped whenever the document is replaced (a
+    /// new document or an open). Answers to an unsaved-work prompt carry no
+    /// token, so this is what tells an answer about the old document from one
+    /// about the current document.
+    generation: u64,
+    /// The generation the last prompt described, while its answers may still
+    /// apply. `None` once the document was replaced or the prompt's outcome
+    /// was settled by a failure.
+    prompt_generation: Option<u64>,
     /// Whether the window has keyboard focus: the caret is painted only then.
     /// The app starts focused; the host reports focus changes.
     focused: bool,
@@ -988,6 +997,8 @@ impl<M: TextMetrics + Clone> App<M> {
             repair_warned: false,
             saved_text: text.to_string(),
             after_save: None,
+            generation: 0,
+            prompt_generation: None,
             focused: true,
             dpi: 96,
             client_height: height,
@@ -1119,6 +1130,8 @@ impl<M: TextMetrics + Clone> App<M> {
         self.repair_warned = false;
         self.saved_text = decoded.text;
         self.after_save = None;
+        // Any answer to a prompt about the replaced document is stale now.
+        self.advance_generation();
         // A press pending from the old document must not extend into the new
         // one (F-AR-012).
         self.drag_anchor = None;
@@ -1785,10 +1798,11 @@ impl<M: TextMetrics + Clone> App<M> {
                             if self.dirty {
                                 // Edits arrived during the write: ask again
                                 // instead of closing or replacing them.
-                                effects.push(match after {
+                                let effect = match after {
                                     AfterSave::Close => Effect::ConfirmClose,
                                     AfterSave::New => Effect::ConfirmNew,
-                                });
+                                };
+                                self.prompt(effect, &mut effects);
                             } else {
                                 match after {
                                     AfterSave::Close => effects.push(Effect::Close),
@@ -1805,6 +1819,9 @@ impl<M: TextMetrics + Clone> App<M> {
                 // the document keeps the path whose write failed.
                 if self.pending_save.take().is_some() {
                     self.after_save = None;
+                    // The prompt's outcome is settled by the failure: a late
+                    // duplicate answer must not start another save.
+                    self.prompt_generation = None;
                     self.refresh_dirty();
                     self.error = Some(message.clone());
                     effects.push(Effect::ShowError(message));
@@ -1828,10 +1845,13 @@ impl<M: TextMetrics + Clone> App<M> {
                 },
                 // Cancelled: nothing changes, and a close or new document
                 // waiting on the save-as is abandoned with it.
-                None => self.after_save = None,
+                None => {
+                    self.after_save = None;
+                    self.prompt_generation = None;
+                }
             },
             Event::New => self.request_new(&mut effects),
-            Event::NewConfirmed(choice) => match choice {
+            Event::NewConfirmed(choice) if self.answer_matches_document() => match choice {
                 ConfirmChoice::Save => {
                     self.after_save = Some(AfterSave::New);
                     self.save(&mut effects);
@@ -1844,8 +1864,9 @@ impl<M: TextMetrics + Clone> App<M> {
                 // an earlier prompt started.
                 ConfirmChoice::Cancel => self.after_save = None,
             },
+            Event::NewConfirmed(_) => {}
             Event::Close => self.request_close(&mut effects),
-            Event::CloseConfirmed(choice) => match choice {
+            Event::CloseConfirmed(choice) if self.answer_matches_document() => match choice {
                 ConfirmChoice::Save => {
                     self.after_save = Some(AfterSave::Close);
                     self.save(&mut effects);
@@ -1858,6 +1879,9 @@ impl<M: TextMetrics + Clone> App<M> {
                 // earlier prompt started.
                 ConfirmChoice::Cancel => self.after_save = None,
             },
+            // An answer to a prompt about a document that no longer exists:
+            // ignored, never applied to the current one.
+            Event::CloseConfirmed(_) => {}
             Event::Quit => {
                 self.flush_config_save(&mut effects);
                 effects.push(Effect::Close);
@@ -1894,14 +1918,16 @@ impl<M: TextMetrics + Clone> App<M> {
         if find_was_open != self.find.is_some() {
             effects.push(Effect::SetFindStrip(self.find.is_some()));
         }
+        // The title and the scrollbar describe the state right now, and the
+        // effects after them can re-enter the app (a save confirmation, a
+        // prompt answer) and produce newer ones. Applied first, they can never
+        // overwrite those: a nested New reset used to be followed by the outer
+        // event's pre-reset scrollbar metrics.
+        let mut leading = Vec::new();
         let title = self.title();
         if title != self.reported_title {
             self.reported_title = title.clone();
-            // The title describes the state right now, and the effects that
-            // follow can pump messages (dialogs) or dispatch confirmations
-            // (`Saved`, `SaveFailed`) that produce a newer title. Applied
-            // first, this one can never overwrite them.
-            effects.insert(0, Effect::SetTitle(title));
+            leading.push(Effect::SetTitle(title));
         }
         // The scrollbar follows the document height, the viewport and the
         // scroll offset; report only changes so a keystroke does not repaint
@@ -1909,9 +1935,10 @@ impl<M: TextMetrics + Clone> App<M> {
         let metrics = self.scroll_metrics();
         if self.reported_scroll != Some(metrics) {
             self.reported_scroll = Some(metrics);
-            effects.push(Effect::SetScrollInfo(metrics));
+            leading.push(Effect::SetScrollInfo(metrics));
         }
-        effects
+        leading.append(&mut effects);
+        leading
     }
 
     /// Apply a settings change: palette, metrics (only for metric-owned
@@ -3429,7 +3456,7 @@ impl<M: TextMetrics + Clone> App<M> {
     fn request_close(&mut self, effects: &mut Vec<Effect>) {
         self.flush_config_save(effects);
         if self.dirty {
-            effects.push(Effect::ConfirmClose);
+            self.prompt(Effect::ConfirmClose, effects);
         } else {
             effects.push(Effect::Close);
         }
@@ -3439,10 +3466,36 @@ impl<M: TextMetrics + Clone> App<M> {
     /// document is dirty instead of discarding it, otherwise reset at once.
     fn request_new(&mut self, effects: &mut Vec<Effect>) {
         if self.dirty {
-            effects.push(Effect::ConfirmNew);
+            self.prompt(Effect::ConfirmNew, effects);
         } else {
             self.new_document(effects);
         }
+    }
+
+    /// Start a new document generation: no answer to a prompt about the old
+    /// document may act on the one that replaces it.
+    fn advance_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.prompt_generation = None;
+    }
+
+    /// Emit an unsaved-work prompt.
+    ///
+    /// The prompt records the document generation it describes;
+    /// [`answer_matches_document`](Self::answer_matches_document) refuses its
+    /// answer once the document was replaced.
+    fn prompt(&mut self, effect: Effect, effects: &mut Vec<Effect>) {
+        self.prompt_generation = Some(self.generation);
+        effects.push(effect);
+    }
+
+    /// Whether the next prompt answer still belongs to the current document.
+    ///
+    /// A duplicate answer to a prompt whose document has been replaced (a
+    /// second `NewConfirmed` after the first one reset the editor) is refused:
+    /// it would otherwise erase edits in the fresh document.
+    fn answer_matches_document(&self) -> bool {
+        self.prompt_generation == Some(self.generation)
     }
 
     /// Replace the document with an empty untitled one.
@@ -3485,6 +3538,8 @@ impl<M: TextMetrics + Clone> App<M> {
         self.repair_warned = false;
         self.saved_text = String::new();
         self.after_save = None;
+        // Any answer to a prompt about the replaced document is stale now.
+        self.advance_generation();
         self.drag_anchor = None;
         effects.push(Effect::Repaint);
     }
@@ -4398,7 +4453,9 @@ pub fn shell_shortcut(key: KeyEvent) -> Option<ShellAction> {
         return None;
     }
     match key.key {
-        Key::Char('n' | 'N') => Some(ShellAction::New),
+        // Shift is not an alias: Ctrl+Shift+N stays unbound for a future
+        // "new window", like every neighbouring chord distinguishes it.
+        Key::Char('n' | 'N') if !key.modifiers.shift => Some(ShellAction::New),
         Key::Char('s' | 'S') if key.modifiers.shift => Some(ShellAction::SaveAs),
         Key::Char('s' | 'S') => Some(ShellAction::Save),
         Key::Char('o' | 'O') if key.modifiers.shift => Some(ShellAction::Outline),

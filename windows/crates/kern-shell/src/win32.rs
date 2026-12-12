@@ -962,10 +962,7 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
                 }
             },
             Effect::ConfirmClose => {
-                let choice = confirm_unsaved(
-                    hwnd,
-                    "This document has unsaved changes.\n\nSave before closing?",
-                );
+                let choice = confirm_close(hwnd);
                 dispatch(hwnd, Event::CloseConfirmed(choice));
             }
             Effect::ConfirmNew => {

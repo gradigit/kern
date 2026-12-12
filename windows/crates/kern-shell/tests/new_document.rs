@@ -11,7 +11,8 @@ mod common;
 use common::{app_with, numbered_lines, scratch, type_text};
 use kern_core::rng::SplitMix64;
 use kern_shell::{
-    command_for, shell_shortcut, Action, App, Config, ConfirmChoice, Effect, Event, ShellAction,
+    command_for, shell_shortcut, Action, App, CompositionEvent, Config, ConfirmChoice, Discard,
+    Effect, Encoding, Event, FileMeta, LineEnding, ShellAction,
 };
 use kern_view::{Caret, Key, KeyEvent, MockMetrics, Modifiers};
 
@@ -43,6 +44,14 @@ fn assert_fresh(app: &App<MockMetrics>) {
     assert!(!app.state().can_redo());
     assert_eq!(app.state().scroll(), 0.0);
     assert!(!app.is_dirty(), "the empty document is its own save point");
+    assert_eq!(
+        app.file_meta(),
+        FileMeta {
+            encoding: Encoding::Utf8,
+            line_ending: LineEnding::Lf,
+        },
+        "the file identity is the untitled default"
+    );
 }
 
 // -- the action ------------------------------------------------------------
@@ -55,8 +64,14 @@ fn ctrl_n_is_the_new_shell_action() {
         Some(ShellAction::New),
         "the character case does not matter"
     );
-    // A plain n is text, Alt is never a shell chord.
+    // A plain n is text, Alt is never a shell chord, and Ctrl+Shift+N is not
+    // an alias of New.
     assert_eq!(shell_shortcut(KeyEvent::new(Key::Char('n'))), None);
+    assert_eq!(
+        shell_shortcut(KeyEvent::new(Key::Char('n')).with(Modifiers::CTRL_SHIFT)),
+        None,
+        "Shift is distinguished, like every neighbouring chord"
+    );
     assert_eq!(
         shell_shortcut(KeyEvent::new(Key::Char('n')).with(Modifiers {
             ctrl: true,
@@ -331,6 +346,160 @@ fn new_never_touches_the_recent_files() {
     );
 }
 
+#[test]
+fn new_under_the_settings_sheet_keeps_the_sheet_open() {
+    let mut app = app_with("hello", 320.0, 120.0);
+    app.handle(Event::SettingsOpen);
+    assert!(app.settings_open());
+    app.handle(Event::New);
+    assert!(
+        app.settings_open(),
+        "the sheet is app state, not document state"
+    );
+    assert_fresh(&app);
+}
+
+#[test]
+fn new_resets_the_file_identity_and_the_next_save_is_utf8_lf() {
+    let path = scratch("new-identity-latin1-crlf.md");
+    // Latin-1 `é` and CRLF: the opened document is Latin-1/CRLF, not the
+    // untitled default.
+    std::fs::write(&path, b"caf\xe9\r\nline").expect("write latin-1 fixture");
+    let mut app = App::open(MockMetrics::monospace(), &path, 320.0, 120.0).expect("open fixture");
+    assert_eq!(app.file_meta().encoding, Encoding::Latin1);
+    assert_eq!(app.file_meta().line_ending, LineEnding::CrLf);
+
+    app.handle(Event::New);
+    assert_fresh(&app);
+
+    // The next save is the new document's: UTF-8, LF, no kept original bytes.
+    type_text(&mut app, "a\nb");
+    app.handle(Event::Save); // untitled: asks for a path
+    let target = scratch("new-identity-save.md");
+    let effects = app.handle(Event::SaveAsPath(Some(target)));
+    let contents = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::Save { contents, .. } => Some(contents.clone()),
+            _ => None,
+        })
+        .expect("the save effect");
+    assert_eq!(contents, b"a\nb".to_vec(), "plain UTF-8 with LF");
+}
+
+#[test]
+fn new_drops_a_pending_save_and_ignores_its_confirmation() {
+    let (mut app, _path) = opened("new-pending-save.md", "abc");
+    type_text(&mut app, "x");
+    let effects = app.handle(Event::Save);
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Save { .. })),
+        "a write is in flight: {effects:?}"
+    );
+
+    app.handle(Event::New);
+    app.handle(Event::NewConfirmed(ConfirmChoice::Discard));
+    assert_fresh(&app);
+    assert!(
+        app.handle(Event::Saved).is_empty(),
+        "the dropped write's confirmation is ignored"
+    );
+    assert_fresh(&app);
+}
+
+#[test]
+fn new_ends_a_live_composition_and_swallows_its_commit() {
+    let mut app = app_with("abc", 320.0, 120.0);
+    app.handle(Event::Composition(CompositionEvent::Start));
+    app.handle(Event::Composition(CompositionEvent::Update("にほ".into())));
+    assert!(app.state().composition().is_some());
+
+    app.handle(Event::New);
+    assert_fresh(&app);
+
+    // The IME delivers the old composition's result after the reset: it is
+    // swallowed, not inserted into the new document.
+    app.handle(Event::Composition(CompositionEvent::Commit("にほ".into())));
+    assert_eq!(app.text(), "");
+    assert!(
+        !app.state().can_undo(),
+        "no undo entry for the dropped text"
+    );
+
+    // A fresh composition in the new document commits normally.
+    app.handle(Event::Composition(CompositionEvent::Start));
+    app.handle(Event::Composition(CompositionEvent::Update("か".into())));
+    app.handle(Event::Composition(CompositionEvent::Commit("か".into())));
+    assert_eq!(app.text(), "か");
+}
+
+#[test]
+fn a_stale_prompt_answer_cannot_erase_the_new_document() {
+    let mut app = app_with("hello", 320.0, 120.0);
+    type_text(&mut app, "!");
+    assert!(app.handle(Event::New).contains(&Effect::ConfirmNew));
+    app.handle(Event::New);
+    app.handle(Event::NewConfirmed(ConfirmChoice::Discard));
+    type_text(&mut app, "z");
+    assert_eq!(app.text(), "z");
+
+    // The second answer belongs to a prompt about the replaced document.
+    let effects = app.handle(Event::NewConfirmed(ConfirmChoice::Discard));
+    assert_eq!(app.text(), "z", "the stale discard is ignored: {effects:?}");
+    let effects = app.handle(Event::NewConfirmed(ConfirmChoice::Save));
+    assert!(
+        !effects.contains(&Effect::SaveAsDialog),
+        "the stale save is ignored: {effects:?}"
+    );
+    assert_eq!(app.text(), "z");
+}
+
+#[test]
+fn a_pre_reset_scrollbar_report_cannot_override_the_new_document() {
+    let (mut app, _path) = opened("new-scroll-order.md", &numbered_lines(100));
+    type_text(&mut app, "x"); // dirty: New prompts
+    app.handle(Event::New);
+    // Desync the reported metrics the way a host that scrolls outside
+    // `handle` would (the review probe's `state_mut` escape hatch).
+    app.state_mut().scroll_to(200.0);
+    let effects = app.handle(Event::NewConfirmed(ConfirmChoice::Save));
+
+    let save = effects
+        .iter()
+        .position(|effect| matches!(effect, Effect::Save { .. }))
+        .expect("a save");
+    let stale = effects
+        .iter()
+        .position(|effect| matches!(effect, Effect::SetScrollInfo(_)))
+        .expect("the pre-reset scrollbar report");
+    assert!(
+        stale < save,
+        "the report must precede the save: {effects:?}"
+    );
+
+    // Apply in order, following the nested save confirmation like the host:
+    // the last scrollbar it sets must describe the reset document.
+    let mut last_scroll = None;
+    for effect in effects {
+        match effect {
+            Effect::SetScrollInfo(metrics) => last_scroll = Some(metrics),
+            Effect::Save { .. } => {
+                for nested in app.handle(Event::Saved) {
+                    if let Effect::SetScrollInfo(metrics) = nested {
+                        last_scroll = Some(metrics);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let last_scroll = last_scroll.expect("a scrollbar report");
+    assert_eq!(last_scroll.position, 0.0, "the reset's metrics land last");
+    assert_fresh(&app);
+}
+
 // -- seeded reference model ------------------------------------------------
 
 /// A prompt the app is expected to emit.
@@ -338,6 +507,26 @@ fn new_never_touches_the_recent_files() {
 enum Prompt {
     New,
     Close,
+}
+
+/// The three answers to an unsaved-work prompt, independent of the app's
+/// `ConfirmChoice`: the model must not borrow the implementation's vocabulary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    Save,
+    Discard,
+    Cancel,
+}
+
+impl Answer {
+    /// The app event this answer sends.
+    fn event(self) -> ConfirmChoice {
+        match self {
+            Answer::Save => ConfirmChoice::Save,
+            Answer::Discard => ConfirmChoice::Discard,
+            Answer::Cancel => ConfirmChoice::Cancel,
+        }
+    }
 }
 
 /// What a prompt-approved save does once it confirms.
@@ -355,17 +544,60 @@ struct PendingWrite {
     next: Option<std::path::PathBuf>,
 }
 
+/// The app's answer gate, from the documented rule: an answer applies only to
+/// the prompt of the current document generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Gate {
+    generation: u64,
+    prompt_generation: Option<u64>,
+}
+
+impl Gate {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            prompt_generation: None,
+        }
+    }
+
+    /// The document was replaced: answers about it are stale.
+    fn advance(&mut self) {
+        self.generation += 1;
+        self.prompt_generation = None;
+    }
+
+    /// Record an emitted prompt.
+    fn prompt(&mut self) -> bool {
+        self.prompt_generation = Some(self.generation);
+        true
+    }
+
+    /// Accept an answer; true when it belongs to the current document.
+    fn accept(&mut self) -> bool {
+        self.prompt_generation == Some(self.generation)
+    }
+
+    /// The prompt's outcome was settled by a failure or a cancelled dialog.
+    fn settle(&mut self) {
+        self.prompt_generation = None;
+    }
+}
+
 /// The effects one event is expected to produce.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Expected {
     prompt: Option<Prompt>,
     closed: bool,
+    /// The write the host must perform: target and document text.
+    write: Option<(std::path::PathBuf, String)>,
+    /// The path a discard confirmation must offer to open.
+    discard: Option<std::path::PathBuf>,
 }
 
 /// A reference model of the document lifecycle, written from the documented
-/// behavior: the text, the save point, the path, the in-flight write and the
-/// action a prompt-approved save is waiting to do. It shares no code with the
-/// app.
+/// behavior: the text, the save point, the path, the in-flight write, the
+/// action a prompt-approved save is waiting to do and the answer gate. It
+/// shares no code with the app.
 #[derive(Debug)]
 struct Model {
     text: String,
@@ -373,6 +605,9 @@ struct Model {
     path: Option<std::path::PathBuf>,
     pending: Option<PendingWrite>,
     after: Option<After>,
+    gate: Gate,
+    /// The open requested while dirty, waiting for the discard answer.
+    pending_open: Option<std::path::PathBuf>,
 }
 
 impl Model {
@@ -383,6 +618,8 @@ impl Model {
             path: None,
             pending: None,
             after: None,
+            gate: Gate::new(),
+            pending_open: None,
         }
     }
 
@@ -396,24 +633,43 @@ impl Model {
         self.path = None;
         self.pending = None;
         self.after = None;
+        self.pending_open = None;
+        self.gate.advance();
     }
 
-    fn begin_save(&mut self, path: std::path::PathBuf) {
+    /// Replace the document with `path`'s contents.
+    fn open(&mut self, path: std::path::PathBuf) {
+        let text = std::fs::read_to_string(&path).expect("the model opens an existing file");
+        self.text = text.clone();
+        self.saved = text;
+        self.path = Some(path);
+        self.pending = None;
+        self.after = None;
+        self.pending_open = None;
+        self.gate.advance();
+    }
+
+    /// Start a write of the current text; the write the host must perform, or
+    /// `None` when one is already in flight.
+    fn begin_save(&mut self, path: std::path::PathBuf) -> Option<(std::path::PathBuf, String)> {
         if self.pending.is_some() {
-            return;
+            return None;
         }
+        let write = (path.clone(), self.text.clone());
         self.pending = Some(PendingWrite {
             written: self.text.clone(),
             target: path,
             next: None,
         });
+        Some(write)
     }
 
-    fn save(&mut self) {
-        if let Some(path) = self.path.clone() {
-            self.begin_save(path);
+    fn save(&mut self) -> Option<(std::path::PathBuf, String)> {
+        match self.path.clone() {
+            Some(path) => self.begin_save(path),
+            // No path: the host asks for one (`SaveAsDialog`), no state changes.
+            None => None,
         }
-        // No path: the host asks for one (`SaveAsDialog`), no state changes.
     }
 
     fn saved(&mut self) -> Expected {
@@ -422,51 +678,73 @@ impl Model {
         };
         self.saved = pending.written;
         if let Some(next) = pending.next {
-            self.begin_save(next);
-            return Expected::default();
+            let write = self.begin_save(next);
+            return Expected {
+                write,
+                ..Expected::default()
+            };
         }
         self.path = Some(pending.target);
         match self.after.take() {
-            Some(after) if self.dirty() => Expected {
-                prompt: Some(match after {
+            Some(after) if self.dirty() => {
+                let prompt = match after {
                     After::New => Prompt::New,
                     After::Close => Prompt::Close,
-                }),
-                closed: false,
-            },
+                };
+                Expected {
+                    prompt: self.prompt(prompt),
+                    ..Expected::default()
+                }
+            }
             Some(After::New) => {
                 self.reset();
                 Expected::default()
             }
             Some(After::Close) => Expected {
-                prompt: None,
                 closed: true,
+                ..Expected::default()
             },
             None => Expected::default(),
         }
     }
 
+    /// The prompt expected for `kind`, if the gate allows one.
+    fn prompt(&mut self, kind: Prompt) -> Option<Prompt> {
+        self.gate.prompt().then_some(kind)
+    }
+
     fn save_failed(&mut self) {
         if self.pending.take().is_some() {
             self.after = None;
+            self.gate.settle();
         }
     }
 
-    fn save_as_path(&mut self, path: Option<std::path::PathBuf>) {
+    fn save_as_path(&mut self, path: Option<std::path::PathBuf>) -> Expected {
         match path {
             Some(path) => match &mut self.pending {
-                Some(pending) => pending.next = Some(path),
-                None => self.begin_save(path),
+                Some(pending) => {
+                    pending.next = Some(path);
+                    Expected::default()
+                }
+                None => Expected {
+                    write: self.begin_save(path),
+                    ..Expected::default()
+                },
             },
-            None => self.after = None,
+            None => {
+                self.after = None;
+                self.gate.settle();
+                Expected::default()
+            }
         }
     }
 
     fn request_new(&mut self) -> Expected {
         if self.dirty() {
             Expected {
-                prompt: Some(Prompt::New),
-                closed: false,
+                prompt: self.prompt(Prompt::New),
+                ..Expected::default()
             }
         } else {
             self.reset();
@@ -474,54 +752,89 @@ impl Model {
         }
     }
 
-    fn new_confirmed(&mut self, choice: ConfirmChoice) -> Expected {
-        match choice {
-            ConfirmChoice::Save => {
+    fn new_confirmed(&mut self, answer: Answer) -> Expected {
+        if !self.gate.accept() {
+            return Expected::default();
+        }
+        match answer {
+            Answer::Save => {
                 self.after = Some(After::New);
-                self.save();
+                Expected {
+                    write: self.save(),
+                    ..Expected::default()
+                }
             }
-            ConfirmChoice::Discard => {
+            Answer::Discard => {
                 self.after = None;
                 self.reset();
+                Expected::default()
             }
-            ConfirmChoice::Cancel => self.after = None,
+            Answer::Cancel => {
+                self.after = None;
+                Expected::default()
+            }
         }
-        Expected::default()
     }
 
     fn close(&mut self) -> Expected {
         if self.dirty() {
             Expected {
-                prompt: Some(Prompt::Close),
-                closed: false,
+                prompt: self.prompt(Prompt::Close),
+                ..Expected::default()
             }
         } else {
             Expected {
-                prompt: None,
                 closed: true,
+                ..Expected::default()
             }
         }
     }
 
-    fn close_confirmed(&mut self, choice: ConfirmChoice) -> Expected {
-        match choice {
-            ConfirmChoice::Save => {
+    fn close_confirmed(&mut self, answer: Answer) -> Expected {
+        if !self.gate.accept() {
+            return Expected::default();
+        }
+        match answer {
+            Answer::Save => {
                 self.after = Some(After::Close);
-                self.save();
-                Expected::default()
-            }
-            ConfirmChoice::Discard => {
-                self.after = None;
                 Expected {
-                    prompt: None,
-                    closed: true,
+                    write: self.save(),
+                    ..Expected::default()
                 }
             }
-            ConfirmChoice::Cancel => {
+            Answer::Discard => {
+                self.after = None;
+                Expected {
+                    closed: true,
+                    ..Expected::default()
+                }
+            }
+            Answer::Cancel => {
                 self.after = None;
                 Expected::default()
             }
         }
+    }
+
+    fn open_path(&mut self, path: Option<std::path::PathBuf>) -> Expected {
+        let Some(path) = path else {
+            return Expected::default();
+        };
+        if self.dirty() {
+            self.pending_open = Some(path.clone());
+            Expected {
+                discard: Some(path),
+                ..Expected::default()
+            }
+        } else {
+            self.open(path);
+            Expected::default()
+        }
+    }
+
+    fn open_discarding(&mut self, path: std::path::PathBuf) -> Expected {
+        self.open(path);
+        Expected::default()
     }
 }
 
@@ -534,11 +847,11 @@ fn char_to_byte(text: &str, char_offset: usize) -> usize {
         .expect("the offset is within the text")
 }
 
-fn random_choice(rng: &mut SplitMix64) -> ConfirmChoice {
+fn random_answer(rng: &mut SplitMix64) -> Answer {
     match rng.below(3) {
-        0 => ConfirmChoice::Save,
-        1 => ConfirmChoice::Discard,
-        _ => ConfirmChoice::Cancel,
+        0 => Answer::Save,
+        1 => Answer::Discard,
+        _ => Answer::Cancel,
     }
 }
 
@@ -547,11 +860,15 @@ fn seeded_lifecycle_events_match_the_reference_model() {
     let mut rng = SplitMix64::new(0x5EED_0038);
     const CHARS: &[char] = &['a', 'b', 'c', ' ', 'x', 'y', 'z', '0', '1', 'é', '中', '🙂'];
     let save_path = scratch("new-model-save.md");
+    let open_path = scratch("new-model-open.md");
+    std::fs::write(&open_path, "opened\n").expect("write open fixture");
     // Coverage counters: the invariants below are only evidence if the
     // sequence actually reaches the prompt, the reset and a real write.
     let mut prompts = 0usize;
     let mut resets = 0usize;
     let mut writes = 0usize;
+    let mut discards = 0usize;
+    let mut queued_save_as = 0usize;
     for round in 0..6u64 {
         let document: String = (0..(4 + rng.below(8)))
             .map(|_| CHARS[rng.below(CHARS.len())])
@@ -559,7 +876,8 @@ fn seeded_lifecycle_events_match_the_reference_model() {
         let mut app = app_with(&document, 240.0, 120.0);
         let mut model = Model::from_text(&document);
         for step in 0..150 {
-            let event = match rng.below(16) {
+            let answer = random_answer(&mut rng);
+            let event = match rng.below(18) {
                 0..=3 => {
                     let text: String = (0..1 + rng.below(3))
                         .map(|_| CHARS[rng.below(CHARS.len())])
@@ -578,14 +896,19 @@ fn seeded_lifecycle_events_match_the_reference_model() {
                 8 => Event::SaveAsPath(Some(save_path.clone())),
                 9 => Event::SaveAsPath(None),
                 10 => Event::New,
-                11 => Event::NewConfirmed(random_choice(&mut rng)),
+                11 => Event::NewConfirmed(answer.event()),
                 12 => Event::Close,
-                13 => Event::CloseConfirmed(random_choice(&mut rng)),
+                13 => Event::CloseConfirmed(answer.event()),
                 // The Ctrl+N key path is the same action as `Event::New`.
                 14 => Event::Key(ctrl(Key::Char('n'))),
+                15 => Event::OpenPath(Some(open_path.clone())),
+                16 => Event::OpenDiscarding(open_path.clone()),
+                17 => Event::OpenPath(None),
                 _ => Event::Saved,
             };
             let before = (model.text.clone(), model.path.clone());
+            let pending_before = model.pending.is_some();
+            let queued = pending_before && matches!(&event, Event::SaveAsPath(Some(_)));
             let expected = match &event {
                 // The generator already spliced the text into the model (it
                 // had to place the caret first); the app does the same insert.
@@ -595,18 +918,18 @@ fn seeded_lifecycle_events_match_the_reference_model() {
                     model.save_failed();
                     Expected::default()
                 }
-                Event::Save => {
-                    model.save();
-                    Expected::default()
-                }
-                Event::SaveAsPath(path) => {
-                    model.save_as_path(path.clone());
-                    Expected::default()
-                }
+                Event::Save => Expected {
+                    write: model.save(),
+                    ..Expected::default()
+                },
+                Event::SaveAsPath(path) => model.save_as_path(path.clone()),
                 Event::New | Event::Key(_) => model.request_new(),
-                Event::NewConfirmed(choice) => model.new_confirmed(*choice),
+                // The answer is the generator's own enum, not the app's.
+                Event::NewConfirmed(_) => model.new_confirmed(answer),
                 Event::Close => model.close(),
-                Event::CloseConfirmed(choice) => model.close_confirmed(*choice),
+                Event::CloseConfirmed(_) => model.close_confirmed(answer),
+                Event::OpenPath(path) => model.open_path(path.clone()),
+                Event::OpenDiscarding(path) => model.open_discarding(path.clone()),
                 other => panic!("the sequence never generates {other:?}"),
             };
             let context = format!("round {round} step {step}: {event:?} (model {model:?})");
@@ -618,11 +941,15 @@ fn seeded_lifecycle_events_match_the_reference_model() {
             if before != (String::new(), None) && model.text.is_empty() && model.path.is_none() {
                 resets += 1;
             }
-            if effects
-                .iter()
-                .any(|effect| matches!(effect, Effect::Save { .. }))
-            {
+            if expected.write.is_some() {
                 writes += 1;
+            }
+            if expected.discard.is_some() {
+                discards += 1;
+            }
+            if queued {
+                // A Save As chosen while a write was in flight: queued.
+                queued_save_as += 1;
             }
 
             assert_eq!(app.text(), model.text, "{context}");
@@ -655,6 +982,29 @@ fn seeded_lifecycle_events_match_the_reference_model() {
                 expected.closed,
                 "{context}: {effects:?}"
             );
+            // The discard prompt carries the path the model recorded.
+            let discard = effects.iter().find_map(|effect| match effect {
+                Effect::ConfirmDiscard(Discard::Open(path)) => Some(path.clone()),
+                _ => None,
+            });
+            assert_eq!(discard, expected.discard, "{context}");
+            // Every write carries exactly the model's target and bytes (the
+            // documents are UTF-8/LF, so the text is the file content).
+            let writes: Vec<(std::path::PathBuf, Vec<u8>)> = effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    Effect::Save { path, contents } => Some((path.clone(), contents.clone())),
+                    _ => None,
+                })
+                .collect();
+            match &expected.write {
+                Some((path, text)) => assert_eq!(
+                    writes,
+                    vec![(path.clone(), text.as_bytes().to_vec())],
+                    "{context}"
+                ),
+                None => assert!(writes.is_empty(), "{context}: unexpected {writes:?}"),
+            }
             // A fresh document is empty, untitled, at the start, unselected
             // and history-free: nothing of a previous one survives.
             if app.text().is_empty() && app.path().is_none() {
@@ -667,8 +1017,8 @@ fn seeded_lifecycle_events_match_the_reference_model() {
         }
     }
     assert!(
-        prompts > 0 && resets > 0 && writes > 0,
-        "the sequence must exercise the prompt, the reset and a write: \
-         prompts {prompts}, resets {resets}, writes {writes}"
+        prompts > 0 && resets > 0 && writes > 0 && discards > 0 && queued_save_as > 0,
+        "the sequence must exercise the prompt, the reset, a write, a discard and a queued save-as: \
+         prompts {prompts}, resets {resets}, writes {writes}, discards {discards}, queued {queued_save_as}"
     );
 }

@@ -201,6 +201,12 @@ fn shortcut_details_agree_with_the_key_table() {
     // The commands without a shell chord carry no detail.
     assert_eq!(command_for(Action::Quit).detail, None);
     assert_eq!(command_for(Action::ClearRecents).detail, None);
+    // Ctrl+Shift+N is not a second New chord: Shift is distinguished like
+    // every neighbouring chord (Ctrl+Shift+S is Save as).
+    assert_eq!(
+        shell_shortcut(KeyEvent::new(Key::Char('n')).with(Modifiers::CTRL_SHIFT)),
+        None
+    );
 }
 
 // -- filtering and availability ------------------------------------------

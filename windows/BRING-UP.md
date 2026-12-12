@@ -13,7 +13,8 @@ headless numbers are not Windows claims.
 
 - Native Win32 host: one window, GDI painting, vertical scrollbar, keyboard and
   mouse input, IME, per-monitor DPI.
-- File lifecycle: open/save/save-as, atomic writes, save-point dirty flag,
+- File lifecycle: open/save/save-as, new document (Ctrl+N, prompting to save,
+  discard or cancel unsaved edits), atomic writes, save-point dirty flag,
   close prompts, recent files.
 - File fidelity: UTF-8, UTF-8 with BOM, UTF-16 LE/BE and Latin-1; LF, CRLF and
   CR line endings preserved on save.
@@ -323,7 +324,6 @@ rules).
 - Images, math and Mermaid are not rendered (widgets paint as a placeholder);
   some inline chrome (e.g. strikethrough) is not painted yet.
 - One document per window: no tabs, no split view, no drag-and-drop open.
-- No "new document" command: the app starts untitled and opening replaces it.
 - The find fields are keyboard-only: the find strip is app-drawn (no native
   EDIT control) and has no caret placement or selection of its own. The
   picker rows are mouse-interactive.

@@ -199,6 +199,7 @@ fn usage_documents_every_primary_shortcut() {
     // The primary file, edit, navigation and clipboard chords. Each one is
     // also checked against the real binding by the test above.
     const PRIMARY: &[&str] = &[
+        "Ctrl+N",
         "Ctrl+O",
         "Ctrl+S",
         "Ctrl+Shift+S",
@@ -361,6 +362,28 @@ fn action_keyword(action: ShellAction) -> &'static str {
     }
 }
 
+/// Every shell action, written out literally.
+///
+/// The row test compares against this list instead of only against sets derived
+/// from `shell_shortcut`: a binding removed from the code shrinks both derived
+/// sets together and would still pass. A new action is added here with its
+/// `USAGE.md` row.
+const SHELL_ACTIONS: &[&str] = &[
+    "New",
+    "Open",
+    "Save",
+    "SaveAs",
+    "Copy",
+    "Cut",
+    "Paste",
+    "Find",
+    "Replace",
+    "Settings",
+    "QuickOpen",
+    "Outline",
+    "Commands",
+];
+
 #[test]
 fn shortcut_rows_describe_the_action_they_run() {
     let mut checked = BTreeSet::new();
@@ -387,7 +410,15 @@ fn shortcut_rows_describe_the_action_they_run() {
         .filter(|action| !is_pending_binding(action))
         .filter_map(|action| action.strip_prefix("shell ").map(str::to_string))
         .collect();
-    assert_eq!(checked, bound, "{checked:?}");
+    // The literal list is the independent side: without it, a binding lost
+    // from `shell_shortcut` would shrink `checked` and `bound` together.
+    let expected: BTreeSet<String> = SHELL_ACTIONS
+        .iter()
+        .filter(|action| !is_pending_binding(&format!("shell {action}")))
+        .map(|action| action.to_string())
+        .collect();
+    assert_eq!(checked, expected, "USAGE rows: {checked:?}");
+    assert_eq!(bound, expected, "bound actions: {bound:?}");
 }
 
 #[test]
@@ -417,6 +448,10 @@ fn usage_does_not_claim_a_startup_file_dialog() {
 /// Capabilities that shipped, with the stale text that would deny them.
 const SHIPPED_CAPABILITIES: &[(&str, &[&str])] = &[
     (
+        "new document (KU-win-038)",
+        &["no \"new document\" command"],
+    ),
+    (
         "overlay mouse interaction (KU-win-036)",
         &[
             "overlay lists do not take mouse clicks",
@@ -427,16 +462,21 @@ const SHIPPED_CAPABILITIES: &[(&str, &[&str])] = &[
 ];
 
 #[test]
-fn bring_up_limitations_do_not_contradict_shipped_capabilities() {
-    let bring_up = read("BRING-UP.md").to_lowercase();
-    for (capability, forbidden) in SHIPPED_CAPABILITIES {
-        for text in *forbidden {
-            assert!(
-                !bring_up.contains(&text.to_lowercase()),
-                "{text:?} contradicts the shipped {capability}"
-            );
+fn docs_do_not_contradict_shipped_capabilities() {
+    // Both shipped docs, not only BRING-UP: USAGE's limitation list carried
+    // the same stale "no new document command" sentence as BRING-UP's.
+    for doc in ["BRING-UP.md", "USAGE.md"] {
+        let text = read(doc).to_lowercase();
+        for (capability, forbidden) in SHIPPED_CAPABILITIES {
+            for stale in *forbidden {
+                assert!(
+                    !text.contains(&stale.to_lowercase()),
+                    "{doc} still says {stale:?}, contradicting the shipped {capability}"
+                );
+            }
         }
     }
+    let bring_up = read("BRING-UP.md").to_lowercase();
     // The limitations that are real stay named: cleaning the list must not
     // turn into deleting it.
     assert!(bring_up.contains("find fields are keyboard-only"));

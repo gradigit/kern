@@ -20,7 +20,7 @@ kern-shell.exe [path\to\document.md]
 
 | Shortcut | Action |
 |---|---|
-| `Ctrl+N` | New document (prompts to save or discard unsaved edits) |
+| `Ctrl+N` | New document (prompts when there are unsaved edits: save, discard or cancel) |
 | `Ctrl+O` | Open a file (the system file dialog) |
 | `Ctrl+S` | Save (asks for a path when the document is untitled) |
 | `Ctrl+Shift+S` | Save as |
@@ -151,7 +151,6 @@ authoritative list, and anything not on it that fails is a bug.
 - Images, math and Mermaid are not rendered (a placeholder is painted), and
   some inline chrome (e.g. strikethrough) is not painted.
 - One document per window: no tabs, no split view, no drag-and-drop open.
-- No "new document" command: the app starts untitled and opening replaces it.
 - The find query and replacement fields are keyboard-only (no caret
   placement in them); the picker rows do take the mouse.
 - Custom palettes are not persisted; a stored `Custom` theme without an
