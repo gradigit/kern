@@ -7,6 +7,9 @@ Goal: a Windows-native WYSIWYG Markdown editor that is the fastest WYSIWYG Markd
 - Scratch work goes under `.swarm/scratch/<unit>/` inside the repo, not `/tmp`; leave it in place for later cleanup.
 - Additive edits, normal builds/tests/commits only.
 
+## Milestones
+- **2026-12-12: first real Windows run.** MSVC build + launch + typing/backspace verified by title and pixels + clean exit + native kern-shell tests. See `wiki/windows-bring-up.md`. Remaining: the rest of the GUI matrix (mouse, find, pickers, settings, IME, DPI, dialogs) and Windows benchmarks.
+
 ## Backlog (process)
 - `kern-bench` `cli_contract::json_combines_with_save_and_compare_baseline` is timing-flaky under load (pre-existing; excluded from Windows CI). Fix by using a very large `--threshold` in the plumbing test, in a small harness-maintenance unit.
 

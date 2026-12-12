@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-12] bring-up | First real Windows run
+- Built `kern-shell` with MSVC Rust 1.96 on Windows and launched it: 900x700 window, typing set the dirty title and changed pixels, five backspaces restored the frame exactly, clean exit 0, no panic log. The native `kern-shell` test suite passes on Windows. See [Windows Bring-Up Evidence](windows-bring-up.md).
+
 ## [2026-12-12] unit | KU-win-038 new document accepted
 - Ctrl+N and a palette row for New, with a shared Save/Discard/Cancel prompt and a full reset (path, text, caret, history, scroll; recents untouched). Review found stale doc lines, prompt-identity and effect-ordering gaps; all fixed. 1,191 tests.
 

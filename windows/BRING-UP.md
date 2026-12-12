@@ -1,10 +1,21 @@
 # Windows bring-up
 
 Status: everything in `windows/` builds and is tested headlessly on Linux, and
-the whole workspace type-checks for `x86_64-pc-windows-gnu` - but the Win32 host
-has **never run on Windows**. This document is the validation sequence for the
-first Windows machine: what to run, what to expect, what is a known limitation
-instead of a bug, and how to capture evidence.
+the whole workspace type-checks for `x86_64-pc-windows-gnu`. A first real
+Windows run happened on 2026-12-12 (see below); the remaining matrix still
+needs a Windows machine.
+
+## Bring-up evidence (2026-12-12)
+- Environment: Windows-side Rust 1.96.0 MSVC + Visual Studio 2022 Community, workspace at `C:\kern-build`, driven through WSL interop.
+- `cargo build --release -p kern-shell` succeeded (15.5 s). The app launched a 900x700 window titled `fixture.md - Kern` and was responsive.
+- Typing `hello` (WM_CHAR) set the dirty title `*fixture.md - Kern` and changed 3,238 pixels; five backspaces restored the title and the frame pixel-for-pixel (0 differing pixels). Closing via WM_CLOSE exited 0 with no panic log.
+- The `kern-shell` test suites pass natively on Windows (the encoding suite needs the repo fixture copied into the Windows tree; 30/30 after).
+- Not yet driven on Windows: mouse, find, outline, quick open, palette, settings, IME, DPI, file dialogs, packaging. No visual judgment was made; the checks were pixel-change and pixel-restore measurements.
+- Full record: `wiki/windows-bring-up.md` in the repository knowledge base.
+
+This document is the validation sequence for the next Windows session: what to
+run, what to expect, what is a known limitation instead of a bug, and how to
+capture evidence.
 
 Read `windows/benchmarks/README.md` before writing down any performance number:
 headless numbers are not Windows claims.
