@@ -15,8 +15,22 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use kern_shell::{shell_shortcut, ShellAction, COMMANDS};
+use kern_shell::{shell_shortcut, Action, ShellAction, COMMANDS};
 use kern_view::{keymap, Key, KeyEvent, Modifiers};
+
+/// Commands whose `USAGE.md` row is pending.
+///
+/// Empty: `New` shipped in KU-win-038 and its row is now documented. The docs
+/// assertions below skip these entries and fail once an entry becomes
+/// documented, so the list cannot outlive the gap it records.
+const DOCS_PENDING: &[Action] = &[];
+
+/// Whether a `ctrl_bindings` key (`shell <Action>`) belongs to a pending action.
+fn is_pending_binding(action: &str) -> bool {
+    DOCS_PENDING
+        .iter()
+        .any(|pending| action == format!("shell {pending:?}"))
+}
 
 fn windows_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -259,9 +273,21 @@ fn every_ctrl_binding_has_a_documented_chord() {
     let bindings = ctrl_bindings();
     assert!(!bindings.is_empty(), "no Ctrl binding found");
     for (action, bound) in &bindings {
+        if is_pending_binding(action) {
+            continue;
+        }
         assert!(
             bound.iter().any(|chord| chords.contains(chord)),
             "{action} is reachable with {bound:?} but none is documented in USAGE.md"
+        );
+    }
+    // A pending entry must still be a real binding: once the docs gain its row
+    // and the entry is removed, the assertion above applies again.
+    for pending in DOCS_PENDING {
+        let key = format!("shell {pending:?}");
+        assert!(
+            bindings.contains_key(&key),
+            "{key} is no longer bound; remove it from DOCS_PENDING"
         );
     }
     // A new shell action cannot ship undocumented: the map above is built from
@@ -278,6 +304,15 @@ fn usage_covers_every_command_the_palette_lists() {
     let usage = read("USAGE.md");
     for command in COMMANDS {
         if let Some(detail) = command.detail {
+            if DOCS_PENDING.contains(&command.action) {
+                // Pending: once the docs gain the row, the entry must go.
+                assert!(
+                    !usage.contains(detail),
+                    "{} is documented now; remove it from DOCS_PENDING",
+                    command.label
+                );
+                continue;
+            }
             assert!(
                 usage.contains(detail),
                 "{} advertises {detail}, which USAGE.md does not document",
@@ -310,6 +345,7 @@ fn table_chords(markdown: &str) -> Vec<(String, String)> {
 /// action is a compile error until it has a doc keyword.
 fn action_keyword(action: ShellAction) -> &'static str {
     match action {
+        ShellAction::New => "new",
         ShellAction::Open => "open",
         ShellAction::Save => "save",
         ShellAction::SaveAs => "save as",
@@ -343,9 +379,15 @@ fn shortcut_rows_describe_the_action_they_run() {
         );
         checked.insert(format!("{action:?}"));
     }
-    // Every shell action is in a table row: a chord dropped from the docs
-    // would leave this set short instead of silently vacuous.
-    assert_eq!(checked.len(), 12, "{checked:?}");
+    // Every shell action except the pending ones is in a table row: a chord
+    // dropped from the docs leaves this set short instead of silently
+    // vacuous.
+    let bound: BTreeSet<String> = ctrl_bindings()
+        .into_keys()
+        .filter(|action| !is_pending_binding(action))
+        .filter_map(|action| action.strip_prefix("shell ").map(str::to_string))
+        .collect();
+    assert_eq!(checked, bound, "{checked:?}");
 }
 
 #[test]

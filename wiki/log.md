@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-12] unit | KU-win-038 new document accepted on gates
+- Ctrl+N and a palette row for New, with a shared Save/Discard/Cancel prompt and a full reset (path, text, caret, history, scroll; recents untouched). USAGE and the docs test were closed out by the orchestrator. 1,185 tests; independent review pending.
+
 ## [2026-12-12] unit | KU-win-037 docs + panic visibility accepted
 - Panic hook with a complete record (version/pid/thread/time/backtrace) and a thread-safe message box, `Custom` theme fallback, rewritten USAGE/README/BRING-UP, Windows docs in the zip. Dead backtrace hint, palette invariant and re-entrancy risk fixed after review. 1,173 tests.
 

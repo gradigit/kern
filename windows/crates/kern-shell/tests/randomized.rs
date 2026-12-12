@@ -16,7 +16,7 @@ mod common;
 use common::{app_with, markdown_document, plain_document, scratch};
 use kern_core::rng::SplitMix64;
 use kern_shell::{
-    App, CloseChoice, CompositionEvent, Effect, Event, MouseEvent, MouseKind, ScrollBarEvent,
+    App, CompositionEvent, ConfirmChoice, Effect, Event, MouseEvent, MouseKind, ScrollBarEvent,
     ShellAction,
 };
 use kern_view::{Key, KeyEvent, MockMetrics, Modifiers};
@@ -273,9 +273,9 @@ fn random_event(rng: &mut SplitMix64, save_path: &std::path::Path) -> Event {
         }),
         27 => Event::Close,
         28 => Event::CloseConfirmed(match rng.below(3) {
-            0 => CloseChoice::Save,
-            1 => CloseChoice::Discard,
-            _ => CloseChoice::Cancel,
+            0 => ConfirmChoice::Save,
+            1 => ConfirmChoice::Discard,
+            _ => ConfirmChoice::Cancel,
         }),
         29..=31 => random_mouse(rng),
         32 => Event::Clipboard(Some(

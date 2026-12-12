@@ -6,7 +6,7 @@ mod common;
 use std::path::PathBuf;
 
 use common::{app_with, scratch, type_text};
-use kern_shell::{App, CloseChoice, Discard, Effect, Event};
+use kern_shell::{App, ConfirmChoice, Discard, Effect, Event};
 use kern_view::{Key, KeyEvent, MockMetrics, Modifiers};
 
 fn ctrl(key: Key) -> KeyEvent {
@@ -60,7 +60,11 @@ impl ReplayHost {
                     self.apply(app, nested);
                 }
                 Effect::ConfirmClose => {
-                    let nested = app.handle(Event::CloseConfirmed(CloseChoice::Cancel));
+                    let nested = app.handle(Event::CloseConfirmed(ConfirmChoice::Cancel));
+                    self.apply(app, nested);
+                }
+                Effect::ConfirmNew => {
+                    let nested = app.handle(Event::NewConfirmed(ConfirmChoice::Cancel));
                     self.apply(app, nested);
                 }
                 Effect::Close => self.closed = true,
@@ -282,13 +286,13 @@ fn f_ar_004_closing_a_dirty_window_asks_first() {
     assert_eq!(app.handle(Event::Close), vec![Effect::ConfirmClose]);
     // Cancel keeps the app (and its work) alive.
     assert_eq!(
-        app.handle(Event::CloseConfirmed(kern_shell::CloseChoice::Cancel)),
+        app.handle(Event::CloseConfirmed(kern_shell::ConfirmChoice::Cancel)),
         Vec::new()
     );
     assert_eq!(app.text(), "!hello");
     // Discard closes.
     assert_eq!(
-        app.handle(Event::CloseConfirmed(kern_shell::CloseChoice::Discard)),
+        app.handle(Event::CloseConfirmed(kern_shell::ConfirmChoice::Discard)),
         vec![Effect::Close]
     );
     let mut clean = app_with("hello", 320.0, 120.0);

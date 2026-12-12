@@ -36,7 +36,7 @@ pub mod win32;
 
 pub use app::{
     link_click_opens, link_policy, link_scheme, link_scheme_allowed, open_url_for, shell_shortcut,
-    App, CloseChoice, CompositionEvent, Discard, Effect, Event, FindBar, FindField, LinkPolicy,
+    App, CompositionEvent, ConfirmChoice, Discard, Effect, Event, FindBar, FindField, LinkPolicy,
     MouseEvent, MouseKind, PickerPage, ScrollBarEvent, ScrollMetrics, ShellAction,
     ALLOWED_LINK_SCHEMES,
 };

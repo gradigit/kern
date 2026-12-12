@@ -20,6 +20,7 @@ kern-shell.exe [path\to\document.md]
 
 | Shortcut | Action |
 |---|---|
+| `Ctrl+N` | New document (prompts to save or discard unsaved edits) |
 | `Ctrl+O` | Open a file (the system file dialog) |
 | `Ctrl+S` | Save (asks for a path when the document is untitled) |
 | `Ctrl+Shift+S` | Save as |

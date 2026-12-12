@@ -53,6 +53,7 @@ fn labels(app: &App<MockMetrics>) -> Vec<String> {
 /// output: this table is the independent side of the round trip.
 fn action_of(id: &str) -> Option<Action> {
     Some(match id {
+        "file.new" => Action::New,
         "file.open" => Action::OpenFile,
         "file.save" => Action::Save,
         "file.save-as" => Action::SaveAs,
@@ -177,6 +178,7 @@ fn shortcut_details_agree_with_the_key_table() {
     // One source of truth for the chord: the detail shown in the palette must
     // be the key the shell actually dispatches.
     let pairs = [
+        (Action::New, ShellAction::New),
         (Action::OpenFile, ShellAction::Open),
         (Action::Save, ShellAction::Save),
         (Action::SaveAs, ShellAction::SaveAs),
@@ -266,6 +268,7 @@ fn the_palette_lists_the_commands_available_in_the_current_context() {
     app.handle(Event::CommandPaletteRequested);
     let listed = labels(&app);
     for label in [
+        "New",
         "Open file",
         // Untitled: Save asks for a path, it is not a no-op, so it is listed
         // even though the document is clean.
@@ -322,6 +325,7 @@ fn the_palette_lists_the_commands_available_in_the_current_context() {
 /// The query that selects `action`'s row: unique enough in the palette.
 fn query_for(action: Action) -> &'static str {
     match action {
+        Action::New => "new",
         Action::OpenFile => "open file",
         // Save ranks before Save as (same match start, shorter label).
         Action::Save => "save",
@@ -372,6 +376,14 @@ fn every_action_dispatches_to_its_entry_point() {
         );
 
         match action {
+            Action::New => {
+                assert!(
+                    !effects.contains(&Effect::ConfirmNew),
+                    "the document is clean here: no prompt: {effects:?}"
+                );
+                assert!(app.text().is_empty(), "{effects:?}");
+                assert_eq!(app.path(), None);
+            }
             Action::OpenFile => assert!(effects.contains(&Effect::OpenDialog), "{effects:?}"),
             Action::Save => assert!(
                 effects
@@ -438,7 +450,7 @@ fn quit_from_the_palette_prompts_before_discarding_unsaved_work() {
         "a dirty document is never closed silently: {effects:?}"
     );
     // The host answers like a WM_CLOSE prompt: discard closes.
-    let effects = app.handle(Event::CloseConfirmed(kern_shell::CloseChoice::Discard));
+    let effects = app.handle(Event::CloseConfirmed(kern_shell::ConfirmChoice::Discard));
     assert!(effects.contains(&Effect::Close));
 }
 
@@ -925,6 +937,17 @@ fn seeded_randomized_palette_events_keep_invariants() {
                             .any(|effect| matches!(effect, Effect::Close | Effect::ConfirmClose)),
                         "{context}"
                     ),
+                    Action::New => {
+                        if effects.contains(&Effect::ConfirmNew) {
+                            assert_eq!(
+                                app.text(),
+                                document_before,
+                                "{context}: the prompt changes nothing"
+                            );
+                        } else {
+                            assert!(app.text().is_empty(), "{context}");
+                        }
+                    }
                     // `ClosePicker` and `ClearRecents` have no observable
                     // effect after the accept already closed the page.
                     Action::ClosePicker | Action::ClearRecents => {}
@@ -932,8 +955,9 @@ fn seeded_randomized_palette_events_keep_invariants() {
             }
 
             // A modal layer never edits the document: the palette's keys
-            // filter and dispatch, the sheet swallows them.
-            if modal_before {
+            // filter and dispatch, the sheet swallows them. `New` is the one
+            // dispatched command that replaces the document by design.
+            if modal_before && !matches!(dispatched, Some(Action::New)) {
                 assert_eq!(app.text(), document_before, "{context}");
             }
         }

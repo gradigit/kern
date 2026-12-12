@@ -8,7 +8,7 @@
 mod common;
 
 use common::{app, app_with, key, key_with, scratch, type_text};
-use kern_shell::{shell_shortcut, App, CloseChoice, Config, Discard, Effect, Event, ShellAction};
+use kern_shell::{shell_shortcut, App, Config, ConfirmChoice, Discard, Effect, Event, ShellAction};
 use kern_view::{Key, KeyEvent, MockMetrics, Modifiers};
 
 fn ctrl(key: Key) -> KeyEvent {
@@ -260,12 +260,12 @@ fn a_dirty_document_asks_before_closing() {
     assert_eq!(app.handle(Event::Close), vec![Effect::ConfirmClose]);
     // Cancel keeps the app and the work.
     assert!(app
-        .handle(Event::CloseConfirmed(CloseChoice::Cancel))
+        .handle(Event::CloseConfirmed(ConfirmChoice::Cancel))
         .is_empty());
     assert_eq!(app.text(), "!dirty");
     // Discard closes.
     assert_eq!(
-        app.handle(Event::CloseConfirmed(CloseChoice::Discard)),
+        app.handle(Event::CloseConfirmed(ConfirmChoice::Discard)),
         vec![Effect::Close]
     );
 }
@@ -277,7 +277,7 @@ fn closing_can_save_first_and_closes_only_after_the_confirmation() {
 
     assert_eq!(app.handle(Event::Close), vec![Effect::ConfirmClose]);
     assert_eq!(
-        app.handle(Event::CloseConfirmed(CloseChoice::Save)),
+        app.handle(Event::CloseConfirmed(ConfirmChoice::Save)),
         vec![Effect::Save {
             path: path.clone(),
             contents: b"xabc".to_vec(),
@@ -305,7 +305,7 @@ fn closing_an_untitled_document_with_save_asks_for_a_path() {
     type_text(&mut app, "!");
     app.handle(Event::Close);
     assert_eq!(
-        app.handle(Event::CloseConfirmed(CloseChoice::Save)),
+        app.handle(Event::CloseConfirmed(ConfirmChoice::Save)),
         vec![Effect::SaveAsDialog]
     );
     // Cancelling the dialog abandons the close: the app stays.
@@ -316,7 +316,7 @@ fn closing_an_untitled_document_with_save_asks_for_a_path() {
     // Choosing a path saves and then closes on confirmation.
     let path = scratch("close-save-as.md");
     app.handle(Event::Close);
-    app.handle(Event::CloseConfirmed(CloseChoice::Save));
+    app.handle(Event::CloseConfirmed(ConfirmChoice::Save));
     let effects = app.handle(Event::SaveAsPath(Some(path.clone())));
     assert!(effects
         .iter()
@@ -342,7 +342,7 @@ fn a_failed_save_during_close_keeps_the_window_open() {
     let (mut app, _path) = opened("close-save-failure.md", "abc");
     type_text(&mut app, "x");
     app.handle(Event::Close);
-    app.handle(Event::CloseConfirmed(CloseChoice::Save));
+    app.handle(Event::CloseConfirmed(ConfirmChoice::Save));
     let effects = app.handle(Event::SaveFailed("read-only".into()));
     assert!(
         effects
@@ -383,7 +383,7 @@ fn a_close_approved_for_save_rechecks_dirty() {
     key_with(&mut app, Key::Char('s'), Modifiers::CTRL); // write in flight
     type_text(&mut app, "y");
     app.handle(Event::Close);
-    app.handle(Event::CloseConfirmed(CloseChoice::Save));
+    app.handle(Event::CloseConfirmed(ConfirmChoice::Save));
     let effects = app.handle(Event::Saved);
     assert!(
         effects
@@ -464,8 +464,8 @@ fn a_second_close_prompts_cancel_wins() {
     type_text(&mut app, "x");
     app.handle(Event::Close);
     app.handle(Event::Close);
-    app.handle(Event::CloseConfirmed(CloseChoice::Save));
-    app.handle(Event::CloseConfirmed(CloseChoice::Cancel));
+    app.handle(Event::CloseConfirmed(ConfirmChoice::Save));
+    app.handle(Event::CloseConfirmed(ConfirmChoice::Cancel));
     let effects = app.handle(Event::Saved);
     assert!(
         effects

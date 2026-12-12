@@ -41,6 +41,8 @@ use crate::overlay::ListItem;
 /// shortcut uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Action {
+    /// Start a new untitled document (prompting when dirty).
+    New,
     /// Ask the host for a file to open.
     OpenFile,
     /// Save the document (or ask for a path first).
@@ -71,7 +73,8 @@ impl Action {
     /// A new variant is a compile error in [`id`](Self::id) and in the app's
     /// dispatch; its membership here, and the order against `COMMANDS`, are
     /// kept honest by the registry test rather than by the compiler.
-    pub const ALL: [Action; 11] = [
+    pub const ALL: [Action; 12] = [
+        Action::New,
         Action::OpenFile,
         Action::Save,
         Action::SaveAs,
@@ -92,6 +95,7 @@ impl Action {
     /// without an id, and the registry test pins that ids are unique.
     pub fn id(self) -> &'static str {
         match self {
+            Action::New => "file.new",
             Action::OpenFile => "file.open",
             Action::Save => "file.save",
             Action::SaveAs => "file.save-as",
@@ -152,6 +156,14 @@ pub struct Command {
 /// window-level commands. It is the one table - adding a command is adding a
 /// row here plus its [`Action`] variant and dispatch arm.
 pub const COMMANDS: &[Command] = &[
+    Command {
+        action: Action::New,
+        label: "New",
+        detail: Some("Ctrl+N"),
+        // Always meaningful: a clean document is reset at once, a dirty one
+        // gets the save/discard/cancel prompt.
+        when: |_| true,
+    },
     Command {
         action: Action::OpenFile,
         label: "Open file",
@@ -401,6 +413,7 @@ mod tests {
         assert!(!actions(read_only).contains(&Action::ClearRecents));
         // The rest does not depend on any of them.
         for action in [
+            Action::New,
             Action::OpenFile,
             Action::QuickOpen,
             Action::Settings,
@@ -449,6 +462,7 @@ mod tests {
                 read_only_config: bits & 32 != 0,
             };
             let expected = [
+                (Action::New, true),
                 (Action::OpenFile, true),
                 (
                     Action::Save,

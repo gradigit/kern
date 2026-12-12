@@ -20,11 +20,13 @@
 //! Dialogs are effects too: [`Effect::OpenDialog`] / [`Effect::SaveAsDialog`]
 //! ask the host for a path, which comes back as [`Event::OpenPath`] /
 //! [`Event::SaveAsPath`]. Opening another file while dirty emits
-//! [`Effect::ConfirmDiscard`]; closing the window emits [`Effect::ConfirmClose`]
-//! and [`Event::CloseConfirmed`] carries the save/discard/cancel answer. A close
-//! approved for save happens only once the document is clean, and a Save As
-//! chosen while a write is in flight is queued: the document moves to the new
-//! path only when the write there succeeds.
+//! [`Effect::ConfirmDiscard`]; closing the window or starting a new document
+//! emits [`Effect::ConfirmClose`] / [`Effect::ConfirmNew`] and
+//! [`Event::CloseConfirmed`] / [`Event::NewConfirmed`] carries the shared
+//! save/discard/cancel answer ([`ConfirmChoice`]). A close or new approved for
+//! save happens only once the document is clean, and a Save As chosen while a
+//! write is in flight is queued: the document moves to the new path only when
+//! the write there succeeds.
 //!
 //! # Editing input
 //!
@@ -237,10 +239,15 @@ pub enum Event {
     SaveAsRequested,
     /// The save-as dialog returned: a path, or `None` when cancelled.
     SaveAsPath(Option<PathBuf>),
+    /// Start a new untitled document (Ctrl+N), asking first when the current
+    /// one is dirty.
+    New,
+    /// The answer to [`Effect::ConfirmNew`].
+    NewConfirmed(ConfirmChoice),
     /// The user asked to close the window (the host's `WM_CLOSE`).
     Close,
     /// The answer to [`Effect::ConfirmClose`].
-    CloseConfirmed(CloseChoice),
+    CloseConfirmed(ConfirmChoice),
     /// Quit now, discarding unsaved edits (the answer once the user has
     /// confirmed).
     Quit,
@@ -317,6 +324,8 @@ impl Event {
             Event::OpenDiscarding(_) => "open_discarding",
             Event::SaveAsRequested => "save_as_requested",
             Event::SaveAsPath(_) => "save_as_path",
+            Event::New => "new",
+            Event::NewConfirmed(_) => "new_confirmed",
             Event::Close => "close",
             Event::CloseConfirmed(_) => "close_confirmed",
             Event::Quit => "quit",
@@ -441,12 +450,16 @@ pub struct ScrollMetrics {
     pub page: f32,
 }
 
-/// What the user chose when asked about unsaved work before closing.
+/// What the user chose when asked about unsaved work.
+///
+/// One answer vocabulary for every prompt that would discard a document - the
+/// window close ([`Effect::ConfirmClose`]) and the new document
+/// ([`Effect::ConfirmNew`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CloseChoice {
-    /// Save first, then close.
+pub enum ConfirmChoice {
+    /// Save first, then continue.
     Save,
-    /// Close and lose the changes.
+    /// Continue and lose the changes.
     Discard,
     /// Keep editing.
     Cancel,
@@ -457,6 +470,19 @@ pub enum CloseChoice {
 pub enum Discard {
     /// Open this file instead.
     Open(PathBuf),
+}
+
+/// What a save requested from an unsaved-work prompt does once it confirms.
+///
+/// The pending action behind the shared prompt: a close and a new document
+/// both ask the same save/discard/cancel question, and both wait for a clean
+/// document before acting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterSave {
+    /// Close the window.
+    Close,
+    /// Replace the document with a new untitled one.
+    New,
 }
 
 /// When a settings change is written to the config file.
@@ -620,6 +646,9 @@ pub enum Effect {
     /// Ask save/discard/cancel before closing; the host sends
     /// [`Event::CloseConfirmed`] with the answer.
     ConfirmClose,
+    /// Ask save/discard/cancel before starting a new document; the host sends
+    /// [`Event::NewConfirmed`] with the answer.
+    ConfirmNew,
     /// Close the window now.
     Close,
     /// Write the settings to the config file (the host owns the path and the
@@ -659,9 +688,9 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
     repair_warned: bool,
     /// The document text at the last confirmed save (the save point).
     saved_text: String,
-    /// Close the window once the pending save is confirmed (the close prompt
-    /// answered "save").
-    close_after_save: bool,
+    /// What a save requested from a prompt does once it confirms: close the
+    /// window or start a new document. `None` when no prompt is waiting.
+    after_save: Option<AfterSave>,
     /// Whether the window has keyboard focus: the caret is painted only then.
     /// The app starts focused; the host reports focus changes.
     focused: bool,
@@ -958,7 +987,7 @@ impl<M: TextMetrics + Clone> App<M> {
             repaired: false,
             repair_warned: false,
             saved_text: text.to_string(),
-            close_after_save: false,
+            after_save: None,
             focused: true,
             dpi: 96,
             client_height: height,
@@ -1089,7 +1118,7 @@ impl<M: TextMetrics + Clone> App<M> {
         self.repaired = decoded.repaired;
         self.repair_warned = false;
         self.saved_text = decoded.text;
-        self.close_after_save = false;
+        self.after_save = None;
         // A press pending from the old document must not extend into the new
         // one (F-AR-012).
         self.drag_anchor = None;
@@ -1750,15 +1779,21 @@ impl<M: TextMetrics + Clone> App<M> {
                     } else {
                         // The document is the file that was actually written.
                         self.path = Some(pending.path);
-                        if self.close_after_save {
+                        // A close or new document approved for save happens
+                        // only once the document is clean.
+                        if let Some(after) = self.after_save.take() {
                             if self.dirty {
                                 // Edits arrived during the write: ask again
-                                // instead of closing over them.
-                                self.close_after_save = false;
-                                effects.push(Effect::ConfirmClose);
+                                // instead of closing or replacing them.
+                                effects.push(match after {
+                                    AfterSave::Close => Effect::ConfirmClose,
+                                    AfterSave::New => Effect::ConfirmNew,
+                                });
                             } else {
-                                self.close_after_save = false;
-                                effects.push(Effect::Close);
+                                match after {
+                                    AfterSave::Close => effects.push(Effect::Close),
+                                    AfterSave::New => self.new_document(&mut effects),
+                                }
                             }
                         }
                     }
@@ -1769,7 +1804,7 @@ impl<M: TextMetrics + Clone> App<M> {
                 // stale failure is ignored. A queued Save As path is dropped:
                 // the document keeps the path whose write failed.
                 if self.pending_save.take().is_some() {
-                    self.close_after_save = false;
+                    self.after_save = None;
                     self.refresh_dirty();
                     self.error = Some(message.clone());
                     effects.push(Effect::ShowError(message));
@@ -1791,20 +1826,37 @@ impl<M: TextMetrics + Clone> App<M> {
                     Some(pending) => pending.next_path = Some(path),
                     None => self.begin_save(path, &mut effects),
                 },
-                // Cancelled: nothing changes, and a close waiting on the
-                // save-as is abandoned with it.
-                None => self.close_after_save = false,
+                // Cancelled: nothing changes, and a close or new document
+                // waiting on the save-as is abandoned with it.
+                None => self.after_save = None,
+            },
+            Event::New => self.request_new(&mut effects),
+            Event::NewConfirmed(choice) => match choice {
+                ConfirmChoice::Save => {
+                    self.after_save = Some(AfterSave::New);
+                    self.save(&mut effects);
+                }
+                ConfirmChoice::Discard => {
+                    self.after_save = None;
+                    self.new_document(&mut effects);
+                }
+                // The last answer wins: Cancel also abandons a new document
+                // an earlier prompt started.
+                ConfirmChoice::Cancel => self.after_save = None,
             },
             Event::Close => self.request_close(&mut effects),
             Event::CloseConfirmed(choice) => match choice {
-                CloseChoice::Save => {
-                    self.close_after_save = true;
+                ConfirmChoice::Save => {
+                    self.after_save = Some(AfterSave::Close);
                     self.save(&mut effects);
                 }
-                CloseChoice::Discard => effects.push(Effect::Close),
+                ConfirmChoice::Discard => {
+                    self.after_save = None;
+                    effects.push(Effect::Close);
+                }
                 // The last answer wins: Cancel also abandons a close that an
                 // earlier prompt started.
-                CloseChoice::Cancel => self.close_after_save = false,
+                ConfirmChoice::Cancel => self.after_save = None,
             },
             Event::Quit => {
                 self.flush_config_save(&mut effects);
@@ -2017,6 +2069,7 @@ impl<M: TextMetrics + Clone> App<M> {
     /// vocabularies share - so a shortcut and its palette row cannot drift.
     fn run_shell_action(&mut self, action: ShellAction, effects: &mut Vec<Effect>) {
         match action {
+            ShellAction::New => self.request_new(effects),
             ShellAction::Save => self.save(effects),
             ShellAction::SaveAs => effects.push(Effect::SaveAsDialog),
             ShellAction::Open => effects.push(Effect::OpenDialog),
@@ -3202,7 +3255,12 @@ impl<M: TextMetrics + Clone> App<M> {
             }
             // The file shortcuts keep working under the sheet; find, replace,
             // the pickers and the clipboard stay behind it.
-            Some(action @ (ShellAction::Save | ShellAction::SaveAs | ShellAction::Open)) => {
+            Some(
+                action @ (ShellAction::New
+                | ShellAction::Save
+                | ShellAction::SaveAs
+                | ShellAction::Open),
+            ) => {
                 self.run_shell_action(action, effects);
                 return;
             }
@@ -3350,6 +3408,7 @@ impl<M: TextMetrics + Clone> App<M> {
     /// [`show_replace`](Self::show_replace) instead of Ctrl+H's toggle.
     fn run_command(&mut self, action: Action, effects: &mut Vec<Effect>) {
         match action {
+            Action::New => self.run_shell_action(ShellAction::New, effects),
             Action::OpenFile => self.run_shell_action(ShellAction::Open, effects),
             Action::Save => self.run_shell_action(ShellAction::Save, effects),
             Action::SaveAs => self.run_shell_action(ShellAction::SaveAs, effects),
@@ -3374,6 +3433,60 @@ impl<M: TextMetrics + Clone> App<M> {
         } else {
             effects.push(Effect::Close);
         }
+    }
+
+    /// Ask for a new document (Ctrl+N and the New command): prompt when the
+    /// document is dirty instead of discarding it, otherwise reset at once.
+    fn request_new(&mut self, effects: &mut Vec<Effect>) {
+        if self.dirty {
+            effects.push(Effect::ConfirmNew);
+        } else {
+            self.new_document(effects);
+        }
+    }
+
+    /// Replace the document with an empty untitled one.
+    ///
+    /// A fresh [`EditorState`] is the reset: empty text, caret at the start, a
+    /// collapsed selection, scroll 0 and an empty undo history - nothing of
+    /// the old document (text, history, composition) can reach the new one
+    /// through a reused state. The file identity is reset with it (path, save
+    /// point, encoding, kept original bytes) and the recent-files list is left
+    /// untouched: an untitled buffer is never a recent file.
+    fn new_document(&mut self, effects: &mut Vec<Effect>) {
+        // A live composition belongs to the old document: end it, and swallow
+        // the commit the IME may still deliver (as the pickers do).
+        if self.state.composition().is_some() {
+            self.dropped_composition = true;
+        }
+        self.state.cancel_composition();
+        let metrics = self.state.metrics().clone();
+        let width = self.state.width();
+        let height = (self.client_height - self.status_height()).max(0.0);
+        self.state = EditorState::new_with_readable_width(
+            BlockIndex::new(""),
+            width,
+            height,
+            metrics,
+            self.readable_width_px(self.config.readable_width),
+        );
+        self.find = None;
+        // The picker's purpose is fulfilled by a new document, like an open.
+        self.picker.overlay.cancel();
+        self.latin1_fits.set(None);
+        self.path = None;
+        self.dirty = false;
+        self.error = None;
+        self.status_message = None;
+        self.pending_save = None;
+        self.file_meta = FileMeta::default();
+        self.original_bytes = None;
+        self.repaired = false;
+        self.repair_warned = false;
+        self.saved_text = String::new();
+        self.after_save = None;
+        self.drag_anchor = None;
+        effects.push(Effect::Repaint);
     }
 
     /// The quick-open rows: the configured recents that still exist, most
@@ -4248,6 +4361,8 @@ fn warning_message(warnings: &[ConfigWarning]) -> Option<String> {
 /// A file command the shell owns before the view keymap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellAction {
+    /// Start a new document (Ctrl+N).
+    New,
     /// Save the document (Ctrl+S).
     Save,
     /// Save to a new path (Ctrl+Shift+S).
@@ -4283,6 +4398,7 @@ pub fn shell_shortcut(key: KeyEvent) -> Option<ShellAction> {
         return None;
     }
     match key.key {
+        Key::Char('n' | 'N') => Some(ShellAction::New),
         Key::Char('s' | 'S') if key.modifiers.shift => Some(ShellAction::SaveAs),
         Key::Char('s' | 'S') => Some(ShellAction::Save),
         Key::Char('o' | 'O') if key.modifiers.shift => Some(ShellAction::Outline),

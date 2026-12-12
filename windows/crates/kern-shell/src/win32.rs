@@ -41,9 +41,9 @@ use windows_sys::Win32::UI::Input::Ime::{
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_A, VK_BACK, VK_C, VK_CONTROL,
-    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F, VK_H, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_O,
-    VK_OEM_COMMA, VK_P, VK_PRIOR, VK_R, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_TAB, VK_UP, VK_V,
-    VK_X, VK_Y, VK_Z,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F, VK_H, VK_HOME, VK_LEFT, VK_MENU, VK_N, VK_NEXT,
+    VK_O, VK_OEM_COMMA, VK_P, VK_PRIOR, VK_R, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_TAB, VK_UP,
+    VK_V, VK_X, VK_Y, VK_Z,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -64,7 +64,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::app::{
-    shell_shortcut, App, CloseChoice, CompositionEvent, Discard, Effect, Event, MouseEvent,
+    shell_shortcut, App, CompositionEvent, ConfirmChoice, Discard, Effect, Event, MouseEvent,
     MouseKind, ScrollBarEvent, ScrollMetrics,
 };
 use crate::config::{config_path, Config};
@@ -575,7 +575,7 @@ unsafe extern "system" fn wndproc(
                 1
             } else {
                 match confirm_close(hwnd) {
-                    CloseChoice::Save => {
+                    ConfirmChoice::Save => {
                         // The host writes synchronously; a failed or cancelled
                         // save leaves the document dirty and vetoes shutdown.
                         dispatch(hwnd, Event::Save);
@@ -585,8 +585,8 @@ unsafe extern "system" fn wndproc(
                             1
                         }
                     }
-                    CloseChoice::Discard => 1,
-                    CloseChoice::Cancel => 0,
+                    ConfirmChoice::Discard => 1,
+                    ConfirmChoice::Cancel => 0,
                 }
             }
         }
@@ -962,8 +962,18 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
                 }
             },
             Effect::ConfirmClose => {
-                let choice = confirm_close(hwnd);
+                let choice = confirm_unsaved(
+                    hwnd,
+                    "This document has unsaved changes.\n\nSave before closing?",
+                );
                 dispatch(hwnd, Event::CloseConfirmed(choice));
+            }
+            Effect::ConfirmNew => {
+                let choice = confirm_unsaved(
+                    hwnd,
+                    "This document has unsaved changes.\n\nSave before starting a new document?",
+                );
+                dispatch(hwnd, Event::NewConfirmed(choice));
             }
             Effect::Close => {
                 DestroyWindow(hwnd);
@@ -1070,19 +1080,38 @@ unsafe fn confirm(hwnd: HWND, message: &str) -> bool {
 /// # Safety
 ///
 /// `hwnd` must be a live window or null.
-unsafe fn confirm_close(hwnd: HWND) -> CloseChoice {
-    let message = wide("This document has unsaved changes.\n\nSave before closing?");
+unsafe fn confirm_close(hwnd: HWND) -> ConfirmChoice {
+    // SAFETY: the caller guarantees the window handle.
+    unsafe {
+        confirm_unsaved(
+            hwnd,
+            "This document has unsaved changes.\n\nSave before closing?",
+        )
+    }
+}
+
+/// Ask save/discard/cancel about unsaved work, with `question` as the prompt.
+///
+/// # Safety
+///
+/// `hwnd` must be a live window or null.
+unsafe fn confirm_unsaved(hwnd: HWND, question: &str) -> ConfirmChoice {
+    let message = wide(question);
     let caption = wide("Kern");
-    match MessageBoxW(
-        hwnd,
-        message.as_ptr(),
-        caption.as_ptr(),
-        MB_YESNOCANCEL | MB_ICONWARNING,
-    ) {
-        IDYES => CloseChoice::Save,
-        IDNO => CloseChoice::Discard,
-        // Cancel - and any dialog failure - keeps the window open.
-        _ => CloseChoice::Cancel,
+    // SAFETY: both strings are NUL-terminated and live for the call; the
+    // window is only the owner of the modal box.
+    match unsafe {
+        MessageBoxW(
+            hwnd,
+            message.as_ptr(),
+            caption.as_ptr(),
+            MB_YESNOCANCEL | MB_ICONWARNING,
+        )
+    } {
+        IDYES => ConfirmChoice::Save,
+        IDNO => ConfirmChoice::Discard,
+        // Cancel - and any dialog failure - keeps the document.
+        _ => ConfirmChoice::Cancel,
     }
 }
 
@@ -1340,6 +1369,7 @@ fn key_from_vk(vk: u16, modifiers: Modifiers) -> Option<Key> {
         VK_C if shortcut => Key::Char('c'),
         VK_F if shortcut => Key::Char('f'),
         VK_H if shortcut => Key::Char('h'),
+        VK_N if shortcut => Key::Char('n'),
         VK_O if shortcut => Key::Char('o'),
         VK_OEM_COMMA if shortcut => Key::Char(','),
         VK_P if shortcut => Key::Char('p'),
