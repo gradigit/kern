@@ -5,7 +5,110 @@ use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 
-use kern_core::WidgetKind;
+use kern_core::{BlockKind, StyleSet, WidgetKind};
+
+/// The style a text run is shaped in.
+///
+/// These are the metrics-relevant style axes: weight, slant, underline
+/// decoration (some backends measure it) and a monospace/code face. Color,
+/// strikethrough, link decoration and Markdown markers are paint, not
+/// metrics, and are deliberately not here.
+///
+/// The type is `Copy + Hash` so it can be part of a cache key; the default
+/// (all false) is [`REGULAR`](Self::REGULAR), the pre-style shaping input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct ShapeStyle {
+    /// Bold weight.
+    pub bold: bool,
+    /// Italic slant.
+    pub italic: bool,
+    /// Underline decoration.
+    pub underline: bool,
+    /// Monospace (code) face.
+    pub monospace: bool,
+}
+
+impl ShapeStyle {
+    /// No style: every flag false, the default.
+    pub const REGULAR: Self = Self {
+        bold: false,
+        italic: false,
+        underline: false,
+        monospace: false,
+    };
+
+    /// Bold weight.
+    pub const BOLD: Self = Self {
+        bold: true,
+        ..Self::REGULAR
+    };
+
+    /// Italic slant.
+    pub const ITALIC: Self = Self {
+        italic: true,
+        ..Self::REGULAR
+    };
+
+    /// Monospace (code) face.
+    pub const MONOSPACE: Self = Self {
+        monospace: true,
+        ..Self::REGULAR
+    };
+
+    /// This style with the bold flag set to `bold`.
+    pub fn with_bold(self, bold: bool) -> Self {
+        Self { bold, ..self }
+    }
+
+    /// This style with the italic flag set to `italic`.
+    pub fn with_italic(self, italic: bool) -> Self {
+        Self { italic, ..self }
+    }
+
+    /// This style with the underline flag set to `underline`.
+    pub fn with_underline(self, underline: bool) -> Self {
+        Self { underline, ..self }
+    }
+
+    /// This style with the monospace flag set to `monospace`.
+    pub fn with_monospace(self, monospace: bool) -> Self {
+        Self { monospace, ..self }
+    }
+
+    /// The metrics style of an inline [`StyleSet`]: `STRONG` is bold,
+    /// `EMPHASIS` italic, `CODE` monospace.
+    ///
+    /// `LINK`, `AUTOLINK`, `STRIKETHROUGH` and `MARKER` are paint, not metrics,
+    /// and contribute nothing; no inline construct means underline.
+    pub fn from_set(styles: StyleSet) -> Self {
+        Self {
+            bold: styles.contains(StyleSet::STRONG),
+            italic: styles.contains(StyleSet::EMPHASIS),
+            underline: false,
+            monospace: styles.contains(StyleSet::CODE),
+        }
+    }
+
+    /// The base style of a block kind, applied under the inline styles:
+    /// headings are bold, code blocks monospace, everything else regular.
+    pub fn from_block(kind: BlockKind) -> Self {
+        match kind {
+            BlockKind::AtxHeading(_) | BlockKind::SetextHeading(_) => Self::BOLD,
+            BlockKind::FencedCode | BlockKind::IndentedCode => Self::MONOSPACE,
+            _ => Self::REGULAR,
+        }
+    }
+
+    /// The union of two styles: every flag set in either.
+    pub fn union(self, other: Self) -> Self {
+        Self {
+            bold: self.bold || other.bold,
+            italic: self.italic || other.italic,
+            underline: self.underline || other.underline,
+            monospace: self.monospace || other.monospace,
+        }
+    }
+}
 
 /// Measures text for layout.
 ///
@@ -27,9 +130,26 @@ use kern_core::WidgetKind;
 /// A widget is an inline object, not text: its advance comes from
 /// [`widget_advance`](Self::widget_advance), never from the font's width for
 /// the `U+FFFC` placeholder the display map uses for it.
+///
+/// A style is a shaping input only: [`line_height`](Self::line_height) and
+/// [`ascent`](Self::ascent) are per layout, not per style - one line has one
+/// height whatever faces its runs mix - and [`tab_advance`](Self::tab_advance)
+/// measures the regular space. Styled vertical metrics are deferred until a
+/// recorded golden shows a per-face delta.
 pub trait TextMetrics {
     /// Advance in pixels of one char of text.
     fn advance(&self, ch: char) -> f32;
+
+    /// Advance in pixels of one char of text in `style`.
+    ///
+    /// The style-aware counterpart of [`advance`](Self::advance): a backend
+    /// whose bold, italic or code faces measure differently overrides this,
+    /// and `advance` keeps meaning "the regular style". The default ignores
+    /// the style and is exactly `advance`, so existing backends are
+    /// unchanged. [`CachingMetrics`] keys its char cache by `(style, char)`.
+    fn advance_styled(&self, ch: char, _style: ShapeStyle) -> f32 {
+        self.advance(ch)
+    }
 
     /// Advance in pixels of a widget (an inline object).
     fn widget_advance(&self, widget: &WidgetKind) -> f32;
@@ -47,7 +167,7 @@ pub trait TextMetrics {
     /// full stop. The default is deterministic for any metrics whose space
     /// advance is positive; a non-finite pen position advances a full stop.
     fn tab_advance(&self, x: f32) -> f32 {
-        let stop = 4.0 * self.advance(' ');
+        let stop = 4.0 * self.advance_styled(' ', ShapeStyle::REGULAR);
         if !stop.is_finite() || stop <= 0.0 {
             return 0.0;
         }
@@ -82,7 +202,7 @@ pub trait TextMetrics {
     fn run_advance(&self, text: &str) -> f32 {
         let mut advance = 0.0f32;
         for ch in text.chars() {
-            advance += self.advance(ch);
+            advance += self.advance_styled(ch, ShapeStyle::REGULAR);
         }
         advance
     }
@@ -130,9 +250,9 @@ pub trait TextMetrics {
         let mut clusters = Vec::with_capacity(starts.len().saturating_sub(1));
         for pair in starts.windows(2) {
             let (start, end) = (pair[0], pair[1]);
-            let advance = text[start..end]
-                .chars()
-                .fold(0.0f32, |x, ch| x + self.advance(ch));
+            let advance = text[start..end].chars().fold(0.0f32, |x, ch| {
+                x + self.advance_styled(ch, ShapeStyle::REGULAR)
+            });
             clusters.push(Cluster {
                 range: start..end,
                 advance,
@@ -142,6 +262,23 @@ pub trait TextMetrics {
             clusters,
             advance: self.run_advance(text),
         }
+    }
+
+    /// Shape one visible text run in `style`.
+    ///
+    /// The style-aware counterpart of [`shape`](Self::shape): a backend that
+    /// shapes bold, italic or code text differently overrides this, and
+    /// `shape` keeps meaning "the regular style". The default ignores the
+    /// style and is exactly `shape`, so every existing backend and every
+    /// existing layout is unchanged (the A/B test proves it byte for byte).
+    ///
+    /// Contract: as [`shape`](Self::shape). [`CachingMetrics`] keys its run
+    /// cache by `(style, text)`; a backend whose `shape` differs from its
+    /// `shape_styled(.., ShapeStyle::REGULAR)` should make `shape` delegate to
+    /// the regular style so a cached regular run never disagrees with a
+    /// direct `shape` call.
+    fn shape_styled(&self, text: &str, _style: ShapeStyle) -> ShapedRun {
+        self.shape(text)
     }
 
     /// A value that is equal exactly when two metrics measure identically.
@@ -208,10 +345,11 @@ impl ShapedRun {
 
     /// Whether the run satisfies the [`TextMetrics::shape`] contract for
     /// `text`: clusters tile it with non-empty char-boundary ranges, all
-    /// advances and the total are finite and non-negative, and the total does
-    /// not undercut the last cluster - layout puts the whole kerning residual
-    /// on the last atom, so a smaller total would give it a negative advance
-    /// (non-monotone caret stops and a negative line width).
+    /// advances and the total are finite and non-negative, the left-to-right
+    /// f32 sum of the advances is finite (consumers add them up in f32), and
+    /// the total does not undercut the last cluster - layout puts the whole
+    /// kerning residual on the last atom, so a smaller total would give it a
+    /// negative advance (non-monotone caret stops and a negative line width).
     pub fn is_valid_for(&self, text: &str) -> bool {
         let finite = |value: f32| value.is_finite() && value >= 0.0;
         if !finite(self.advance) {
@@ -231,6 +369,16 @@ impl ShapedRun {
             offset = cluster.range.end;
         }
         if offset != text.len() {
+            return false;
+        }
+        // Layout adds the cluster advances left to right in f32: a sum that
+        // overflows f32 would make its line width infinite even though the
+        // f64 residual check below is exact.
+        let running = self
+            .clusters
+            .iter()
+            .fold(0.0f32, |x, cluster| x + cluster.advance);
+        if !running.is_finite() {
             return false;
         }
         if let Some(last) = self.clusters.last() {
@@ -497,8 +645,12 @@ impl<M> CountingMetrics<M> {
 
 impl<M: TextMetrics> TextMetrics for CountingMetrics<M> {
     fn advance(&self, ch: char) -> f32 {
+        self.advance_styled(ch, ShapeStyle::REGULAR)
+    }
+
+    fn advance_styled(&self, ch: char, style: ShapeStyle) -> f32 {
         self.record(|counts| counts.chars += 1);
-        self.inner.advance(ch)
+        self.inner.advance_styled(ch, style)
     }
     fn widget_advance(&self, widget: &WidgetKind) -> f32 {
         self.record(|counts| counts.widgets += 1);
@@ -539,13 +691,17 @@ impl<M: TextMetrics> TextMetrics for CountingMetrics<M> {
     }
 
     fn shape(&self, text: &str) -> ShapedRun {
+        self.shape_styled(text, ShapeStyle::REGULAR)
+    }
+
+    fn shape_styled(&self, text: &str, style: ShapeStyle) -> ShapedRun {
         // A shape measures its chars; count them once here (the inner shape's
         // own per-char calls are the inner metrics' business) so the work
         // accounting stays "chars measured", exactly like the pre-shaping
         // per-char path.
         let chars = text.chars().count() as u64;
         self.record(|counts| counts.chars += chars);
-        self.inner.shape(text)
+        self.inner.shape_styled(text, style)
     }
 
     fn fingerprint(&self) -> Option<u64> {
@@ -582,23 +738,38 @@ impl CacheCounts {
 /// Shared cache storage: clones of one [`CachingMetrics`] see the same entries
 /// and counters.
 struct CacheInner {
-    advances: RefCell<HashMap<char, f32>>,
-    shapes: RefCell<HashMap<String, ShapedRun>>,
+    /// Per-char advances, keyed by style and char.
+    advances: RefCell<HashMap<(ShapeStyle, char), f32>>,
+    /// Shaped runs, keyed by style and exact run text. The inner map borrows
+    /// the text for lookups, so a hit allocates nothing; the text itself is
+    /// one `Rc<str>` shared with the eviction queue, not a copy per cache.
+    shapes: RefCell<HashMap<ShapeStyle, HashMap<std::rc::Rc<str>, ShapedRun>>>,
     /// Insertion order of the shaped keys, for FIFO eviction.
-    order: RefCell<VecDeque<String>>,
+    order: RefCell<VecDeque<(ShapeStyle, std::rc::Rc<str>)>>,
     /// Maximum shaped runs kept; `0` disables the shaped cache.
     capacity: usize,
     counts: Cell<CacheCounts>,
 }
 
+impl CacheInner {
+    /// Number of shaped runs cached across all styles.
+    fn shaped_len(&self) -> usize {
+        self.shapes.borrow().values().map(HashMap::len).sum()
+    }
+}
+
 /// A [`TextMetrics`] wrapper that memoizes per-char advances and shaped runs.
 ///
-/// The caches are keyed exactly - one entry per distinct char and per distinct
-/// run text - so a hit returns a value identical to what the inner metrics
-/// would compute; a 64-bit digest is never the key. The shaped cache keeps at
-/// most [`DEFAULT_SHAPE_CACHE`](Self::DEFAULT_SHAPE_CACHE) runs (oldest first
-/// out) unless [`with_capacity`](Self::with_capacity) says otherwise, because
-/// a long document has many distinct run texts.
+/// The caches are keyed exactly - one entry per distinct `(style, char)` and
+/// per distinct `(style, run text)` - so a hit returns a value identical to
+/// what the inner metrics would compute; a 64-bit digest is never the key.
+/// The style is part of the key because a run shaped bold is not a run shaped
+/// regular: `shape` and `advance` are the regular style, and
+/// `shape_styled`/`advance_styled` cache under the style they were given.
+/// The shaped cache keeps at most
+/// [`DEFAULT_SHAPE_CACHE`](Self::DEFAULT_SHAPE_CACHE) runs (oldest first out)
+/// unless [`with_capacity`](Self::with_capacity) says otherwise, because a
+/// long document has many distinct run texts - and every style of each.
 ///
 /// Interior mutability (`Rc<RefCell<_>>`/`Rc<Cell<_>>`) keeps the `&self`
 /// trait honest; the wrapper is `!Sync`, so use one instance per thread like
@@ -658,7 +829,7 @@ impl<M> CachingMetrics<M> {
 
     /// Number of cached shaped runs.
     pub fn shaped_len(&self) -> usize {
-        self.cache.shapes.borrow().len()
+        self.cache.shaped_len()
     }
 
     /// Number of cached per-char advances.
@@ -703,13 +874,18 @@ impl<M: std::fmt::Debug> std::fmt::Debug for CachingMetrics<M> {
 
 impl<M: TextMetrics> TextMetrics for CachingMetrics<M> {
     fn advance(&self, ch: char) -> f32 {
-        if let Some(&advance) = self.cache.advances.borrow().get(&ch) {
+        self.advance_styled(ch, ShapeStyle::REGULAR)
+    }
+
+    fn advance_styled(&self, ch: char, style: ShapeStyle) -> f32 {
+        let key = (style, ch);
+        if let Some(&advance) = self.cache.advances.borrow().get(&key) {
             self.record(|counts| counts.advance_hits += 1);
             return advance;
         }
         self.record(|counts| counts.advance_misses += 1);
-        let advance = self.inner.advance(ch);
-        self.cache.advances.borrow_mut().insert(ch, advance);
+        let advance = self.inner.advance_styled(ch, style);
+        self.cache.advances.borrow_mut().insert(key, advance);
         advance
     }
 
@@ -745,21 +921,40 @@ impl<M: TextMetrics> TextMetrics for CachingMetrics<M> {
     }
 
     fn shape(&self, text: &str) -> ShapedRun {
-        if let Some(run) = self.cache.shapes.borrow().get(text) {
+        self.shape_styled(text, ShapeStyle::REGULAR)
+    }
+
+    fn shape_styled(&self, text: &str, style: ShapeStyle) -> ShapedRun {
+        if let Some(run) = self
+            .cache
+            .shapes
+            .borrow()
+            .get(&style)
+            .and_then(|runs| runs.get(text))
+        {
             self.record(|counts| counts.shape_hits += 1);
             return run.clone();
         }
         self.record(|counts| counts.shape_misses += 1);
-        let run = self.inner.shape(text);
+        let run = self.inner.shape_styled(text, style);
         if self.cache.capacity > 0 {
             let mut shapes = self.cache.shapes.borrow_mut();
-            if shapes.len() >= self.cache.capacity {
-                if let Some(oldest) = self.cache.order.borrow_mut().pop_front() {
-                    shapes.remove(&oldest);
+            let mut order = self.cache.order.borrow_mut();
+            if order.len() >= self.cache.capacity {
+                if let Some((oldest_style, oldest_text)) = order.pop_front() {
+                    if let Some(runs) = shapes.get_mut(&oldest_style) {
+                        runs.remove(&*oldest_text);
+                    }
                 }
             }
-            shapes.insert(text.to_string(), run.clone());
-            self.cache.order.borrow_mut().push_back(text.to_string());
+            // One allocation for the text, shared by the map key and the
+            // eviction queue.
+            let key: std::rc::Rc<str> = std::rc::Rc::from(text);
+            shapes
+                .entry(style)
+                .or_default()
+                .insert(std::rc::Rc::clone(&key), run.clone());
+            order.push_back((style, key));
         }
         run
     }
@@ -1110,5 +1305,269 @@ mod tests {
         assert_eq!(cached.counts().shape_hits, 1);
         assert_eq!(cached.shaped_len(), 1);
         assert_eq!(clone.counts(), cached.counts());
+    }
+
+    /// Every style the seam can carry, so a default that ignored one flag
+    /// would show.
+    const STYLES: [ShapeStyle; 6] = [
+        ShapeStyle::REGULAR,
+        ShapeStyle::BOLD,
+        ShapeStyle::ITALIC,
+        ShapeStyle::MONOSPACE,
+        ShapeStyle {
+            underline: true,
+            ..ShapeStyle::REGULAR
+        },
+        ShapeStyle {
+            bold: true,
+            italic: true,
+            underline: true,
+            monospace: true,
+        },
+    ];
+
+    #[test]
+    fn shape_styled_defaults_to_shape() {
+        for metrics in [MockMetrics::monospace(), MockMetrics::proportional()] {
+            for style in STYLES {
+                for text in ["", "a", "a b", "é中🙂", "x\u{0301}y", "tab\there"] {
+                    let plain = metrics.shape(text);
+                    let styled = metrics.shape_styled(text, style);
+                    assert_eq!(styled, plain, "{style:?} {text:?}");
+                    // Byte-identical, not just numerically equal: every
+                    // cluster advance and the total compare bit for bit.
+                    assert_eq!(styled.advance.to_bits(), plain.advance.to_bits());
+                    for (a, b) in styled.clusters.iter().zip(&plain.clusters) {
+                        assert_eq!(a.range, b.range);
+                        assert_eq!(a.advance.to_bits(), b.advance.to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn advance_styled_defaults_to_advance() {
+        for metrics in [MockMetrics::monospace(), MockMetrics::proportional()] {
+            for style in STYLES {
+                for ch in ['a', 'm', '中', '🙂', 'é', '\u{0301}', '\t'] {
+                    assert_eq!(
+                        metrics.advance_styled(ch, style).to_bits(),
+                        metrics.advance(ch).to_bits(),
+                        "{style:?} {ch:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shape_cache_keys_include_the_style() {
+        let counted = CountingMetrics::new(MockMetrics::monospace());
+        let cached = CachingMetrics::new(counted.clone());
+        // Same text under three styles: three misses, then three hits.
+        for style in [ShapeStyle::REGULAR, ShapeStyle::BOLD, ShapeStyle::ITALIC] {
+            cached.shape_styled("ab", style);
+        }
+        for style in [ShapeStyle::REGULAR, ShapeStyle::BOLD, ShapeStyle::ITALIC] {
+            cached.shape_styled("ab", style);
+        }
+        // `shape` is the regular style: it hits the first entry.
+        cached.shape("ab");
+        let counts = cached.counts();
+        assert_eq!(counts.shape_misses, 3, "one miss per style");
+        assert_eq!(counts.shape_hits, 4, "second call per style, plus shape");
+        assert_eq!(cached.shaped_len(), 3);
+        assert_eq!(counted.counts().chars, 3 * 2, "only misses measure");
+        // The same style and text returns the same value as the inner one.
+        assert_eq!(
+            cached.shape_styled("ab", ShapeStyle::BOLD),
+            counted.shape_styled("ab", ShapeStyle::BOLD)
+        );
+    }
+
+    #[test]
+    fn advance_cache_keys_include_the_style() {
+        let counted = CountingMetrics::new(MockMetrics::monospace());
+        let cached = CachingMetrics::new(counted.clone());
+        cached.advance('x');
+        cached.advance('x');
+        for _ in 0..2 {
+            cached.advance_styled('x', ShapeStyle::BOLD);
+        }
+        cached.advance_styled('x', ShapeStyle::ITALIC);
+        let counts = cached.counts();
+        assert_eq!(counts.advance_misses, 3, "one miss per style");
+        assert_eq!(counts.advance_hits, 2);
+        assert_eq!(cached.advance_len(), 3);
+        assert_eq!(counted.counts().chars, 3, "only misses measure");
+    }
+
+    #[test]
+    fn style_entries_share_the_shaped_cache_capacity() {
+        // One slot across all styles: a new style evicts an old one.
+        let cached = CachingMetrics::with_capacity(MockMetrics::monospace(), 1);
+        cached.shape_styled("a", ShapeStyle::REGULAR);
+        cached.shape_styled("a", ShapeStyle::BOLD);
+        assert_eq!(cached.shaped_len(), 1);
+        cached.shape_styled("a", ShapeStyle::REGULAR);
+        let counts = cached.counts();
+        assert_eq!(counts.shape_misses, 3, "the regular entry was evicted");
+        assert_eq!(counts.shape_hits, 0);
+    }
+
+    /// A backend that shapes only through the styled hook: its `shape` is the
+    /// plain default.
+    struct StyledOnly(MockMetrics);
+
+    impl TextMetrics for StyledOnly {
+        fn advance(&self, ch: char) -> f32 {
+            self.0.advance(ch)
+        }
+
+        fn widget_advance(&self, widget: &WidgetKind) -> f32 {
+            self.0.widget_advance(widget)
+        }
+
+        fn line_height(&self) -> f32 {
+            self.0.line_height()
+        }
+
+        fn ascent(&self) -> f32 {
+            self.0.ascent()
+        }
+
+        fn shape_styled(&self, text: &str, style: ShapeStyle) -> ShapedRun {
+            if style.bold {
+                ShapedRun::single(text.len(), 1.0)
+            } else {
+                self.0.shape(text)
+            }
+        }
+    }
+
+    #[test]
+    fn a_styled_only_backend_is_reached_through_the_cache() {
+        // A cache miss must call `inner.shape_styled`, never `inner.shape`:
+        // the bold override would otherwise be bypassed.
+        let cached = CachingMetrics::new(StyledOnly(MockMetrics::monospace()));
+        assert_eq!(cached.shape_styled("ab", ShapeStyle::BOLD).advance, 1.0);
+        assert_eq!(
+            cached.shape("ab").advance,
+            16.0,
+            "regular is the plain shape"
+        );
+        assert_eq!(cached.shape_styled("ab", ShapeStyle::BOLD).advance, 1.0);
+        assert_eq!(cached.counts().shape_hits, 1);
+    }
+
+    #[test]
+    fn shape_style_maps_styles_and_blocks() {
+        assert_eq!(ShapeStyle::from_set(StyleSet::EMPTY), ShapeStyle::REGULAR);
+        assert_eq!(ShapeStyle::from_set(StyleSet::STRONG), ShapeStyle::BOLD);
+        assert_eq!(ShapeStyle::from_set(StyleSet::EMPHASIS), ShapeStyle::ITALIC);
+        assert_eq!(ShapeStyle::from_set(StyleSet::CODE), ShapeStyle::MONOSPACE);
+        assert_eq!(
+            ShapeStyle::from_set(StyleSet::STRONG | StyleSet::EMPHASIS | StyleSet::CODE),
+            ShapeStyle {
+                bold: true,
+                italic: true,
+                underline: false,
+                monospace: true,
+            }
+        );
+        // Paint-only styles contribute nothing.
+        for paint in [
+            StyleSet::LINK,
+            StyleSet::AUTOLINK,
+            StyleSet::STRIKETHROUGH,
+            StyleSet::MARKER,
+        ] {
+            assert_eq!(
+                ShapeStyle::from_set(paint),
+                ShapeStyle::REGULAR,
+                "{paint:?}"
+            );
+        }
+        // Block bases: headings bold, code blocks monospace, rest regular.
+        assert_eq!(
+            ShapeStyle::from_block(BlockKind::Paragraph),
+            ShapeStyle::REGULAR
+        );
+        assert_eq!(
+            ShapeStyle::from_block(BlockKind::AtxHeading(2)),
+            ShapeStyle::BOLD
+        );
+        assert_eq!(
+            ShapeStyle::from_block(BlockKind::SetextHeading(1)),
+            ShapeStyle::BOLD
+        );
+        assert_eq!(
+            ShapeStyle::from_block(BlockKind::FencedCode),
+            ShapeStyle::MONOSPACE
+        );
+        assert_eq!(
+            ShapeStyle::from_block(BlockKind::IndentedCode),
+            ShapeStyle::MONOSPACE
+        );
+        // Union sets each flag of either side.
+        let all = ShapeStyle::BOLD
+            .union(ShapeStyle::ITALIC)
+            .union(ShapeStyle::MONOSPACE);
+        assert_eq!(
+            all,
+            ShapeStyle {
+                bold: true,
+                italic: true,
+                underline: false,
+                monospace: true,
+            }
+        );
+        assert_eq!(all.union(ShapeStyle::REGULAR), all);
+    }
+
+    #[test]
+    fn the_default_folds_measure_through_advance_styled() {
+        // A backend whose styled regular is not its plain advance: the
+        // default shape/run_advance/tab_advance must not bypass the styled
+        // hook. (Such a backend contradicts the documented "advance is the
+        // regular style", but composition must still be closed.)
+        struct StyledRegular(MockMetrics);
+
+        impl TextMetrics for StyledRegular {
+            fn advance(&self, ch: char) -> f32 {
+                self.0.advance(ch)
+            }
+
+            fn advance_styled(&self, _ch: char, style: ShapeStyle) -> f32 {
+                if style == ShapeStyle::REGULAR {
+                    2.0
+                } else {
+                    1.0
+                }
+            }
+
+            fn widget_advance(&self, widget: &WidgetKind) -> f32 {
+                self.0.widget_advance(widget)
+            }
+
+            fn line_height(&self) -> f32 {
+                self.0.line_height()
+            }
+
+            fn ascent(&self) -> f32 {
+                self.0.ascent()
+            }
+        }
+
+        let metrics = StyledRegular(MockMetrics::monospace());
+        assert_eq!(metrics.advance('a'), 8.0, "the plain hook is untouched");
+        assert_eq!(
+            metrics.shape("ab").advance,
+            4.0,
+            "shape folds styled regular"
+        );
+        assert_eq!(metrics.run_advance("ab"), 4.0);
+        assert_eq!(metrics.tab_advance(0.0), 8.0, "stop = 4 * styled space");
     }
 }

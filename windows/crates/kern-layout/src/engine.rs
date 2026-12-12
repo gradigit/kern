@@ -78,7 +78,7 @@ use crate::layout::{
     content_width, sanitized_inset, wrap_display_line, AtomCache, BlockLayout, LineBox, Viewport,
     CARET_WIDTH,
 };
-use crate::metrics::{MockMetrics, TextMetrics};
+use crate::metrics::{MockMetrics, ShapeStyle, TextMetrics};
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -1108,6 +1108,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                             wrap_width,
                             self.metrics.line_height(),
                             self.metrics.ascent(),
+                            ShapeStyle::from_block(old_slot.leaf),
                         );
                         stats.lines_inserted += old_slot.lines.len();
                         old_slot.height = slot_height(&old_slot.lines);
@@ -1231,6 +1232,7 @@ fn slot_lines<M: TextMetrics>(
     width: f32,
     line_height: f32,
     ascent: f32,
+    base: ShapeStyle,
 ) -> Vec<SlotLine> {
     let block_start = map.block().start;
     let mut lines = Vec::new();
@@ -1252,7 +1254,7 @@ fn slot_lines<M: TextMetrics>(
         return lines;
     }
     for display_line in map.lines() {
-        for wrapped in wrap_display_line(map, source, display_line, metrics, width) {
+        for wrapped in wrap_display_line(map, source, display_line, metrics, width, base) {
             lines.push(SlotLine {
                 source: wrapped.source.start - block_start..wrapped.source.end - block_start,
                 display: wrapped.display,
@@ -1328,6 +1330,7 @@ fn build_slot<M: TextMetrics>(
         width,
         metrics.line_height(),
         metrics.ascent(),
+        ShapeStyle::from_block(block.leaf),
     );
     stats.lines_inserted += lines.len();
     let generation = *next_generation;
@@ -1617,10 +1620,13 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         let local_line = self.local_line(line)?;
         // A block whose map has no lines still has one synthetic line box.
         let atoms = match slot.map.line_of_source(local_line.source.start) {
-            Some(display_line) => {
-                slot.atoms
-                    .atoms(&slot.map, &slot.text, display_line, &self.engine.metrics)
-            }
+            Some(display_line) => slot.atoms.atoms(
+                &slot.map,
+                &slot.text,
+                display_line,
+                &self.engine.metrics,
+                ShapeStyle::from_block(slot.leaf),
+            ),
             None => std::rc::Rc::new(Vec::new()),
         };
         Some(crate::LineStops::from_atoms(
@@ -1730,6 +1736,7 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
             key,
             &line,
             &self.engine.metrics,
+            ShapeStyle::from_block(slot.leaf),
         )?;
         let x = stops.x_at_with(display, affinity);
         Some(Rect::new(line.x + x, line.y, CARET_WIDTH, line.height))
@@ -1768,6 +1775,7 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
             key,
             &line,
             &self.engine.metrics,
+            ShapeStyle::from_block(slot.leaf),
         )?;
         let display = stops.nearest_display(x, affinity)?;
         let source = slot.map.display_to_source_with(display, affinity);

@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-12] unit | KU-win-035 DirectWrite pure half accepted
+- Style-aware shape seam threaded from decoration into layout, UTF-16 cluster converter with error taxonomy and bidi level, v2 replay fixtures with provenance, fallback-family table. Defaults bitwise identical (1,008-pair A/B). Style seam not consumed end-to-end fixed after review. 1,124 tests.
+
 ## [2026-12-12] unit | KU-win-034 bring-up packet accepted
 - Opt-in latency log, shell-bench rows with a variance gate, benchmark claims rules/template, rewritten BRING-UP. Major parallel test flake and latency-log honesty issues fixed after review. 1,079 tests; interactive Windows run still pending.
 

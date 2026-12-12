@@ -48,6 +48,7 @@
 #![forbid(unsafe_code)]
 
 mod engine;
+mod fallback;
 mod geometry;
 mod hit;
 mod layout;
@@ -59,22 +60,26 @@ mod metrics;
 mod replay;
 mod stops;
 mod summary;
+mod utf16;
 
 pub use engine::{
     definitions_map_stamp, definitions_stamp, AnchorPosition, BlockMap, LayoutAnchor, LayoutEngine,
     LayoutView, SyncStats,
 };
+pub use fallback::{FallbackMetrics, Family, FamilyTable};
 pub use geometry::{Point, Rect};
 pub use layout::{
     centered_inset, content_width, text_advance, BlockLayout, Layout, LineBox, Viewport,
 };
 pub use metrics::{
-    CacheCounts, CachingMetrics, Cluster, CountingMetrics, MockFlavor, MockMetrics, ShapedRun,
-    TextMetrics, WorkCounts,
+    CacheCounts, CachingMetrics, Cluster, CountingMetrics, MockFlavor, MockMetrics, ShapeStyle,
+    ShapedRun, TextMetrics, WorkCounts,
 };
 #[cfg(feature = "testkit")]
 pub use replay::{
-    FixtureCluster, MetricsFixture, ReplayError, ReplayMetrics, ShapedEntry, ShapedMockMetrics,
+    FixtureCluster, FixtureFont, FixtureStyle, MetricsFixture, ReplayError, ReplayMetrics,
+    ShapedEntry, ShapedMockMetrics, Utf16MetricsFixture,
 };
 pub use stops::{LineSegment, LineStop, LineStops, StopAffinity};
 pub use summary::HeightSummary;
+pub use utf16::{clusters_from_utf16, clusters_from_utf16_with, ClusterError, Utf16Cluster};

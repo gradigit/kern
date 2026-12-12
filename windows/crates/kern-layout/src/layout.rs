@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use kern_core::{Affinity, BlockIndex, DisplayKind, DisplayLine, DisplayMap, InlineCache, Reveal};
 
-use crate::metrics::{Cluster, MockMetrics, TextMetrics};
+use crate::metrics::{Cluster, MockMetrics, ShapeStyle, TextMetrics};
 use crate::summary::HeightSummary;
 
 /// Caret thickness of [`crate::Rect`] results, in pixels.
@@ -76,6 +76,9 @@ pub struct Viewport {
 pub(crate) struct BlockData {
     pub(crate) source: String,
     pub(crate) map: DisplayMap,
+    /// Base style of the block (headings bold, code monospace), applied under
+    /// the inline styles of every text entry.
+    pub(crate) base: ShapeStyle,
     pub(crate) atoms: AtomCache,
 }
 
@@ -243,6 +246,9 @@ impl<M: TextMetrics> Layout<M> {
             debug_assert_eq!(source.len(), map.block().len());
             let block_range = map.block();
             let block_display = map.display();
+            // The block base style has no display-map carrier: headings and
+            // code blocks get theirs from the block kind.
+            let base = ShapeStyle::from_block(index.blocks()[block_index].leaf);
             let first_line = lines.len();
 
             if map.lines().is_empty() {
@@ -269,6 +275,7 @@ impl<M: TextMetrics> Layout<M> {
                     width: wrap_width,
                     inset,
                     block: block_index,
+                    base,
                     line_height,
                     ascent,
                     out: &mut lines,
@@ -293,6 +300,7 @@ impl<M: TextMetrics> Layout<M> {
             data.push(BlockData {
                 source,
                 map,
+                base,
                 atoms: AtomCache::default(),
             });
         }
@@ -417,10 +425,13 @@ impl<M: TextMetrics> Layout<M> {
         // A block whose map has no lines still has one synthetic line box:
         // it has no atoms, but its single stop is real.
         let atoms = match data.map.line_of_source(line_box.source.start) {
-            Some(display_line) => {
-                data.atoms
-                    .atoms(&data.map, &data.source, display_line, &self.metrics)
-            }
+            Some(display_line) => data.atoms.atoms(
+                &data.map,
+                &data.source,
+                display_line,
+                &self.metrics,
+                data.base,
+            ),
             None => std::rc::Rc::new(Vec::new()),
         };
         // A `Layout` is immutable: the walk is cached per flat line index.
@@ -588,6 +599,8 @@ struct LineBuilder<'a, M: TextMetrics> {
     width: f32,
     inset: f32,
     block: usize,
+    /// Base style of the block, under every inline style.
+    base: ShapeStyle,
     line_height: f32,
     ascent: f32,
     out: &'a mut Vec<LineBox>,
@@ -602,6 +615,7 @@ impl<M: TextMetrics> LineBuilder<'_, M> {
             display_line,
             self.metrics,
             self.width,
+            self.base,
         ) {
             self.out.push(LineBox {
                 block: self.block,
@@ -643,8 +657,9 @@ pub(crate) fn wrap_display_line<M: TextMetrics>(
     display_line: &DisplayLine,
     metrics: &M,
     width: f32,
+    base: ShapeStyle,
 ) -> Vec<WrappedLine> {
-    let atoms = display_line_atoms(map, source, display_line, metrics);
+    let atoms = display_line_atoms(map, source, display_line, metrics, base);
     let ranges = wrap_atoms(&atoms, width, metrics);
     let last_range = ranges.len() - 1;
     let mut out = Vec::with_capacity(ranges.len());
@@ -732,6 +747,7 @@ impl AtomCache {
         source: &str,
         index: usize,
         metrics: &M,
+        base: ShapeStyle,
     ) -> std::rc::Rc<Vec<Atom>> {
         if let Some(atoms) = self.lines.borrow().get(&index) {
             return std::rc::Rc::clone(atoms);
@@ -741,6 +757,7 @@ impl AtomCache {
             source,
             &map.lines()[index],
             metrics,
+            base,
         ));
         self.lines
             .borrow_mut()
@@ -794,10 +811,11 @@ pub(crate) fn atom_advance<M: TextMetrics>(atom: &Atom, x: f32, metrics: &M) -> 
 /// tabs measured at the pen position, and the run's kerning residual on the
 /// last cluster. An overlay that is not part of the document (the IME
 /// composition) is measured with it so its width agrees with the line it is
-/// painted on under any shaped metrics.
+/// painted on under any shaped metrics. The run is measured in the regular
+/// style: an overlay carries no Markdown style.
 pub fn text_advance<M: TextMetrics>(metrics: &M, text: &str, start_x: f32) -> f32 {
     let mut atoms = Vec::new();
-    push_text_atoms(&mut atoms, text, 0, 0, metrics);
+    push_text_atoms(&mut atoms, text, 0, 0, metrics, ShapeStyle::REGULAR);
     let mut pen = start_x;
     for atom in &atoms {
         pen += atom_advance(atom, pen, metrics);
@@ -813,8 +831,10 @@ pub fn text_advance<M: TextMetrics>(metrics: &M, text: &str, start_x: f32) -> f3
 /// content in source and display order.
 ///
 /// Clusters, their advances and the run total come from
-/// [`TextMetrics::shape`]; a text atom's end is a line-break opportunity when
-/// the metrics reports one for its run (see
+/// [`TextMetrics::shape_styled`] with the entry's style: `base` (the block
+/// kind's style) unioned with [`ShapeStyle::from_set`] of the entry's inline
+/// [`StyleSet`]. A text atom's end is a line-break opportunity when the
+/// metrics reports one for its run (see
 /// [`TextMetrics::break_opportunities`]). With the default hooks every char is
 /// its own cluster, only whitespace may break, and the result is exactly the
 /// pre-shaping atom stream.
@@ -823,6 +843,7 @@ pub(crate) fn display_line_atoms<M: TextMetrics>(
     source: &str,
     display_line: &DisplayLine,
     metrics: &M,
+    base: ShapeStyle,
 ) -> Vec<Atom> {
     let content_source = &display_line.content_source;
     let mut atoms = Vec::new();
@@ -846,12 +867,13 @@ pub(crate) fn display_line_atoms<M: TextMetrics>(
             continue;
         }
         match &entry.kind {
-            DisplayKind::Text { .. } => {
+            DisplayKind::Text { styles } => {
                 let prefix = &source[entry.source.start - block_start..start - block_start];
                 let display = entry.display.start + utf16_len(prefix);
                 let text = &source[start - block_start..end - block_start];
+                let style = base.union(ShapeStyle::from_set(*styles));
                 let atom_start = atoms.len();
-                push_text_atoms(&mut atoms, text, start, display, metrics);
+                push_text_atoms(&mut atoms, text, start, display, metrics, style);
                 runs.push(TextRunAtoms {
                     source_start: start,
                     atom_start,
@@ -912,10 +934,10 @@ struct TextRunAtoms {
     breaks: Vec<usize>,
 }
 
-/// Push one atom per shaped cluster of `text`.
+/// Push one atom per shaped cluster of `text` in `style`.
 ///
-/// [`TextMetrics::shape`] measures the whole run once: cluster advances become
-/// atom advances, and a total that differs from their sum (cross-cluster
+/// [`TextMetrics::shape_styled`] measures the whole run once: cluster advances
+/// become atom advances, and a total that differs from their sum (cross-cluster
 /// kerning or ligatures) is added to the last cluster's atom, so the end of the
 /// run is exactly as wide as the shaper says while caret x inside it is the
 /// cluster prefix. Tabs stay single atoms measured at the pen position: a
@@ -928,8 +950,9 @@ fn push_text_atoms<M: TextMetrics>(
     source_start: usize,
     display_start: usize,
     metrics: &M,
+    style: ShapeStyle,
 ) {
-    let shaped = metrics.shape(text);
+    let shaped = metrics.shape_styled(text, style);
     let (mut clusters, total) = if shaped.is_valid_for(text) {
         (shaped.clusters, shaped.advance)
     } else {
@@ -938,10 +961,11 @@ fn push_text_atoms<M: TextMetrics>(
             text.char_indices()
                 .map(|(offset, ch)| Cluster {
                     range: offset..offset + ch.len_utf8(),
-                    advance: metrics.advance(ch),
+                    advance: metrics.advance_styled(ch, style),
                 })
                 .collect(),
-            text.chars().fold(0.0f32, |x, ch| x + metrics.advance(ch)),
+            text.chars()
+                .fold(0.0f32, |x, ch| x + metrics.advance_styled(ch, style)),
         )
     };
     let mut has_tab = false;
@@ -961,7 +985,7 @@ fn push_text_atoms<M: TextMetrics>(
                     .map(|(offset, ch)| Cluster {
                         range: cluster.range.start + offset
                             ..cluster.range.start + offset + ch.len_utf8(),
-                        advance: metrics.advance(ch),
+                        advance: metrics.advance_styled(ch, style),
                     })
                     .collect()
             })

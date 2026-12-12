@@ -12,7 +12,7 @@ use kern_core::Affinity;
 
 use crate::geometry::{Point, Rect};
 use crate::layout::{AtomCache, Layout, LineBox, CARET_WIDTH};
-use crate::metrics::TextMetrics;
+use crate::metrics::{ShapeStyle, TextMetrics};
 use crate::stops::LineStops;
 
 impl<M: TextMetrics> Layout<M> {
@@ -55,6 +55,7 @@ impl<M: TextMetrics> Layout<M> {
             line_index,
             line,
             &self.metrics,
+            data.base,
         )?;
         let x = stops.x_at_with(display, affinity);
         Some(Rect::new(line.x + x, line.y, CARET_WIDTH, line.height))
@@ -106,6 +107,7 @@ impl<M: TextMetrics> Layout<M> {
             line_index,
             line,
             &self.metrics,
+            data.base,
         )?;
         let display = stops.nearest_display(x, affinity)?;
         let source = data.map.display_to_source_with(display, affinity);
@@ -127,6 +129,7 @@ impl<M: TextMetrics> Layout<M> {
 /// line index for [`Layout`], the local line index for a block slot. Atoms and
 /// stops come from the same cache, so a caret query neither re-shapes nor
 /// re-walks a line it already visited.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn cached_stops<M: TextMetrics>(
     cache: &AtomCache,
     map: &kern_core::DisplayMap,
@@ -135,9 +138,10 @@ pub(crate) fn cached_stops<M: TextMetrics>(
     line_key: usize,
     line: &LineBox,
     metrics: &M,
+    base: ShapeStyle,
 ) -> Option<LineStops> {
     let index = map.line_of_source(source)?;
-    let atoms = cache.atoms(map, text, index, metrics);
+    let atoms = cache.atoms(map, text, index, metrics, base);
     Some(cache.stops(line_key, &atoms, line, metrics, 0, 0))
 }
 

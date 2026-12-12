@@ -12,7 +12,7 @@
 //! `TabbedMetrics` is how a headless test exercises tab width.
 
 use kern_core::WidgetKind;
-use kern_layout::ShapedRun;
+use kern_layout::{ShapeStyle, ShapedRun};
 use kern_view::{MockMetrics, TextMetrics};
 
 use crate::config::{Config, DEFAULT_FONT_SIZE};
@@ -81,6 +81,12 @@ impl<M: TextMetrics> TextMetrics for TabbedMetrics<M> {
         self.base.advance(ch)
     }
 
+    fn advance_styled(&self, ch: char, style: ShapeStyle) -> f32 {
+        // A wrapper must forward the styled hooks or the outermost layer of the
+        // real stack silently measures every style regular.
+        self.base.advance_styled(ch, style)
+    }
+
     fn widget_advance(&self, widget: &WidgetKind) -> f32 {
         self.base.widget_advance(widget)
     }
@@ -123,6 +129,11 @@ impl<M: TextMetrics> TextMetrics for TabbedMetrics<M> {
 
     fn shape(&self, text: &str) -> ShapedRun {
         self.base.shape(text)
+    }
+
+    fn shape_styled(&self, text: &str, style: ShapeStyle) -> ShapedRun {
+        // See `advance_styled`: the wrapper must not swallow the style.
+        self.base.shape_styled(text, style)
     }
 
     /// The base's fingerprint folded with the tab width: two metrics with the
@@ -220,5 +231,57 @@ mod tests {
         assert_eq!(configured.tab_width(), 2);
         assert_eq!(configured.line_height(), 30.0);
         assert_eq!(configured.ascent(), 22.5);
+    }
+
+    #[test]
+    fn the_styled_hooks_are_forwarded() {
+        /// A base whose bold measurement is distinct from its plain one, so a
+        /// swallowed style is visible.
+        #[derive(Debug, Clone, Copy)]
+        struct StyledBase(MockMetrics);
+
+        impl TextMetrics for StyledBase {
+            fn advance(&self, ch: char) -> f32 {
+                self.0.advance(ch)
+            }
+
+            fn advance_styled(&self, ch: char, style: ShapeStyle) -> f32 {
+                if style == ShapeStyle::BOLD {
+                    1.0
+                } else {
+                    self.0.advance(ch)
+                }
+            }
+
+            fn widget_advance(&self, widget: &WidgetKind) -> f32 {
+                self.0.widget_advance(widget)
+            }
+
+            fn line_height(&self) -> f32 {
+                self.0.line_height()
+            }
+
+            fn ascent(&self) -> f32 {
+                self.0.ascent()
+            }
+
+            fn shape_styled(&self, text: &str, style: ShapeStyle) -> ShapedRun {
+                if style == ShapeStyle::BOLD {
+                    ShapedRun::single(text.len(), 1.0)
+                } else {
+                    self.0.shape(text)
+                }
+            }
+        }
+
+        let metrics = TabbedMetrics::new(StyledBase(MockMetrics::monospace()), 4);
+        assert_eq!(metrics.advance_styled('a', ShapeStyle::BOLD), 1.0);
+        assert_eq!(metrics.shape_styled("ab", ShapeStyle::BOLD).advance, 1.0);
+        // The plain hooks still reach the base's plain ones.
+        assert_eq!(metrics.advance('a'), MockMetrics::MONOSPACE_ADVANCE);
+        assert_eq!(
+            metrics.shape("ab").advance,
+            2.0 * MockMetrics::MONOSPACE_ADVANCE
+        );
     }
 }
