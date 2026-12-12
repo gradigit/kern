@@ -56,13 +56,23 @@ Metric: process start -> main window visible. Zed and Sublime are not installed 
 This is the open-ready window metric, not full-fidelity completion.
 
 ## Stress test (real Windows, fixture multiplied)
+Before the KU-win-039 optimization:
+
 | Size | Open-to-window | RSS | Steady edit latency |
 |---|---:|---:|---:|
 | 3.8 MB | 75 ms | 180 MB | ~15 ms |
 | 19 MB | 49 ms | 654 MB | ~32 ms |
 | 38 MB | 54 ms | 575 MB | ~50-64 ms |
 
-Staged open keeps open-to-window flat, but memory (~48x document size at 1x) and edit latency grow with size. The first edit after open can take seconds while staged promotion completes.
+After the final (conservative) KU-win-039 code, re-measured on an idle machine:
+
+| Size | Open-to-window | RSS | Steady edit latency |
+|---|---:|---:|---:|
+| 3.8 MB | 141 ms | 142 MB | ~15 ms |
+| 19 MB | 52 ms | 573 MB | ~47 ms |
+| 38 MB | 43 ms | 642 MB | ~94 ms |
+
+Staged open keeps open-to-window flat, and memory improved at 1x/5x. Edit latency at 19/38 MB regressed (the per-slot audit is O(n) per sync), which is an open item for the next optimization round; the 3.8 MB case is unchanged. The first edit after open can take seconds while staged promotion completes.
 
 ## Windows-native benchmark (kern-bench, 3.8 MB fixture, 3 runs)
 `parse_ms` 22.46 · `incremental_reparse_ms` 0.055 · `edit_rope_ms` 0.98 · `inline_parse_ms` 0.416 · `display_map_ms` 1.87 · `decoration_cache_hit_ms` 1.37 · `decoration_uncached_ms` 2.44. The variance gate failed only on `rope_build_ms` (CV 22.3%), so the packet is diagnostic, not claim-safe yet.
