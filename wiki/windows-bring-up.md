@@ -44,6 +44,26 @@ Automated on Windows with `PrintWindow` captures and real input (PostMessage tex
 
 The app exited 0 afterwards.
 
+## Cross-editor open benchmark (real Windows, 3.8 MB fixture, warm, p50 of 5)
+Metric: process start -> main window visible. Zed and Sublime are not installed on this machine, so they are not claimed.
+
+| Editor | p50 open | Memory |
+|---|---:|---:|
+| Kern | 37 ms | 181 MB |
+| Notepad++ | 337 ms | 404 MB |
+| VS Code | 315 ms | 286 MB |
+
+This is the open-ready window metric, not full-fidelity completion.
+
+## Stress test (real Windows, fixture multiplied)
+| Size | Open-to-window | RSS | Steady edit latency |
+|---|---:|---:|---:|
+| 3.8 MB | 75 ms | 180 MB | ~15 ms |
+| 19 MB | 49 ms | 654 MB | ~32 ms |
+| 38 MB | 54 ms | 575 MB | ~50-64 ms |
+
+Staged open keeps open-to-window flat, but memory (~48x document size at 1x) and edit latency grow with size. The first edit after open can take seconds while staged promotion completes.
+
 ## Windows-native benchmark (kern-bench, 3.8 MB fixture, 3 runs)
 `parse_ms` 22.46 · `incremental_reparse_ms` 0.055 · `edit_rope_ms` 0.98 · `inline_parse_ms` 0.416 · `display_map_ms` 1.87 · `decoration_cache_hit_ms` 1.37 · `decoration_uncached_ms` 2.44. The variance gate failed only on `rope_build_ms` (CV 22.3%), so the packet is diagnostic, not claim-safe yet.
 
