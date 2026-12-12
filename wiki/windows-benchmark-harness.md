@@ -18,6 +18,7 @@ status: verified
 
 ## Gates
 - **Variance gate:** CV <= 10% (configurable with `--max-cv`, diagnostic only) and n >= 3; non-finite values fail.
+- **Batch budget:** each sample repeats its operation until 200 ms of measured time by default; `KERN_BENCH_MIN_BATCH_MS` overrides it (500 ms was used for the Windows claim run to stabilize sub-millisecond metrics).
 - **Baseline comparison:** validates tool, schema, fixture SHA, edit count/seed, and the baseline's own gate and equivalence verdict before running. A regression requires the p50 delta to exceed the threshold (default 10%) and the pooled noise; this is a heuristic, not a significance test.
 - **Exit codes:** 0 pass, 1 regression or gate failure, 2 usage/baseline error.
 - `--save-baseline` refuses to persist a failed-gate or failed-equivalence run.

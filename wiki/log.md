@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-13] bench | Windows 50-run packet recorded (diagnostic)
+- 50 runs at a 500 ms batch budget on Windows 11/MSVC. Variance gate failed only on `edit_rope_ms` (CV 16.5%); all others 1.8-7.0%. Packet saved under `windows/benchmarks/runs/2026-12-13-windows-msvc-50runs/`. The batch budget is now overridable via `KERN_BENCH_MIN_BATCH_MS` (default 200 ms).
+
 ## [2026-12-12] unit | KU-win-040 bounded audit accepted
 - Reparse-bounded audit (`last_reparse_range`), overviewed by a 93,588-edit contract oracle. One-block sync 0.091 ms (3.8 MB) / 3.0 ms (37.9 MB), mixed 2,863 cmd/s, memory unchanged. View-path whole-document widening fixed after review (167 -> 4.2 ms). 1,205 tests.
 

@@ -86,6 +86,11 @@ After the final (conservative) KU-win-039 code, re-measured on an idle machine:
 
 Staged open keeps open-to-window flat, and memory improved at 1x/5x. Edit latency at 19/38 MB regressed (the per-slot audit is O(n) per sync), which is an open item for the next optimization round; the 3.8 MB case is unchanged. The first edit after open can take seconds while staged promotion completes.
 
+## Windows benchmark packet (50 runs, 500 ms batch budget)
+Command: `KERN_BENCH_MIN_BATCH_MS=500 cargo run --release -p kern-bench -- --runs 50 --warmup 5 --json` on `C:\kern-build`.
+Packet: `windows/benchmarks/runs/2026-12-13-windows-msvc-50runs/` (report.json sha256 `62fca708...2d9c6`, environment.json, NOTES.md).
+Result: **diagnostic, not claim-safe** - the variance gate failed only on `edit_rope_ms` (CV 16.5%); all other metrics were 1.8-7.0% CV. Stable p50s: parse 20.43 ms, incremental reparse 0.17 ms, display map 1.85 ms, decoration uncached 2.47 ms, inline parse 0.43 ms. Per the claims template a `kern-bench` run is not a host run, so no timing claim is marked verified.
+
 ## Windows-native benchmark (kern-bench, 3.8 MB fixture, 3 runs)
 `parse_ms` 22.46 · `incremental_reparse_ms` 0.055 · `edit_rope_ms` 0.98 · `inline_parse_ms` 0.416 · `display_map_ms` 1.87 · `decoration_cache_hit_ms` 1.37 · `decoration_uncached_ms` 2.44. The variance gate failed only on `rope_build_ms` (CV 22.3%), so the packet is diagnostic, not claim-safe yet.
 

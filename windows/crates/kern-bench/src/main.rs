@@ -143,7 +143,7 @@ fn run() -> Result<ExitCode, String> {
             warmup: options.warmup,
             edits: bench::EDITS,
             edit_seed: bench::EDIT_SEED,
-            batch_budget_ms: bench::MIN_BATCH.as_millis() as u64,
+            batch_budget_ms: bench::min_batch().as_millis() as u64,
         },
         edit_equivalence: workload.equivalence,
         metrics: metric_stats,

@@ -155,12 +155,31 @@ fn decorate_sample(
     sample
 }
 
-/// Minimum time one sample spends executing its operation.
+/// Default minimum time one sample spends executing its operation.
 ///
 /// 200 ms is long enough that a single scheduler hiccup is diluted across
 /// many repetitions of a fast operation (parse runs ~7 times per sample),
 /// while staying negligible next to the multi-second flat-buffer metrics.
 pub const MIN_BATCH: Duration = Duration::from_millis(200);
+
+/// The effective batch budget: [`MIN_BATCH`], unless
+/// `KERN_BENCH_MIN_BATCH_MS` overrides it.
+///
+/// Claim-grade runs use a longer window (e.g. 500 ms) so sub-millisecond
+/// metrics clear the 10% CV variance gate on a quiet machine; development runs
+/// keep the 200 ms default.
+pub fn min_batch() -> Duration {
+    batch_budget(std::env::var("KERN_BENCH_MIN_BATCH_MS").ok().as_deref())
+}
+
+/// Parse an optional batch-budget override; non-numeric or zero values keep
+/// the default.
+fn batch_budget(raw: Option<&str>) -> Duration {
+    match raw.and_then(|value| value.trim().parse::<u64>().ok()) {
+        Some(ms) if ms > 0 => Duration::from_millis(ms),
+        _ => MIN_BATCH,
+    }
+}
 
 /// Hard cap on repetitions in one batch. A zero-duration operation must error
 /// out instead of looping forever.
@@ -625,17 +644,18 @@ impl Workload {
 /// [`MAX_BATCH_REPETITIONS`] repetitions (e.g. a measurement that got
 /// optimized away).
 fn timed_batch(mut op: impl FnMut() -> Duration) -> Result<(Duration, u32), String> {
+    let budget = min_batch();
     let mut total = Duration::ZERO;
     let mut repetitions = 0u32;
     loop {
         total += op();
         repetitions += 1;
-        if total >= MIN_BATCH {
+        if total >= budget {
             return Ok((total / repetitions, repetitions));
         }
         if repetitions >= MAX_BATCH_REPETITIONS {
             return Err(format!(
-                "operation did not accumulate {MIN_BATCH:?} after {MAX_BATCH_REPETITIONS} \
+                "operation did not accumulate {budget:?} after {MAX_BATCH_REPETITIONS} \
                  repetitions (zero-duration measurement?)"
             ));
         }
@@ -782,6 +802,16 @@ mod tests {
         assert_eq!(workload.doc_lines, text.matches('\n').count() + 1);
         assert_eq!(workload.parse_events, count_events(&text));
         assert!(workload.equivalence, "buffers must replay identically");
+    }
+
+    #[test]
+    fn batch_budget_parses_overrides() {
+        assert_eq!(batch_budget(None), MIN_BATCH);
+        assert_eq!(batch_budget(Some("500")), Duration::from_millis(500));
+        assert_eq!(batch_budget(Some(" 250 ")), Duration::from_millis(250));
+        assert_eq!(batch_budget(Some("0")), MIN_BATCH);
+        assert_eq!(batch_budget(Some("nope")), MIN_BATCH);
+        assert_eq!(batch_budget(Some("-5")), MIN_BATCH);
     }
 
     #[test]

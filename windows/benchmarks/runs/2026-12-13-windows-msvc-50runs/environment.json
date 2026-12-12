@@ -1,0 +1,15 @@
+{
+  "os": "Windows 11 Pro 10.0.22631",
+  "arch": "x86_64",
+  "cpu": "AMD Ryzen 7 7800X3D 8-Core Processor (16 logical)",
+  "ram_bytes": 33915052032,
+  "gpu": "NVIDIA GeForce RTX 4070 Ti SUPER",
+  "dpi": "not recorded",
+  "toolchain": "rustc 1.96.0 (ac68faa20 2026-05-25), MSVC, Visual Studio 2022 Community",
+  "shell": "PowerShell 5.1 via WSL interop",
+  "fixture": {
+    "path": "test-fixtures/native-editor-benchmark.md",
+    "sha256": "b353c617164bc3e8adcbdcee7d55eee02dcb2261f7ebeca2977b1714fdb364ca",
+    "bytes": 3789017
+  }
+}
