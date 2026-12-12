@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-12] unit | KU-win-037 docs + panic visibility accepted
+- Panic hook with a complete record (version/pid/thread/time/backtrace) and a thread-safe message box, `Custom` theme fallback, rewritten USAGE/README/BRING-UP, Windows docs in the zip. Dead backtrace hint, palette invariant and re-entrancy risk fixed after review. 1,173 tests.
+
 ## [2026-12-12] unit | KU-win-036 overlay mouse accepted
 - Mouse interaction for quick open, outline and command palette: shared row hit testing, select/accept/cancel, clamped wheel. Double-click wrong-target bug and click-sequence leaks fixed after review. 1,151 tests.
 

@@ -450,6 +450,18 @@ fn settings_warnings_are_surfaced() {
 #[test]
 fn a_custom_palette_survives_the_custom_choice_and_not_a_built_in_one() {
     let mut app = app_with("hello", 400.0, 120.0);
+    // No installed palette: Custom is defined, not a silent leftover theme.
+    app.handle(Event::SettingsChanged(Config {
+        theme: ThemeChoice::Custom,
+        ..Config::default()
+    }));
+    assert_eq!(
+        app.palette(),
+        &Palette::DARK,
+        "Custom without an installed palette falls back to Dark"
+    );
+    assert_eq!(app.paint_plan().palette, Palette::DARK);
+
     let custom = Palette {
         background: Color::rgb(1, 2, 3),
         text: Color::rgb(250, 250, 250),
@@ -472,6 +484,46 @@ fn a_custom_palette_survives_the_custom_choice_and_not_a_built_in_one() {
         &Palette::DARK,
         "a built-in choice replaces it"
     );
+
+    // The installed palette is remembered: Custom resolves it again.
+    app.handle(Event::SettingsChanged(Config {
+        theme: ThemeChoice::Custom,
+        ..Config::default()
+    }));
+    assert_eq!(app.palette(), &custom);
+}
+
+#[test]
+fn set_palette_is_remembered_but_never_paints_under_a_built_in_theme() {
+    let mut app = app_with("hello", 400.0, 120.0);
+    assert_eq!(app.config().theme, ThemeChoice::Light);
+    let custom = Palette {
+        background: Color::rgb(1, 2, 3),
+        ..Palette::LIGHT
+    };
+    app.set_palette(custom);
+    assert_eq!(app.custom_palette(), Some(custom), "it is remembered");
+    assert_eq!(
+        app.palette(),
+        &Palette::LIGHT,
+        "Light still paints its own palette"
+    );
+    assert_eq!(app.paint_plan().palette, Palette::LIGHT);
+    // The sheet label and the paint agree.
+    app.handle(Event::SettingsOpen);
+    let plan = app.paint_plan();
+    assert_eq!(
+        plan.sheet.expect("sheet painted").rows[0].value,
+        "Light",
+        "the theme row names what is painted"
+    );
+    app.handle(Event::SettingsClose);
+    // Custom is the only choice that uses the installed palette.
+    app.handle(Event::SettingsChanged(Config {
+        theme: ThemeChoice::Custom,
+        ..Config::default()
+    }));
+    assert_eq!(app.palette(), &custom);
 }
 
 #[test]
@@ -685,7 +737,7 @@ fn expected_palette(theme: ThemeChoice, custom: Option<Palette>) -> Palette {
         ThemeChoice::Light => Palette::LIGHT,
         ThemeChoice::Dark => Palette::DARK,
         ThemeChoice::HighContrast => Palette::HIGH_CONTRAST,
-        ThemeChoice::Custom => custom.unwrap_or(Palette::LIGHT),
+        ThemeChoice::Custom => custom.unwrap_or(Palette::DARK),
     }
 }
 

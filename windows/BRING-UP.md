@@ -24,10 +24,18 @@ headless numbers are not Windows claims.
   readable width), applied immediately and persisted on close to
   `%APPDATA%\Kern\config.json`.
 - Navigation: quick open over recent files (Ctrl+P), outline (Ctrl+Shift+O),
-  command palette (Ctrl+Shift+P), all one overlay slot.
+  command palette (Ctrl+Shift+P), all one overlay slot, all three
+  mouse-interactive (click to select, click again/double-click to accept,
+  click away to close, wheel to scroll).
 - Links and status line: Ctrl+click opens http/https/mailto; other schemes are
   refused with a message; the status row shows path, dirty marker, line:column,
   selection, encoding and line ending.
+- Crash visibility: a panic hook records the message and location to
+  `%LOCALAPPDATA%\Kern\panic.log` (`KERN_PANIC_LOG` overrides the path) and
+  shows it in a message box - the release build is a GUI subsystem executable
+  with no console to print to.
+- Docs: `README.windows.md` and `USAGE.md` are tracked files shipped in the zip
+  (not the repository's macOS README, not an inline heredoc).
 - Packaging: portable zip with icon, version resource and SHA-256.
 
 ## 0. Prerequisites
@@ -95,6 +103,10 @@ caret is visible, the status line is at the bottom, and the title is
 `stress-test.md - Kern`. The 3.8 MB fixture must open without a visible stall
 and scroll smoothly.
 
+If the process exits without a window, read
+`%LOCALAPPDATA%\Kern\panic.log` (or the `KERN_PANIC_LOG` path): a startup panic
+is recorded there and shown in a message box instead of vanishing.
+
 ## 3. Editing matrix (keyboard)
 
 In a scratch document:
@@ -160,7 +172,12 @@ In a scratch document:
       open); open Ctrl+, above the picker; Escape unwinds one layer at a time.
 - [ ] Ctrl+Shift+O is the outline, not an alias of Ctrl+O.
 - [ ] Ctrl+O without Shift still opens the file dialog.
-- [ ] Rows are keyboard-only (see limitations): clicking a row does nothing.
+- [ ] Mouse in the overlay (KU-win-036): click a row selects it; clicking the
+      selected row again (or double-clicking) accepts; clicking outside the
+      list closes it; the wheel scrolls and clamps at both ends; a drag does
+      nothing. The same for all three pages.
+- [ ] The find fields are still keyboard-only (no caret placement in them,
+      by mouse or keyboard) - that is a known limitation, not a regression.
 
 ## 8. Settings sheet
 
@@ -247,7 +264,8 @@ powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
 ```
 
 - [ ] `target\package\Kern-<version>-windows-x64.zip` and its `.sha256` exist.
-- [ ] The zip contains `kern-shell.exe`, `LICENSE`, `README.md`, `USAGE.md`.
+- [ ] The zip contains `kern-shell.exe`, `LICENSE`, `README.windows.md`,
+      `USAGE.md` - and not the repository's macOS `README.md`.
 - [ ] Explorer properties of the exe show the Kern icon and version info.
 - [ ] Extract to a clean folder and run: the app starts, opens a file from the
       command line, and saves.
@@ -306,11 +324,15 @@ rules).
   some inline chrome (e.g. strikethrough) is not painted yet.
 - One document per window: no tabs, no split view, no drag-and-drop open.
 - No "new document" command: the app starts untitled and opening replaces it.
-- The find fields and the picker rows are keyboard-only: the find strip is
-  app-drawn (no native EDIT control) and the overlay lists do not take mouse
-  clicks.
+- The find fields are keyboard-only: the find strip is app-drawn (no native
+  EDIT control) and has no caret placement or selection of its own. The
+  picker rows are mouse-interactive.
 - No menu bar; the command palette is the command surface.
-- Custom palettes are not persisted (built-in themes are).
+- Custom palettes are not persisted (built-in themes are). A stored `custom`
+  theme with no host-installed palette paints the Dark fallback, and the
+  settings sheet labels it `Custom (not installed, using Dark)`.
+- The panic log is append-only with no rotation: it grows by one record per
+  crash.
 - Bidi/RTL text is logical order only: no visual RTL caret movement.
 - No accessibility tree (UIA) or screen-reader support.
 - Portable zip only: no installer, no code signing.
@@ -331,7 +353,8 @@ For every failure or surprise, record:
 4. What you did, step by step, and what you expected vs what happened.
 5. A screenshot of the window (before and after if it changed).
 6. The full console output, if any - start the exe from PowerShell so
-   stderr is visible.
+   stderr is visible - and `%LOCALAPPDATA%\Kern\panic.log` after a crash
+   (the release build has no console; the message box shows the same text).
 7. The latency log CSV (section 14) and `%APPDATA%\Kern\config.json` if the
    issue involves timing or settings.
 8. Whether it reproduces after a restart, and on a second DPI.

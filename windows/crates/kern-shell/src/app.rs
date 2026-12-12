@@ -706,6 +706,10 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
     config_read_only: bool,
     /// The colors the paint plan resolves from.
     palette: Palette,
+    /// The palette a host installed ([`App::set_palette`]); only
+    /// [`ThemeChoice::Custom`](crate::ThemeChoice::Custom) uses it, and without
+    /// one that choice falls back to the dark palette.
+    custom_palette: Option<Palette>,
     /// The opt-in latency log (`KERN_LATENCY_LOG`): `None` is the default and
     /// costs one branch per instrumented phase.
     latency: Option<LatencyLog>,
@@ -970,6 +974,7 @@ impl<M: TextMetrics + Clone> App<M> {
             config: Config::default(),
             config_read_only: false,
             palette: Palette::default(),
+            custom_palette: None,
             latency: None,
             suppress_gesture: false,
         }
@@ -1387,13 +1392,43 @@ impl<M: TextMetrics + Clone> App<M> {
     /// Install a custom palette (a host with its own colors).
     ///
     /// It stays in effect while the theme choice is
-    /// [`ThemeChoice::Custom`]; choosing a built-in theme replaces it. A host
-    /// with retained drawing resources (the GDI painter's brushes) must
-    /// rebuild them from the new palette - the painter falls back to
-    /// frame-local brushes when they are stale, but that is a failure path,
-    /// not the intended one.
+    /// [`ThemeChoice::Custom`](crate::ThemeChoice::Custom); choosing a
+    /// built-in theme replaces it, but
+    /// the installed palette is remembered, so returning to `Custom` restores
+    /// it. Without one, `Custom` resolves to the dark fallback
+    /// ([`Palette::for_choice_with`]). A host with retained drawing resources
+    /// (the GDI painter's brushes) must rebuild them from the new palette -
+    /// the painter falls back to frame-local brushes when they are stale, but
+    /// that is a failure path, not the intended one.
     pub fn set_palette(&mut self, palette: Palette) {
+        self.custom_palette = Some(palette);
+        // The theme invariant: a built-in choice always paints its own
+        // palette. The installed one is remembered for `Custom`, never shown
+        // under Light/Dark/High Contrast.
+        self.palette = Palette::for_choice_with(self.config.theme, Some(palette));
+    }
+
+    /// The host-installed custom palette, if any.
+    pub fn custom_palette(&self) -> Option<Palette> {
+        self.custom_palette
+    }
+
+    /// Re-resolve the painted palette from `config`'s theme and the remembered
+    /// host palette; report it to the host when it changed.
+    ///
+    /// Every path that reports effects resolves through here, so a settings
+    /// change and the repair of an unchanged one cannot disagree. Returns
+    /// whether the palette changed.
+    fn sync_palette(&mut self, theme: ThemeChoice, effects: &mut Vec<Effect>) -> bool {
+        let palette = Palette::for_choice_with(theme, self.custom_palette);
+        if palette == self.palette {
+            return false;
+        }
         self.palette = palette;
+        // The host owns retained brushes: it must rebuild them from the new
+        // palette even when nothing is saved (read-only config).
+        effects.push(Effect::SetPalette(palette));
+        true
     }
 
     // -- latency log -------------------------------------------------------
@@ -1453,9 +1488,9 @@ impl<M: TextMetrics + Clone> App<M> {
             config.recent_files.insert(0, recent.clone());
         }
         config.recent_files.truncate(MAX_RECENT_FILES);
-        if config.theme != ThemeChoice::Custom {
-            self.palette = Palette::for_choice(config.theme);
-        }
+        // Custom keeps the host's palette when there is one, and has a defined
+        // fallback when there is not - never a silent leftover theme.
+        self.palette = Palette::for_choice_with(config.theme, self.custom_palette);
         self.config = config;
         // Readable width is layout state, not just a stored value: applying it
         // here centers the column at the current width (a no-op at full
@@ -1867,6 +1902,13 @@ impl<M: TextMetrics + Clone> App<M> {
             effects.push(Effect::ShowWarning(message));
         }
         if config == self.config {
+            // Unchanged settings still repair a palette that drifted from the
+            // theme invariant (an installed custom palette under a built-in
+            // theme, a stale fallback): the sheet label and the paint must
+            // agree even when nothing else changes.
+            if self.sync_palette(config.theme, effects) {
+                effects.push(Effect::Repaint);
+            }
             return;
         }
         // Only the metric-owned settings rebuild metrics: a theme change is
@@ -1903,18 +1945,9 @@ impl<M: TextMetrics + Clone> App<M> {
             self.state
                 .apply(Command::SetViewportHeight(self.editor_viewport_height()));
         }
-        // A custom palette is the host's: choosing Custom keeps it.
-        let palette = if config.theme == ThemeChoice::Custom {
-            self.palette
-        } else {
-            Palette::for_choice(config.theme)
-        };
-        if palette != self.palette {
-            self.palette = palette;
-            // The host owns retained brushes: it must rebuild them from the
-            // new palette even when nothing is saved (read-only config).
-            effects.push(Effect::SetPalette(palette));
-        }
+        // A custom palette is the host's: choosing Custom keeps it, and
+        // without one Custom falls back to dark instead of a stale palette.
+        self.sync_palette(config.theme, effects);
         self.config = config;
         effects.push(Effect::Repaint);
         if self.config_read_only {
@@ -3988,7 +4021,7 @@ impl<M: TextMetrics + Clone> App<M> {
             .enumerate()
             .map(|(index, row)| {
                 let value = elide(
-                    &settings_sheet::value(&self.config, *row),
+                    &settings_sheet::value(&self.config, *row, self.custom_palette.is_some()),
                     content_width,
                     metrics,
                 );
@@ -4632,5 +4665,30 @@ mod tests {
         let mut effects = Vec::new();
         app.run_command(Action::ClosePicker, &mut effects);
         assert!(effects.is_empty(), "{effects:?}");
+    }
+
+    /// An unchanged settings event still repairs a palette that drifted from
+    /// the theme invariant instead of leaving the sheet's label and the paint
+    /// disagreeing.
+    #[test]
+    fn an_unchanged_settings_event_repairs_a_drifted_palette() {
+        let mut app = App::from_text(MockMetrics::monospace(), "hello", 400.0, 240.0);
+        let dark = Config {
+            theme: ThemeChoice::Dark,
+            ..Config::default()
+        };
+        app.handle(Event::SettingsChanged(dark.clone()));
+        assert_eq!(*app.palette(), Palette::DARK);
+        // Simulate a drifted palette (the old unconditional host assignment).
+        app.palette = Palette::HIGH_CONTRAST;
+        let effects = app.handle(Event::SettingsChanged(dark.clone()));
+        assert!(
+            effects.contains(&Effect::SetPalette(Palette::DARK)),
+            "{effects:?}"
+        );
+        assert!(effects.contains(&Effect::Repaint), "{effects:?}");
+        assert_eq!(*app.palette(), Palette::DARK);
+        // Consistent again: the same event is a no-op.
+        assert!(app.handle(Event::SettingsChanged(dark)).is_empty());
     }
 }

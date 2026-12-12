@@ -116,6 +116,8 @@ KU-win-035 added the DirectWrite pure half: style-aware `shape_styled`, `ShapeSt
 
 KU-win-036 made the list overlays mouse-interactive (quick open, outline, command palette): shared row hit testing from the paint geometry, click-to-select, click-again/double-click to accept, click-away to cancel, and wheel scrolling with clamping. Review reproduced a double-click wrong-target bug in long lists and click-sequence leaks into the editor; both were fixed by press-time row capture and a gesture-suppression latch. [S35]
 
+KU-win-037 made the shipped Windows app honest and debuggable: a panic hook that logs a complete record (version, pid, thread, timestamp, captured backtrace) and shows a message box from a joined helper thread, a defined `Custom` theme fallback (Dark, labeled), rewritten `USAGE.md`/`README.windows.md`/`BRING-UP.md`, and packaging that ships the Windows docs. Review found a dead backtrace hint, a palette invariant violation and a nested-message-loop re-entrancy risk; all were fixed. [S36]
+
 ## Sources
 [S1] Local: `/tmp/opencode/kbench` benchmark run (Rust 1.94, gcc 13.3, this machine); `/tmp/opencode/md4c`
 [S2] Local: windows/crates/kern-core; .swarm/units/KU-win-001/reconciliation.md
@@ -152,3 +154,4 @@ KU-win-036 made the list overlays mouse-interactive (quick open, outline, comman
 [S33] Local: windows/crates/kern-shell/src/latency.rs; windows/benchmarks; .swarm/units/KU-win-034/reconciliation.md
 [S34] Local: windows/crates/kern-layout/src/{metrics,utf16,fallback,replay}.rs; .swarm/units/KU-win-035/reconciliation.md
 [S35] Local: windows/crates/kern-shell/src/{app,paint,overlay}.rs; .swarm/units/KU-win-036/reconciliation.md
+[S36] Local: windows/crates/kern-shell/src/panic_hook.rs; windows/USAGE.md; .swarm/units/KU-win-037/reconciliation.md

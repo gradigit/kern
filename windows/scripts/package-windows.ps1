@@ -5,8 +5,12 @@
 
 .DESCRIPTION
     Produces target\package\Kern-<version>-windows-<arch>.zip containing the
-    release executable, LICENSE, README.md and USAGE.md, plus a .sha256 file
-    next to the zip, and prints the artifact path.
+    release executable, LICENSE, README.windows.md and USAGE.md, plus a
+    .sha256 file next to the zip, and prints the artifact path.
+
+    The docs are the tracked Windows files (windows\README.windows.md and
+    windows\USAGE.md), never the repository's macOS README and never a text
+    generated inline here: what the zip says is what the repository says.
 
     The exe's version resource is verified before zipping: build.rs only
     warns when no resource compiler is found, and a package without the
@@ -83,8 +87,10 @@ if (-not $SkipBuild) {
 
 $exe = Join-Path $windowsDir "target\$Configuration\kern-shell.exe"
 $license = Join-Path $repoDir 'LICENSE'
-$readme = Join-Path $repoDir 'README.md'
-foreach ($required in @($exe, $license, $readme)) {
+# The Windows docs, not the repository's macOS README.
+$readme = Join-Path $windowsDir 'README.windows.md'
+$usage = Join-Path $windowsDir 'USAGE.md'
+foreach ($required in @($exe, $license, $readme, $usage)) {
     if (-not (Test-Path $required)) { throw "missing $required" }
 }
 
@@ -115,29 +121,8 @@ New-Item -ItemType Directory -Force -Path $stageFull | Out-Null
 
 Copy-Item -Path $exe -Destination (Join-Path $stageFull 'kern-shell.exe') -Force
 Copy-Item -Path $license -Destination (Join-Path $stageFull 'LICENSE') -Force
-Copy-Item -Path $readme -Destination (Join-Path $stageFull 'README.md') -Force
-
-$usage = @'
-Kern - Windows portable build
-
-Run:
-    kern-shell.exe [path\to\document.md]
-
-Without a path Kern asks for a file to open.
-
-Shortcuts:
-    Ctrl+O          open              Ctrl+S          save
-    Ctrl+Shift+S    save as           Ctrl+F          find
-    Ctrl+H          find/replace      Ctrl+C/X/V      copy / cut / paste
-    Ctrl+Z / Ctrl+Y undo / redo       Ctrl+A          select all
-
-Notes:
-    - This build is unsigned: Windows SmartScreen warns on first run.
-    - The app is PerMonitorV2 DPI aware and supports long paths.
-    - It has not been validated on a real Windows machine yet; report
-      issues with what you did, what happened and a screenshot.
-'@
-Set-Content -Path (Join-Path $stageFull 'USAGE.md') -Value $usage -Encoding UTF8
+Copy-Item -Path $readme -Destination (Join-Path $stageFull 'README.windows.md') -Force
+Copy-Item -Path $usage -Destination (Join-Path $stageFull 'USAGE.md') -Force
 
 $zip = Join-Path $packageDir "$artifactName.zip"
 Compress-Archive -Path $stageFull -DestinationPath $zip -Force

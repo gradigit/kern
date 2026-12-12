@@ -24,6 +24,7 @@ pub mod metrics;
 pub mod outline;
 pub mod overlay;
 pub mod paint;
+pub mod panic_hook;
 pub mod settings_sheet;
 pub mod status;
 pub mod theme;
@@ -62,6 +63,10 @@ pub use overlay::{ListItem, ListOverlay};
 pub use paint::{
     Color, FindStrip, HitSpan, LinePaint, OverlayPaint, OverlayRowPaint, PaintPlan, Painter,
     SelectionSpan, SheetPaint, SheetRowPaint, StatusPaint, Style, TextRun,
+};
+pub use panic_hook::{
+    append_panic_record, format_panic_record, install_panic_hook, panic_identity, panic_log_path,
+    panic_log_path_for, PANIC_DIR_NAME, PANIC_DIR_NAME_WINDOWS, PANIC_LOG_ENV, PANIC_LOG_FILE_NAME,
 };
 pub use settings_sheet::{SettingsRow, SettingsSheet};
 pub use status::{caret_line_column, elide_middle, range_chars, StatusInfo, STATUS_PATH_BUDGET};

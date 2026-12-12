@@ -449,6 +449,25 @@ fn the_theme_row_cycles_the_built_in_themes_and_saves_on_close() {
 }
 
 #[test]
+fn a_stored_custom_theme_shows_and_paints_the_dark_fallback() {
+    // A hand-edited config can hold Custom with no host palette installed.
+    let mut app = app_with("x", 400.0, 300.0).with_config(Config {
+        theme: ThemeChoice::Custom,
+        ..Config::default()
+    });
+    assert_eq!(app.palette(), &Palette::DARK, "the defined fallback");
+    open_sheet(&mut app);
+    let plan = app.paint_plan();
+    let theme_row = &plan.sheet.as_ref().expect("sheet painted").rows[0];
+    assert_eq!(theme_row.row, SettingsRow::Theme);
+    assert_eq!(theme_row.value, "Custom (not installed, using Dark)");
+    // One adjustment leaves Custom for a built-in theme.
+    press(&mut app, Key::Right);
+    assert_eq!(app.config().theme, ThemeChoice::Light);
+    assert_eq!(app.palette(), &Palette::LIGHT);
+}
+
+#[test]
 fn the_font_size_row_steps_through_the_metrics_and_clamps() {
     let mut app = app_with("hello", 400.0, 300.0);
     open_sheet(&mut app);
@@ -1050,7 +1069,7 @@ fn expected_palette(theme: ThemeChoice) -> Palette {
         ThemeChoice::Light => Palette::LIGHT,
         ThemeChoice::Dark => Palette::DARK,
         ThemeChoice::HighContrast => Palette::HIGH_CONTRAST,
-        ThemeChoice::Custom => Palette::LIGHT,
+        ThemeChoice::Custom => Palette::DARK,
     }
 }
 
@@ -1202,7 +1221,11 @@ fn sheet_value_helpers_match_the_painted_rows() {
     let mut app = app_with("x", 400.0, 300.0);
     open_sheet(&mut app);
     let plan = app.paint_plan();
+    let custom_installed = app.custom_palette().is_some();
     for row in &plan.sheet.as_ref().expect("sheet painted").rows {
-        assert_eq!(row.value, settings_sheet::value(app.config(), row.row));
+        assert_eq!(
+            row.value,
+            settings_sheet::value(app.config(), row.row, custom_installed)
+        );
     }
 }

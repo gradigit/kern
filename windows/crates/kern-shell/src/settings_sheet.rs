@@ -16,6 +16,9 @@
 //! no palette of its own without a host-installed one (there is no theme
 //! editor yet), so cycling into it would change nothing visible. A document
 //! already at `Custom` leaves it on the first adjustment.
+//!
+//! A stored `Custom` is still shown honestly: [`theme_value`] says when no
+//! custom palette is installed and the dark fallback is what is painted.
 
 use crate::config::{
     Config, DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MAX_TAB_WIDTH, MIN_FONT_SIZE, MIN_TAB_WIDTH,
@@ -147,9 +150,12 @@ impl Default for SettingsSheet {
 }
 
 /// The displayed value of one row.
-pub fn value(config: &Config, row: SettingsRow) -> String {
+///
+/// `custom_installed` is whether the host installed a custom palette; only the
+/// theme row reads it (see [`theme_value`]).
+pub fn value(config: &Config, row: SettingsRow, custom_installed: bool) -> String {
     match row {
-        SettingsRow::Theme => theme_label(config.theme).to_string(),
+        SettingsRow::Theme => theme_value(config.theme, custom_installed).to_string(),
         SettingsRow::FontSize => format!("{} px", config.font_size),
         SettingsRow::TabWidth => {
             let width = config.tab_width;
@@ -169,6 +175,19 @@ pub fn theme_label(choice: ThemeChoice) -> &'static str {
         ThemeChoice::Dark => "Dark",
         ThemeChoice::HighContrast => "High Contrast",
         ThemeChoice::Custom => "Custom",
+    }
+}
+
+/// The theme row's displayed value, including the custom-palette state.
+///
+/// `Custom` with an installed palette is just "Custom"; without one it names
+/// the fallback, so a hand-edited `"theme": "custom"` cannot look like a theme
+/// that silently does nothing.
+pub fn theme_value(choice: ThemeChoice, custom_installed: bool) -> &'static str {
+    match choice {
+        ThemeChoice::Custom if custom_installed => "Custom",
+        ThemeChoice::Custom => "Custom (not installed, using Dark)",
+        other => theme_label(other),
     }
 }
 
@@ -323,10 +342,10 @@ mod tests {
     #[test]
     fn values_format_every_row() {
         let config = Config::default();
-        assert_eq!(value(&config, SettingsRow::Theme), "Light");
-        assert_eq!(value(&config, SettingsRow::FontSize), "16 px");
-        assert_eq!(value(&config, SettingsRow::TabWidth), "4 columns");
-        assert_eq!(value(&config, SettingsRow::ReadableWidth), "Off");
+        assert_eq!(value(&config, SettingsRow::Theme, false), "Light");
+        assert_eq!(value(&config, SettingsRow::FontSize, false), "16 px");
+        assert_eq!(value(&config, SettingsRow::TabWidth, false), "4 columns");
+        assert_eq!(value(&config, SettingsRow::ReadableWidth, false), "Off");
         assert_eq!(
             value(
                 &Config {
@@ -336,7 +355,8 @@ mod tests {
                     readable_width: Some(640.0),
                     ..Config::default()
                 },
-                SettingsRow::Theme
+                SettingsRow::Theme,
+                false
             ),
             "High Contrast"
         );
@@ -346,7 +366,8 @@ mod tests {
                     font_size: 21.5,
                     ..Config::default()
                 },
-                SettingsRow::FontSize
+                SettingsRow::FontSize,
+                false
             ),
             "21.5 px"
         );
@@ -356,7 +377,8 @@ mod tests {
                     tab_width: 1,
                     ..Config::default()
                 },
-                SettingsRow::TabWidth
+                SettingsRow::TabWidth,
+                false
             ),
             "1 column"
         );
@@ -366,7 +388,8 @@ mod tests {
                     readable_width: Some(640.0),
                     ..Config::default()
                 },
-                SettingsRow::ReadableWidth
+                SettingsRow::ReadableWidth,
+                false
             ),
             "640 px"
         );
@@ -374,6 +397,33 @@ mod tests {
         for choice in ThemeChoice::ALL {
             assert!(!theme_label(choice).is_empty());
         }
+    }
+
+    #[test]
+    fn custom_theme_values_name_the_fallback_until_a_palette_is_installed() {
+        // Without an installed palette the label says what is painted; it
+        // must not read as a working custom theme.
+        let fallback = theme_value(ThemeChoice::Custom, false);
+        assert!(fallback.contains("not installed"), "{fallback}");
+        assert!(fallback.contains("Dark"), "{fallback}");
+        assert_eq!(theme_value(ThemeChoice::Custom, true), "Custom");
+        // The built-in names never depend on the installed palette.
+        for choice in [
+            ThemeChoice::Light,
+            ThemeChoice::Dark,
+            ThemeChoice::HighContrast,
+        ] {
+            assert_eq!(theme_value(choice, false), theme_label(choice));
+            assert_eq!(theme_value(choice, true), theme_label(choice));
+        }
+        let config = Config {
+            theme: ThemeChoice::Custom,
+            ..Config::default()
+        };
+        assert_eq!(
+            value(&config, SettingsRow::Theme, false),
+            "Custom (not installed, using Dark)"
+        );
     }
 
     #[test]

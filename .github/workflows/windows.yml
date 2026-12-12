@@ -53,7 +53,7 @@ jobs:
         run: cargo build --release --locked
 
       # The release exe from the step above becomes a portable zip with
-      # LICENSE, README.md and USAGE.md. The manifest, icon and version
+      # LICENSE, README.windows.md and USAGE.md. The manifest, icon and version
       # resource are embedded by kern-shell's build.rs when a resource
       # compiler is available on this host (rc.exe from the Windows SDK);
       # the script verifies the exe's version resource and fails instead of

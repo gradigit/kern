@@ -593,6 +593,34 @@ fn packaging_script_honours_configuration_and_cleans_its_stage() {
 }
 
 #[test]
+fn packaging_script_stages_the_windows_docs_and_license() {
+    let script = read("scripts/package-windows.ps1");
+    // The tracked Windows docs are the source, never the macOS README and
+    // never an inline heredoc.
+    assert!(script.contains("Join-Path $windowsDir 'README.windows.md'"));
+    assert!(script.contains("Join-Path $windowsDir 'USAGE.md'"));
+    // The exact quoted name: a second staging line anywhere would still trip
+    // this, while "README.windows.md" does not.
+    assert!(
+        !script.contains("'README.md'"),
+        "the repository's macOS README must not be packaged"
+    );
+    assert!(
+        !script.contains("Kern - Windows portable build"),
+        "inline USAGE text is back"
+    );
+    assert!(!script.contains("Without a path Kern asks for a file to open"));
+    // Staged under their own names, next to the licence.
+    assert!(script.contains("Join-Path $stageFull 'README.windows.md'"));
+    assert!(script.contains("Join-Path $stageFull 'USAGE.md'"));
+    assert!(script.contains("Join-Path $stageFull 'LICENSE'"));
+    // The docs the script copies exist.
+    for doc in ["README.windows.md", "USAGE.md"] {
+        assert!(windows_dir().join(doc).is_file(), "{doc} is missing");
+    }
+}
+
+#[test]
 fn ci_checks_the_icon_and_uploads_the_package() {
     let path = repo_path(".github/workflows/windows.yml");
     let workflow = fs::read_to_string(&path)

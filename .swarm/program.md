@@ -57,4 +57,5 @@ Goal: a Windows-native WYSIWYG Markdown editor that is the fastest WYSIWYG Markd
 | KU-win-033 | Command palette: pure registry, exhaustive dispatch, Ctrl+Shift+P | accepted (97d3c0e) |
 | KU-win-034 | Bring-up readiness packet: latency log, shell bench, claims template, BRING-UP rewrite | accepted (0002600) |
 | KU-win-035 | DirectWrite pure half: shape_styled seam, clusters_from_utf16, replay v2, fallback table | accepted (c928751) |
-| KU-win-036 | Overlay mouse interaction: shared row hit test, click/accept/cancel/wheel | accepted |
+| KU-win-036 | Overlay mouse interaction: shared row hit test, click/accept/cancel/wheel | accepted (ed24251) |
+| KU-win-037 | Docs + packaging truth + panic visibility + Custom theme fallback | accepted |

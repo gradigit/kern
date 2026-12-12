@@ -11,6 +11,10 @@
 //! and [`ThemeChoice::Custom`], whose palette the host installs
 //! ([`App::set_palette`](crate::App::set_palette)) - there is no theme editor
 //! yet, so custom colors are not part of the config file.
+//!
+//! `Custom` without an installed palette is not left undefined: it falls back
+//! to the dark palette ([`Palette::for_choice_with`]), and the settings sheet
+//! says so instead of silently painting some other theme's colors.
 
 use crate::paint::Color;
 
@@ -75,6 +79,8 @@ pub enum ThemeChoice {
     /// Maximum contrast (black background, white text, saturated highlights).
     HighContrast,
     /// A palette the host installed; not persisted yet (no theme editor).
+    ///
+    /// Without an installed palette it falls back to [`Palette::DARK`].
     Custom,
 }
 
@@ -192,18 +198,31 @@ impl Palette {
         }
     }
 
-    /// The palette of a theme choice.
+    /// The palette of a theme choice, ignoring any host-installed custom one.
     ///
     /// [`ThemeChoice::Custom`] has no palette of its own: there is no theme
-    /// editor yet, so it resolves to the light baseline. A host with a custom
-    /// palette installs it with [`App::set_palette`](crate::App::set_palette),
-    /// and the app keeps it when the choice is `Custom`.
+    /// editor yet, so it resolves to the defined fallback, [`Palette::DARK`].
+    /// A host with a custom palette installs it with
+    /// [`App::set_palette`](crate::App::set_palette), and
+    /// [`for_choice_with`](Self::for_choice_with) is what the app resolves.
     pub fn for_choice(choice: ThemeChoice) -> Self {
         match choice {
             ThemeChoice::Light => Self::LIGHT,
             ThemeChoice::Dark => Self::DARK,
             ThemeChoice::HighContrast => Self::HIGH_CONTRAST,
-            ThemeChoice::Custom => Self::LIGHT,
+            ThemeChoice::Custom => Self::DARK,
+        }
+    }
+
+    /// The palette of a theme choice with the host's palette, if installed.
+    ///
+    /// Only [`ThemeChoice::Custom`] can use `custom`; a built-in choice always
+    /// resolves to its own palette, so a stale installed palette can never
+    /// leak into Light, Dark or High Contrast.
+    pub fn for_choice_with(choice: ThemeChoice, custom: Option<Self>) -> Self {
+        match choice {
+            ThemeChoice::Custom => custom.unwrap_or_else(|| Self::for_choice(choice)),
+            _ => Self::for_choice(choice),
         }
     }
 
@@ -257,8 +276,37 @@ mod tests {
             Palette::for_choice(ThemeChoice::HighContrast),
             Palette::HIGH_CONTRAST
         );
-        // Custom has no stored colors yet: the light baseline.
-        assert_eq!(Palette::for_choice(ThemeChoice::Custom), Palette::LIGHT);
+        // Custom has no stored colors: the defined fallback is dark.
+        assert_eq!(Palette::for_choice(ThemeChoice::Custom), Palette::DARK);
+    }
+
+    #[test]
+    fn custom_resolves_its_installed_palette_or_the_dark_fallback() {
+        let custom = Palette {
+            background: Color::rgb(1, 2, 3),
+            ..Palette::LIGHT
+        };
+        assert_eq!(
+            Palette::for_choice_with(ThemeChoice::Custom, None),
+            Palette::DARK,
+            "no installed palette: the documented fallback"
+        );
+        assert_eq!(
+            Palette::for_choice_with(ThemeChoice::Custom, Some(custom)),
+            custom
+        );
+        // Built-in choices ignore an installed custom palette.
+        for (choice, expected) in [
+            (ThemeChoice::Light, Palette::LIGHT),
+            (ThemeChoice::Dark, Palette::DARK),
+            (ThemeChoice::HighContrast, Palette::HIGH_CONTRAST),
+        ] {
+            assert_eq!(
+                Palette::for_choice_with(choice, Some(custom)),
+                expected,
+                "{choice:?}"
+            );
+        }
     }
 
     #[test]

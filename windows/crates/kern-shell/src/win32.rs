@@ -109,6 +109,24 @@ const IDI_KERN: usize = 101;
 
 /// Entry point of the Windows binary: create the window and run the loop.
 pub fn run() {
+    // The release binary is a GUI-subsystem executable with no console: a
+    // panic must be recorded and shown instead of vanishing with the process.
+    // The hook runs this callback on a joined helper thread, so the modal
+    // box's message loop never re-enters `wndproc` while a `&mut Host` is live.
+    crate::panic_hook::install_panic_hook(crate::panic_hook::panic_log_path(), |summary| {
+        // SAFETY: a null owner window is allowed for a process-wide box, and
+        // `wide` returns NUL-terminated buffers that live until the call.
+        unsafe {
+            let text = wide(summary);
+            let caption = wide("Kern - fatal error");
+            MessageBoxW(
+                ptr::null_mut(),
+                text.as_ptr(),
+                caption.as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    });
     let path: Option<PathBuf> = std::env::args_os().nth(1).map(PathBuf::from);
     // SAFETY: this is the process entry point; every handle is checked and
     // the window procedure owns everything created here.
