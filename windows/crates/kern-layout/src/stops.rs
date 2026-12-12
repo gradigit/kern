@@ -88,6 +88,11 @@ impl Default for LineStops {
 }
 
 impl LineStops {
+    /// Diagnostic heap usage of the shared stop list.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.stops.capacity() * std::mem::size_of::<LineStop>()
+    }
+
     /// The stops of `line` over `atoms`, in the atoms' coordinate system.
     ///
     /// `source_base` and `display_base` are added to every offset, which lets

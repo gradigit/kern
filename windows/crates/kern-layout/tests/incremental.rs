@@ -54,7 +54,7 @@ fn random_edit(rng: &mut SplitMix64, index: &mut BlockIndex) {
     let block = &index.blocks()[rng.below(index.blocks().len())];
     let (start, end) = (block.range.start, block.range.end);
     let at = start + rng.below(end - start + 1);
-    match rng.below(8) {
+    match rng.below(9) {
         0 => index.apply_edit(at..at, "x"),
         1 => index.apply_edit(at..at, " "),
         2 => index.apply_edit(at..at, "\n"),
@@ -62,6 +62,14 @@ fn random_edit(rng: &mut SplitMix64, index: &mut BlockIndex) {
         4 => index.apply_edit(at..at, "**bold** "),
         5 => index.apply_edit(at..at, "[foo]: /url\n"),
         6 => index.apply_edit(at..at, "> "),
+        // Same-length replacement: char and byte deltas are zero, so the
+        // in-place fast path's window is as narrow as it gets. The alphabet
+        // includes definition syntax so a replacement can change the
+        // document's definitions without changing its length.
+        7 => {
+            let replacement = ['Z', '[', ']', ':', '*', '|', ' '][rng.below(7)];
+            index.apply_edit(at..(at + 1).min(end), &replacement.to_string());
+        }
         _ => index.apply_edit(at..(at + 5).min(end), ""),
     }
 }
@@ -962,4 +970,188 @@ fn non_finite_line_heights_are_out_of_contract() {
     // The engine still answers queries without panicking.
     assert_eq!(engine.layout().line_at_y(0.0), Some(0));
     assert!(engine.layout().viewport(0.0, 100.0).lines.start == 0);
+}
+
+/// The retained-memory accounting describes the slots it is computed from:
+/// nonzero, growing with the document, and covering the prefix arrays.
+#[test]
+fn memory_stats_account_for_the_retained_slots() {
+    let small = index("one\n\ntwo\n");
+    let large_text = "# heading\n\nparagraph with *emphasis* and `code`\n\n".repeat(50);
+    let large = index(&large_text);
+    let small_engine = LayoutEngine::new(&small, 80.0, MockMetrics::monospace());
+    let large_engine = LayoutEngine::new(&large, 80.0, MockMetrics::monospace());
+    let small_memory = small_engine.memory_stats();
+    let large_memory = large_engine.memory_stats();
+
+    assert!(small_memory.total() > 0);
+    assert!(
+        large_memory.total() > 4 * small_memory.total(),
+        "large {} vs small {}",
+        large_memory.total(),
+        small_memory.total()
+    );
+    // One prefix entry per block plus the sentinel, in both arrays.
+    assert!(large_memory.line_starts >= (large_engine.block_count() + 1) * 8);
+    assert!(large_memory.display_starts >= (large_engine.block_count() + 1) * 8);
+    // Every slot retains its source text and display map.
+    assert!(large_memory.slot_text > 0);
+    assert!(large_memory.slot_map_source > 0);
+    assert!(large_memory.slot_map_entries > 0);
+    assert!(large_memory.slot_lines > 0);
+    assert_eq!(large_memory.slot_atoms, 0, "no hit test warmed the atoms");
+
+    // A widget entry's boxed payload is part of the aggregate, not dropped.
+    let with_widget = index("before ![alt](pic.png) after\n");
+    let widget_engine = LayoutEngine::new(&with_widget, 80.0, MockMetrics::monospace());
+    let widget_memory = widget_engine.memory_stats();
+    assert!(
+        widget_memory.slot_map_widgets >= std::mem::size_of::<kern_core::WidgetKind>(),
+        "widget payload must be accounted: {widget_memory:?}"
+    );
+    assert!(
+        widget_memory.total() >= widget_memory.slot_map_widgets,
+        "total includes the widget payload"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Review repros (KU-win-039 repair round)
+// ---------------------------------------------------------------------------
+
+/// F-AR-001: an edit can leave a block's content hash unchanged while its
+/// source/char range moves. Every slot must still report its current range.
+#[test]
+fn an_edit_that_keeps_a_block_hash_still_updates_its_range() {
+    let mut index = index("\n\n```\n```\n```t\n```\ne");
+    let mut engine = LayoutEngine::new(&index, 1000.0, MockMetrics::monospace());
+    index.apply_edit(2..2, "\n```\n");
+    engine.sync(&index, 1000.0, Reveal::NONE);
+    for block in 0..engine.block_count() {
+        assert_eq!(
+            engine.layout().block_source_range(block),
+            index.block_byte_range(block),
+            "block {block} source range after the edit"
+        );
+    }
+    let mut rng = SplitMix64::new(0x39_0001);
+    let oracle = Layout::build(&index, 1000.0);
+    assert_view_matches(
+        &engine.layout(),
+        &oracle,
+        &mut rng,
+        "hash-stable moved block",
+    );
+}
+
+/// F-AR-002 / F-TR-001: a definitions-stamp change must invalidate every slot,
+/// even on a same-length edit whose changed window is narrow.
+#[test]
+fn a_definition_stamp_change_rebuilds_every_slot() {
+    let mut index = index("[foo]: /url\n\nplain text\n\nsee [foo] here\n\nmore\n");
+    let mut engine = LayoutEngine::new(&index, 200.0, MockMetrics::monospace());
+    let count = engine.block_count();
+    // Same length: no char and no byte delta, so nothing shifts.
+    index.apply_edit(0..6, "[boo]:");
+    let stats = engine.sync(&index, 200.0, Reveal::NONE);
+    assert!(stats.definitions_changed, "{stats:?}");
+    assert_eq!(stats.blocks_rebuilt, count, "{stats:?}");
+    assert_eq!(stats.blocks_reused, 0, "{stats:?}");
+    let mut rng = SplitMix64::new(0x39_0002);
+    let oracle = Layout::build(&index, 200.0);
+    assert_view_matches(
+        &engine.layout(),
+        &oracle,
+        &mut rng,
+        "definition label rename",
+    );
+    // The repair is complete: an idle sync is a no-op, it does not hide it.
+    let idle = engine.sync(&index, 200.0, Reveal::NONE);
+    assert!(idle.is_empty(), "{idle:?}");
+}
+
+/// F-VF-001: one edit can reparse a distant block while the block count and
+/// positional ids stay aligned (the block index documents id retention). Every
+/// slot outside the edit envelope must still be audited: a changed content
+/// hash forces a rebuild, and the repair is complete after one sync.
+#[test]
+fn a_distant_block_reparsed_by_one_edit_is_rebuilt() {
+    let mut index = index("``\n```\n```\n```\n");
+    let mut engine = LayoutEngine::new(&index, 24.0, MockMetrics::monospace());
+    index.apply_edit(1..1, "\n```\n");
+    let stats = engine.sync(&index, 24.0, Reveal::NONE);
+    assert!(stats.blocks_rebuilt >= 1, "{stats:?}");
+    let mut rng = SplitMix64::new(0x39_0003);
+    let oracle = Layout::build(&index, 24.0);
+    assert_view_matches(&engine.layout(), &oracle, &mut rng, "distant reparse");
+    // An idle sync is empty: the one sync repaired everything.
+    let idle = engine.sync(&index, 24.0, Reveal::NONE);
+    assert!(idle.is_empty(), "{idle:?}");
+}
+
+/// F-VF-004 (verifier fuzz seed 2452): an edit batch can reparse a block while
+/// a middle-map candidate's char range aligns but its byte shift does not. A
+/// delta-derived source range must never be retained when the rope disagrees
+/// (the general path is release-verified), and the view must equal a fresh
+/// layout after every sync.
+#[test]
+fn f_vf_004_seed_2452_matches_a_fresh_layout() {
+    let document = "[a]: /u \"title\"\na\r\nb\r\na\r\nb\r\n[multi\nline]: /m\na\r\nb\r\n\n```\ncode\n```\n```\ncode\n```\ntrailing   \nword trailing   ![image](pic.png) # heading \n[a]: /u \"title\"\nuse [a] and [missing] \nplain text `code` combining é - item é中🙂 \n";
+    let mut index = index(document);
+    let metrics = MockMetrics::monospace();
+    let mut width = 300.0f32;
+    let mut engine = LayoutEngine::new(&index, width, metrics);
+    let mut rng = SplitMix64::new(0x39_0004);
+    let mut check = |index: &BlockIndex,
+                     engine: &LayoutEngine<MockMetrics>,
+                     width: f32,
+                     reveal: Reveal,
+                     context: &str| {
+        let oracle = Layout::build_with_metrics_and_reveal(index, width, metrics, reveal);
+        assert_view_matches(&engine.layout(), &oracle, &mut rng, context);
+    };
+
+    index.apply_edit(62..65, "");
+    engine.sync(&index, width, Reveal::NONE);
+    check(&index, &engine, width, Reveal::NONE, "step 0");
+
+    index.apply_edit(112..112, "[b]: /v\n");
+    engine.sync(&index, width, Reveal::NONE);
+    check(&index, &engine, width, Reveal::NONE, "step 1");
+
+    index.apply_edit(36..36, "\n");
+    engine.sync(&index, width, Reveal::caret(67));
+    check(&index, &engine, width, Reveal::caret(67), "step 2");
+
+    index.apply_edit(44..45, "#");
+    engine.sync(&index, width, Reveal::caret(133));
+    check(&index, &engine, width, Reveal::caret(133), "step 3");
+
+    index.apply_edit(24..24, " ");
+    width = 97.0;
+    engine.sync(&index, width, Reveal::caret(65));
+    check(&index, &engine, width, Reveal::caret(65), "step 4");
+
+    index.apply_edit(41..43, "]: ");
+    engine.sync(&index, width, Reveal::caret(194));
+    check(&index, &engine, width, Reveal::caret(194), "step 5");
+
+    index.apply_edit(116..116, " ");
+    engine.sync(&index, width, Reveal::caret(8));
+    check(&index, &engine, width, Reveal::caret(8), "step 6");
+
+    index.apply_edit(69..69, "\n");
+    width = 300.0;
+    engine.sync(&index, width, Reveal::NONE);
+    check(
+        &index,
+        &engine,
+        width,
+        Reveal::NONE,
+        "step 7 (the failing sync)",
+    );
+
+    // The sync repaired everything: an idle re-sync is empty.
+    let idle = engine.sync(&index, width, Reveal::NONE);
+    assert!(idle.is_empty(), "{idle:?}");
 }

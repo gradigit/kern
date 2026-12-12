@@ -101,7 +101,15 @@ pub enum DisplayKind {
     /// Markdown syntax with zero display width (inline or block markers).
     Hidden,
     /// Atomic object: exactly one display unit (the `U+FFFC` placeholder).
-    Widget { node: usize, widget: WidgetKind },
+    ///
+    /// The widget payload is boxed: it carries owned strings, while the
+    /// overwhelming majority of entries are text or hidden runs. Inlining it
+    /// would size every entry for the rare widget (measured: most of the
+    /// engine's retained memory).
+    Widget {
+        node: usize,
+        widget: Box<WidgetKind>,
+    },
     /// One source line break (`\n` or `\r\n`). Its display width is the UTF-16
     /// length of its source when the break is visible and zero when hidden.
     LineBreak,
@@ -145,6 +153,27 @@ pub struct DisplayLine {
     /// Same as `content_source`, in display units.
     pub content_display: Range<usize>,
     pub break_kind: LineBreak,
+}
+
+/// Memory accounting of one [`DisplayMap`], in bytes of heap storage.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DisplayMapMemory {
+    /// The block source text kept by the map.
+    pub source: usize,
+    /// Entry vector capacity (the `DisplayEntry` structs themselves).
+    pub entries: usize,
+    /// Line vector capacity.
+    pub lines: usize,
+    /// Heap of the boxed widget payloads: each widget entry's `WidgetKind`
+    /// plus its owned strings (the `Box` pointer lives in `entries`).
+    pub widget_payload: usize,
+}
+
+impl DisplayMapMemory {
+    /// Total bytes.
+    pub fn total(&self) -> usize {
+        self.source + self.entries + self.lines + self.widget_payload
+    }
 }
 
 /// A block's source <-> display map.
@@ -311,7 +340,7 @@ impl DisplayMap {
                         display: display..end,
                         kind: DisplayKind::Widget {
                             node: *node,
-                            widget: widget.clone(),
+                            widget: Box::new(widget.clone()),
                         },
                     });
                     display = end;
@@ -346,6 +375,37 @@ impl DisplayMap {
     /// Number of display units the block occupies.
     pub fn display_len(&self) -> usize {
         self.display.end - self.display.start
+    }
+
+    /// Diagnostic heap accounting of the map's retained storage.
+    ///
+    /// Counts capacities, not lengths, and includes the boxed widget payloads
+    /// (their `WidgetKind` and owned strings) behind the entries.
+    pub fn memory_stats(&self) -> DisplayMapMemory {
+        let widget_payload = self
+            .entries
+            .iter()
+            .map(|entry| match &entry.kind {
+                DisplayKind::Widget { widget, .. } => {
+                    let WidgetKind::Image {
+                        destination,
+                        title,
+                        alt,
+                    } = widget.as_ref();
+                    std::mem::size_of::<WidgetKind>()
+                        + destination.capacity()
+                        + title.as_ref().map_or(0, |title| title.capacity())
+                        + alt.capacity()
+                }
+                _ => 0,
+            })
+            .sum();
+        DisplayMapMemory {
+            source: self.source.capacity(),
+            entries: self.entries.capacity() * std::mem::size_of::<DisplayEntry>(),
+            lines: self.lines.capacity() * std::mem::size_of::<DisplayLine>(),
+            widget_payload,
+        }
     }
 
     /// The entries, in source and display order.

@@ -141,7 +141,18 @@ impl DefinitionMap {
     }
 
     /// Collect definitions from `index`, attributing each to its block.
+    ///
+    /// Every definition contains the `]:` marker of its label line, inside one
+    /// block, so a document where no block carries it has no definitions and
+    /// skips the whole-document parse.
     pub fn from_index(index: &BlockIndex) -> Self {
+        if !index
+            .blocks()
+            .iter()
+            .any(|block| block.has_definition_marker())
+        {
+            return Self::new();
+        }
         let text = index.text_buffer().to_string();
         Self::build(&text, Some(index))
     }
@@ -226,6 +237,31 @@ impl DefinitionMap {
     /// Whether no label is defined.
     pub fn is_empty(&self) -> bool {
         self.definitions.is_empty()
+    }
+
+    /// Diagnostic heap accounting, in bytes: the span list, the label map's
+    /// per-entry storage and the definitions' owned strings.
+    ///
+    /// The `BTreeMap` node overhead is approximated by one entry's worth of
+    /// pointers per definition; this is a measurement aid, not an exact
+    /// allocator report.
+    pub fn heap_bytes(&self) -> usize {
+        let mut bytes = self.spans.capacity() * std::mem::size_of::<Range<usize>>();
+        bytes += self.definitions.len()
+            * (std::mem::size_of::<Definition>()
+                + std::mem::size_of::<UniCase<String>>()
+                + 2 * std::mem::size_of::<usize>());
+        for (label, definition) in &self.definitions {
+            // `UniCase<String>` exposes only the string view; its length is a
+            // lower bound on the string's capacity.
+            bytes += label.as_ref().len();
+            bytes += definition.destination.capacity();
+            bytes += definition
+                .title
+                .as_ref()
+                .map_or(0, |title| title.capacity());
+        }
+        bytes
     }
 
     /// Entries in normalized-label order.

@@ -794,6 +794,27 @@ impl AtomCache {
         self.lines.borrow_mut().clear();
         self.stops.borrow_mut().clear();
     }
+
+    /// Diagnostic heap usage of the cached atoms and stops.
+    ///
+    /// Counts each cached `Rc` payload's capacity at every holder: a payload
+    /// shared with a live consumer is attributed to this cache as well, so
+    /// the number is an upper bound on the cache's own retained bytes.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let lines = self.lines.borrow();
+        let mut bytes = lines.capacity()
+            * (std::mem::size_of::<usize>() + std::mem::size_of::<std::rc::Rc<Vec<Atom>>>());
+        for atoms in lines.values() {
+            bytes += atoms.capacity() * std::mem::size_of::<Atom>();
+        }
+        let stops = self.stops.borrow();
+        bytes += stops.capacity()
+            * (std::mem::size_of::<usize>() + std::mem::size_of::<crate::LineStops>());
+        for stop in stops.values() {
+            bytes += stop.heap_bytes();
+        }
+        bytes
+    }
 }
 
 /// Advance of `atom` at pen position `x` (tabs depend on the position).

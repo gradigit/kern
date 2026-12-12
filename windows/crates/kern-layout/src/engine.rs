@@ -361,6 +361,76 @@ impl SyncStats {
     }
 }
 
+/// Retained heap bytes of a [`LayoutEngine`] by owner, as reported by
+/// [`LayoutEngine::memory_stats`].
+///
+/// Every field is a capacity-based byte count (elements × element size), so it
+/// measures what the engine holds, not what it logically needs. `slots` covers
+/// the `Vec<BlockSlot>` itself; the per-slot heap contents are the fields
+/// below it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EngineMemory {
+    /// The slot vector (`BlockSlot` structs).
+    pub slots: usize,
+    /// Per-slot source text strings.
+    pub slot_text: usize,
+    /// Per-slot container stacks.
+    pub slot_containers: usize,
+    /// Per-slot display map source text (the block text again).
+    pub slot_map_source: usize,
+    /// Display map entries.
+    pub slot_map_entries: usize,
+    /// Boxed widget payloads behind the display map entries (the `WidgetKind`
+    /// heap and its strings).
+    pub slot_map_widgets: usize,
+    /// Display map lines.
+    pub slot_map_lines: usize,
+    /// Wrapped visual lines.
+    pub slot_lines: usize,
+    /// Cached atoms and stops (populated by hit testing).
+    pub slot_atoms: usize,
+    /// The block-height Fenwick tree plus its value array.
+    pub heights: usize,
+    /// Block start line prefix array.
+    pub line_starts: usize,
+    /// Block start display prefix array.
+    pub display_starts: usize,
+    /// Retained sync scratch buffers.
+    pub scratch: usize,
+    /// Inline cache entry count. Its bytes are shared with live parses and
+    /// are not included in [`total`](Self::total).
+    pub inline_cache_entries: usize,
+    /// Retained definition map storage, in bytes
+    /// ([`DefinitionMap::heap_bytes`]).
+    pub definitions: usize,
+    /// Definition spans retained by the engine's map (a count, not bytes).
+    pub definition_span_count: usize,
+}
+
+impl EngineMemory {
+    /// Total bytes of the accounted fields.
+    ///
+    /// `inline_cache_entries` is a count, not bytes: the cache's entries are
+    /// reference-counted parses shared with live consumers, so their storage
+    /// cannot be attributed to the engine alone.
+    pub fn total(&self) -> usize {
+        self.slots
+            + self.slot_text
+            + self.slot_containers
+            + self.slot_map_source
+            + self.slot_map_entries
+            + self.slot_map_widgets
+            + self.slot_map_lines
+            + self.slot_lines
+            + self.slot_atoms
+            + self.heights
+            + self.line_starts
+            + self.display_starts
+            + self.scratch
+            + self.definitions
+    }
+}
+
 /// A content-stable position: block id, block-relative source offset, x
 /// offset.
 ///
@@ -529,6 +599,9 @@ pub struct LayoutEngine<M: TextMetrics = MockMetrics> {
     text_bytes: usize,
     /// Reveal of the last sync, for the idle early-out.
     last_reveal: Reveal,
+    /// Slot positions whose reveal key is non-`None` at the last sync: the
+    /// only blocks a caret move can affect.
+    revealed: Vec<usize>,
     next_generation: u64,
     /// Scratch buffers, retained so a sync allocates nothing after the first:
     /// a fresh 16 MB of vectors per sync is milliseconds of page faults.
@@ -601,6 +674,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
             text_chars: 0,
             text_bytes: 0,
             last_reveal: Reveal::NONE,
+            revealed: Vec::new(),
             next_generation: 1,
             scratch_old: Vec::new(),
             scratch_heights: Vec::new(),
@@ -687,6 +761,45 @@ impl<M: TextMetrics> LayoutEngine<M> {
     /// changes exactly when the block was re-laid out.
     pub fn block_generation(&self, block: usize) -> Option<u64> {
         self.slots.get(block).map(|slot| slot.generation)
+    }
+
+    /// Diagnostic byte accounting of the engine's retained heap state.
+    ///
+    /// Counts container capacities (not just lengths) of everything the
+    /// engine keeps between syncs: slots (struct, text, display maps, wrapped
+    /// lines), the block-height prefix index, the line/display prefix arrays,
+    /// the scratch buffers and the retained definition map. The inline cache
+    /// is reported by entry count only: its entries are shared `Arc`s owned by
+    /// the cache. This is a measurement surface for memory benchmarks and
+    /// regression tests, not a layout input.
+    pub fn memory_stats(&self) -> EngineMemory {
+        let mut stats = EngineMemory {
+            slots: self.slots.capacity() * std::mem::size_of::<BlockSlot>(),
+            ..EngineMemory::default()
+        };
+        for slot in &self.slots {
+            stats.slot_text += slot.text.capacity();
+            stats.slot_containers += slot.containers.capacity() * std::mem::size_of::<Container>();
+            let map = slot.map.memory_stats();
+            stats.slot_map_source += map.source;
+            stats.slot_map_entries += map.entries;
+            stats.slot_map_widgets += map.widget_payload;
+            stats.slot_map_lines += map.lines;
+            stats.slot_lines += slot.lines.capacity() * std::mem::size_of::<SlotLine>();
+            stats.slot_atoms += slot.atoms.heap_bytes();
+        }
+        stats.heights = self.heights.values.capacity() * std::mem::size_of::<f64>()
+            + self.heights.tree.capacity() * std::mem::size_of::<f64>();
+        stats.line_starts = self.line_starts.capacity() * std::mem::size_of::<usize>();
+        stats.display_starts = self.display_starts.capacity() * std::mem::size_of::<usize>();
+        stats.scratch = self.scratch_old.capacity() * std::mem::size_of::<Option<BlockSlot>>()
+            + self.scratch_heights.capacity() * std::mem::size_of::<f64>()
+            + self.scratch_candidates.capacity() * std::mem::size_of::<Option<usize>>()
+            + self.scratch_flags.capacity() * std::mem::size_of::<bool>();
+        stats.inline_cache_entries = self.inline_cache.len();
+        stats.definitions = self.definitions.heap_bytes();
+        stats.definition_span_count = self.definitions.spans().len();
+        stats
     }
 
     /// The current layout, materialized lazily.
@@ -830,12 +943,13 @@ impl<M: TextMetrics> LayoutEngine<M> {
 
         // Idle early-out: same request, same text sizes and every block
         // unchanged in place. The scan is O(n) but allocation- and
-        // measurement-free, unlike the full path below.
-        if external_is_current
+        // measurement-free, unlike the full path below. Its result is kept:
+        // a reveal-only sync may take the in-place fast path when no block
+        // changed.
+        let blocks_unchanged = external_is_current
             && !self.metrics_dirty
             && !self.inset_dirty
             && width == self.width
-            && reveal == self.last_reveal
             && text_chars == self.text_chars
             && text_bytes == self.text_bytes
             && new_len == self.slots.len()
@@ -843,8 +957,8 @@ impl<M: TextMetrics> LayoutEngine<M> {
                 slot.id == block.id
                     && slot.content_hash == block.content_hash
                     && slot.char_range == block.range
-            })
-        {
+            });
+        if blocks_unchanged && reveal == self.last_reveal {
             let lines = self.line_count();
             return SyncStats {
                 blocks_total: new_len,
@@ -869,42 +983,28 @@ impl<M: TextMetrics> LayoutEngine<M> {
         // The wrap width of the content column: the full width stays the
         // engine's coordinate space, only wrapping shrinks.
         let wrap_width = content_width(width, self.inset);
+        let old_reveal = self.last_reveal;
         self.last_reveal = reveal;
 
         let old_len = self.slots.len();
         stats.blocks_total = new_len;
         stats.lines_before = self.line_count();
 
-        let mut old_slots = std::mem::take(&mut self.scratch_old);
-        old_slots.clear();
-        let mut new_slots = std::mem::take(&mut self.slots);
-        old_slots.extend(new_slots.drain(..).map(Some));
-
         // Common prefix/suffix by id: local edits leave almost everything
         // positionally aligned, so only the middle needs an id lookup.
         let mut prefix = 0;
-        while prefix < old_len.min(new_len)
-            && old_slots[prefix].as_ref().map(|slot| slot.id) == Some(new_blocks[prefix].id)
-        {
+        while prefix < old_len.min(new_len) && self.slots[prefix].id == new_blocks[prefix].id {
             prefix += 1;
         }
         let mut suffix = 0;
         while suffix < old_len.min(new_len) - prefix
-            && old_slots[old_len - 1 - suffix].as_ref().map(|slot| slot.id)
-                == Some(new_blocks[new_len - 1 - suffix].id)
+            && self.slots[old_len - 1 - suffix].id == new_blocks[new_len - 1 - suffix].id
         {
             suffix += 1;
         }
         let mut middle: HashMap<u64, usize> = HashMap::new();
-        for (old_position, slot) in old_slots
-            .iter()
-            .enumerate()
-            .take(old_len - suffix)
-            .skip(prefix)
-        {
-            if let Some(slot) = slot {
-                middle.insert(slot.id, old_position);
-            }
+        for old_position in prefix..old_len - suffix {
+            middle.insert(self.slots[old_position].id, old_position);
         }
         // Old slot index per new block, before any key check.
         let mut candidates = std::mem::take(&mut self.scratch_candidates);
@@ -932,26 +1032,394 @@ impl<M: TextMetrics> LayoutEngine<M> {
         let use_deltas = char_delta != 0 || byte_delta == 0;
         let mut first_changed = prefix;
         for (position, block) in new_blocks.iter().enumerate().take(prefix) {
-            if old_slots[position].as_ref().map(|slot| slot.content_hash)
-                != Some(block.content_hash)
-            {
+            if self.slots[position].content_hash != block.content_hash {
                 first_changed = position;
                 break;
             }
         }
+        // Fast path: the block count is unchanged, every block maps to its
+        // own position, and nothing can have moved - either no edit happened
+        // (a reveal move) or one edit of exactly the same char and byte length
+        // did. Then no slot's source or char range can shift, so the slots are
+        // updated in place: only the blocks whose reuse key changed are
+        // rebuilt, and the prefix arrays are re-derived from the first change.
+        // Every block outside the window is audited first. Any length-changing
+        // edit takes the general path below.
+        let revision_delta = index.revision().wrapping_sub(self.last_revision);
+        let single_edit = revision_delta == 1 && index.last_edit().is_some();
+        let identity = new_len == old_len
+            && self.heights.len() == new_len
+            && candidates
+                .iter()
+                .enumerate()
+                .all(|(position, candidate)| *candidate == Some(position));
+        let no_shift = (revision_delta == 0 && blocks_unchanged)
+            || (single_edit && char_delta == 0 && byte_delta == 0);
+        if identity && no_shift {
+            // A width, inset or metrics change re-wraps every block.
+            let wrapping_changed =
+                stats.width_changed || stats.inset_changed || stats.metrics_changed;
+            let mut window_start = if wrapping_changed { 0 } else { new_len };
+            let mut window_end = if wrapping_changed { new_len } else { 0 };
+            let expand = |low: usize, high: usize, start: &mut usize, end: &mut usize| {
+                *start = (*start).min(low);
+                *end = (*end).max(high.min(new_len));
+            };
+            // Window of blocks the edit can touch. Every slot range is still
+            // the previous sync's here, so these binary searches are exact.
+            // One neighbour on each side is included for safety at block
+            // boundaries.
+            if single_edit {
+                let edit = index.last_edit().expect("single edit has an envelope");
+                let low = self
+                    .slots
+                    .partition_point(|slot| slot.char_range.start <= edit.char_range.start)
+                    .saturating_sub(1)
+                    .saturating_sub(1);
+                let high = self
+                    .slots
+                    .partition_point(|slot| slot.char_range.start <= edit.char_range.end)
+                    .min(new_len.saturating_sub(1));
+                expand(low, high + 1, &mut window_start, &mut window_end);
+            }
+
+            // A definition-relevant block in the window may change the
+            // definition context. The fold is order-dependent, so it is
+            // recomputed exactly when that may have happened; blocks outside
+            // the window keep their (id, content hash).
+            let mut relevant = false;
+            for (position, block) in new_blocks
+                .iter()
+                .enumerate()
+                .take(window_end)
+                .skip(window_start.min(window_end))
+            {
+                let slot = &self.slots[position];
+                let same = slot.id == block.id && slot.content_hash == block.content_hash;
+                if slot.affects_definitions
+                    || (!same
+                        && may_affect_definitions(&index.text_buffer().slice(block.range.clone())))
+                {
+                    relevant = true;
+                    break;
+                }
+            }
+            let context_stamp = if relevant {
+                let mut stamp = FNV_OFFSET;
+                for (position, block) in new_blocks.iter().enumerate() {
+                    let slot = &self.slots[position];
+                    let flag = if slot.id == block.id && slot.content_hash == block.content_hash {
+                        slot.affects_definitions
+                    } else {
+                        may_affect_definitions(&index.text_buffer().slice(block.range.clone()))
+                    };
+                    if flag {
+                        stamp = fold_u64(stamp, block.id);
+                        stamp = fold_u64(stamp, block.content_hash);
+                    }
+                }
+                stamp
+            } else {
+                // Nothing in the window can change it.
+                self.definitions_context
+            };
+            let external_differs =
+                external_definitions.is_some_and(|external| *external != self.definitions);
+            let (definitions_stamp, definitions_changed) =
+                self.reconcile_definitions(index, context_stamp, external_definitions);
+            stats.definitions_changed = definitions_changed;
+            self.last_revision = index.revision();
+            if definitions_changed || external_differs {
+                // A slot's map was decorated against the old definitions map:
+                // re-key and rebuild every block (the reuse key embeds the
+                // global stamp).
+                window_start = 0;
+                window_end = new_len;
+            }
+
+            let definition_spans = self.definitions.spans();
+            // Audit every slot: a slot may be reused only when it still
+            // matches its block - identity, content, reveal key and the
+            // definitions stamp. One edit can restructure blocks far from its
+            // envelope (a fence opener swallowing lines, a list re-engaging)
+            // while the block count and positional ids stay aligned, so the
+            // envelope alone is not a bound on what changed. This O(n) pass
+            // is; anything that fails it is pulled into the window and
+            // re-keyed below. Outside the window the expected reveal key is
+            // `None` (the caret blocks are expanded into the window later).
+            let mut mismatched: Option<(usize, usize)> = None;
+            for (position, block) in new_blocks.iter().enumerate() {
+                if window_start <= position && position < window_end {
+                    continue;
+                }
+                let slot = &self.slots[position];
+                let matches = slot.id == block.id
+                    && slot.content_hash == block.content_hash
+                    && slot.definitions_stamp == definitions_stamp
+                    && slot.reveal_key.is_none();
+                if !matches {
+                    mismatched = Some(match mismatched {
+                        Some((low, high)) => (low.min(position), high.max(position)),
+                        None => (position, position),
+                    });
+                }
+            }
+            if let Some((low, high)) = mismatched {
+                window_start = window_start.min(low);
+                window_end = window_end.max(high + 1);
+            }
+
+            // The definition-overlap key is block-relative, but a span
+            // before the block can shift differently than the block itself
+            // (the edit sits between them) while the map's stamp - position
+            // free - stays equal. With definitions present, compare it per
+            // slot against the now-current source and widen on mismatch.
+            if !definition_spans.is_empty() {
+                for position in 0..new_len {
+                    if window_start <= position && position < window_end {
+                        continue;
+                    }
+                    let slot = &self.slots[position];
+                    if definition_overlap(definition_spans, &slot.source) != slot.definition_overlap
+                    {
+                        window_start = window_start.min(position);
+                        window_end = window_end.max(position + 1);
+                    }
+                }
+            }
+
+            // Expand the window with the blocks containing either caret (the
+            // closed interval: both neighbours at a shared boundary, plus one
+            // for safety) and the blocks that carried a reveal key at the last
+            // sync. Ranges are current outside the window now.
+            if new_len > 0 {
+                for caret in [old_reveal.caret, reveal.caret].into_iter().flatten() {
+                    let char_offset = index.text_buffer().byte_to_char(caret.min(text_bytes));
+                    let position = new_blocks
+                        .partition_point(|block| block.range.start <= char_offset)
+                        .saturating_sub(1)
+                        .min(new_len - 1);
+                    expand(
+                        position.saturating_sub(1),
+                        position + 2,
+                        &mut window_start,
+                        &mut window_end,
+                    );
+                }
+            }
+            for &position in &self.revealed {
+                if position < new_len {
+                    expand(
+                        position.saturating_sub(1),
+                        position + 2,
+                        &mut window_start,
+                        &mut window_end,
+                    );
+                }
+            }
+
+            let mut next_generation = self.next_generation;
+            let mut first_dirty: Option<usize> = None;
+            // One changed block whose line and display counts did not move
+            // leaves both prefix arrays untouched; anything else re-derives
+            // the tail from the first change.
+            let mut line_delta: isize = 0;
+            let mut display_delta: isize = 0;
+            let mut dirty_count = 0usize;
+            for (position, block) in new_blocks
+                .iter()
+                .enumerate()
+                .take(window_end)
+                .skip(window_start)
+            {
+                let source =
+                    if position < first_changed && self.slots[position].char_range == block.range {
+                        // Provably before every edit: nothing moved.
+                        self.slots[position].source.clone()
+                    } else {
+                        index
+                            .block_byte_range(position)
+                            .expect("an indexed block has a byte range")
+                    };
+                debug_assert_eq!(
+                    source,
+                    index
+                        .block_byte_range(position)
+                        .expect("an indexed block has a byte range"),
+                    "derived byte range must equal the rope's"
+                );
+                let key = reveal_key(&source, text_bytes, reveal);
+                // An unaffected block decorates identically under any reveal;
+                // pass the raw caret only where it can matter.
+                let effective_reveal = if key.is_some() { reveal } else { Reveal::NONE };
+                let same_content = self.slots[position].id == block.id
+                    && self.slots[position].content_hash == block.content_hash;
+                // The overlap is relative to the block start, so it only
+                // changes when the block's content does: a shift moves the
+                // block and the spans together.
+                let overlap = if same_content {
+                    self.slots[position].definition_overlap
+                } else {
+                    definition_overlap(definition_spans, &source)
+                };
+                let key_matches = same_content
+                    && self.slots[position].reveal_key == key
+                    && self.slots[position].definitions_stamp == definitions_stamp
+                    && self.slots[position].definition_overlap == overlap
+                    && self.slots[position].leaf == block.leaf
+                    && self.slots[position].containers.as_slice() == block.container_path();
+                if key_matches
+                    && !stats.width_changed
+                    && !stats.inset_changed
+                    && !stats.metrics_changed
+                {
+                    let slot = &mut self.slots[position];
+                    slot.source = source;
+                    slot.char_range = block.range.clone();
+                    slot.reveal_key = key;
+                    slot.definitions_stamp = definitions_stamp;
+                    slot.definition_overlap = overlap;
+                } else if key_matches {
+                    // Width or metrics change: the display map does not
+                    // depend on either, only the wrapped lines do.
+                    stats.blocks_rewrapped += 1;
+                    let lines_before = self.slots[position].lines.len();
+                    stats.lines_removed += lines_before;
+                    let lines = {
+                        let slot = &self.slots[position];
+                        slot_lines(
+                            &slot.map,
+                            &slot.text,
+                            &self.metrics,
+                            wrap_width,
+                            self.metrics.line_height(),
+                            self.metrics.ascent(),
+                            ShapeStyle::from_block(slot.leaf),
+                        )
+                    };
+                    let slot = &mut self.slots[position];
+                    slot.atoms.clear();
+                    slot.lines = lines;
+                    slot.height = slot_height(&slot.lines);
+                    slot.generation = next_generation;
+                    next_generation += 1;
+                    slot.source = source;
+                    slot.char_range = block.range.clone();
+                    slot.reveal_key = key;
+                    slot.definitions_stamp = definitions_stamp;
+                    slot.definition_overlap = overlap;
+                    stats.lines_inserted += slot.lines.len();
+                    line_delta += slot.lines.len() as isize - lines_before as isize;
+                    let height = slot.height;
+                    self.heights.update(position, height);
+                    stats.summary_updates += 1;
+                    first_dirty.get_or_insert(position);
+                    dirty_count += 1;
+                } else {
+                    stats.blocks_rebuilt += 1;
+                    let old_lines = self.slots[position].lines.len();
+                    let old_display = self.slots[position].map.display_len();
+                    stats.lines_removed += old_lines;
+                    let new_slot = build_slot(
+                        &mut self.inline_cache,
+                        index,
+                        position,
+                        &source,
+                        effective_reveal,
+                        key,
+                        definitions_stamp,
+                        if same_content {
+                            self.slots[position].affects_definitions
+                        } else {
+                            may_affect_definitions(&index.text_buffer().slice(block.range.clone()))
+                        },
+                        overlap,
+                        &self.definitions,
+                        &self.metrics,
+                        wrap_width,
+                        &mut next_generation,
+                        &mut stats,
+                    );
+                    line_delta += new_slot.lines.len() as isize - old_lines as isize;
+                    display_delta += new_slot.map.display_len() as isize - old_display as isize;
+                    self.heights.update(position, new_slot.height);
+                    stats.summary_updates += 1;
+                    self.slots[position] = new_slot;
+                    first_dirty.get_or_insert(position);
+                    dirty_count += 1;
+                }
+            }
+            self.next_generation = next_generation;
+            if let Some(first) =
+                first_dirty.filter(|_| line_delta != 0 || display_delta != 0 || dirty_count > 1)
+            {
+                let mut lines = self.line_starts[first];
+                let mut display = self.display_starts[first];
+                for position in first..new_len {
+                    lines += self.slots[position].lines.len();
+                    self.line_starts[position + 1] = lines;
+                    display += self.slots[position].map.display_len();
+                    self.display_starts[position + 1] = display;
+                }
+            }
+            // Re-record the blocks carrying a reveal key: every stale one was
+            // in the window, so the window is the complete new set.
+            self.revealed.clear();
+            for (position, slot) in self
+                .slots
+                .iter()
+                .enumerate()
+                .take(window_end)
+                .skip(window_start)
+            {
+                if slot.reveal_key.is_some() {
+                    self.revealed.push(position);
+                }
+            }
+            // Every block maps to itself, so nothing was inserted or removed:
+            // the untouched blocks are the complement of the changed ones.
+            stats.blocks_reused = new_len - stats.blocks_rewrapped - stats.blocks_rebuilt;
+            stats.lines_reused = stats.lines_before - stats.lines_removed;
+            stats.lines_after = stats.lines_reused + stats.lines_inserted;
+            debug_assert!(
+                self.slots
+                    .iter()
+                    .zip(new_blocks)
+                    .all(|(slot, block)| slot.char_range == block.range),
+                "every slot range matches its block after sync"
+            );
+            debug_assert_eq!(
+                stats.lines_before,
+                stats.lines_reused + stats.lines_removed,
+                "line accounting before"
+            );
+            debug_assert_eq!(
+                self.line_starts.last().copied().unwrap_or(0),
+                stats.lines_after,
+                "line prefix matches the slots"
+            );
+            self.scratch_candidates = candidates;
+            return stats;
+        }
+
+        // First block after the last content change, bounded by the
+        // id-aligned suffix: the byte-delta shortcut below must never apply to
+        // a block that moved, which a whole-document hash scan cannot tell
+        // (verification F-VF-004).
         let mut after_start = new_len - suffix;
         for offset in 0..suffix {
             let position = new_len - 1 - offset;
             let old_position = old_len - 1 - offset;
-            if old_slots[old_position]
-                .as_ref()
-                .map(|slot| slot.content_hash)
-                != Some(new_blocks[position].content_hash)
-            {
+            if self.slots[old_position].content_hash != new_blocks[position].content_hash {
                 after_start = position + 1;
                 break;
             }
         }
+
+        let mut old_slots = std::mem::take(&mut self.scratch_old);
+        old_slots.clear();
+        let mut new_slots = std::mem::take(&mut self.slots);
+        old_slots.extend(new_slots.drain(..).map(Some));
 
         // Definition context: fold (id, content hash) over every block that may
         // hold a definition. The marker flag is kept on the slot while content
@@ -975,46 +1443,9 @@ impl<M: TextMetrics> LayoutEngine<M> {
             }
             definition_flags.push(flag);
         }
-        if context_stamp != self.definitions_context {
-            // The definition context changed: rebuild the retained map (and
-            // with it the stamp slots key on).
-            self.definitions = if context_stamp == FNV_OFFSET {
-                DefinitionMap::new()
-            } else {
-                index.definitions().clone()
-            };
-        } else if let Some(external) = external_definitions {
-            // The caller keeps this map rebased against the document; mirror
-            // it (only when it differs) so a later plain sync starts from the
-            // same state.
-            if *external != self.definitions {
-                self.definitions = external.clone();
-            }
-        } else if index.revision() != self.last_revision {
-            // Plain sync after an edit: keep the retained map in current
-            // coordinates. Only one edit with a known, non-structural envelope
-            // can be rebased exactly; several edits or an edit carrying a line
-            // break may have restructured blocks anywhere, so refresh.
-            let rebased = index.revision() == self.last_revision.wrapping_add(1)
-                && index.last_edit().is_some_and(|edit| {
-                    if edit.changes_line_structure() {
-                        return false;
-                    }
-                    let delta = edit.delta();
-                    self.definitions.rebase(edit.byte_range.clone(), delta)
-                });
-            if !rebased {
-                self.definitions = if context_stamp == FNV_OFFSET {
-                    DefinitionMap::new()
-                } else {
-                    index.definitions().clone()
-                };
-            }
-        }
-        self.definitions_context = context_stamp;
-        let definitions_stamp = definitions_map_stamp(&self.definitions);
-        stats.definitions_changed = definitions_stamp != self.definitions_stamp;
-        self.definitions_stamp = definitions_stamp;
+        let (definitions_stamp, definitions_changed) =
+            self.reconcile_definitions(index, context_stamp, external_definitions);
+        stats.definitions_changed = definitions_changed;
         self.last_revision = index.revision();
 
         let mut heights = std::mem::take(&mut self.scratch_heights);
@@ -1045,15 +1476,18 @@ impl<M: TextMetrics> LayoutEngine<M> {
                         && slot.char_range.end.checked_add_signed(char_delta)
                             == Some(block.range.end) =>
                 {
-                    // Provably after every edit: exactly the deltas away.
+                    // A shortcut, never a source of truth: the rope's range is
+                    // authoritative and is used whenever the deltas disagree,
+                    // in release builds too (verification F-VF-004).
+                    let actual = index
+                        .block_byte_range(position)
+                        .expect("an indexed block has a byte range");
                     match (
                         slot.source.start.checked_add_signed(byte_delta),
                         slot.source.end.checked_add_signed(byte_delta),
                     ) {
-                        (Some(start), Some(end)) => start..end,
-                        _ => index
-                            .block_byte_range(position)
-                            .expect("an indexed block has a byte range"),
+                        (Some(start), Some(end)) if (start..end) == actual => start..end,
+                        _ => actual,
                     }
                 }
                 // The block holding the edit, one that moved across it, or an
@@ -1174,6 +1608,14 @@ impl<M: TextMetrics> LayoutEngine<M> {
 
         self.next_generation = next_generation;
         self.slots = new_slots;
+        self.revealed.clear();
+        self.revealed.extend(
+            self.slots
+                .iter()
+                .enumerate()
+                .filter(|(_, slot)| slot.reveal_key.is_some())
+                .map(|(position, _)| position),
+        );
         stats.lines_after = self.slots.iter().map(|slot| slot.lines.len()).sum();
         debug_assert_eq!(
             stats.lines_before,
@@ -1214,6 +1656,63 @@ impl<M: TextMetrics> LayoutEngine<M> {
         self.scratch_candidates = candidates;
         self.scratch_flags = definition_flags;
         stats
+    }
+
+    /// Reconcile the retained definition map with the document and return the
+    /// new `(stamp, changed)`.
+    ///
+    /// `context_stamp` is the fold over every block that may hold a definition
+    /// (see [`definition_context_stamp`]). The map is rebuilt only when that
+    /// context changed, mirrored from a caller-supplied map when one is given,
+    /// and otherwise kept in current coordinates by rebasing it across a single
+    /// non-structural edit (or refreshed when that is not possible).
+    fn reconcile_definitions(
+        &mut self,
+        index: &BlockIndex,
+        context_stamp: u64,
+        external_definitions: Option<&DefinitionMap>,
+    ) -> (u64, bool) {
+        if context_stamp != self.definitions_context {
+            // The definition context changed: rebuild the retained map (and
+            // with it the stamp slots key on).
+            self.definitions = if context_stamp == FNV_OFFSET {
+                DefinitionMap::new()
+            } else {
+                index.definitions().clone()
+            };
+        } else if let Some(external) = external_definitions {
+            // The caller keeps this map rebased against the document; mirror
+            // it (only when it differs) so a later plain sync starts from the
+            // same state.
+            if *external != self.definitions {
+                self.definitions = external.clone();
+            }
+        } else if index.revision() != self.last_revision {
+            // Plain sync after an edit: keep the retained map in current
+            // coordinates. Only one edit with a known, non-structural envelope
+            // can be rebased exactly; several edits or an edit carrying a line
+            // break may have restructured blocks anywhere, so refresh.
+            let rebased = index.revision() == self.last_revision.wrapping_add(1)
+                && index.last_edit().is_some_and(|edit| {
+                    if edit.changes_line_structure() {
+                        return false;
+                    }
+                    let delta = edit.delta();
+                    self.definitions.rebase(edit.byte_range.clone(), delta)
+                });
+            if !rebased {
+                self.definitions = if context_stamp == FNV_OFFSET {
+                    DefinitionMap::new()
+                } else {
+                    index.definitions().clone()
+                };
+            }
+        }
+        self.definitions_context = context_stamp;
+        let definitions_stamp = definitions_map_stamp(&self.definitions);
+        let changed = definitions_stamp != self.definitions_stamp;
+        self.definitions_stamp = definitions_stamp;
+        (definitions_stamp, changed)
     }
 }
 

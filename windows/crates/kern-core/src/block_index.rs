@@ -18,14 +18,18 @@
 //! # Incremental reparse
 //!
 //! [`BlockIndex::apply_edit`] applies the edit to the rope, then rescans from
-//! the start of the block that contained the edit with that block's container
-//! stack as the initial state. The scan stops at the first line whose
-//! container stack equals the stack the old index recorded at the
-//! corresponding source offset ("container-stack convergence"): from there on
-//! the old parse is deterministic and can be reused verbatim. Everything
-//! between is reparsed, so an edit can open or close fences, promote or demote
-//! setext headings, start or end tables and change list nesting without
-//! special cases.
+//! the nearest resume checkpoint at or before the edit: a complete scanner
+//! snapshot (container stack, open leaf, open block, paragraph scratch) taken
+//! every [`CHECKPOINT_INTERVAL`] blocks, with every position stored relative
+//! to its line so it stays exact when later text changes length. The scan
+//! stops at the first line where the parser state matches the old index
+//! again: either a clean line boundary whose container stack equals the old
+//! block's ("container-stack convergence"), or a checkpoint sitting exactly
+//! at an old block's first line whose full stored state equals the scanner's.
+//! From there on the old parse is deterministic and can be reused verbatim.
+//! Everything between is reparsed, so an edit can open or close fences,
+//! promote or demote setext headings, start or end tables and change list
+//! nesting without special cases.
 //!
 //! The invariant this module is built around is
 //! `incremental blocks == full_parse blocks` after every edit; the tests
@@ -107,6 +111,13 @@ pub struct Block {
     pub content_hash: u64,
     /// Container stack at the block's first line (outermost first).
     containers: Vec<Container>,
+    /// The source slice contains `]:`, the closing marker of a reference
+    /// definition.
+    ///
+    /// Cached at block construction so a whole-document definition map build
+    /// can prove there is nothing to parse in one cheap pass: every
+    /// definition contains `]:` in a single line, hence inside one block.
+    has_definition_marker: bool,
 }
 
 impl Block {
@@ -116,6 +127,11 @@ impl Block {
     /// inside a blockquote.
     pub fn container_path(&self) -> &[Container] {
         &self.containers
+    }
+
+    /// Whether the block's source contains `]:` (see the field docs).
+    pub(crate) fn has_definition_marker(&self) -> bool {
+        self.has_definition_marker
     }
 }
 
@@ -164,6 +180,15 @@ pub struct BlockIndex {
     /// Whether each block's start boundary is fully described by its
     /// container path, parallel to `blocks`.
     convergeable: Vec<bool>,
+    /// Parser state at every [`CHECKPOINT_INTERVAL`]-th block, parallel to
+    /// `blocks`.
+    ///
+    /// A checkpoint is a complete scanner snapshot at a line start, with
+    /// positions relative to that line. The state is a function of the text
+    /// before the line, so it stays exact when an edit happens after it: an
+    /// incremental reparse can resume from the nearest checkpoint at or before
+    /// the edit instead of walking back to a blank-line boundary.
+    checkpoints: Vec<Option<Box<ResumeState>>>,
     next_id: u64,
     /// Document-scoped reference definitions, built on first use and dropped
     /// by every edit. `None` until [`BlockIndex::definitions`] is called.
@@ -174,16 +199,24 @@ pub struct BlockIndex {
     last_edit: Option<Edit>,
 }
 
+/// Blocks between two resume checkpoints.
+///
+/// One checkpoint per interval bounds the work of an edit to
+/// `CHECKPOINT_INTERVAL` blocks on each side while costing one boxed
+/// [`ResumeState`] per interval (a few dozen bytes each).
+const CHECKPOINT_INTERVAL: usize = 32;
+
 impl BlockIndex {
     /// Build an index over `text`.
     pub fn new(text: &str) -> Self {
         let buffer = TextBuffer::from_text(text);
-        let (blocks, convergeable) = full_scan(&buffer);
+        let (blocks, convergeable, checkpoints) = full_scan(&buffer);
         let next_id = blocks.len() as u64;
         Self {
             buffer,
             blocks,
             convergeable,
+            checkpoints,
             next_id,
             definitions: OnceLock::new(),
             revision: 0,
@@ -274,6 +307,12 @@ impl BlockIndex {
     /// line is blank, and the last block before it is not a construct that
     /// survives a blank line: a list stays open across blanks and indented
     /// code continues when the next line is indented again.
+    ///
+    /// Kept for diagnostics: the incremental reparse resumes at any
+    /// `convergeable` block start (a clean line boundary whose state is
+    /// exactly its container path), which is the exact condition rather than
+    /// this conservative heuristic.
+    #[allow(dead_code)]
     fn is_safe_boundary(&self, idx: usize) -> bool {
         if !self.blocks[idx].container_path().is_empty() {
             return false;
@@ -308,10 +347,10 @@ impl BlockIndex {
     /// Afterwards the index is indistinguishable from a fresh
     /// [`BlockIndex::new`] over the edited text, except for block ids.
     ///
-    /// Work is proportional to the region between the last safe boundary
-    /// before the edit and the convergence point. A document with no safe
-    /// boundaries (for example one long list with no blank lines) degenerates
-    /// to a full rescan, so a single edit can cost about as much as rebuilding
+    /// Work is proportional to the region between the last clean parser
+    /// boundary before the edit and the convergence point. A document with no
+    /// clean boundaries (for example one long lazy paragraph) degenerates to
+    /// a full rescan, so a single edit can cost about as much as rebuilding
     /// the index.
     pub fn apply_edit(&mut self, range: Range<usize>, replacement: &str) {
         let len = self.buffer.len_chars();
@@ -324,26 +363,38 @@ impl BlockIndex {
         let byte_range = self.buffer.char_to_byte(start)..self.buffer.char_to_byte(end);
 
         // Reparse from the block containing the edit start, expanded
-        // backwards to a boundary no edit at or after it can affect. A block
-        // start with an empty container stack right after a blank line is
-        // such a boundary: the blank line ends paragraphs, tables, lists and
-        // quotes, and a fence/HTML block would have swallowed it instead of
-        // ending there. Without one, the document start is the boundary.
+        // backwards to the nearest resume checkpoint at or before the edit:
+        // the snapshot stored there is a function of the text before its line,
+        // which the edit does not touch, so the scan can resume from it and
+        // reproduce everything after exactly. A checkpoint after the edit
+        // offset cannot be used (it would skip the edit). With no checkpoint
+        // the document start is the boundary.
         let mut from_idx = self
             .blocks
             .partition_point(|block| block.range.start <= start)
             .saturating_sub(1);
-        while from_idx > 0 && !self.is_safe_boundary(from_idx) {
+        let checkpoint_line = |index: usize, checkpoint: &ResumeState| {
+            self.blocks[index]
+                .range
+                .start
+                .saturating_add(checkpoint.line_back)
+        };
+        while from_idx > 0
+            && !self.checkpoints[from_idx]
+                .as_ref()
+                .is_some_and(|checkpoint| checkpoint_line(from_idx, checkpoint) <= start)
+        {
             from_idx -= 1;
         }
-        let (from_line, initial_containers) = if from_idx > 0 {
-            let block = &self.blocks[from_idx];
+        let (from_line, resume_state) = if from_idx > 0 {
+            let checkpoint = self.checkpoints[from_idx].as_ref().expect("checked above");
             (
-                self.buffer.char_to_line(block.range.start),
-                block.container_path().to_vec(),
+                self.buffer
+                    .char_to_line(checkpoint_line(from_idx, checkpoint)),
+                Some((**checkpoint).clone()),
             )
         } else {
-            (0, Vec::new())
+            (0, None)
         };
 
         self.buffer.remove(start..end);
@@ -352,14 +403,30 @@ impl BlockIndex {
 
         // Scan forward until the parser state matches the old index at the
         // corresponding source offset; the rest of the document is unchanged.
-        // The stop check only fires at a clean line boundary (no open block,
-        // no open leaf), and only reuses an old block whose own boundary state
-        // is fully known, so equal container stacks mean equal full state.
+        // Two rules accept a stop:
+        //
+        // - a clean line boundary (no open block, no open leaf) at an old
+        //   block start whose own boundary state is fully known, so equal
+        //   container stacks mean equal full state;
+        // - a resume checkpoint whose complete stored state equals the
+        //   scanner's, at an old block past the edit. The stored state is the
+        //   old parse's state at that line, so equality proves the rest of
+        //   the scan would reproduce the old parse exactly.
         let buffer = &self.buffer;
         let blocks = &self.blocks;
         let convergeable = &self.convergeable;
-        let mut scanner = Scanner::resume(buffer, initial_containers, self.next_id);
-        let stop_line = scanner.scan_until(from_line, |offset, state| {
+        let checkpoints = &self.checkpoints;
+        let edit_block = blocks
+            .partition_point(|block| block.range.start <= start)
+            .saturating_sub(1);
+        let line_start = buffer.line_to_char(from_line).unwrap_or(0);
+        let mut scanner = match resume_state {
+            Some(checkpoint) => Scanner::resume_at(buffer, checkpoint, line_start, self.next_id),
+            None => Scanner::resume(buffer, Vec::new(), self.next_id),
+        };
+        // Old block containing the current scan offset; the offset only grows.
+        let mut cursor = from_idx;
+        let stop_line = scanner.scan_until(from_line, |offset, scanner| {
             if offset < new_end {
                 return false;
             }
@@ -367,14 +434,39 @@ impl BlockIndex {
             if old_offset < 0 {
                 return false;
             }
-            match blocks.binary_search_by_key(&(old_offset as usize), |block| block.range.start) {
-                Ok(index) => {
-                    state.leaf == Leaf::None
-                        && convergeable[index]
-                        && state.containers.as_slice() == blocks[index].container_path()
-                }
-                Err(_) => false,
+            let old_offset = old_offset as usize;
+            if blocks.is_empty() {
+                return false;
             }
+            while cursor + 1 < blocks.len() && blocks[cursor + 1].range.start <= old_offset {
+                cursor += 1;
+            }
+            // The stop is provable only when the checkpoint sits exactly at
+            // the block's first line: the full-state equality at this line is
+            // then also the state at the block start, so the new parse of that
+            // block equals the old one and the old suffix is kept verbatim.
+
+            if scanner.current.is_none()
+                && scanner.state.leaf == Leaf::None
+                && blocks[cursor].range.start == old_offset
+                && convergeable[cursor]
+                && scanner.state.containers.as_slice() == blocks[cursor].container_path()
+            {
+                return true;
+            }
+            // A checkpoint proves the suffix from its block on: the old block
+            // must be past the edit, and the checkpoint must sit on this line.
+            if cursor > edit_block && blocks[cursor].range.start >= end {
+                if let Some(checkpoint) = &checkpoints[cursor] {
+                    if checkpoint.line_back == 0
+                        && blocks[cursor].range.start == old_offset
+                        && checkpoint_matches(scanner, checkpoint, offset)
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
         });
         let new_blocks = scanner.blocks;
         let new_convergeable = scanner.convergeable;
@@ -386,24 +478,35 @@ impl BlockIndex {
             .unwrap_or_else(|| self.buffer.len_chars());
         let suffix_idx = if stop_line < self.buffer.len_lines() {
             let old_offset = (stop_offset as isize - delta) as usize;
-            self.blocks
-                .binary_search_by_key(&old_offset, |block| block.range.start)
-                .ok()
+            // Both accepted stop rules proved the old suffix from `cursor`
+            // (the block containing the stop line) is exactly what a full
+            // parse would produce.
+            Some(
+                self.blocks
+                    .partition_point(|block| block.range.start <= old_offset)
+                    .saturating_sub(1),
+            )
         } else {
             None
         };
 
         // Splice: keep the prefix, replace the dirty region, keep (and shift)
-        // the converged suffix.
+        // the converged suffix. Resume checkpoints ride along with their
+        // blocks: the suffix's checkpoints stay exact (their state is a
+        // function of the text before them, and convergence proves the parse
+        // reached them in the same state).
         let suffix_start = suffix_idx.unwrap_or(self.blocks.len());
         let suffix_blocks: Vec<Block> = self.blocks.drain(suffix_start..).collect();
         let suffix_convergeable: Vec<bool> = self.convergeable.drain(suffix_start..).collect();
+        let suffix_checkpoints: Vec<Option<Box<ResumeState>>> =
+            self.checkpoints.drain(suffix_start..).collect();
         let replaced: Vec<(u64, BlockKind)> = self.blocks[from_idx..]
             .iter()
             .map(|block| (block.id, block.kind))
             .collect();
         self.blocks.truncate(from_idx);
         self.convergeable.truncate(from_idx);
+        self.checkpoints.truncate(from_idx);
 
         let mut new_blocks = new_blocks;
         if replaced.len() == new_blocks.len()
@@ -419,12 +522,14 @@ impl BlockIndex {
         self.next_id = self.next_id.max(next_id);
         self.blocks.extend(new_blocks);
         self.convergeable.extend(new_convergeable);
+        self.checkpoints.extend(scanner.checkpoints);
         for mut block in suffix_blocks {
             block.range.start = (block.range.start as isize + delta) as usize;
             block.range.end = (block.range.end as isize + delta) as usize;
             self.blocks.push(block);
         }
         self.convergeable.extend(suffix_convergeable);
+        self.checkpoints.extend(suffix_checkpoints);
         // The document changed: any cached definition map is stale.
         self.definitions.take();
         self.revision += 1;
@@ -491,6 +596,48 @@ struct ScanState {
     leaf: Leaf,
 }
 
+/// Snapshot of the scanner at one line start, kept every
+/// [`CHECKPOINT_INTERVAL`] blocks so an edit can resume there.
+///
+/// Every position is stored as a distance back from the checkpoint line
+/// start, never as an absolute offset: an edit shifts absolute offsets but
+/// not these, so a checkpoint stays valid (and needs no maintenance) when the
+/// text before it changes length. The snapshot is complete: restoring it
+/// reproduces the scan exactly from that line on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResumeState {
+    /// Container stack and leaf at the line start.
+    state: ScanState,
+    /// The block being built at the line start, if any.
+    current: Option<ResumeBlock>,
+    /// Distance from the line start back to the open block's start.
+    current_start_back: usize,
+    /// Distance from the line start back to the open block's end.
+    current_end_back: usize,
+    /// The open paragraph's last line contained a `|`.
+    last_paragraph_line_has_pipe: bool,
+    /// Cell count of the open paragraph's last line.
+    last_paragraph_cells: usize,
+    /// Distance from the line start back to the open paragraph's last line.
+    last_paragraph_line_start_back: usize,
+    /// Distance from the line start back to the first pending blank line.
+    pending_blank_back: Option<usize>,
+    /// Distance from the line start forward to the block's first line (0 when
+    /// the checkpoint line is the block's first line).
+    line_back: usize,
+}
+
+/// The open [`Builder`] inside a [`ResumeState`], without its own nested
+/// checkpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResumeBlock {
+    id: u64,
+    kind: BlockKind,
+    leaf: BlockKind,
+    containers: Vec<Container>,
+    convergeable: bool,
+}
+
 /// Block being accumulated.
 struct Builder {
     id: u64,
@@ -500,6 +647,8 @@ struct Builder {
     end: usize,
     containers: Vec<Container>,
     convergeable: bool,
+    /// Scanner snapshot at the block's start line, when a checkpoint was due.
+    resume: Option<Box<ResumeState>>,
 }
 
 struct Scanner<'a> {
@@ -509,6 +658,15 @@ struct Scanner<'a> {
     /// Parallel to `blocks`: whether the block's start state is fully
     /// described by its container path.
     convergeable: Vec<bool>,
+    /// Parallel to `blocks`: the scanner snapshot at the block's checkpoint
+    /// line, captured every [`CHECKPOINT_INTERVAL`] blocks.
+    checkpoints: Vec<Option<Box<ResumeState>>>,
+    /// Snapshot captured at the current line start, taken by the open block or
+    /// by [`Scanner::start_block`].
+    pending_checkpoint: Option<Box<ResumeState>>,
+    /// Scanner-local block index of the last captured checkpoint, so one
+    /// interval captures once even while a block stays open across lines.
+    last_checkpoint_block: Option<usize>,
     next_id: u64,
     current: Option<Builder>,
     /// Leaf state at the start of the current line.
@@ -523,6 +681,9 @@ struct Scanner<'a> {
     last_paragraph_line_start: usize,
     /// First trailing blank line after indented code, trimmed on close.
     pending_blank: Option<usize>,
+    /// Char offset of the current line's start (set at the top of
+    /// [`Scanner::process`]).
+    current_line_start: usize,
 }
 
 impl<'a> Scanner<'a> {
@@ -535,6 +696,9 @@ impl<'a> Scanner<'a> {
             },
             blocks: Vec::new(),
             convergeable: Vec::new(),
+            checkpoints: Vec::new(),
+            pending_checkpoint: None,
+            last_checkpoint_block: None,
             next_id,
             current: None,
             line_start_leaf: Leaf::None,
@@ -543,29 +707,109 @@ impl<'a> Scanner<'a> {
             last_paragraph_cells: 0,
             last_paragraph_line_start: 0,
             pending_blank: None,
+            current_line_start: 0,
         }
     }
 
-    /// Scan lines until `stop` accepts a clean line boundary.
+    /// Resume with a full checkpoint snapshot taken at `line_start`.
+    fn resume_at(
+        buffer: &'a TextBuffer,
+        checkpoint: ResumeState,
+        line_start: usize,
+        next_id: u64,
+    ) -> Self {
+        let current = checkpoint.current.map(|block| Builder {
+            id: block.id,
+            kind: block.kind,
+            leaf: block.leaf,
+            start: line_start.saturating_sub(checkpoint.current_start_back),
+            end: line_start.saturating_sub(checkpoint.current_end_back),
+            containers: block.containers,
+            convergeable: block.convergeable,
+            // The checkpoint that produced this snapshot is not nested: a
+            // resumed open block re-captures its own at the resume line.
+            resume: None,
+        });
+        Self {
+            buffer,
+            state: checkpoint.state,
+            blocks: Vec::new(),
+            convergeable: Vec::new(),
+            checkpoints: Vec::new(),
+            pending_checkpoint: None,
+            last_checkpoint_block: None,
+            next_id,
+            current,
+            line_start_leaf: Leaf::None,
+            containers_changed: false,
+            last_paragraph_line_has_pipe: checkpoint.last_paragraph_line_has_pipe,
+            last_paragraph_cells: checkpoint.last_paragraph_cells,
+            last_paragraph_line_start: line_start
+                .saturating_sub(checkpoint.last_paragraph_line_start_back),
+            pending_blank: checkpoint
+                .pending_blank_back
+                .map(|back| line_start.saturating_sub(back)),
+            current_line_start: 0,
+        }
+    }
+
+    /// Snapshot the scanner at a line start (`line_start`), with every
+    /// position stored relative to it.
+    fn capture(&self, line_start: usize) -> ResumeState {
+        ResumeState {
+            state: ScanState {
+                containers: self.state.containers.clone(),
+                leaf: self.state.leaf,
+            },
+            current: self.current.as_ref().map(|builder| ResumeBlock {
+                id: builder.id,
+                kind: builder.kind,
+                leaf: builder.leaf,
+                containers: builder.containers.clone(),
+                convergeable: builder.convergeable,
+            }),
+            current_start_back: self
+                .current
+                .as_ref()
+                .map_or(0, |builder| line_start.saturating_sub(builder.start)),
+            current_end_back: self
+                .current
+                .as_ref()
+                .map_or(0, |builder| line_start.saturating_sub(builder.end)),
+            last_paragraph_line_has_pipe: self.last_paragraph_line_has_pipe,
+            last_paragraph_cells: self.last_paragraph_cells,
+            last_paragraph_line_start_back: line_start
+                .saturating_sub(self.last_paragraph_line_start),
+            pending_blank_back: self
+                .pending_blank
+                .map(|pending| line_start.saturating_sub(pending)),
+            line_back: self
+                .current
+                .as_ref()
+                .map_or(0, |builder| line_start.saturating_sub(builder.start)),
+        }
+    }
+
+    /// Scan lines until `stop` accepts a line boundary.
     ///
     /// `stop` is called at the start of each line after the first with the
-    /// line's char offset and the current container stack; it is only called
-    /// when no leaf block or block is open, i.e. when the parse state is a
-    /// pure container stack. Returns the line reached (the stop line, or EOF).
+    /// line's char offset and the scanner's current state; returning `true`
+    /// ends the scan at that line. Returns the line reached (the stop line, or
+    /// EOF).
     fn scan_until(
         &mut self,
         from_line: usize,
-        mut stop: impl FnMut(usize, &ScanState) -> bool,
+        mut stop: impl FnMut(usize, &Scanner<'_>) -> bool,
     ) -> usize {
         let total = self.buffer.len_lines();
         let mut line = from_line;
         while line < total {
-            if line > from_line && self.current.is_none() && self.state.leaf == Leaf::None {
+            if line > from_line {
                 let offset = self
                     .buffer
                     .line_to_char(line)
                     .unwrap_or_else(|| self.buffer.len_chars());
-                if stop(offset, &self.state) {
+                if stop(offset, self) {
                     return line;
                 }
             }
@@ -597,8 +841,10 @@ impl<'a> Scanner<'a> {
                 content_hash: fnv1a64(content.as_bytes()),
                 range: current.start..current.end,
                 containers: current.containers,
+                has_definition_marker: content.contains("]:"),
             });
             self.convergeable.push(current.convergeable);
+            self.checkpoints.push(current.resume);
         }
     }
 
@@ -607,6 +853,19 @@ impl<'a> Scanner<'a> {
         let leaf = kind;
         let kind = public_kind(&self.state, kind);
         let convergeable = !self.containers_changed && self.line_start_leaf == Leaf::None;
+        // The checkpoint captured at this line start describes the state
+        // before the line, so it is exact only when the block starts at the
+        // line start (a table promotion can start a block mid-line) and no
+        // other block completed since it was captured.
+        let resume = match &self.pending_checkpoint {
+            Some(_)
+                if start == self.current_line_start
+                    && self.blocks.len() == self.last_checkpoint_block.unwrap_or(usize::MAX) =>
+            {
+                self.pending_checkpoint.take()
+            }
+            _ => None,
+        };
         self.current = Some(Builder {
             id: self.next_id,
             kind,
@@ -615,6 +874,7 @@ impl<'a> Scanner<'a> {
             end,
             containers: self.state.containers.clone(),
             convergeable,
+            resume,
         });
         self.next_id += 1;
     }
@@ -643,6 +903,24 @@ impl<'a> Scanner<'a> {
             .buffer
             .line_to_char(line + 1)
             .unwrap_or_else(|| self.buffer.len_chars());
+        // Capture the scanner state where a resume checkpoint is due: every
+        // CHECKPOINT_INTERVAL blocks, once per interval even while a block
+        // stays open. All positions are stored as distances back from this
+        // line start, so the checkpoint survives later edits unchanged.
+        self.current_line_start = start;
+        let due = self.blocks.len() % CHECKPOINT_INTERVAL == 0
+            && self.last_checkpoint_block != Some(self.blocks.len());
+        self.pending_checkpoint = None;
+        if due {
+            self.last_checkpoint_block = Some(self.blocks.len());
+            let checkpoint = Box::new(self.capture(start));
+            match &mut self.current {
+                // The open block owns this checkpoint.
+                Some(current) => current.resume = Some(checkpoint),
+                // A block starting on this line will take it.
+                None => self.pending_checkpoint = Some(checkpoint),
+            }
+        }
         let bytes = text.as_bytes();
         self.line_start_leaf = self.state.leaf;
         self.containers_changed = false;
@@ -1028,13 +1306,51 @@ impl<'a> Scanner<'a> {
     }
 }
 
-fn full_scan(buffer: &TextBuffer) -> (Vec<Block>, Vec<bool>) {
+/// Whether `scanner`'s parser state at line start `line_start` equals the
+/// stored checkpoint state.
+///
+/// The comparison covers every field that influences the rest of the parse:
+/// the container stack and open leaf, the open block builder (kind, leaf,
+/// containers, convergeability and its block-relative extents), and the
+/// paragraph scratch fields. Block ids are excluded: they identify output, not
+/// parse state, and an incrementally reparsed region legitimately assigns new
+/// ones.
+fn checkpoint_matches(scanner: &Scanner<'_>, checkpoint: &ResumeState, line_start: usize) -> bool {
+    if scanner.state != checkpoint.state {
+        return false;
+    }
+    match (&scanner.current, &checkpoint.current) {
+        (None, None) => {}
+        (Some(current), Some(stored)) => {
+            if current.kind != stored.kind
+                || current.leaf != stored.leaf
+                || current.containers != stored.containers
+                || current.convergeable != stored.convergeable
+                || line_start.saturating_sub(current.start) != checkpoint.current_start_back
+                || line_start.saturating_sub(current.end) != checkpoint.current_end_back
+            {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    scanner.last_paragraph_line_has_pipe == checkpoint.last_paragraph_line_has_pipe
+        && scanner.last_paragraph_cells == checkpoint.last_paragraph_cells
+        && line_start.saturating_sub(scanner.last_paragraph_line_start)
+            == checkpoint.last_paragraph_line_start_back
+        && scanner
+            .pending_blank
+            .map(|pending| line_start.saturating_sub(pending))
+            == checkpoint.pending_blank_back
+}
+
+fn full_scan(buffer: &TextBuffer) -> (Vec<Block>, Vec<bool>, Vec<Option<Box<ResumeState>>>) {
     let mut scanner = Scanner::resume(buffer, Vec::new(), 0);
     for line in 0..buffer.len_lines() {
         scanner.process(line);
     }
     scanner.finish();
-    (scanner.blocks, scanner.convergeable)
+    (scanner.blocks, scanner.convergeable, scanner.checkpoints)
 }
 
 /// FNV-1a 64 over `bytes`.
@@ -2158,5 +2474,68 @@ mod tests {
         // but the function itself is the documented one.
         assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
+    }
+
+    /// Every captured resume checkpoint must reproduce the rest of the parse
+    /// exactly: resuming at its line yields the same blocks (kind, leaf,
+    /// range, containers, content hash) and convergeability as a full scan
+    /// from the document start.
+    #[test]
+    fn resume_checkpoints_round_trip_to_the_full_parse() {
+        let documents = [
+            "# head\n\n- item *one*\n- item two\n\n> quote\n> more\n\n```\ncode\n```\n\n\
+             | a | b |\n|---|---|\n| 1 | 2 |\n\npara with [link](https://x) and `code`\n\n"
+                .repeat(24),
+            "- tight item with **bold**\n  - nested item\n  - [x] task\n".repeat(120),
+            "> quoted line one\n> quoted line two\n>```\n> code\n>```\n".repeat(80),
+        ];
+        for (case, document) in documents.iter().enumerate() {
+            let index = index(document);
+            let full = index.full_parse();
+            let full_convergeable = full_scan(&index.buffer).1;
+            let mut checked = 0usize;
+            for (position, checkpoint) in index.checkpoints.iter().enumerate() {
+                let Some(checkpoint) = checkpoint else {
+                    continue;
+                };
+                let line_start = index.blocks[position].range.start + checkpoint.line_back;
+                let from_line = index.buffer.char_to_line(line_start);
+                let mut scanner =
+                    Scanner::resume_at(&index.buffer, (**checkpoint).clone(), line_start, 0);
+                for line in from_line..index.buffer.len_lines() {
+                    scanner.process(line);
+                }
+                scanner.finish();
+                let normalize = |blocks: &[Block]| -> Vec<_> {
+                    blocks
+                        .iter()
+                        .map(|block| {
+                            (
+                                block.kind,
+                                block.leaf,
+                                block.range.clone(),
+                                block.container_path().to_vec(),
+                                block.content_hash,
+                            )
+                        })
+                        .collect()
+                };
+                assert_eq!(
+                    normalize(&scanner.blocks),
+                    normalize(&full[position..]),
+                    "case {case}: resumed blocks from checkpoint at block {position}"
+                );
+                assert_eq!(
+                    scanner.convergeable,
+                    full_convergeable[position..].to_vec(),
+                    "case {case}: resumed convergeability from block {position}"
+                );
+                checked += 1;
+            }
+            assert!(
+                checked >= 3,
+                "case {case}: only {checked} checkpoints exercised"
+            );
+        }
     }
 }

@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-12] unit | KU-win-039 optimization accepted with a documented partial
+- Checkpoint-resumed block reparse (`apply_edit` 16.6 -> ~0.4 ms), definition-marker guard, widget boxing, conservative in-place layout sync. Mixed throughput 4.0x baseline; memory -33% engine / -36% state. One-block sync target (<=2 ms) not met (3.68 ms) with the reason documented. Four review rounds fixed real S2s; 1,196 tests.
+
 ## [2026-12-12] bring-up | First real Windows run
 - Built `kern-shell` with MSVC Rust 1.96 on Windows and launched it: 900x700 window, typing set the dirty title and changed pixels, five backspaces restored the frame exactly, clean exit 0, no panic log. The native `kern-shell` test suite passes on Windows. See [Windows Bring-Up Evidence](windows-bring-up.md).
 

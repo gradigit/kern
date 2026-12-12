@@ -112,6 +112,8 @@ KU-win-033 added the command palette (Ctrl+Shift+P): a static command registry w
 
 KU-win-034 added the bring-up readiness packet: an opt-in latency log (versioned CSV, static fields, no clock when disabled), a `shell-bench` binary with four rows and a variance gate, `windows/benchmarks/` claim rules and template, and a rewritten `BRING-UP.md`. Review found a Major parallel test flake and several latency-log honesty issues; all were fixed (0 failures in 25 repeated runs after). [S33]
 
+KU-win-039 optimized the interactive path: checkpoint-resumed block reparse (`apply_edit` 16.6 -> ~0.4 ms), a definition-marker guard, widget-payload boxing, and a conservative in-place layout sync. Final A/B: mixed throughput 4.0x baseline (4.7x over the 124 reference), engine memory 133.3 -> 89.7 MB (-33%), EditorState 160.7 -> 107.6 MB, RSS 167.4 -> 112.7 MB. The one-block sync target (<= 2 ms) was not met (3.68 ms) because shifting a suffix safely needs per-block rope conversions; that is documented, not claimed. Four independent review rounds found and fixed real S2s in the aggressive fast path before the stop rule made it conservative. [S37]
+
 KU-win-035 added the DirectWrite pure half: style-aware `shape_styled`, `ShapeStyle` threaded from decoration into layout/hit-test/engine, a UTF-16 cluster converter with a dedicated error taxonomy and optional bidi level, a v2 replay fixture with provenance fields, and a fallback-family table. Defaults are bitwise identical to before (1,008-pair A/B). Review found the style seam wasn't consumed end-to-end (`TabbedMetrics`, layout); it now is. [S34]
 
 KU-win-036 made the list overlays mouse-interactive (quick open, outline, command palette): shared row hit testing from the paint geometry, click-to-select, click-again/double-click to accept, click-away to cancel, and wheel scrolling with clamping. Review reproduced a double-click wrong-target bug in long lists and click-sequence leaks into the editor; both were fixed by press-time row capture and a gesture-suppression latch. [S35]
@@ -155,3 +157,4 @@ KU-win-037 made the shipped Windows app honest and debuggable: a panic hook that
 [S34] Local: windows/crates/kern-layout/src/{metrics,utf16,fallback,replay}.rs; .swarm/units/KU-win-035/reconciliation.md
 [S35] Local: windows/crates/kern-shell/src/{app,paint,overlay}.rs; .swarm/units/KU-win-036/reconciliation.md
 [S36] Local: windows/crates/kern-shell/src/panic_hook.rs; windows/USAGE.md; .swarm/units/KU-win-037/reconciliation.md
+[S37] Local: .swarm/units/KU-win-039/reconciliation.md; windows/crates/kern-layout/src/engine.rs
