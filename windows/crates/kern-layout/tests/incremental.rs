@@ -324,6 +324,142 @@ fn one_block_edit_reuses_every_other_block() {
     assert_eq!(idle.summary_updates, 0);
 }
 
+/// A length-changing edit (same block count) is bounded by the block
+/// index's reparse range: only the window is audited and rebuilt, the suffix
+/// is shifted by the byte delta, and the view still equals a fresh layout.
+#[test]
+fn length_changing_edit_is_bounded_by_the_reparse_range() {
+    let mut rng = SplitMix64::new(7);
+    let mut document = String::new();
+    for _ in 0..200 {
+        document.push_str(&generate(&mut rng, 8));
+        document.push('\n');
+    }
+    let mut index = index(&document);
+    let mut engine = LayoutEngine::new(&index, 80.0, MockMetrics::monospace());
+    let count = engine.block_count();
+    assert!(count > 100);
+    let block = index.blocks()[count / 2].clone();
+    let middle = block.range.start + (block.range.end - block.range.start) / 2;
+    index.apply_edit(middle..middle, "x");
+    let stats = engine.sync(&index, 80.0, Reveal::NONE);
+    assert_eq!(stats.blocks_total, count);
+    assert_eq!(stats.blocks_inserted, 0, "{stats:?}");
+    assert_eq!(stats.blocks_removed, 0, "{stats:?}");
+    assert_eq!(stats.blocks_moved, 0, "{stats:?}");
+    // The bounded path ran (a general-path sync reports no window) and the
+    // audit covers the reparse window, not the document.
+    let window = stats
+        .bounded_window
+        .clone()
+        .expect("a length-changing single edit takes the bounded path");
+    assert!(window.len() <= 128, "{stats:?}");
+    assert!(stats.blocks_rebuilt <= 128, "{stats:?}");
+    assert!(stats.blocks_reused >= count - 128, "{stats:?}");
+    let mut check_rng = SplitMix64::new(1);
+    let oracle = Layout::build(&index, 80.0);
+    assert_view_matches(&engine.layout(), &oracle, &mut check_rng, "after an insert");
+    // The next idle sync is empty: every shifted suffix slot was re-keyed.
+    let idle = engine.sync(&index, 80.0, Reveal::NONE);
+    assert!(idle.is_empty(), "{idle:?}");
+}
+
+/// A line-break edit changes the block count: the untouched suffix is shifted
+/// by the net block delta (and reused), the window is rebuilt, and the view
+/// equals a fresh layout.
+#[test]
+fn block_count_changing_edit_shifts_the_suffix() {
+    let mut rng = SplitMix64::new(11);
+    let mut document = String::new();
+    for _ in 0..200 {
+        document.push_str(&generate(&mut rng, 8));
+        document.push('\n');
+    }
+    let mut index = index(&document);
+    let mut engine = LayoutEngine::new(&index, 80.0, MockMetrics::monospace());
+    let count = engine.block_count();
+    let block = index.blocks()[count / 2].clone();
+    let middle = block.range.start + (block.range.end - block.range.start) / 2;
+    index.apply_edit(middle..middle, "\n\n");
+    let stats = engine.sync(&index, 80.0, Reveal::NONE);
+    assert_ne!(
+        index.blocks().len(),
+        count,
+        "the edit changed the block count"
+    );
+    assert!(
+        stats.blocks_inserted > 0 || stats.blocks_removed > 0,
+        "{stats:?}"
+    );
+    assert!(stats.blocks_moved > 0, "{stats:?}");
+    assert!(stats.summary_rebuilt, "{stats:?}");
+    // Bounded-path-only observables: the window leaves the suffix out, and
+    // heights are rebuilt from the slots instead of updated block by block
+    // (the general path would report summary updates here).
+    let window = stats
+        .bounded_window
+        .clone()
+        .expect("a block-count-changing single edit takes the bounded path");
+    assert!(window.end < index.blocks().len(), "{stats:?}");
+    assert_eq!(stats.summary_updates, 0, "{stats:?}");
+    let mut check_rng = SplitMix64::new(2);
+    let oracle = Layout::build(&index, 80.0);
+    assert_view_matches(&engine.layout(), &oracle, &mut check_rng, "after a split");
+    let idle = engine.sync(&index, 80.0, Reveal::NONE);
+    assert!(idle.is_empty(), "{idle:?}");
+}
+
+/// F-TR-001: the app path passes its own definition map to
+/// `sync_with_definitions`. Neither of `kern-view`'s two policies for keeping
+/// it current (rebase the retained one, or rebuild it from the index after a
+/// structural edit) may widen the window to the whole document: the untouched
+/// suffix is shifted and reused, exactly as for a plain sync.
+#[test]
+fn view_path_with_a_caller_map_stays_reparse_bounded() {
+    let mut rng = SplitMix64::new(21);
+    let mut document = String::from("[head]: /head\n\n");
+    for _ in 0..120 {
+        document.push_str(&generate(&mut rng, 8));
+        document.push('\n');
+    }
+    document.push_str("\n[tail]: /tail\n");
+    let base = index(&document);
+    let block = base.blocks()[base.blocks().len() / 2].clone();
+    let middle = block.range.start + (block.range.end - block.range.start) / 2;
+    for policy in ["rebased", "rebuilt from the index"] {
+        let mut index = base.clone();
+        let mut engine = LayoutEngine::new(&index, 80.0, MockMetrics::monospace());
+        let mut definitions = index.definitions().clone();
+        engine.sync_with_definitions(&index, 80.0, Reveal::NONE, &definitions);
+        let count = engine.block_count();
+        assert!(count > 100);
+        // Split a paragraph in the middle: the block count changes.
+        index.apply_edit(middle..middle, "\n\n");
+        let edit = index.last_edit().cloned().expect("edit");
+        match policy {
+            "rebased" => assert!(definitions.rebase(edit.byte_range.clone(), edit.delta())),
+            _ => definitions = index.definitions().clone(),
+        }
+        let stats = engine.sync_with_definitions(&index, 80.0, Reveal::NONE, &definitions);
+        let window = stats
+            .bounded_window
+            .clone()
+            .unwrap_or_else(|| panic!("{policy}: a caller map stays on the bounded path"));
+        assert!(window.end < index.blocks().len(), "{policy}: {stats:?}");
+        assert!(stats.blocks_rebuilt <= 128, "{policy}: {stats:?}");
+        assert!(
+            stats.blocks_reused >= index.blocks().len() - 128,
+            "{policy}: {stats:?}"
+        );
+        assert!(stats.blocks_moved > 0, "{policy}: {stats:?}");
+        let mut check_rng = SplitMix64::new(3);
+        let oracle = Layout::build(&index, 80.0);
+        assert_view_matches(&engine.layout(), &oracle, &mut check_rng, policy);
+        let idle = engine.sync_with_definitions(&index, 80.0, Reveal::NONE, &definitions);
+        assert!(idle.is_empty(), "{policy}: {idle:?}");
+    }
+}
+
 #[test]
 fn height_summary_round_trips_after_edits() {
     for (seed, line_height) in [(1u64, 20.0f32), (2, 18.4), (3, 13.7), (4, 0.0)] {

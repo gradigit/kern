@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-12] unit | KU-win-040 bounded audit accepted
+- Reparse-bounded audit (`last_reparse_range`), overviewed by a 93,588-edit contract oracle. One-block sync 0.091 ms (3.8 MB) / 3.0 ms (37.9 MB), mixed 2,863 cmd/s, memory unchanged. View-path whole-document widening fixed after review (167 -> 4.2 ms). 1,205 tests.
+
 ## [2026-12-12] unit | KU-win-039 optimization accepted with a documented partial
 - Checkpoint-resumed block reparse (`apply_edit` 16.6 -> ~0.4 ms), definition-marker guard, widget boxing, conservative in-place layout sync. Mixed throughput 4.0x baseline; memory -33% engine / -36% state. One-block sync target (<=2 ms) not met (3.68 ms) with the reason documented. Four review rounds fixed real S2s; 1,196 tests.
 

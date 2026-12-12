@@ -92,6 +92,7 @@ fn replay(initial: &str, edits: &[(Range<usize>, &str)]) {
     let mut index = BlockIndex::new(&shadow);
     assert_matches_fresh(&index, &shadow, "initial");
     for (step, (range, replacement)) in edits.iter().enumerate() {
+        let before = index.clone();
         let start = char_to_byte(&shadow, range.start);
         let end = char_to_byte(&shadow, range.end);
         shadow.replace_range(start..end, replacement);
@@ -101,7 +102,151 @@ fn replay(initial: &str, edits: &[(Range<usize>, &str)]) {
             &shadow,
             &format!("edit {step}: {range:?} <- {replacement:?}"),
         );
+        assert_reparse_contract(
+            &before,
+            &index,
+            &format!("edit {step}: {range:?} <- {replacement:?}"),
+        );
     }
+}
+
+/// The reparse-range contract: every block outside
+/// [`BlockIndex::last_reparse_range`] is the pre-edit block (same id, kind,
+/// leaf, containers and content hash) with its char range shifted by the
+/// edit's net char delta.
+fn assert_reparse_contract(before: &BlockIndex, after: &BlockIndex, context: &str) {
+    let reparsed = after
+        .last_reparse_range()
+        .expect("an edit records its reparse range");
+    assert!(
+        reparsed.start <= reparsed.end && reparsed.end <= after.blocks().len(),
+        "{context}: invalid reparse range {reparsed:?} of {} blocks",
+        after.blocks().len()
+    );
+    let edit = after.last_edit().expect("an edit is recorded");
+    let delta = edit.inserted.chars().count() as isize - edit.removed.chars().count() as isize;
+    let before_blocks = before.blocks();
+    let after_blocks = after.blocks();
+    let unchanged = |old: &kern_core::Block, new: &kern_core::Block, context: &str| {
+        assert_eq!(new.id, old.id, "{context}");
+        assert_eq!(new.kind, old.kind, "{context}");
+        assert_eq!(new.leaf, old.leaf, "{context}");
+        assert_eq!(new.container_path(), old.container_path(), "{context}");
+        assert_eq!(new.content_hash, old.content_hash, "{context}");
+    };
+    for position in 0..reparsed.start {
+        unchanged(
+            &before_blocks[position],
+            &after_blocks[position],
+            &format!("{context}: prefix block {position}"),
+        );
+        assert_eq!(
+            after_blocks[position].range, before_blocks[position].range,
+            "{context}: prefix block {position} range"
+        );
+    }
+    let suffix = after_blocks.len() - reparsed.end;
+    assert!(
+        suffix <= before_blocks.len(),
+        "{context}: the reparse range keeps more suffix blocks than existed"
+    );
+    let old_suffix = before_blocks.len() - suffix;
+    assert!(
+        old_suffix >= reparsed.start,
+        "{context}: reparse range {reparsed:?} overlaps the retained suffix"
+    );
+    for offset in 0..suffix {
+        let old = &before_blocks[old_suffix + offset];
+        let new = &after_blocks[reparsed.end + offset];
+        unchanged(old, new, &format!("{context}: suffix block {offset}"));
+        assert_eq!(
+            new.range.start as isize,
+            old.range.start as isize + delta,
+            "{context}: suffix block {offset} start"
+        );
+        assert_eq!(
+            new.range.end as isize,
+            old.range.end as isize + delta,
+            "{context}: suffix block {offset} end"
+        );
+    }
+}
+
+#[test]
+fn last_reparse_range_is_none_before_any_edit() {
+    let index = BlockIndex::new("# title\n\npara\n");
+    assert_eq!(index.last_reparse_range(), None);
+}
+
+#[test]
+fn a_local_edit_reparse_range_is_small() {
+    let document = "# head\n\nparagraph one\n\n- item\n- item\n\nparagraph two\n\n".repeat(40);
+    let mut index = BlockIndex::new(&document);
+    let before = index.clone();
+    let middle = index.blocks().len() / 2;
+    let target = (middle..index.blocks().len())
+        .chain(0..middle)
+        .find(|&block| index.blocks()[block].kind == BlockKind::Paragraph)
+        .expect("the document has paragraphs");
+    let at = index.blocks()[target].range.start + index.blocks()[target].range.len() / 2;
+    index.apply_edit(at..at, "x");
+    let range = index.last_reparse_range().expect("an edit records a range");
+    // Backward the scan resumes at a checkpoint (at most one interval before
+    // the edit); forward it stops at the first convergeable block or matching
+    // checkpoint, which in a list-heavy region can be the next checkpoint.
+    // The checkpoint interval is 32 blocks in the implementation, so two
+    // intervals bound a local edit here.
+    assert!(
+        range.len() <= 64,
+        "a local edit reparsed {range:?} of {} blocks",
+        index.blocks().len()
+    );
+    assert_reparse_contract(&before, &index, "local edit");
+}
+
+#[test]
+fn a_fence_opener_reparse_range_reaches_the_last_affected_block() {
+    let document: String = (0..100).map(|i| format!("paragraph {i}\n\n")).collect();
+    let mut index = BlockIndex::new(&document);
+    let before = index.clone();
+    let at = index.blocks()[50].range.start;
+    index.apply_edit(at..at, "```\n");
+    let range = index.last_reparse_range().expect("an edit records a range");
+    assert_eq!(
+        range.end,
+        index.blocks().len(),
+        "the fence swallows every following block, so the reparse must reach the end"
+    );
+    assert_reparse_contract(&before, &index, "fence opener");
+}
+
+#[test]
+fn a_container_change_reparse_range_covers_the_list() {
+    let document = "intro\n\n- one\n- two\n- three\n- four\n\noutro\n\n".repeat(20);
+    let mut index = BlockIndex::new(&document);
+    let before = index.clone();
+    let target = (0..index.blocks().len())
+        .find(|&block| index.blocks()[block].kind == BlockKind::UnorderedList)
+        .expect("the document has list items");
+    let at = index.blocks()[target].range.start;
+    index.apply_edit(at..at, "> ");
+    let range = index.last_reparse_range().expect("an edit records a range");
+    assert!(
+        range.start <= target && target < range.end,
+        "the edited block {target} is inside {range:?}"
+    );
+    assert_reparse_contract(&before, &index, "container change");
+}
+
+#[test]
+fn a_full_rescan_reports_the_whole_document() {
+    let mut index = BlockIndex::new("one paragraph\n");
+    index.apply_edit(3..3, " edited");
+    assert_eq!(
+        index.last_reparse_range(),
+        Some(0..index.blocks().len()),
+        "a scan from the document start to the end is the whole document"
+    );
 }
 
 #[test]
@@ -302,8 +447,11 @@ fn randomized_edits_match_full_parse() {
             let start = char_to_byte(&shadow, range.start);
             let end = char_to_byte(&shadow, range.end);
             shadow.replace_range(start..end, &replacement);
+            let before = index.clone();
             index.apply_edit(range, &replacement);
-            assert_matches_fresh(&index, &shadow, &format!("seed {seed:#x}, step {step}"));
+            let context = format!("seed {seed:#x}, step {step}");
+            assert_matches_fresh(&index, &shadow, &context);
+            assert_reparse_contract(&before, &index, &context);
         }
     }
 }
@@ -333,7 +481,9 @@ fn randomized_edits_from_empty_document() {
         let start = char_to_byte(&shadow, range.start);
         let end = char_to_byte(&shadow, range.end);
         shadow.replace_range(start..end, &replacement);
+        let before = index.clone();
         index.apply_edit(range, &replacement);
         assert_matches_fresh(&index, &shadow, &format!("step {step}"));
+        assert_reparse_contract(&before, &index, &format!("step {step}"));
     }
 }

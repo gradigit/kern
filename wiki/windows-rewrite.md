@@ -114,6 +114,8 @@ KU-win-034 added the bring-up readiness packet: an opt-in latency log (versioned
 
 KU-win-039 optimized the interactive path: checkpoint-resumed block reparse (`apply_edit` 16.6 -> ~0.4 ms), a definition-marker guard, widget-payload boxing, and a conservative in-place layout sync. Final A/B: mixed throughput 4.0x baseline (4.7x over the 124 reference), engine memory 133.3 -> 89.7 MB (-33%), EditorState 160.7 -> 107.6 MB, RSS 167.4 -> 112.7 MB. The one-block sync target (<= 2 ms) was not met (3.68 ms) because shifting a suffix safely needs per-block rope conversions; that is documented, not claimed. Four independent review rounds found and fixed real S2s in the aggressive fast path before the stop rule made it conservative. [S37]
 
+KU-win-040 bounded the layout audit to the block range the scanner actually reparsed (`BlockIndex::last_reparse_range`), with a contract oracle over 93,588 edits showing no under-report. One-block sync fell to 0.091 ms (3.8 MB) and 3.0 ms at 37.9 MB (from 87.4 ms pre-039), mixed throughput reached 2,863 cmd/s, and memory stayed at the improved level. Review found the view path still widened to the whole document for a caller map (167 ms); it was fixed to 4.1-4.3 ms with a regression test. [S38]
+
 KU-win-035 added the DirectWrite pure half: style-aware `shape_styled`, `ShapeStyle` threaded from decoration into layout/hit-test/engine, a UTF-16 cluster converter with a dedicated error taxonomy and optional bidi level, a v2 replay fixture with provenance fields, and a fallback-family table. Defaults are bitwise identical to before (1,008-pair A/B). Review found the style seam wasn't consumed end-to-end (`TabbedMetrics`, layout); it now is. [S34]
 
 KU-win-036 made the list overlays mouse-interactive (quick open, outline, command palette): shared row hit testing from the paint geometry, click-to-select, click-again/double-click to accept, click-away to cancel, and wheel scrolling with clamping. Review reproduced a double-click wrong-target bug in long lists and click-sequence leaks into the editor; both were fixed by press-time row capture and a gesture-suppression latch. [S35]
@@ -158,3 +160,4 @@ KU-win-037 made the shipped Windows app honest and debuggable: a panic hook that
 [S35] Local: windows/crates/kern-shell/src/{app,paint,overlay}.rs; .swarm/units/KU-win-036/reconciliation.md
 [S36] Local: windows/crates/kern-shell/src/panic_hook.rs; windows/USAGE.md; .swarm/units/KU-win-037/reconciliation.md
 [S37] Local: .swarm/units/KU-win-039/reconciliation.md; windows/crates/kern-layout/src/engine.rs
+[S38] Local: .swarm/units/KU-win-040/reconciliation.md; windows/crates/kern-core/src/block_index.rs

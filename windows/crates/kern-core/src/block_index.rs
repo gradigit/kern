@@ -197,6 +197,9 @@ pub struct BlockIndex {
     revision: u64,
     /// The most recent edit, or `None` before the first one.
     last_edit: Option<Edit>,
+    /// The block range the most recent edit re-parsed, in post-edit block
+    /// indices. `None` before the first edit.
+    last_reparse: Option<Range<usize>>,
 }
 
 /// Blocks between two resume checkpoints.
@@ -221,6 +224,7 @@ impl BlockIndex {
             definitions: OnceLock::new(),
             revision: 0,
             last_edit: None,
+            last_reparse: None,
         }
     }
 
@@ -289,6 +293,29 @@ impl BlockIndex {
     /// (see [`Edit`]).
     pub fn last_edit(&self) -> Option<&Edit> {
         self.last_edit.as_ref()
+    }
+
+    /// The block range the most recent edit re-parsed, in **post-edit** block
+    /// indices (half-open), or `None` before the first edit.
+    ///
+    /// Contract, in two halves:
+    ///
+    /// - blocks before the range are untouched: same id, kind, leaf, container
+    ///   path, content hash and char range;
+    /// - blocks after it are the old blocks shifted by the edit's net char
+    ///   delta: same id, kind, leaf, container path and content hash, with
+    ///   their char range shifted by that delta.
+    ///
+    /// The range is conservative in both directions: it starts at the block the
+    /// reparse resumed from (a checkpoint at or before the edit, so up to one
+    /// checkpoint interval of blocks before the block holding it) and ends one
+    /// past the last block the parser had to re-scan - the first block at
+    /// which the scan proved its state identical to the old parse is not
+    /// included. A scan that runs to the end of the document reports through
+    /// the last block; when it resumed from the document start (no usable
+    /// checkpoint) that is the whole document.
+    pub fn last_reparse_range(&self) -> Option<Range<usize>> {
+        self.last_reparse.clone()
     }
 
     /// Fully rescan the current text and return the blocks.
@@ -471,6 +498,7 @@ impl BlockIndex {
         let new_blocks = scanner.blocks;
         let new_convergeable = scanner.convergeable;
         let next_id = scanner.next_id;
+        let reparse_len = new_blocks.len();
 
         let stop_offset = self
             .buffer
@@ -533,6 +561,7 @@ impl BlockIndex {
         // The document changed: any cached definition map is stale.
         self.definitions.take();
         self.revision += 1;
+        self.last_reparse = Some(from_idx..from_idx + reparse_len);
         self.last_edit = Some(Edit {
             char_range: start..end,
             byte_range,
