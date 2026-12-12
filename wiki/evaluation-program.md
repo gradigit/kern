@@ -32,5 +32,8 @@ Priority skills: forge-orchestrator, forge-builder, forge-research, study, okf, 
 
 Static audit findings to fix first: no priority skill mentions OpenCode; project-relative cross-skill paths are wrong here; trigger collisions across skills; EVALUATIONS.md files are prose, not executable; several skills exceed their own line limits; okf enforcement assumes hooks that this runtime lacks.
 
+## Pilot result (2026-12-13)
+A minimal 4-task x 2-condition pilot was run with a pre-registered rubric: control 32/33 required facts (96.9%), treatment 33/33 (100%), no forbidden claims. The single difference was a detail (the `kern.*` attribute model). This is a ceiling-effect pilot with n=1 per cell, not evidence of benefit; a real signal needs harder change/debug tasks, multiple seeds, blinded grading, and a control snapshot without the wiki.
+
 ## Sources
 [S1] Research reports `OKF evaluation` and `skills evaluation` (2026-12-07); ~/.claude/skills/okf/EVALUATIONS.md; ~/.claude/skills/testing-skills/SKILL.md

@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-13] eval | OKF pilot run (4 tasks x 2 conditions)
+- Pre-registered rubric. Control 32/33 required facts (96.9%), treatment 33/33 (100%), no forbidden claims. Ceiling effect, n=1 per cell: a pilot, not evidence of benefit.
+
 ## [2026-12-13] bench | Windows 50-run packet recorded (diagnostic)
 - 50 runs at a 500 ms batch budget on Windows 11/MSVC. Variance gate failed only on `edit_rope_ms` (CV 16.5%); all others 1.8-7.0%. Packet saved under `windows/benchmarks/runs/2026-12-13-windows-msvc-50runs/`. The batch budget is now overridable via `KERN_BENCH_MIN_BATCH_MS` (default 200 ms).
 
