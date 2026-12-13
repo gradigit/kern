@@ -18,6 +18,8 @@ Goal: a Windows-native WYSIWYG Markdown editor that is the fastest WYSIWYG Markd
 
 | KU-win-042 | Local image rendering: decode, layout height, paint, cache | accepted |
 
+| KU-win-043 | UI Automation accessibility provider | accepted |
+
 ## Backlog (process)
 - `kern-bench` `cli_contract::json_combines_with_save_and_compare_baseline` is timing-flaky under load (pre-existing; excluded from Windows CI). Fix by using a very large `--threshold` in the plumbing test, in a small harness-maintenance unit.
 

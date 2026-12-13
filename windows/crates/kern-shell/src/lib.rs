@@ -15,6 +15,7 @@
 
 #![warn(missing_docs)]
 
+pub mod a11y;
 pub mod app;
 pub mod commands;
 pub mod config;
@@ -38,9 +39,15 @@ pub mod theme;
 pub mod dwrite_com;
 #[cfg(windows)]
 pub mod gdi;
+#[cfg(all(windows, feature = "uia"))]
+pub mod uia;
 #[cfg(windows)]
 pub mod win32;
 
+pub use a11y::{
+    A11yChanges, A11ySnapshot, A11yTracker, DocumentElement, RangeEndpoint, TextSpan, TextUnitKind,
+    DOCUMENT_CONTROL_TYPE, DOCUMENT_NAME,
+};
 pub use app::{
     link_click_opens, link_policy, link_scheme, link_scheme_allowed, open_url_for, shell_shortcut,
     App, CompositionEvent, ConfirmChoice, Discard, Effect, Event, FindBar, FindField, LinkPolicy,

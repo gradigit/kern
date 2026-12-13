@@ -126,6 +126,8 @@ KU-win-041 replaced GDI monospace text with DirectWrite shaping and painting: `D
 
 KU-win-042 added local image rendering: a defaulted `widget_size` metrics hook, layout height reservation for tall widgets, a pure-Rust PNG pipeline with a hardened path policy (regular files only, size and IHDR validation before allocation, no UNC/device/remote paths), a byte-budgeted LRU of decoded images, a layout-pinned paint snapshot, and GDI bitmap painting. It is validated on the real Windows host by pixel evidence (1,600 green pixels in a 40x40 square at the source position, 1,524 blue framing the 160x100 image; 0/0 for a missing file). Review found three S2s (unbounded read, blocking FIFO, oversized frame allocation) which were fixed and re-probed. JPEG/GIF/WebP/SVG and remote images remain limitations. [S40]
 
+KU-win-043 added UI Automation accessibility: a pure `A11ySnapshot` model with UTF-16 range arithmetic, and a `cfg(windows)` fragment-root provider (`IRawElementProviderSimple`, `IValueProvider`, `ITextProvider`/`ITextProvider2`, `ITextRangeProvider`) returned from `WM_GETOBJECT`, with focus/selection/text events delivered only after the host borrow ends. A native Windows UIA client probe reads "Kern document" as a Document, the full text, and a caret/selection that track real key input and undo. Review found a re-entrancy S2 and several range-conformance bugs; all were fixed. Manual Narrator/NVDA testing and editable ranges remain follow-ups. [S41]
+
 ## Sources
 [S1] Local: `/tmp/opencode/kbench` benchmark run (Rust 1.94, gcc 13.3, this machine); `/tmp/opencode/md4c`
 [S2] Local: windows/crates/kern-core; .swarm/units/KU-win-001/reconciliation.md
@@ -167,3 +169,4 @@ KU-win-042 added local image rendering: a defaulted `widget_size` metrics hook, 
 [S38] Local: .swarm/units/KU-win-040/reconciliation.md; windows/crates/kern-core/src/block_index.rs
 [S39] Local: windows/crates/kern-shell/src/{dwrite,dwrite_com,text_backend}.rs; .swarm/units/KU-win-041/reconciliation.md
 [S40] Local: windows/crates/kern-shell/src/image.rs; .swarm/units/KU-win-042/reconciliation.md
+[S41] Local: windows/crates/kern-shell/src/{a11y,uia}.rs; .swarm/units/KU-win-043/reconciliation.md

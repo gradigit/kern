@@ -27,7 +27,18 @@ The app never claims more than this file says.
   path are LTR-oriented; an RTL cluster map is rejected rather than mis-rendered.
 
 ## Platform integration
-- **Accessibility (UIA): open work.** No screen-reader semantics are exposed.
+- **Accessibility (UIA): a read-only document provider; screen-reader
+  sessions are open work.** The editor window is a UI Automation fragment
+  root named "Kern document" (Document control type) exposing the whole
+  document through the Text and Value patterns, with one selection/caret
+  range and `CompareEndpoints` (read-only: UIA cannot edit the document, set
+  the selection or scroll it into view). The provider is compiled in by
+  default and can be turned off (`--no-default-features` on `kern-shell`).
+  Not yet done: manual Narrator/NVDA validation, a UIA tree for the overlays
+  and the settings sheet (the provider describes the editor only), range
+  bounding rectangles and `RangeFromPoint`/`RangeFromChild`, and an
+  incremental text interface (the provider materializes the document text
+  when it changes).
 - **Installer and signing: open work.** A portable zip is produced; there is no
   MSIX/Inno/WinGet package and no code signing.
 - **Native title-bar dark mode: documented limitation.** The editor surface
@@ -55,7 +66,7 @@ The app never claims more than this file says.
   layout, undo/redo, find/replace, outline, quick open, command palette,
   settings and themes, encoding/line-ending preservation, file lifecycle with
   prompts and atomic saves, and the GDI/DirectWrite renderer with a coherent
-  fallback - all covered by 1,258 Linux tests and 158 native Windows tests.
+  fallback - all covered by 1,275 Linux tests and 182 native Windows tests.
 
 If a limitation above blocks your work, open an issue with the exact command
 and the expected behavior; it becomes a regression test before it is fixed.

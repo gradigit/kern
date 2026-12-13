@@ -7,6 +7,16 @@ rust-version = "1.85"
 license.workspace = true
 description = "Windows application shell for the Kern editor: headless app state machine, keymap dispatch, paint plan and a thin Win32/GDI host"
 
+[features]
+default = ["uia"]
+# The UI Automation provider (a11y.rs + uia.rs). With it off, WM_GETOBJECT is
+# left to DefWindowProc and the app is not exposed to assistive technology.
+uia = [
+    "windows/Win32_UI_Accessibility",
+    "windows/Win32_System_Ole",
+    "windows/Win32_System_Variant",
+]
+
 [dependencies]
 kern-core.workspace = true
 kern-layout.workspace = true

@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-13] unit | KU-win-043 UIA accessibility accepted
+- UI Automation provider: "Kern document" fragment root with Value/Text patterns, normalized selection/caret ranges, and events delivered after the host borrow. Native Windows probe verified text, caret tracking, selection and undo. Re-entrancy S2 and range-conformance bugs fixed after review; snapshot generation fix completed by the orchestrator. Managed .NET client crash is a documented client bug. 1,275 tests.
+
 ## [2026-12-13] unit | KU-win-042 image rendering accepted
 - Local PNG images render: widget-size hook, height reservation, hardened decode path (regular files, size/IHDR caps, no UNC/remote), byte-budgeted LRU, pinned paint snapshot, GDI blit. Validated on Windows by pixel evidence. Three S2s (unbounded read, FIFO hang, oversized frame) fixed and re-probed after review. 1,258 tests.
 

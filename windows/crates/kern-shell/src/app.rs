@@ -1206,6 +1206,15 @@ impl<M: TextMetrics + Clone> App<M> {
         &mut self.state
     }
 
+    /// The document generation: bumped whenever the document is replaced.
+    ///
+    /// The block index revision restarts at zero for a fresh index, so a
+    /// change detector must combine it with this generation to notice an
+    /// open/new that replaced the document without edits.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// The whole document text.
     pub fn text(&self) -> String {
         self.state.text()

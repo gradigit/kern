@@ -57,11 +57,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE,
     SIF_TRACKPOS, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, SW_SHOWNORMAL,
     WHEEL_DELTA, WM_CHAR, WM_CLOSE, WM_COPY, WM_CREATE, WM_CUT, WM_DESTROY, WM_DPICHANGED,
-    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_IME_CHAR, WM_IME_COMPOSITION,
-    WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_PASTE,
-    WM_QUERYENDSESSION, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_VSCROLL, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW, WS_VSCROLL,
+    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETOBJECT, WM_IME_CHAR,
+    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_PASTE, WM_QUERYENDSESSION, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_VSCROLL,
+    WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VSCROLL,
 };
 
 use crate::app::{
@@ -110,6 +110,10 @@ struct Host {
     /// by each `WM_LBUTTONDBLCLK` (Windows itself applies the double-click
     /// time and distance thresholds).
     clicks: u8,
+    /// The UI Automation bridge: empty (and free) until a client asks for the
+    /// provider, then kept current after every event.
+    #[cfg(feature = "uia")]
+    a11y: crate::uia::A11yHost,
 }
 
 /// The icon resource id, matching `#define IDI_KERN` in `windows/kern.rc`.
@@ -251,6 +255,24 @@ unsafe extern "system" fn wndproc(
                 dispatch(hwnd, Event::Resize { width, height });
             }
             0
+        }
+        WM_GETOBJECT => {
+            // A UIA root request (UiaRootObjectId, -25): hand the fragment-root
+            // provider to the accessibility core. Any other object id (the
+            // MSAA client id, say) keeps the default handling. The provider is
+            // created on first request and lives with the host.
+            #[cfg(feature = "uia")]
+            if lparam as i32 == crate::uia::root_object_id() {
+                let provider = with_host(hwnd, |host| host.a11y.root_provider(&host.app)).flatten();
+                if let Some(provider) = provider {
+                    // SAFETY: the window is live and the provider is owned for
+                    // the call; UIA takes what references it needs.
+                    let result =
+                        unsafe { crate::uia::return_root(hwnd.cast(), wparam, lparam, &provider) };
+                    return result;
+                }
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             let modifiers = modifiers();
@@ -865,6 +887,8 @@ unsafe fn create_host(hwnd: HWND) -> bool {
         in_size_move: false,
         pending_resize: None,
         clicks: 0,
+        #[cfg(feature = "uia")]
+        a11y: crate::uia::A11yHost::default(),
     });
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(host) as isize);
     SetWindowTextW(hwnd, title.as_ptr());
@@ -908,10 +932,29 @@ unsafe fn with_host<T>(hwnd: HWND, f: impl FnOnce(&mut Host) -> T) -> Option<T> 
 ///
 /// `hwnd` must be a live window.
 unsafe fn dispatch(hwnd: HWND, event: Event) {
-    let effects = match with_host(hwnd, |host| host.app.handle(event)) {
+    // The accessibility notification is collected under the host borrow and
+    // delivered after it: UIA event delivery can pump the STA and re-enter
+    // this window procedure, and a second `&mut Host` must never alias the
+    // first.
+    #[cfg(feature = "uia")]
+    let mut notification = None;
+    let effects = match with_host(hwnd, |host| {
+        let effects = host.app.handle(event);
+        // Publish the new state (no COM/UIA call) while the app is borrowed.
+        #[cfg(feature = "uia")]
+        {
+            notification = host.a11y.publish(&host.app);
+        }
+        effects
+    }) {
         Some(effects) => effects,
         None => return,
     };
+    // The borrow is over: raising can pump messages safely now.
+    #[cfg(feature = "uia")]
+    if let Some(notification) = notification {
+        notification.raise();
+    }
     apply_effects(hwnd, effects);
 }
 
