@@ -32,8 +32,8 @@ Images other than local PNG (JPEG/GIF/WebP/SVG), remote images, math, Mermaid, s
 - **Claims log**: `windows/benchmarks/CLAIMS-TEMPLATE.md`; no row is `verified` without a host run.
 
 ## Open blockers
-1. A claim-safe benchmark packet: needs a quiet desktop (manual) or a variance-gate policy decision.
-2. A real IME session and a DPI change on the host.
+1. A claim-safe benchmark packet: the strict CV gate fails on a busy desktop. A documented median-precision policy (bootstrap 95% CI of p50, opt-in `--gate-policy median`, 5% threshold) is implemented in KU-win-044; its Windows packet verdict is pending. The strict gate remains the default.
+2. A real IME session and a DPI change on the host (two IME attempts produced Latin text; display scaling changes are manual).
 3. Installer/signing: a product decision plus signing credentials.
 
 ## Sources
