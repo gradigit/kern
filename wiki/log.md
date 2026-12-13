@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-13] unit | KU-win-042 image rendering accepted
+- Local PNG images render: widget-size hook, height reservation, hardened decode path (regular files, size/IHDR caps, no UNC/remote), byte-budgeted LRU, pinned paint snapshot, GDI blit. Validated on Windows by pixel evidence. Three S2s (unbounded read, FIFO hang, oversized frame) fixed and re-probed after review. 1,258 tests.
+
 ## [2026-12-13] unit | KU-win-041 DirectWrite renderer accepted
 - DirectWrite metrics (cluster maps via `clusters_from_utf16`) and bitmap-target painting, coherent GDI fallback, style-carrying paint runs. Validated on the real Windows host; GDI-forced client area byte-identical to baseline. S2 style mismatch fixed after review. 1,218 Linux tests, 136 native Windows shell tests.
 

@@ -119,7 +119,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use kern_core::DisplayKind;
+use kern_core::{DisplayKind, WidgetKind};
 use kern_layout::ShapeStyle;
 use kern_view::{
     keymap, link_url, Affinity, BlockIndex, Caret, Command, Composition, CopyFlavor, EditOutcome,
@@ -135,13 +135,14 @@ use crate::encoding::{
     decode_file, detect_line_ending, encode, encode_with_encoding, normalize_line_endings,
     DecodedFile, Encoding, FileMeta,
 };
+use crate::image::{placeholder_text, ImageStore};
 use crate::latency::{LatencyLog, Phase};
 use crate::metrics::ConfigMetrics;
 use crate::outline::outline_rows;
 use crate::overlay::{ListItem, ListOverlay};
 use crate::paint::{
-    FindStrip, HitSpan, LinePaint, OverlayPaint, OverlayRowPaint, PaintPlan, SelectionSpan,
-    SheetPaint, SheetRowPaint, StatusPaint, Style, TextRun, OVERLAY_TEXT_MARGIN,
+    FindStrip, HitSpan, ImagePaint, LinePaint, OverlayPaint, OverlayRowPaint, PaintPlan,
+    SelectionSpan, SheetPaint, SheetRowPaint, StatusPaint, Style, TextRun, OVERLAY_TEXT_MARGIN,
 };
 use crate::settings_sheet::{self, SettingsSheet};
 use crate::status::{caret_line_column, range_chars, StatusInfo};
@@ -757,6 +758,11 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
     /// double-click for a triple click) must not reach the editor behind the
     /// closed overlay. Cleared by the next press, which starts a new gesture.
     suppress_gesture: bool,
+    /// The image store the paint plan reads decoded images from. The layout's
+    /// metrics share it (the host wires one store into both), so a widget is
+    /// decoded once and painted at the size it reserved. `None` in tests and
+    /// deployments without image support: widgets stay placeholders.
+    image_store: Option<ImageStore>,
 }
 
 /// Vertical padding of the find strip around one line of text.
@@ -1018,7 +1024,27 @@ impl<M: TextMetrics + Clone> App<M> {
             custom_palette: None,
             latency: None,
             suppress_gesture: false,
+            image_store: None,
         }
+    }
+
+    /// Attach the image store the paint plan reads decoded images from.
+    ///
+    /// The store must be the one the layout metrics wraps (`ImageMetrics`),
+    /// otherwise the painted cell and the decoded pixels can disagree; the
+    /// host creates one store and passes it to both.
+    pub fn with_image_store(mut self, images: ImageStore) -> Self {
+        // An open document roots relative image paths at its directory; an
+        // untitled app keeps whatever root the caller gave the store (fresh
+        // stores have none).
+        if let Some(dir) = self.path.as_deref().and_then(Path::parent) {
+            images.set_document_dir(Some(dir.to_path_buf()));
+        }
+        // The caller owns the store's column: it must set it before the app is
+        // built (or the app updates it on open/resize), so layout and paint
+        // always decode at the same width.
+        self.image_store = Some(images);
+        self
     }
 
     /// Open `path` into a fresh app.
@@ -1097,6 +1123,17 @@ impl<M: TextMetrics + Clone> App<M> {
         // The find bar closes; the status line stays. The new document gets
         // the whole area above the status line.
         let height = (self.client_height - self.status_height()).max(0.0);
+        // Image widgets resolve relative destinations against this document's
+        // directory and scale to its readable column: update the shared
+        // store before the layout that will decode them.
+        if let Some(images) = &self.image_store {
+            images.set_document_dir(path.parent().map(Path::to_path_buf));
+            let inset = kern_layout::centered_inset(
+                width,
+                self.readable_width_px(self.config.readable_width),
+            );
+            images.set_max_width(kern_layout::content_width(width, inset));
+        }
         let metrics = self.state.metrics().clone();
         // The readable column is a setting of the app, not of the document:
         // pass it to the constructor so the new document is laid out once at
@@ -1136,6 +1173,24 @@ impl<M: TextMetrics + Clone> App<M> {
         // A press pending from the old document must not extend into the new
         // one (F-AR-012).
         self.drag_anchor = None;
+    }
+
+    /// Re-measure after the image store changed (a document-directory move or
+    /// a column change that no resize re-wrap covered).
+    ///
+    /// [`ImageMetrics`](crate::image::ImageMetrics) freezes its store
+    /// generation in its fingerprint, so the refreshed value compares
+    /// different and [`EditorState::reconfigure`](kern_view::EditorState::reconfigure)
+    /// actually re-lays out; an unchanged store is a no-op.
+    fn refresh_images(&mut self) {
+        if self.image_store.is_none() {
+            return;
+        }
+        let Some(metrics) = self.state.metrics().refreshed() else {
+            return;
+        };
+        let readable = self.state.readable_width();
+        self.state.reconfigure(Some(metrics), readable);
     }
 
     // -- accessors ---------------------------------------------------------
@@ -1717,6 +1772,16 @@ impl<M: TextMetrics + Clone> App<M> {
                 // A readable column is stored in logical pixels: its physical
                 // width follows the DPI, so it is re-applied at the new scale
                 // (a no-op without a column or when the inset is unchanged).
+                // Images scale to that same column, so the store learns it
+                // first.
+                if let Some(images) = &self.image_store {
+                    let width = self.state.width();
+                    let inset = kern_layout::centered_inset(
+                        width,
+                        self.readable_width_px(self.config.readable_width),
+                    );
+                    images.set_max_width(kern_layout::content_width(width, inset));
+                }
                 if self.config.readable_width.is_some() {
                     self.state
                         .set_readable_width(self.readable_width_px(self.config.readable_width));
@@ -1724,6 +1789,18 @@ impl<M: TextMetrics + Clone> App<M> {
                 effects.push(Effect::Repaint);
             }
             Event::Resize { width, height } => {
+                // Images scale to the new column before the re-wrap that
+                // consumes the size, so the first frame at a new width is
+                // already right.
+                if let Some(images) = &self.image_store {
+                    if width.is_finite() && width > 0.0 {
+                        let inset = kern_layout::centered_inset(
+                            width,
+                            self.readable_width_px(self.config.readable_width),
+                        );
+                        images.set_max_width(kern_layout::content_width(width, inset));
+                    }
+                }
                 // Each dimension is applied independently: a zero height hides
                 // everything but does not make the width unknown.
                 let mut changed = false;
@@ -1793,6 +1870,18 @@ impl<M: TextMetrics + Clone> App<M> {
                     } else {
                         // The document is the file that was actually written.
                         self.path = Some(pending.path);
+                        // A Save As moves the document: relative images now
+                        // resolve against the new directory. Re-measure so the
+                        // reserved cells follow the new pixels.
+                        if let Some(images) = &self.image_store {
+                            images.set_document_dir(
+                                self.path
+                                    .as_deref()
+                                    .and_then(Path::parent)
+                                    .map(Path::to_path_buf),
+                            );
+                            self.refresh_images();
+                        }
                         // A close or new document approved for save happens
                         // only once the document is clean.
                         if let Some(after) = self.after_save.take() {
@@ -2010,6 +2099,15 @@ impl<M: TextMetrics + Clone> App<M> {
             None
         };
         if metrics.is_some() || readable_changed {
+            // Images scale to the readable column this reconfigure lays out at.
+            if let Some(images) = &self.image_store {
+                let width = self.state.width();
+                let inset = kern_layout::centered_inset(
+                    width,
+                    self.readable_width_px(config.readable_width),
+                );
+                images.set_max_width(kern_layout::content_width(width, inset));
+            }
             // One layout: the new metrics and the new inset are staged before
             // the single sync, so a change touching both does not re-wrap
             // twice.
@@ -3517,6 +3615,12 @@ impl<M: TextMetrics + Clone> App<M> {
         let metrics = self.state.metrics().clone();
         let width = self.state.width();
         let height = (self.client_height - self.status_height()).max(0.0);
+        // An untitled buffer has no directory: relative image paths stop
+        // resolving (the placeholder shows) instead of pointing into the
+        // document this one replaced.
+        if let Some(images) = &self.image_store {
+            images.set_document_dir(None);
+        }
         self.state = EditorState::new_with_readable_width(
             BlockIndex::new(""),
             width,
@@ -4077,18 +4181,22 @@ impl<M: TextMetrics + Clone> App<M> {
                 });
                 next_selection += 1;
             }
+            let (runs, images) = line_runs(
+                &self.state,
+                index,
+                y,
+                stops.get(offset).and_then(Option::as_ref),
+                line.x,
+                self.image_store.as_ref(),
+            );
             lines.push(LinePaint {
                 line: index,
                 x: line.x,
                 y,
                 height: line.height,
                 baseline: line.baseline,
-                runs: line_runs(
-                    &self.state,
-                    index,
-                    stops.get(offset).and_then(Option::as_ref),
-                    line.x,
-                ),
+                runs,
+                images,
                 hits: hits.get(offset).cloned().unwrap_or_default(),
                 selection,
                 composition: composition
@@ -4120,6 +4228,7 @@ impl<M: TextMetrics + Clone> App<M> {
                 height,
                 baseline: self.state.metrics().ascent(),
                 runs: Vec::new(),
+                images: Vec::new(),
                 hits: Vec::new(),
                 selection: Vec::new(),
                 // The view synthesizes the composition piece for the empty
@@ -4741,28 +4850,35 @@ fn title_for(path: Option<&Path>, dirty: bool) -> String {
     }
 }
 
-/// Build the text runs of one visual line from the layout's caret stops.
+/// Build the text runs and image paints of one visual line from the layout's
+/// caret stops.
 ///
 /// Every segment between two stops is one atom (a shaped cluster, a tab, a
 /// widget) at the exact x and width the layout measured - the same walk hit
 /// testing uses, never a per-char re-measure. Segments are merged into runs by
-/// style; hidden runs have no display width and produce nothing, a widget
-/// takes its measured advance and one `U+FFFC` placeholder.
+/// style; hidden runs have no display width and produce nothing.
+///
+/// A widget is atomic: with a wired [`ImageStore`] and a decodable image it
+/// becomes an [`ImagePaint`] over its whole cell (no text run), a failed one
+/// becomes its placeholder text, and with no store at all it stays the
+/// `U+FFFC` placeholder the pre-image renderer drew.
 fn line_runs<M: TextMetrics + Clone>(
     state: &EditorState<M>,
     line_index: usize,
+    line_y: f32,
     stops: Option<&kern_view::LineStops>,
     start_x: f32,
-) -> Vec<TextRun> {
+    images: Option<&ImageStore>,
+) -> (Vec<TextRun>, Vec<ImagePaint>) {
     let Some(stops) = stops else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let layout = state.layout();
     let Some(line) = layout.line(line_index) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let Some(map) = layout.block_display_map(line.block) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     // The block base style is the other half of every run's shaping style:
     // layout measured the run with `base.union(inline)`, so paint must shape
@@ -4772,6 +4888,7 @@ fn line_runs<M: TextMetrics + Clone>(
         .unwrap_or(ShapeStyle::REGULAR);
     let buffer = state.index().text_buffer();
     let mut runs: Vec<TextRun> = Vec::new();
+    let mut painted: Vec<ImagePaint> = Vec::new();
     for segment in stops.segments() {
         // The line owns its break in `display` but not in `content_display`:
         // the break segment has zero advance and is not drawn.
@@ -4798,17 +4915,45 @@ fn line_runs<M: TextMetrics + Clone>(
                     base.union(ShapeStyle::from_set(*styles)),
                 );
             }
-            DisplayKind::Widget { .. } => runs.push(TextRun {
-                x: start_x + segment.x,
-                width: segment.advance,
-                text: "\u{FFFC}".to_string(),
-                style: Style::Widget,
-                shape: base,
-            }),
+            DisplayKind::Widget { widget, .. } => {
+                let alt = match widget.as_ref() {
+                    WidgetKind::Image { alt, .. } => alt,
+                };
+                // Paint draws exactly what layout measured: the cell comes
+                // from the stops, the pixels from the layout snapshot. A file
+                // that changed since then is not re-decoded here.
+                match images.and_then(|store| store.layout_image(widget)) {
+                    Some((source, image)) => painted.push(ImagePaint {
+                        rect: kern_view::Rect::new(
+                            start_x + segment.x,
+                            line_y,
+                            segment.advance.max(0.0),
+                            segment.widget_height.max(0.0).min(line.height),
+                        ),
+                        source: source.display().to_string(),
+                        alt: alt.clone(),
+                        image,
+                    }),
+                    None => runs.push(TextRun {
+                        x: start_x + segment.x,
+                        width: segment.advance,
+                        // The placeholder is measured in the regular style
+                        // even on a heading line, so shape it the same way or
+                        // its glyphs overflow the reserved advance.
+                        text: if images.is_some() {
+                            placeholder_text(widget)
+                        } else {
+                            "\u{FFFC}".to_string()
+                        },
+                        style: Style::Widget,
+                        shape: images.map_or(base, |_| ShapeStyle::REGULAR),
+                    }),
+                }
+            }
             DisplayKind::Hidden | DisplayKind::LineBreak => {}
         }
     }
-    runs
+    (runs, painted)
 }
 
 /// Append `text` to the last run when the style matches, else start a run.

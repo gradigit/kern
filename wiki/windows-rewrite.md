@@ -124,6 +124,8 @@ KU-win-037 made the shipped Windows app honest and debuggable: a panic hook that
 
 KU-win-041 replaced GDI monospace text with DirectWrite shaping and painting: `DirectWriteMetrics` (cluster metrics through `clusters_from_utf16`), a bitmap-render-target painter, a coherent GDI fallback behind a backend policy, and style-carrying paint runs. It is validated on the real Windows host (DirectWrite active, native tests) while the GDI-forced client area stays byte-identical to the pre-change baseline. Review found an S2 where paint used inline styles but layout shaped with the block base style; it was fixed with a style seam probe. [S39]
 
+KU-win-042 added local image rendering: a defaulted `widget_size` metrics hook, layout height reservation for tall widgets, a pure-Rust PNG pipeline with a hardened path policy (regular files only, size and IHDR validation before allocation, no UNC/device/remote paths), a byte-budgeted LRU of decoded images, a layout-pinned paint snapshot, and GDI bitmap painting. It is validated on the real Windows host by pixel evidence (1,600 green pixels in a 40x40 square at the source position, 1,524 blue framing the 160x100 image; 0/0 for a missing file). Review found three S2s (unbounded read, blocking FIFO, oversized frame allocation) which were fixed and re-probed. JPEG/GIF/WebP/SVG and remote images remain limitations. [S40]
+
 ## Sources
 [S1] Local: `/tmp/opencode/kbench` benchmark run (Rust 1.94, gcc 13.3, this machine); `/tmp/opencode/md4c`
 [S2] Local: windows/crates/kern-core; .swarm/units/KU-win-001/reconciliation.md
@@ -164,3 +166,4 @@ KU-win-041 replaced GDI monospace text with DirectWrite shaping and painting: `D
 [S37] Local: .swarm/units/KU-win-039/reconciliation.md; windows/crates/kern-layout/src/engine.rs
 [S38] Local: .swarm/units/KU-win-040/reconciliation.md; windows/crates/kern-core/src/block_index.rs
 [S39] Local: windows/crates/kern-shell/src/{dwrite,dwrite_com,text_backend}.rs; .swarm/units/KU-win-041/reconciliation.md
+[S40] Local: windows/crates/kern-shell/src/image.rs; .swarm/units/KU-win-042/reconciliation.md

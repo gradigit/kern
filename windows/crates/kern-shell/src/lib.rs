@@ -21,6 +21,7 @@ pub mod config;
 pub mod dwrite;
 pub mod encoding;
 pub mod file;
+pub mod image;
 pub mod ime;
 pub mod latency;
 pub mod metrics;
@@ -58,6 +59,11 @@ pub use encoding::{
     FileMeta, LineEnding,
 };
 pub use file::{write_atomic, write_atomic_bytes};
+pub use image::{
+    decode_png, is_png, placeholder_text, resolve_image_path, DecodedImage, ImageError,
+    ImageLookup, ImageMetrics, ImageStats, ImageStore, DEFAULT_MAX_IMAGE_WIDTH,
+    MAX_IMAGE_DIMENSION,
+};
 pub use ime::{ImeMessage, ImeState, ImeTransition};
 pub use latency::{
     setup, setup_from_env, LatencyLog, LatencySetup, Phase, DEFAULT_SIZE_CAP, LATENCY_CAP_MARKER,
@@ -82,14 +88,16 @@ pub use theme::{Palette, Role, ThemeChoice};
 ///
 /// On Windows the DirectWrite backend (with GDI fallback) is wrapped in
 /// [`CachingMetrics`] (shaped runs and per-char advances are memoized across
-/// caret queries and repaints) and in [`TabbedMetrics`] (tab stops from the
-/// config). A DPI change replaces the font, and with it the wrapped metrics
-/// and its cache.
+/// caret queries and repaints), in [`TabbedMetrics`] (tab stops from the
+/// config) and in [`ImageMetrics`] (image widgets sized from the shared
+/// [`ImageStore`]). A DPI change replaces the font, and with it the wrapped
+/// metrics and its cache.
 ///
 /// [`CachingMetrics`]: kern_view::CachingMetrics
 #[cfg(windows)]
-pub type PlatformMetrics =
-    metrics::TabbedMetrics<kern_view::CachingMetrics<dwrite_com::FallbackMetrics>>;
+pub type PlatformMetrics = image::ImageMetrics<
+    metrics::TabbedMetrics<kern_view::CachingMetrics<dwrite_com::FallbackMetrics>>,
+>;
 
 /// The text metrics the app measures with on this platform.
 #[cfg(not(windows))]

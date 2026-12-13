@@ -23,7 +23,7 @@ pub fn proportional(text: &str, width: f32) -> Layout {
 /// Assert the structural invariants of a layout: line boxes tile every block
 /// in source and display space, content ranges nest, and `y` is the prefix sum
 /// of the heights.
-pub fn assert_tiling(layout: &Layout) {
+pub fn assert_tiling<M: kern_layout::TextMetrics>(layout: &Layout<M>) {
     for block_index in 0..layout.block_count() {
         let block = &layout.blocks()[block_index];
         let lines = &layout.lines()[block.lines.clone()];

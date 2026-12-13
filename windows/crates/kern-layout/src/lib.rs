@@ -73,7 +73,7 @@ pub use layout::{
 };
 pub use metrics::{
     CacheCounts, CachingMetrics, Cluster, CountingMetrics, MockFlavor, MockMetrics, ShapeStyle,
-    ShapedRun, TextMetrics, WorkCounts,
+    ShapedRun, TextMetrics, WidgetSize, WorkCounts,
 };
 #[cfg(feature = "testkit")]
 pub use replay::{

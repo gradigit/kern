@@ -24,8 +24,10 @@ use windows_sys::Win32::Foundation::{COLORREF, HWND, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateFontW, CreateSolidBrush, DeleteDC, DeleteObject, FillRect, GetDC,
     GetTextExtentPoint32W, GetTextMetricsW, IntersectClipRect, ReleaseDC, RestoreDC, SaveDC,
-    SelectObject, SetBkMode, SetTextColor, TextOutW, CLEARTYPE_QUALITY, DEFAULT_CHARSET, FF_MODERN,
-    FW_BOLD, FW_NORMAL, HBRUSH, HDC, HFONT, HGDIOBJ, TEXTMETRICW, TMPF_FIXED_PITCH, TRANSPARENT,
+    SelectObject, SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchDIBits,
+    TextOutW, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, DEFAULT_CHARSET,
+    DIB_RGB_COLORS, FF_MODERN, FW_BOLD, FW_NORMAL, HALFTONE, HBRUSH, HDC, HFONT, HGDIOBJ, SRCCOPY,
+    TEXTMETRICW, TMPF_FIXED_PITCH, TRANSPARENT,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 
@@ -33,8 +35,8 @@ use crate::app::FindField;
 use crate::config::{Config, DEFAULT_FONT_SIZE};
 use crate::metrics::ConfigMetrics;
 use crate::paint::{
-    baseline_top, guarded_height, scale_for_dpi, Color, LinePaint, PaintPlan, Painter, Style,
-    OVERLAY_TEXT_MARGIN,
+    baseline_top, guarded_height, scale_for_dpi, Color, ImagePaint, LinePaint, PaintPlan, Painter,
+    Style, OVERLAY_TEXT_MARGIN,
 };
 use crate::theme::Palette;
 
@@ -708,11 +710,17 @@ impl Painter for GdiPainter<'_> {
                         );
                     }
                 }
+                // Image widgets paint over their cell: the decoded pixels
+                // into the rectangle the layout reserved, clipped to it.
+                for image in &line.images {
+                    draw_image(self.dc, image, plan.palette.background);
+                }
                 if let Some(run) = &line.composition {
                     // Underline just below the baseline: the composition is
                     // an overlay, so it is drawn, not inserted. Both text
                     // backends leave it to this pass.
                     let underline_y = y + line.baseline.round() as i32 + 1;
+
                     let rect = RECT {
                         left: run.x.round() as i32,
                         top: underline_y,
@@ -968,6 +976,92 @@ impl Painter for GdiPainter<'_> {
             if saved != 0 {
                 RestoreDC(self.dc, saved);
             }
+        }
+    }
+}
+
+/// Draw one decoded image into its cell with `StretchDIBits`.
+///
+/// GDI's 32bpp `BI_RGB` DIB has no alpha channel - the fourth byte is ignored
+/// (`BGRX`, not `BGRA`) - so the image's straight RGBA is composited over the
+/// frame background here and the result is opaque. The DIB is top-down
+/// (negative `biHeight`) with rows exactly as decoded (no stride padding:
+/// 32bpp rows are always 4-byte aligned), and the destination is clipped to
+/// the widget's rectangle so a partially visible image never paints outside
+/// its cell.
+fn draw_image(dc: HDC, paint: &ImagePaint, background: Color) {
+    let image = &paint.image;
+    let width = image.width as i32;
+    let height = image.height as i32;
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    let mut bits = Vec::with_capacity(image.rgba.len());
+    for pixel in image.rgba.chunks_exact(4) {
+        let alpha = u32::from(pixel[3]);
+        let blend = |channel: u8, base: u8| -> u8 {
+            ((u32::from(channel) * alpha + u32::from(base) * (255 - alpha) + 127) / 255) as u8
+        };
+        // BGRX order: blue, green, red, unused.
+        bits.push(blend(pixel[2], background.b));
+        bits.push(blend(pixel[1], background.g));
+        bits.push(blend(pixel[0], background.r));
+        bits.push(0);
+    }
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            // Negative: a top-down DIB, the same row order as the decoded
+            // pixels.
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: (width as u32) * (height as u32) * 4,
+            ..BITMAPINFOHEADER::default()
+        },
+        ..BITMAPINFO::default()
+    };
+    let rect = paint.rect;
+    let left = rect.x.round() as i32;
+    let top = rect.y.round() as i32;
+    let right = (rect.x + rect.width).round() as i32;
+    let bottom = (rect.y + rect.height).round() as i32;
+    let dest_width = (right - left).max(0);
+    let dest_height = (bottom - top).max(0);
+    if dest_width == 0 || dest_height == 0 {
+        return;
+    }
+    // SAFETY: `dc` is the painter's live device context, `bits` is a valid
+    // buffer of `width * height` BGRX pixels and `info` describes it exactly;
+    // the clip and stretch mode are restored before returning.
+    unsafe {
+        let saved = SaveDC(dc);
+        if saved != 0 {
+            IntersectClipRect(dc, left, top, right, bottom);
+            // The source is the capped full-resolution bitmap; the cell may be
+            // much smaller, so scale with halftone rather than nearest.
+            SetStretchBltMode(dc, HALFTONE);
+            SetBrushOrgEx(dc, 0, 0, std::ptr::null_mut());
+        }
+        StretchDIBits(
+            dc,
+            left,
+            top,
+            dest_width,
+            dest_height,
+            0,
+            0,
+            width,
+            height,
+            bits.as_ptr().cast(),
+            &info,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+        if saved != 0 {
+            RestoreDC(dc, saved);
         }
     }
 }

@@ -71,6 +71,7 @@ use crate::app::{
 use crate::config::{config_path, Config};
 use crate::file::write_atomic_bytes;
 use crate::gdi::{wide, GdiBrushes, GdiFont, GdiPainter};
+use crate::image::ImageStore;
 use crate::ime::{ImeMessage, ImeState, ImeTransition};
 use crate::latency::setup_from_env;
 use crate::paint::Painter;
@@ -84,6 +85,10 @@ struct Host {
     /// the painter draws with is the one inside these metrics - one family
     /// for measuring and painting, replaced only by `set_metrics`.
     app: App<PlatformMetrics>,
+    /// The image store shared by the app's paint plan and its layout metrics:
+    /// one decode serves both, so a widget reserves exactly the pixels that
+    /// are painted.
+    images: ImageStore,
     /// The colors the app's frames resolve from.
     palette: Palette,
     /// Solid brushes reused across paints.
@@ -403,12 +408,15 @@ unsafe extern "system" fn wndproc(
                 crate::config::DEFAULT_TAB_WIDTH,
             ));
             if let Some(font) = GdiFont::new_at(hwnd, font_size) {
-                let metrics = crate::dwrite_com::platform_metrics(&font, tab_width);
-                crate::dwrite_com::report_backend(metrics.base().inner());
+                let inner = crate::dwrite_com::platform_metrics(&font, tab_width);
+                crate::dwrite_com::report_backend(inner.base().inner());
                 // The app owns the metrics (and through them the font family
                 // the painter draws with): there is no second host font to
-                // keep in sync.
-                with_host(hwnd, |host| host.app.set_metrics(metrics));
+                // keep in sync. The image store survives the font swap.
+                with_host(hwnd, |host| {
+                    let metrics = crate::image::ImageMetrics::new(inner, host.images.clone());
+                    host.app.set_metrics(metrics);
+                });
                 dispatch(hwnd, Event::DpiChanged(dpi));
             }
             InvalidateRect(hwnd, ptr::null(), 0);
@@ -759,8 +767,12 @@ unsafe fn paint_frame(hwnd: HWND, dc: HDC, host: &mut Host) {
     // paint target is borrowed.
     let (font, dwrite, tab_width) = {
         let metrics = host.app.state().metrics();
-        let text = metrics.base().inner();
-        (text.gdi_font(), text.dwrite().cloned(), metrics.tab_width())
+        let text = metrics.base().base().inner();
+        (
+            text.gdi_font(),
+            text.dwrite().cloned(),
+            metrics.base().tab_width(),
+        )
     };
     // SAFETY: the buffer, brushes and text target belong to the live host.
     unsafe {
@@ -808,12 +820,19 @@ unsafe fn create_host(hwnd: HWND) -> bool {
     let Some(font) = GdiFont::new_at(hwnd, config.font_size) else {
         return false;
     };
-    let metrics = crate::dwrite_com::platform_metrics(&font, config.tab_width);
-    crate::dwrite_com::report_backend(metrics.base().inner());
+    let images = ImageStore::new();
     let mut client = windows_sys::Win32::Foundation::RECT::default();
     GetClientRect(hwnd, &mut client);
     let width = (client.right - client.left) as f32;
     let height = (client.bottom - client.top) as f32;
+    // Startup has no readable column yet (the config's is applied by the
+    // DpiChanged dispatch below), so images scale to the full client width.
+    images.set_max_width(width);
+    let metrics = crate::image::ImageMetrics::new(
+        crate::dwrite_com::platform_metrics(&font, config.tab_width),
+        images.clone(),
+    );
+    crate::dwrite_com::report_backend(metrics.base().base().inner());
     let palette = Palette::for_choice(config.theme);
     // Opt-in latency log: KERN_LATENCY_LOG names the file. Attached before any
     // event is dispatched so the first open is measured too. An unusable path
@@ -824,6 +843,7 @@ unsafe fn create_host(hwnd: HWND) -> bool {
         eprintln!("kern-shell: latency log disabled: {error}");
     }
     let app = App::new(metrics, width.max(1.0), height.max(1.0))
+        .with_image_store(images.clone())
         .with_loaded_config(loaded)
         .with_latency_log(latency.log);
     let title = wide(&app.title());
@@ -835,6 +855,7 @@ unsafe fn create_host(hwnd: HWND) -> bool {
     };
     let host = Box::new(Host {
         app,
+        images,
         palette,
         brushes,
         buffer: BackBuffer::new(),

@@ -2,9 +2,11 @@
 
 use std::ops::Range;
 
-use kern_core::{Affinity, BlockIndex, DisplayKind, DisplayLine, DisplayMap, InlineCache, Reveal};
+use kern_core::{
+    Affinity, BlockIndex, DisplayKind, DisplayLine, DisplayMap, InlineCache, Reveal, WidgetKind,
+};
 
-use crate::metrics::{Cluster, MockMetrics, ShapeStyle, TextMetrics};
+use crate::metrics::{Cluster, MockMetrics, ShapeStyle, TextMetrics, WidgetSize};
 use crate::summary::HeightSummary;
 
 /// Caret thickness of [`crate::Rect`] results, in pixels.
@@ -32,7 +34,8 @@ pub struct LineBox {
     pub y: f32,
     /// Advance width of the drawable content.
     pub width: f32,
-    /// Line height (uniform in M0).
+    /// Height in pixels: the metrics line height, grown when the line holds a
+    /// widget taller than a line (an image).
     pub height: f32,
     /// Baseline offset from `y`.
     pub baseline: f32,
@@ -276,7 +279,6 @@ impl<M: TextMetrics> Layout<M> {
                     inset,
                     block: block_index,
                     base,
-                    line_height,
                     ascent,
                     out: &mut lines,
                 };
@@ -611,7 +613,6 @@ struct LineBuilder<'a, M: TextMetrics> {
     block: usize,
     /// Base style of the block, under every inline style.
     base: ShapeStyle,
-    line_height: f32,
     ascent: f32,
     out: &'a mut Vec<LineBox>,
 }
@@ -637,7 +638,7 @@ impl<M: TextMetrics> LineBuilder<'_, M> {
                 x: self.inset,
                 y: 0.0,
                 width: wrapped.width,
-                height: self.line_height,
+                height: wrapped.height,
                 baseline: self.ascent,
             });
         }
@@ -653,6 +654,9 @@ pub(crate) struct WrappedLine {
     pub(crate) content_source: Range<usize>,
     pub(crate) content_display: Range<usize>,
     pub(crate) width: f32,
+    /// Vertical extent: the metrics line height, grown by the tallest widget
+    /// on this visual line.
+    pub(crate) height: f32,
 }
 
 /// Wrap one display line of `map` into visual lines at `width`.
@@ -678,6 +682,7 @@ pub(crate) fn wrap_display_line<M: TextMetrics>(
         for atom in &atoms[range.clone()] {
             line_width += atom_advance(atom, line_width, metrics);
         }
+        let height = range_height(&atoms, range.clone(), metrics);
         let (source_range, display_range) = if range.is_empty() {
             let start = display_line.content_source.start;
             let display_start = display_line.content_display.start;
@@ -705,6 +710,7 @@ pub(crate) fn wrap_display_line<M: TextMetrics>(
             content_source,
             content_display,
             width: line_width,
+            height,
         });
     }
     out
@@ -721,6 +727,9 @@ pub(crate) struct Atom {
     /// of a run also carries the run's kerning residual), 0 for a tab (its
     /// advance depends on the pen position) and for hidden runs.
     pub(crate) advance: f32,
+    /// Vertical extent of a widget atom (0 for text, tabs and hidden runs):
+    /// the line holding it is at least this tall.
+    pub(crate) widget_height: f32,
     pub(crate) kind: AtomKind,
     /// Whether a line may break after this atom: a break opportunity of the
     /// run's metrics, not necessarily whitespace.
@@ -835,6 +844,35 @@ pub(crate) fn atom_advance<M: TextMetrics>(atom: &Atom, x: f32, metrics: &M) -> 
     }
 }
 
+/// Sanitized size of `widget`: finite and non-negative on both axes.
+///
+/// A malformed hook value must not poison wrapping or the height summary: a
+/// non-finite advance becomes 0, a non-finite height one line.
+fn widget_size<M: TextMetrics>(metrics: &M, widget: &WidgetKind) -> WidgetSize {
+    let size = metrics.widget_size(widget);
+    let width = if size.width.is_finite() {
+        size.width.max(0.0)
+    } else {
+        0.0
+    };
+    let height = if size.height.is_finite() {
+        size.height.max(0.0)
+    } else {
+        metrics.line_height()
+    };
+    WidgetSize::new(width, height)
+}
+
+/// Height of one visual line: the metrics line height grown by the tallest
+/// widget atom in `range`.
+fn range_height<M: TextMetrics>(atoms: &[Atom], range: Range<usize>, metrics: &M) -> f32 {
+    atoms[range]
+        .iter()
+        .fold(metrics.line_height(), |height, atom| {
+            height.max(atom.widget_height)
+        })
+}
+
 /// Advance of `text` drawn as one run whose left edge is at pen position
 /// `start_x`.
 ///
@@ -914,10 +952,12 @@ pub(crate) fn display_line_atoms<M: TextMetrics>(
                 });
             }
             DisplayKind::Widget { widget, .. } => {
+                let size = widget_size(metrics, widget);
                 atoms.push(Atom {
                     source: start..end,
                     display: entry.display.clone(),
-                    advance: metrics.widget_advance(widget),
+                    advance: size.width,
+                    widget_height: size.height,
                     kind: AtomKind::Widget,
                     break_after: false,
                 });
@@ -927,6 +967,7 @@ pub(crate) fn display_line_atoms<M: TextMetrics>(
                     source: start..end,
                     display: entry.display.clone(),
                     advance: 0.0,
+                    widget_height: 0.0,
                     kind: AtomKind::Hidden,
                     break_after: false,
                 });
@@ -1043,6 +1084,7 @@ fn push_text_atoms<M: TextMetrics>(
             source: source_start + cluster.range.start..source_start + cluster.range.end,
             display: display..display + units,
             advance,
+            widget_height: 0.0,
             kind: if tab { AtomKind::Tab } else { AtomKind::Text },
             break_after: false,
         });

@@ -110,6 +110,27 @@ impl ShapeStyle {
     }
 }
 
+/// Size one inline widget occupies in the layout.
+///
+/// A widget is an inline object, not text: it has its own advance
+/// ([`width`](Self::width)) and its own vertical extent
+/// ([`height`](Self::height)). A widget taller than one line grows its line's
+/// height, so the block height summary and hit testing stay exact.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WidgetSize {
+    /// Horizontal advance in pixels.
+    pub width: f32,
+    /// Vertical extent in pixels.
+    pub height: f32,
+}
+
+impl WidgetSize {
+    /// A widget of `width` x `height` pixels.
+    pub const fn new(width: f32, height: f32) -> Self {
+        Self { width, height }
+    }
+}
+
 /// Measures text for layout.
 ///
 /// Advances are per `char`, in pixels. A char can occupy two UTF-16 display
@@ -127,8 +148,8 @@ impl ShapeStyle {
 /// (Self::break_opportunities)) stay as small, overridable pieces of the
 /// default `shape`.
 ///
-/// A widget is an inline object, not text: its advance comes from
-/// [`widget_advance`](Self::widget_advance), never from the font's width for
+/// A widget is an inline object, not text: its geometry comes from
+/// [`widget_size`](TextMetrics::widget_size), never from the font's width for
 /// the `U+FFFC` placeholder the display map uses for it.
 ///
 /// A style is a shaping input only: [`line_height`](Self::line_height) and
@@ -153,6 +174,21 @@ pub trait TextMetrics {
 
     /// Advance in pixels of a widget (an inline object).
     fn widget_advance(&self, widget: &WidgetKind) -> f32;
+
+    /// Size in pixels of a widget (an inline object).
+    ///
+    /// The single source of widget geometry for layout: wrapping uses
+    /// [`width`](WidgetSize::width) and the line holding the widget reserves
+    /// [`height`](WidgetSize::height) (a tall image makes its line tall, which
+    /// grows the block and shifts every later line).
+    ///
+    /// The default is the pre-height model: the advance from
+    /// [`widget_advance`](Self::widget_advance) and exactly one line height.
+    /// A backend that sizes widgets overrides this; layout never calls
+    /// `widget_advance` itself.
+    fn widget_size(&self, widget: &WidgetKind) -> WidgetSize {
+        WidgetSize::new(self.widget_advance(widget), self.line_height())
+    }
 
     /// Height in pixels of one line.
     fn line_height(&self) -> f32;
@@ -291,6 +327,23 @@ pub trait TextMetrics {
     /// ([`shape`](Self::shape) overridden) return `None` unless they can fold
     /// every input of their shaping into the value.
     fn fingerprint(&self) -> Option<u64> {
+        None
+    }
+
+    /// A copy of these metrics built after an external input changed, or
+    /// `None` when nothing about them can change outside the value.
+    ///
+    /// [`fingerprint`](Self::fingerprint) lets
+    /// [`LayoutEngine::set_metrics`](crate::LayoutEngine::set_metrics) skip a
+    /// re-measure. A backend whose measurements depend on state outside itself
+    /// (an image store's column or document directory) override this to return
+    /// a value with a different fingerprint, so a caller holding a stale
+    /// layout can force exactly one re-measure after that state changed.
+    /// The default returns `None`: nothing to refresh.
+    fn refreshed(&self) -> Option<Self>
+    where
+        Self: Sized,
+    {
         None
     }
 }
@@ -1050,6 +1103,18 @@ mod tests {
         let wide = metrics.with_widget_advance(100.0);
         assert_eq!(wide.widget_advance(&image()), 100.0);
         assert_eq!(wide.advance('a'), MockMetrics::MONOSPACE_ADVANCE);
+    }
+
+    #[test]
+    fn default_widget_size_is_the_widget_advance_by_one_line() {
+        let metrics = MockMetrics::monospace();
+        let size = metrics.widget_size(&image());
+        assert_eq!(size.width, MockMetrics::WIDGET_ADVANCE);
+        assert_eq!(size.height, MockMetrics::LINE_HEIGHT);
+        // The default follows both hooks: a custom advance and a custom line
+        // height.
+        let custom = metrics.with_widget_advance(50.0).with_line_height(9.0);
+        assert_eq!(custom.widget_size(&image()), WidgetSize::new(50.0, 9.0));
     }
 
     #[test]

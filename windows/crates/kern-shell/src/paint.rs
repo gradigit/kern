@@ -11,6 +11,7 @@ use kern_layout::ShapeStyle;
 use kern_view::Rect;
 
 use crate::app::FindField;
+use crate::image::DecodedImage;
 use crate::settings_sheet::SettingsRow;
 use crate::theme::{Palette, Role};
 
@@ -165,6 +166,25 @@ pub struct SelectionSpan {
     pub width: f32,
 }
 
+/// One decoded image drawn on a line.
+///
+/// Widgets are atomic in the display map (one `U+FFFC` unit), so the image
+/// owns one rectangle of the line: its cell's x and advance from the layout's
+/// caret stops, and its height from the same `widget_size` that reserved the
+/// line height. A widget whose image is missing or broken is not here: it is
+/// a [`TextRun`] with the placeholder text instead.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImagePaint {
+    /// The cell rectangle in window pixels (already scrolled).
+    pub rect: Rect,
+    /// The resolved local path the pixels came from.
+    pub source: String,
+    /// The Markdown alt text of the widget.
+    pub alt: String,
+    /// The decoded and scaled pixels.
+    pub image: std::rc::Rc<DecodedImage>,
+}
+
 /// One horizontal span of a find match on a line, in window pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HitSpan {
@@ -192,6 +212,8 @@ pub struct LinePaint {
     pub baseline: f32,
     /// Text runs, left to right.
     pub runs: Vec<TextRun>,
+    /// Decoded images drawn on this line, left to right, over the text.
+    pub images: Vec<ImagePaint>,
     /// Find-match highlight spans in window pixels, drawn under the text.
     /// A match crossing a soft wrap has one span per line; the active match's
     /// spans carry `active` and are drawn over the selection.

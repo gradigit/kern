@@ -49,6 +49,12 @@ pub struct LineStop {
     pub x: f32,
     /// Which affinity resolves to this stop when several share `display`.
     pub affinity: StopAffinity,
+    /// Vertical extent of the widget atom at this stop, 0 for text.
+    ///
+    /// It is the height the layout reserved when it measured the widget, so a
+    /// paint consumer draws the widget in exactly the cell the line height
+    /// accounts for - never a fresh measurement that could disagree.
+    pub widget_height: f32,
 }
 
 /// One drawable segment between two consecutive stops.
@@ -68,6 +74,9 @@ pub struct LineSegment {
     pub x: f32,
     /// Width in pixels: the exact advance the layout used.
     pub advance: f32,
+    /// Vertical extent of the widget in this segment (0 for text): the height
+    /// the layout reserved for it.
+    pub widget_height: f32,
 }
 
 /// The caret stops of one visual line, in display order.
@@ -109,7 +118,9 @@ impl LineStops {
         // and without the seed the walk would lose the smallest source
         // preimage - `source_at(Before)` would answer the line end. On a
         // normal line the seed collapses with the first atom's start.
-        let mut raw: Vec<(usize, usize, f32)> = vec![(line.source.start, line.display.start, 0.0)];
+        // Entries are `(source, display, x, widget height)`.
+        let mut raw: Vec<(usize, usize, f32, f32)> =
+            vec![(line.source.start, line.display.start, 0.0, 0.0)];
         // The atoms of earlier visual lines of the same display line are
         // skipped in O(log n) instead of walked: a wrapped display line must
         // not cost O(k) per visual line.
@@ -121,9 +132,9 @@ impl LineStops {
             if atom.display.start >= line.display.end {
                 break;
             }
-            raw.push((atom.source.start, atom.display.start, x));
+            raw.push((atom.source.start, atom.display.start, x, atom.widget_height));
             x += atom_advance(atom, x, metrics);
-            raw.push((atom.source.end, atom.display.end, x));
+            raw.push((atom.source.end, atom.display.end, x, atom.widget_height));
         }
         // The content end is a stop of its own: for an empty display line (a
         // bare break) it is the only position before the break, and without it
@@ -131,9 +142,9 @@ impl LineStops {
         if line.content_display.end >= line.display.start
             && line.content_display.end < line.display.end
         {
-            raw.push((line.content_source.end, line.content_display.end, x));
+            raw.push((line.content_source.end, line.content_display.end, x, 0.0));
         }
-        raw.push((line.source.end, line.display.end, x));
+        raw.push((line.source.end, line.display.end, x, 0.0));
         Self {
             stops: std::rc::Rc::new(normalize(raw, source_base, display_base)),
         }
@@ -239,7 +250,8 @@ impl LineStops {
     ///
     /// Groups of stops sharing one display offset collapse to their two edges
     /// (see [`LineSegment`]); the segment ending at the line break has zero
-    /// advance and the break's source range.
+    /// advance and the break's source range. A widget segment carries the
+    /// height the layout reserved for it.
     pub fn segments(&self) -> Vec<LineSegment> {
         let mut segments = Vec::new();
         let mut index = 0;
@@ -251,12 +263,17 @@ impl LineStops {
                 end += 1;
             }
             let source = self.stops[end].source;
+            let widget_height = self.stops[index..=end]
+                .iter()
+                .map(|stop| stop.widget_height)
+                .fold(0.0f32, f32::max);
             if let Some(next) = self.stops.get(end + 1) {
                 segments.push(LineSegment {
                     source: source..next.source,
                     display: display..next.display,
                     x,
                     advance: next.x - x,
+                    widget_height,
                 });
             }
             index = end + 1;
@@ -265,24 +282,28 @@ impl LineStops {
     }
 }
 
-/// Collapse raw `(source, display, x)` visits into stops: one `Both` stop per
-/// unique boundary, or a `Before`/`After` pair when a display offset has
-/// several source preimages.
+/// Collapse raw `(source, display, x, widget height)` visits into stops: one
+/// `Both` stop per unique boundary, or a `Before`/`After` pair when a display
+/// offset has several source preimages.
 fn normalize(
-    raw: Vec<(usize, usize, f32)>,
+    raw: Vec<(usize, usize, f32, f32)>,
     source_base: usize,
     display_base: usize,
 ) -> Vec<LineStop> {
     let mut stops = Vec::with_capacity(raw.len());
     let mut index = 0;
     while index < raw.len() {
-        let (_, display, x) = raw[index];
+        let (_, display, x, _) = raw[index];
         let mut end = index;
         while raw.get(end + 1).map(|entry| entry.1) == Some(display) {
             end += 1;
         }
         let first = raw[index].0;
         let last = raw[end].0;
+        let widget_height = raw[index..=end]
+            .iter()
+            .map(|entry| entry.3)
+            .fold(0.0f32, f32::max);
         debug_assert!(
             first <= last,
             "source offsets at one display offset are ordered"
@@ -298,6 +319,7 @@ fn normalize(
                 display,
                 x,
                 affinity: StopAffinity::Both,
+                widget_height,
             });
         } else {
             stops.push(LineStop {
@@ -305,12 +327,14 @@ fn normalize(
                 display,
                 x,
                 affinity: StopAffinity::Before,
+                widget_height,
             });
             stops.push(LineStop {
                 source: last + source_base,
                 display,
                 x,
                 affinity: StopAffinity::After,
+                widget_height,
             });
         }
         index = end + 1;

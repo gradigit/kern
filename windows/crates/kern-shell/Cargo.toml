@@ -11,6 +11,8 @@ description = "Windows application shell for the Kern editor: headless app state
 kern-core.workspace = true
 kern-layout.workspace = true
 kern-view.workspace = true
+# Image widgets: pure-Rust PNG decode (no C library, same bytes on every host).
+png = "0.17"
 # Config file: the settings schema is derived, the document is JSON (both
 # already in the workspace lock through kern-bench and kern-core).
 serde = { version = "1", features = ["derive"] }

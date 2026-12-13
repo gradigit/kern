@@ -5,9 +5,17 @@ This is the honest scope of the Windows build. Items are marked as either a
 The app never claims more than this file says.
 
 ## Rendering
-- **Images: documented limitation.** `![alt](path)` is parsed and decorated, but
-  the widget paints as a placeholder glyph (`U+FFFC`), not the decoded image.
-  Open work: decode local images, reserve their height in layout, paint them.
+- **Images: local PNGs render; the rest is a documented limitation.**
+  `![alt](path)` resolves relative to the document's directory (absolute
+  paths and `..` are allowed; URL schemes and UNC/device paths such as
+  `\\server\share` are rejected, so nothing is ever fetched over the
+  network), decodes PNG with a pure-Rust decoder, reserves the image's height
+  in layout, paints it through GDI and caches the decoded bitmap by file
+  identity. JPEG/GIF/WebP/SVG and remote images show the `[image: alt]`
+  placeholder. Images are scaled down to the readable column, never up, and
+  capped at 4096 px per side; only regular files up to 64 MiB are read.
+  A file replaced in place while keeping its modification time, length and
+  (on Windows) creation time can stay cached until it changes again.
 - **Math: documented limitation.** Inline and block math are parsed and kept as
   source; no TeX layout engine is shipped. The macOS app has an approximation
   renderer; the Windows app does not.
@@ -47,7 +55,7 @@ The app never claims more than this file says.
   layout, undo/redo, find/replace, outline, quick open, command palette,
   settings and themes, encoding/line-ending preservation, file lifecycle with
   prompts and atomic saves, and the GDI/DirectWrite renderer with a coherent
-  fallback - all covered by 1,218 Linux tests and 136 native Windows tests.
+  fallback - all covered by 1,258 Linux tests and 158 native Windows tests.
 
 If a limitation above blocks your work, open an issue with the exact command
 and the expected behavior; it becomes a regression test before it is fixed.

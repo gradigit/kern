@@ -47,7 +47,8 @@
 //!
 //! # Numeric model
 //!
-//! Slots store original line heights (the metrics' `line_height`) and exact
+//! Slots store original line heights (the metrics' `line_height`, grown by a
+//! tall widget) and exact
 //! `f64` local prefix sums. Absolute tops are `f32(block_prefix + local_y)`
 //! with the block prefix an exact `f64` sum of block heights, so they are the
 //! same `f32` images [`Layout`](crate::Layout) computes from a document-wide
@@ -2323,6 +2324,7 @@ fn slot_lines<M: TextMetrics>(
     }
     for display_line in map.lines() {
         for wrapped in wrap_display_line(map, source, display_line, metrics, width, base) {
+            let height = wrapped.height;
             lines.push(SlotLine {
                 source: wrapped.source.start - block_start..wrapped.source.end - block_start,
                 display: wrapped.display,
@@ -2330,11 +2332,11 @@ fn slot_lines<M: TextMetrics>(
                     ..wrapped.content_source.end - block_start,
                 content_display: wrapped.content_display,
                 width: wrapped.width,
-                height: line_height,
+                height,
                 baseline: ascent,
                 y,
             });
-            y += f64::from(line_height);
+            y += f64::from(height);
         }
     }
     lines
