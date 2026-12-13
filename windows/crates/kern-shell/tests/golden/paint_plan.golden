@@ -10,68 +10,68 @@ status x=0 y=376 width=480 height=24
  item label=selection value="517 sel"
  item label=encoding value="UTF-8"
  item label=eol value="LF"
-line 0 y=-4 height=20 baseline=15 caret_visible=false caret=none
- run x=0 width=32 style=text text="Kern"
-line 1 y=16 height=20 baseline=15 caret_visible=false caret=none
- run x=0 width=448 style=text text="A fully native macOS WYSIWYG Markdown editor built with "
-line 2 y=36 height=20 baseline=15 caret_visible=false caret=none
- run x=0 width=440 style=text text="Swift, AppKit, and TextKit — no Electron, no Tauri, no "
-line 3 y=56 height=20 baseline=15 caret_visible=false caret=none
- run x=0 width=64 style=text text="WebView."
-line 4 y=76 height=20 baseline=15 caret_visible=false caret=none
- run x=0 width=192 style=text text="[!NOTE] Native by design"
-line 5 y=96 height=20 baseline=15 caret_visible=false caret=none
- run x=0 width=104 style=text text="Open a local "
- run x=104 width=24 style=text:code text=".md"
- run x=128 width=352 style=text text=" file, edit the rendered document directly, "
-line 6 y=116 height=20 baseline=15 caret_visible=false caret=none
- run x=0 width=360 style=text text="and save deterministic Markdown back to disk."
-line 7 y=136 height=20 baseline=15 caret_visible=false caret=none
- run x=0 width=120 style=text text="WYSIWYG editing"
+line 0 x=0 y=-4 height=20 baseline=15 caret_visible=false caret=none
+ run x=0 width=32 style=text shape=bold text="Kern"
+line 1 x=0 y=16 height=20 baseline=15 caret_visible=false caret=none
+ run x=0 width=448 style=text shape=regular text="A fully native macOS WYSIWYG Markdown editor built with "
+line 2 x=0 y=36 height=20 baseline=15 caret_visible=false caret=none
+ run x=0 width=440 style=text shape=regular text="Swift, AppKit, and TextKit — no Electron, no Tauri, no "
+line 3 x=0 y=56 height=20 baseline=15 caret_visible=false caret=none
+ run x=0 width=64 style=text shape=regular text="WebView."
+line 4 x=0 y=76 height=20 baseline=15 caret_visible=false caret=none
+ run x=0 width=192 style=text shape=regular text="[!NOTE] Native by design"
+line 5 x=0 y=96 height=20 baseline=15 caret_visible=false caret=none
+ run x=0 width=104 style=text shape=regular text="Open a local "
+ run x=104 width=24 style=text:code shape=mono text=".md"
+ run x=128 width=352 style=text shape=regular text=" file, edit the rendered document directly, "
+line 6 x=0 y=116 height=20 baseline=15 caret_visible=false caret=none
+ run x=0 width=360 style=text shape=regular text="and save deterministic Markdown back to disk."
+line 7 x=0 y=136 height=20 baseline=15 caret_visible=false caret=none
+ run x=0 width=120 style=text shape=bold text="WYSIWYG editing"
  sel x=0 width=120
-line 8 y=156 height=20 baseline=15 caret_visible=false caret=none
- run x=0 width=464 style=text text="Kern keeps Markdown semantics visible through rich native "
+line 8 x=0 y=156 height=20 baseline=15 caret_visible=false caret=none
+ run x=0 width=464 style=text shape=regular text="Kern keeps Markdown semantics visible through rich native "
  sel x=0 width=464
-line 9 y=176 height=20 baseline=15 caret_visible=false caret=none
- run x=0 width=48 style=text text="text: "
- run x=48 width=32 style=text:strong text="bold"
- run x=80 width=16 style=text text=", "
- run x=96 width=48 style=text:em text="italic"
- run x=144 width=16 style=text text=", "
- run x=160 width=112 style=text:strike text="completed text"
- run x=272 width=16 style=text text=", "
- run x=288 width=88 style=text:code text="inline code"
- run x=376 width=16 style=text text=", "
- run x=392 width=40 style=text:link text="links"
- run x=432 width=48 style=text text=", and "
+line 9 x=0 y=176 height=20 baseline=15 caret_visible=false caret=none
+ run x=0 width=48 style=text shape=regular text="text: "
+ run x=48 width=32 style=text:strong shape=bold text="bold"
+ run x=80 width=16 style=text shape=regular text=", "
+ run x=96 width=48 style=text:em shape=italic text="italic"
+ run x=144 width=16 style=text shape=regular text=", "
+ run x=160 width=112 style=text:strike shape=regular text="completed text"
+ run x=272 width=16 style=text shape=regular text=", "
+ run x=288 width=88 style=text:code shape=mono text="inline code"
+ run x=376 width=16 style=text shape=regular text=", "
+ run x=392 width=40 style=text:link shape=regular text="links"
+ run x=432 width=48 style=text shape=regular text=", and "
  sel x=0 width=480
-line 10 y=196 height=20 baseline=15 caret_visible=false caret=none
- run x=0 width=248 style=text text="local images all edit in place."
+line 10 x=0 y=196 height=20 baseline=15 caret_visible=false caret=none
+ run x=0 width=248 style=text shape=regular text="local images all edit in place."
  sel x=0 width=248
-line 11 y=216 height=20 baseline=15 caret_visible=false caret=none
- run x=0 width=152 style=text text="Draft release notes"
+line 11 x=0 y=216 height=20 baseline=15 caret_visible=false caret=none
+ run x=0 width=152 style=text shape=regular text="Draft release notes"
  sel x=0 width=152
-line 12 y=236 height=20 baseline=15 caret_visible=false caret=none
- run x=0 width=184 style=text text="Verify checksum sidecar"
+line 12 x=0 y=236 height=20 baseline=15 caret_visible=false caret=none
+ run x=0 width=184 style=text shape=regular text="Verify checksum sidecar"
  sel x=0 width=184
-line 13 y=256 height=20 baseline=15 caret_visible=false caret=none
- run x=0 width=208 style=text text="Capture README screenshots"
+line 13 x=0 y=256 height=20 baseline=15 caret_visible=false caret=none
+ run x=0 width=208 style=text shape=regular text="Capture README screenshots"
  sel x=0 width=208
-line 14 y=276 height=20 baseline=15 caret_visible=false caret=none
- run x=0 width=448 style=text text="Ordered task support keeps numbered checklists readable."
+line 14 x=0 y=276 height=20 baseline=15 caret_visible=false caret=none
+ run x=0 width=448 style=text shape=regular text="Ordered task support keeps numbered checklists readable."
  sel x=0 width=448
-line 15 y=296 height=20 baseline=15 caret_visible=false caret=none
- run x=0 width=448 style=text text="Kern can preserve extension syntax when you want richer "
+line 15 x=0 y=296 height=20 baseline=15 caret_visible=false caret=none
+ run x=0 width=448 style=text shape=regular text="Kern can preserve extension syntax when you want richer "
  sel x=0 width=448
-line 16 y=316 height=20 baseline=15 caret_visible=false caret=none
- run x=0 width=96 style=text text="local notes."
+line 16 x=0 y=316 height=20 baseline=15 caret_visible=false caret=none
+ run x=0 width=96 style=text shape=regular text="local notes."
  sel x=0 width=96
-line 17 y=336 height=20 baseline=15 caret_visible=false caret=none
- run x=0 width=472 style=text text="Export settings decide how portable the Markdown should be."
+line 17 x=0 y=336 height=20 baseline=15 caret_visible=false caret=none
+ run x=0 width=472 style=text shape=regular text="Export settings decide how portable the Markdown should be."
  sel x=0 width=472
-line 18 y=356 height=20 baseline=15 caret_visible=true caret=0,356,1,20
- run x=0 width=24 style=text:marker text="## "
- run x=24 width=160 style=text text="Rich Markdown blocks"
+line 18 x=0 y=356 height=20 baseline=15 caret_visible=true caret=0,356,1,20
+ run x=0 width=24 style=text:marker shape=bold text="## "
+ run x=24 width=160 style=text shape=bold text="Rich Markdown blocks"
 == scenario find
 plan width=480 height=188
 palette #ffffff #1e1e1e #6b6b6b #0066cc #008080 #785aa0 #000000 #3399ff #ffee8c #ffaa3c #f2f2f2 #1e1e1e
@@ -82,41 +82,41 @@ status x=0 y=216 width=480 height=24
  item label=selection value="0 sel"
  item label=encoding value="UTF-8"
  item label=eol value="LF"
-line 0 y=0 height=20 baseline=15 caret_visible=true caret=0,0,1,20
- run x=0 width=16 style=text:marker text="# "
- run x=16 width=32 style=text text="Kern"
+line 0 x=0 y=0 height=20 baseline=15 caret_visible=true caret=0,0,1,20
+ run x=0 width=16 style=text:marker shape=bold text="# "
+ run x=16 width=32 style=text shape=bold text="Kern"
  hit x=16 width=32 active=false
-line 1 y=20 height=20 baseline=15 caret_visible=false caret=none
- run x=0 width=448 style=text text="A fully native macOS WYSIWYG Markdown editor built with "
-line 2 y=40 height=20 baseline=15 caret_visible=false caret=none
- run x=0 width=440 style=text text="Swift, AppKit, and TextKit — no Electron, no Tauri, no "
-line 3 y=60 height=20 baseline=15 caret_visible=false caret=none
- run x=0 width=64 style=text text="WebView."
-line 4 y=80 height=20 baseline=15 caret_visible=false caret=none
- run x=0 width=192 style=text text="[!NOTE] Native by design"
-line 5 y=100 height=20 baseline=15 caret_visible=false caret=none
- run x=0 width=104 style=text text="Open a local "
- run x=104 width=24 style=text:code text=".md"
- run x=128 width=352 style=text text=" file, edit the rendered document directly, "
-line 6 y=120 height=20 baseline=15 caret_visible=false caret=none
- run x=0 width=360 style=text text="and save deterministic Markdown back to disk."
-line 7 y=140 height=20 baseline=15 caret_visible=false caret=none
- run x=0 width=120 style=text text="WYSIWYG editing"
-line 8 y=160 height=20 baseline=15 caret_visible=false caret=none
- run x=0 width=464 style=text text="Kern keeps Markdown semantics visible through rich native "
+line 1 x=0 y=20 height=20 baseline=15 caret_visible=false caret=none
+ run x=0 width=448 style=text shape=regular text="A fully native macOS WYSIWYG Markdown editor built with "
+line 2 x=0 y=40 height=20 baseline=15 caret_visible=false caret=none
+ run x=0 width=440 style=text shape=regular text="Swift, AppKit, and TextKit — no Electron, no Tauri, no "
+line 3 x=0 y=60 height=20 baseline=15 caret_visible=false caret=none
+ run x=0 width=64 style=text shape=regular text="WebView."
+line 4 x=0 y=80 height=20 baseline=15 caret_visible=false caret=none
+ run x=0 width=192 style=text shape=regular text="[!NOTE] Native by design"
+line 5 x=0 y=100 height=20 baseline=15 caret_visible=false caret=none
+ run x=0 width=104 style=text shape=regular text="Open a local "
+ run x=104 width=24 style=text:code shape=mono text=".md"
+ run x=128 width=352 style=text shape=regular text=" file, edit the rendered document directly, "
+line 6 x=0 y=120 height=20 baseline=15 caret_visible=false caret=none
+ run x=0 width=360 style=text shape=regular text="and save deterministic Markdown back to disk."
+line 7 x=0 y=140 height=20 baseline=15 caret_visible=false caret=none
+ run x=0 width=120 style=text shape=bold text="WYSIWYG editing"
+line 8 x=0 y=160 height=20 baseline=15 caret_visible=false caret=none
+ run x=0 width=464 style=text shape=regular text="Kern keeps Markdown semantics visible through rich native "
  hit x=0 width=32 active=false
-line 9 y=180 height=20 baseline=15 caret_visible=false caret=none
- run x=0 width=48 style=text text="text: "
- run x=48 width=32 style=text:strong text="bold"
- run x=80 width=16 style=text text=", "
- run x=96 width=48 style=text:em text="italic"
- run x=144 width=16 style=text text=", "
- run x=160 width=112 style=text:strike text="completed text"
- run x=272 width=16 style=text text=", "
- run x=288 width=88 style=text:code text="inline code"
- run x=376 width=16 style=text text=", "
- run x=392 width=40 style=text:link text="links"
- run x=432 width=48 style=text text=", and "
+line 9 x=0 y=180 height=20 baseline=15 caret_visible=false caret=none
+ run x=0 width=48 style=text shape=regular text="text: "
+ run x=48 width=32 style=text:strong shape=bold text="bold"
+ run x=80 width=16 style=text shape=regular text=", "
+ run x=96 width=48 style=text:em shape=italic text="italic"
+ run x=144 width=16 style=text shape=regular text=", "
+ run x=160 width=112 style=text:strike shape=regular text="completed text"
+ run x=272 width=16 style=text shape=regular text=", "
+ run x=288 width=88 style=text:code shape=mono text="inline code"
+ run x=376 width=16 style=text shape=regular text=", "
+ run x=392 width=40 style=text:link shape=regular text="links"
+ run x=432 width=48 style=text shape=regular text=", and "
 == scenario column
 plan width=480 height=348
 palette #ffffff #1e1e1e #6b6b6b #0066cc #008080 #785aa0 #000000 #3399ff #ffee8c #ffaa3c #f2f2f2 #1e1e1e
@@ -127,55 +127,55 @@ status x=0 y=376 width=480 height=24
  item label=selection value="78 sel"
  item label=encoding value="UTF-8"
  item label=eol value="LF"
-line 7 y=0 height=20 baseline=15 caret_visible=true caret=90,0,1,20
- run x=90 width=296 style=text text="rendered document directly, and save "
+line 7 x=90 y=0 height=20 baseline=15 caret_visible=true caret=90,0,1,20
+ run x=90 width=296 style=text shape=regular text="rendered document directly, and save "
  sel x=90 width=296
  comp x=90 width=16 style=composition text="AB"
-line 8 y=20 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=288 style=text text="deterministic Markdown back to disk."
+line 8 x=90 y=20 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=288 style=text shape=regular text="deterministic Markdown back to disk."
  sel x=90 width=288
-line 9 y=40 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=120 style=text text="WYSIWYG editing"
-line 10 y=60 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=304 style=text text="Kern keeps Markdown semantics visible "
+line 9 x=90 y=40 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=120 style=text shape=bold text="WYSIWYG editing"
+line 10 x=90 y=60 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=304 style=text shape=regular text="Kern keeps Markdown semantics visible "
  hit x=90 width=32 active=false
-line 11 y=80 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=208 style=text text="through rich native text: "
- run x=298 width=32 style=text:strong text="bold"
- run x=330 width=16 style=text text=", "
-line 12 y=100 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=48 style=text:em text="italic"
- run x=138 width=16 style=text text=", "
- run x=154 width=112 style=text:strike text="completed text"
- run x=266 width=16 style=text text=", "
- run x=282 width=88 style=text:code text="inline code"
- run x=370 width=16 style=text text=", "
-line 13 y=120 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=40 style=text:link text="links"
- run x=130 width=248 style=text text=", and local images all edit in "
-line 14 y=140 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=48 style=text text="place."
-line 15 y=160 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=152 style=text text="Draft release notes"
-line 16 y=180 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=184 style=text text="Verify checksum sidecar"
-line 17 y=200 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=208 style=text text="Capture README screenshots"
-line 18 y=220 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=288 style=text text="Ordered task support keeps numbered "
-line 19 y=240 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=160 style=text text="checklists readable."
-line 20 y=260 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=280 style=text text="Kern can preserve extension syntax "
+line 11 x=90 y=80 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=208 style=text shape=regular text="through rich native text: "
+ run x=298 width=32 style=text:strong shape=bold text="bold"
+ run x=330 width=16 style=text shape=regular text=", "
+line 12 x=90 y=100 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=48 style=text:em shape=italic text="italic"
+ run x=138 width=16 style=text shape=regular text=", "
+ run x=154 width=112 style=text:strike shape=regular text="completed text"
+ run x=266 width=16 style=text shape=regular text=", "
+ run x=282 width=88 style=text:code shape=mono text="inline code"
+ run x=370 width=16 style=text shape=regular text=", "
+line 13 x=90 y=120 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=40 style=text:link shape=regular text="links"
+ run x=130 width=248 style=text shape=regular text=", and local images all edit in "
+line 14 x=90 y=140 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=48 style=text shape=regular text="place."
+line 15 x=90 y=160 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=152 style=text shape=regular text="Draft release notes"
+line 16 x=90 y=180 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=184 style=text shape=regular text="Verify checksum sidecar"
+line 17 x=90 y=200 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=208 style=text shape=regular text="Capture README screenshots"
+line 18 x=90 y=220 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=288 style=text shape=regular text="Ordered task support keeps numbered "
+line 19 x=90 y=240 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=160 style=text shape=regular text="checklists readable."
+line 20 x=90 y=260 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=280 style=text shape=regular text="Kern can preserve extension syntax "
  hit x=90 width=32 active=false
-line 21 y=280 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=264 style=text text="when you want richer local notes."
-line 22 y=300 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=288 style=text text="Export settings decide how portable "
-line 23 y=320 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=184 style=text text="the Markdown should be."
-line 24 y=340 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=160 style=text text="Rich Markdown blocks"
+line 21 x=90 y=280 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=264 style=text shape=regular text="when you want richer local notes."
+line 22 x=90 y=300 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=288 style=text shape=regular text="Export settings decide how portable "
+line 23 x=90 y=320 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=184 style=text shape=regular text="the Markdown should be."
+line 24 x=90 y=340 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=160 style=text shape=bold text="Rich Markdown blocks"
 == scenario column_margin_click
 plan width=480 height=376
 palette #ffffff #1e1e1e #6b6b6b #0066cc #008080 #785aa0 #000000 #3399ff #ffee8c #ffaa3c #f2f2f2 #1e1e1e
@@ -186,52 +186,52 @@ status x=0 y=376 width=480 height=24
  item label=selection value="0 sel"
  item label=encoding value="UTF-8"
  item label=eol value="LF"
-line 0 y=0 height=20 baseline=15 caret_visible=true caret=90,0,1,20
- run x=90 width=16 style=text:marker text="# "
- run x=106 width=32 style=text text="Kern"
-line 1 y=20 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=304 style=text text="A fully native macOS WYSIWYG Markdown "
-line 2 y=40 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=296 style=text text="editor built with Swift, AppKit, and "
-line 3 y=60 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=288 style=text text="TextKit — no Electron, no Tauri, no "
-line 4 y=80 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=64 style=text text="WebView."
-line 5 y=100 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=192 style=text text="[!NOTE] Native by design"
-line 6 y=120 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=104 style=text text="Open a local "
- run x=194 width=24 style=text:code text=".md"
- run x=218 width=128 style=text text=" file, edit the "
-line 7 y=140 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=296 style=text text="rendered document directly, and save "
-line 8 y=160 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=288 style=text text="deterministic Markdown back to disk."
-line 9 y=180 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=120 style=text text="WYSIWYG editing"
-line 10 y=200 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=304 style=text text="Kern keeps Markdown semantics visible "
-line 11 y=220 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=208 style=text text="through rich native text: "
- run x=298 width=32 style=text:strong text="bold"
- run x=330 width=16 style=text text=", "
-line 12 y=240 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=48 style=text:em text="italic"
- run x=138 width=16 style=text text=", "
- run x=154 width=112 style=text:strike text="completed text"
- run x=266 width=16 style=text text=", "
- run x=282 width=88 style=text:code text="inline code"
- run x=370 width=16 style=text text=", "
-line 13 y=260 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=40 style=text:link text="links"
- run x=130 width=248 style=text text=", and local images all edit in "
-line 14 y=280 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=48 style=text text="place."
-line 15 y=300 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=152 style=text text="Draft release notes"
-line 16 y=320 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=184 style=text text="Verify checksum sidecar"
-line 17 y=340 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=208 style=text text="Capture README screenshots"
-line 18 y=360 height=20 baseline=15 caret_visible=false caret=none
- run x=90 width=288 style=text text="Ordered task support keeps numbered "
+line 0 x=90 y=0 height=20 baseline=15 caret_visible=true caret=90,0,1,20
+ run x=90 width=16 style=text:marker shape=bold text="# "
+ run x=106 width=32 style=text shape=bold text="Kern"
+line 1 x=90 y=20 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=304 style=text shape=regular text="A fully native macOS WYSIWYG Markdown "
+line 2 x=90 y=40 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=296 style=text shape=regular text="editor built with Swift, AppKit, and "
+line 3 x=90 y=60 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=288 style=text shape=regular text="TextKit — no Electron, no Tauri, no "
+line 4 x=90 y=80 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=64 style=text shape=regular text="WebView."
+line 5 x=90 y=100 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=192 style=text shape=regular text="[!NOTE] Native by design"
+line 6 x=90 y=120 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=104 style=text shape=regular text="Open a local "
+ run x=194 width=24 style=text:code shape=mono text=".md"
+ run x=218 width=128 style=text shape=regular text=" file, edit the "
+line 7 x=90 y=140 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=296 style=text shape=regular text="rendered document directly, and save "
+line 8 x=90 y=160 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=288 style=text shape=regular text="deterministic Markdown back to disk."
+line 9 x=90 y=180 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=120 style=text shape=bold text="WYSIWYG editing"
+line 10 x=90 y=200 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=304 style=text shape=regular text="Kern keeps Markdown semantics visible "
+line 11 x=90 y=220 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=208 style=text shape=regular text="through rich native text: "
+ run x=298 width=32 style=text:strong shape=bold text="bold"
+ run x=330 width=16 style=text shape=regular text=", "
+line 12 x=90 y=240 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=48 style=text:em shape=italic text="italic"
+ run x=138 width=16 style=text shape=regular text=", "
+ run x=154 width=112 style=text:strike shape=regular text="completed text"
+ run x=266 width=16 style=text shape=regular text=", "
+ run x=282 width=88 style=text:code shape=mono text="inline code"
+ run x=370 width=16 style=text shape=regular text=", "
+line 13 x=90 y=260 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=40 style=text:link shape=regular text="links"
+ run x=130 width=248 style=text shape=regular text=", and local images all edit in "
+line 14 x=90 y=280 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=48 style=text shape=regular text="place."
+line 15 x=90 y=300 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=152 style=text shape=regular text="Draft release notes"
+line 16 x=90 y=320 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=184 style=text shape=regular text="Verify checksum sidecar"
+line 17 x=90 y=340 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=208 style=text shape=regular text="Capture README screenshots"
+line 18 x=90 y=360 height=20 baseline=15 caret_visible=false caret=none
+ run x=90 width=288 style=text shape=regular text="Ordered task support keeps numbered "

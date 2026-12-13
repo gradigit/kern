@@ -1,4 +1,5 @@
-//! GDI text metrics and painting: the M0 renderer.
+//! GDI text metrics and painting: the frame renderer, with a hook for a
+//! shaping backend's text.
 //!
 //! One monospace font family (Consolas, scaled by the window DPI) backs both
 //! measurement ([`GdiMetrics`] implements [`TextMetrics`]) and drawing
@@ -32,7 +33,7 @@ use crate::app::FindField;
 use crate::config::{Config, DEFAULT_FONT_SIZE};
 use crate::metrics::ConfigMetrics;
 use crate::paint::{
-    baseline_top, guarded_height, scale_for_dpi, Color, PaintPlan, Painter, Style,
+    baseline_top, guarded_height, scale_for_dpi, Color, LinePaint, PaintPlan, Painter, Style,
     OVERLAY_TEXT_MARGIN,
 };
 use crate::theme::Palette;
@@ -98,6 +99,8 @@ struct FontInner {
     text_metrics: [TEXTMETRICW; 4],
     /// The DPI the font was created for: a font-size change keeps it.
     dpi: u32,
+    /// The logical font size the family was created at.
+    font_size: f32,
 }
 
 impl std::fmt::Debug for FontInner {
@@ -196,6 +199,7 @@ impl FontInner {
                 variants,
                 text_metrics,
                 dpi,
+                font_size,
             })
         }
     }
@@ -243,6 +247,26 @@ impl GdiFont {
     /// The regular font handle.
     pub fn handle(&self) -> HFONT {
         self.inner.variants[Variant::Regular.index()]
+    }
+
+    /// The DPI the family was created for.
+    pub fn dpi(&self) -> u32 {
+        self.inner.dpi
+    }
+
+    /// The logical font size the family was created at.
+    pub fn font_size(&self) -> f32 {
+        self.inner.font_size
+    }
+
+    /// The font family for `dpi` without a window: tests that measure with
+    /// the real GDI fonts but have no window to ask for its DPI.
+    #[cfg(test)]
+    pub(crate) fn new_for_dpi(dpi: u32, font_size: f32) -> Option<Self> {
+        // SAFETY: GDI object creation; the result owns every object.
+        unsafe { FontInner::create(dpi.max(96), font_size) }.map(|inner| Self {
+            inner: Rc::new(inner),
+        })
     }
 
     /// The font variant for a run style.
@@ -516,18 +540,47 @@ impl Drop for GdiBrushes {
     }
 }
 
+/// A text-drawing strategy inside the GDI painter.
+///
+/// The GDI painter owns the frame's fills, highlights, caret and chrome; a
+/// shaping backend takes over just the editor text of one line by implementing
+/// this. Returning `false` means the sink could not draw (a failed COM object,
+/// a bad layout) and the painter draws the line with GDI instead, so a shaping
+/// failure degrades one line, never the frame.
+pub trait LineTextSink {
+    /// Draw the text runs (and the composition run) of `line` into `dc`.
+    ///
+    /// `dc` is the painter's live device context; the sink must not change
+    /// its state beyond what it restores itself (the painter restores the DC
+    /// before returning).
+    fn draw_line(&mut self, dc: HDC, line: &LinePaint, palette: &Palette) -> bool;
+}
+
 /// [`Painter`] over a GDI device context.
 pub struct GdiPainter<'a> {
     dc: HDC,
     font: &'a GdiFont,
     brushes: &'a GdiBrushes,
+    /// An optional shaping backend for the editor text; chrome stays GDI.
+    text_sink: Option<&'a mut dyn LineTextSink>,
 }
 
 impl<'a> GdiPainter<'a> {
     /// A painter drawing into `dc` with `font` and the host's retained
     /// brushes. Colors come from the plan's palette, never from the painter.
     pub fn new(dc: HDC, font: &'a GdiFont, brushes: &'a GdiBrushes) -> Self {
-        Self { dc, font, brushes }
+        Self {
+            dc,
+            font,
+            brushes,
+            text_sink: None,
+        }
+    }
+
+    /// This painter with `sink` drawing the editor text instead of GDI.
+    pub fn with_text_sink(mut self, sink: &'a mut dyn LineTextSink) -> Self {
+        self.text_sink = Some(sink);
+        self
     }
 }
 
@@ -626,41 +679,47 @@ impl Painter for GdiPainter<'_> {
                     };
                     FillRect(self.dc, &rect, brushes.find_active);
                 }
-                for run in line.runs.iter().chain(line.composition.iter()) {
-                    // One variant per run: the same HFONT measures (its
-                    // ascent places the baseline) and draws the run.
-                    let font = self.font.handle_for(run.style);
-                    if font != selected {
-                        SelectObject(self.dc, font);
-                        selected = font;
+                // A shaping backend draws this line's text; when it cannot,
+                // the GDI loop below does, so a line is never left blank.
+                let drawn_by_sink = match self.text_sink.as_mut() {
+                    Some(sink) => sink.draw_line(self.dc, line, &plan.palette),
+                    None => false,
+                };
+                if !drawn_by_sink {
+                    for run in line.runs.iter().chain(line.composition.iter()) {
+                        // One variant per run: the same HFONT measures (its
+                        // ascent places the baseline) and draws the run.
+                        let font = self.font.handle_for(run.style);
+                        if font != selected {
+                            SelectObject(self.dc, font);
+                            selected = font;
+                        }
+                        SetTextColor(self.dc, colorref(plan.palette.style_color(run.style)));
+                        let draw_y =
+                            baseline_top(line.y, line.baseline, self.font.ascent_for(run.style))
+                                .round() as i32;
+                        let units: Vec<u16> = run.text.encode_utf16().collect();
+                        TextOutW(
+                            self.dc,
+                            run.x.round() as i32,
+                            draw_y,
+                            units.as_ptr(),
+                            units.len() as i32,
+                        );
                     }
-                    SetTextColor(self.dc, colorref(plan.palette.style_color(run.style)));
-                    let draw_y = baseline_top(
-                        line.y,
-                        line.baseline,
-                        self.font.ascent_for(run.style),
-                    )
-                    .round() as i32;
-                    let units: Vec<u16> = run.text.encode_utf16().collect();
-                    TextOutW(
-                        self.dc,
-                        run.x.round() as i32,
-                        draw_y,
-                        units.as_ptr(),
-                        units.len() as i32,
-                    );
-                    if run.style == Style::Composition {
-                        // Underline just below the baseline: the composition is
-                        // an overlay, so it is drawn, not inserted.
-                        let underline_y = y + line.baseline.round() as i32 + 1;
-                        let rect = RECT {
-                            left: run.x.round() as i32,
-                            top: underline_y,
-                            right: (run.x + run.width).round() as i32,
-                            bottom: underline_y + 1,
-                        };
-                        FillRect(self.dc, &rect, brushes.composition);
-                    }
+                }
+                if let Some(run) = &line.composition {
+                    // Underline just below the baseline: the composition is
+                    // an overlay, so it is drawn, not inserted. Both text
+                    // backends leave it to this pass.
+                    let underline_y = y + line.baseline.round() as i32 + 1;
+                    let rect = RECT {
+                        left: run.x.round() as i32,
+                        top: underline_y,
+                        right: (run.x + run.width).round() as i32,
+                        bottom: underline_y + 1,
+                    };
+                    FillRect(self.dc, &rect, brushes.composition);
                 }
                 if let Some(caret) = line.caret.filter(|_| line.caret_visible) {
                     let rect = RECT {

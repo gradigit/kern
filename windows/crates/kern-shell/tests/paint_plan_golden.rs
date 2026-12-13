@@ -19,7 +19,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use common::{app_with, key_with};
-use kern_layout::{FixtureCluster, MetricsFixture, ReplayMetrics};
+use kern_layout::{FixtureCluster, MetricsFixture, ReplayMetrics, ShapeStyle};
 use kern_shell::{App, Config, Event, LinePaint, MouseEvent, MouseKind, PaintPlan, Style};
 use kern_view::{Caret, Composition, Key, MockMetrics, Modifiers, Selection};
 
@@ -168,11 +168,31 @@ fn style_name(style: Style) -> String {
     }
 }
 
+/// Stable name of a shaping style.
+fn shape_name(shape: ShapeStyle) -> String {
+    let mut bits = Vec::new();
+    for (on, name) in [
+        (shape.bold, "bold"),
+        (shape.italic, "italic"),
+        (shape.underline, "underline"),
+        (shape.monospace, "mono"),
+    ] {
+        if on {
+            bits.push(name);
+        }
+    }
+    if bits.is_empty() {
+        "regular".to_string()
+    } else {
+        bits.join("+")
+    }
+}
+
 fn render_line(out: &mut String, paint: &LinePaint) {
     let _ = write!(
         out,
-        "line {} y={} height={} baseline={} caret_visible={} ",
-        paint.line, paint.y, paint.height, paint.baseline, paint.caret_visible
+        "line {} x={} y={} height={} baseline={} caret_visible={} ",
+        paint.line, paint.x, paint.y, paint.height, paint.baseline, paint.caret_visible
     );
     match paint.caret {
         Some(caret) => {
@@ -187,10 +207,11 @@ fn render_line(out: &mut String, paint: &LinePaint) {
     for run in &paint.runs {
         let _ = writeln!(
             out,
-            " run x={} width={} style={} text={}",
+            " run x={} width={} style={} shape={} text={}",
             run.x,
             run.width,
             style_name(run.style),
+            shape_name(run.shape),
             quote(&run.text)
         );
     }

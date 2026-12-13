@@ -2650,6 +2650,19 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         self.engine.slots.get(block).map(|slot| slot.source.clone())
     }
 
+    /// The block's base shaping style: the style of its block kind, which the
+    /// layout applies under every inline style when it shapes the block's
+    /// text (headings are bold, code blocks monospace).
+    ///
+    /// A paint consumer unions this with an entry's inline style to get the
+    /// exact style the run was measured with.
+    pub fn block_base_style(&self, block: usize) -> Option<ShapeStyle> {
+        self.engine
+            .slots
+            .get(block)
+            .map(|slot| ShapeStyle::from_block(slot.leaf))
+    }
+
     /// Block containing `source`, with the offset clamped into that block.
     ///
     /// Gaps between blocks clamp to the end of the previous block; offsets

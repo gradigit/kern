@@ -29,6 +29,19 @@ miniz_oxide = "0.9"
 roxmltree = "0.20"
 
 [target.'cfg(windows)'.dependencies]
+# DirectWrite shaping and painting. `windows-core` is the runtime the
+# `#[implement(IDWriteTextRenderer)]` macro expands to (the `windows` crate
+# re-exports it as `windows::core`, but the macro emits absolute
+# `::windows_core` paths).
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-core = "0.61"
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

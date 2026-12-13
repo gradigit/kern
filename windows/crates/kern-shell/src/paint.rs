@@ -7,6 +7,7 @@
 //! the origin at the top-left of the client area, already scrolled.
 
 use kern_core::StyleSet;
+use kern_layout::ShapeStyle;
 use kern_view::Rect;
 
 use crate::app::FindField;
@@ -147,6 +148,12 @@ pub struct TextRun {
     pub text: String,
     /// How to draw it.
     pub style: Style,
+    /// The shaping style the layout measured this run with: the block's base
+    /// style (a heading is bold, a code block monospace) unioned with the
+    /// entry's inline style. A painter shapes the run with exactly this, so
+    /// glyphs and the measured caret/selection geometry share one advance
+    /// sequence.
+    pub shape: ShapeStyle,
 }
 
 /// One horizontal span of the selection highlight on a line.
@@ -174,6 +181,9 @@ pub struct HitSpan {
 pub struct LinePaint {
     /// Flat layout line index.
     pub line: usize,
+    /// Left edge in window pixels (the layout's content inset): the origin
+    /// tab stops and line-relative geometry are measured from.
+    pub x: f32,
     /// Top edge in window pixels (already scrolled).
     pub y: f32,
     /// Line height in pixels.

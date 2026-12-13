@@ -122,6 +122,8 @@ KU-win-036 made the list overlays mouse-interactive (quick open, outline, comman
 
 KU-win-037 made the shipped Windows app honest and debuggable: a panic hook that logs a complete record (version, pid, thread, timestamp, captured backtrace) and shows a message box from a joined helper thread, a defined `Custom` theme fallback (Dark, labeled), rewritten `USAGE.md`/`README.windows.md`/`BRING-UP.md`, and packaging that ships the Windows docs. Review found a dead backtrace hint, a palette invariant violation and a nested-message-loop re-entrancy risk; all were fixed. [S36]
 
+KU-win-041 replaced GDI monospace text with DirectWrite shaping and painting: `DirectWriteMetrics` (cluster metrics through `clusters_from_utf16`), a bitmap-render-target painter, a coherent GDI fallback behind a backend policy, and style-carrying paint runs. It is validated on the real Windows host (DirectWrite active, native tests) while the GDI-forced client area stays byte-identical to the pre-change baseline. Review found an S2 where paint used inline styles but layout shaped with the block base style; it was fixed with a style seam probe. [S39]
+
 ## Sources
 [S1] Local: `/tmp/opencode/kbench` benchmark run (Rust 1.94, gcc 13.3, this machine); `/tmp/opencode/md4c`
 [S2] Local: windows/crates/kern-core; .swarm/units/KU-win-001/reconciliation.md
@@ -161,3 +163,4 @@ KU-win-037 made the shipped Windows app honest and debuggable: a panic hook that
 [S36] Local: windows/crates/kern-shell/src/panic_hook.rs; windows/USAGE.md; .swarm/units/KU-win-037/reconciliation.md
 [S37] Local: .swarm/units/KU-win-039/reconciliation.md; windows/crates/kern-layout/src/engine.rs
 [S38] Local: .swarm/units/KU-win-040/reconciliation.md; windows/crates/kern-core/src/block_index.rs
+[S39] Local: windows/crates/kern-shell/src/{dwrite,dwrite_com,text_backend}.rs; .swarm/units/KU-win-041/reconciliation.md

@@ -6,7 +6,9 @@
 //!   [`Event`]s into [`Effect`]s and renders a [`PaintPlan`], and the
 //!   [`Painter`] trait abstracts the drawing backend.
 //! - [`gdi`] and [`win32`] (Windows only) are the thin host: a window, the
-//!   message loop, GDI text metrics and double-buffered painting.
+//!   message loop, GDI text metrics and double-buffered painting;
+//!   [`dwrite_com`] adds DirectWrite shaping and text painting on top, with
+//!   the GDI path as its fallback.
 //!
 //! The split is the point: everything that can be validated headlessly lives
 //! outside the `cfg(windows)` modules.
@@ -16,6 +18,7 @@
 pub mod app;
 pub mod commands;
 pub mod config;
+pub mod dwrite;
 pub mod encoding;
 pub mod file;
 pub mod ime;
@@ -27,8 +30,11 @@ pub mod paint;
 pub mod panic_hook;
 pub mod settings_sheet;
 pub mod status;
+pub mod text_backend;
 pub mod theme;
 
+#[cfg(windows)]
+pub mod dwrite_com;
 #[cfg(windows)]
 pub mod gdi;
 #[cfg(windows)]
@@ -74,14 +80,16 @@ pub use theme::{Palette, Role, ThemeChoice};
 
 /// The text metrics the app measures with on this platform.
 ///
-/// On Windows the GDI metrics is wrapped in [`CachingMetrics`] (shaped runs and
-/// per-char advances are memoized across caret queries and repaints) and in
-/// [`TabbedMetrics`] (tab stops from the config). A DPI change replaces the
-/// font, and with it the wrapped metrics and its cache.
+/// On Windows the DirectWrite backend (with GDI fallback) is wrapped in
+/// [`CachingMetrics`] (shaped runs and per-char advances are memoized across
+/// caret queries and repaints) and in [`TabbedMetrics`] (tab stops from the
+/// config). A DPI change replaces the font, and with it the wrapped metrics
+/// and its cache.
 ///
 /// [`CachingMetrics`]: kern_view::CachingMetrics
 #[cfg(windows)]
-pub type PlatformMetrics = metrics::TabbedMetrics<kern_view::CachingMetrics<gdi::GdiMetrics>>;
+pub type PlatformMetrics =
+    metrics::TabbedMetrics<kern_view::CachingMetrics<dwrite_com::FallbackMetrics>>;
 
 /// The text metrics the app measures with on this platform.
 #[cfg(not(windows))]

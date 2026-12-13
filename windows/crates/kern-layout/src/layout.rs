@@ -446,6 +446,16 @@ impl<M: TextMetrics> Layout<M> {
         self.data.get(block).map(|data| data.source.as_str())
     }
 
+    /// The block's base shaping style: the style of its block kind, which the
+    /// layout applies under every inline style when it shapes the block's text
+    /// (headings are bold, code blocks monospace).
+    ///
+    /// A paint consumer unions this with an entry's inline style to get the
+    /// exact style the run was measured with.
+    pub fn block_base_style(&self, block: usize) -> Option<ShapeStyle> {
+        self.data.get(block).map(|data| data.base)
+    }
+
     /// Block containing vertical position `y` (clamped to the document).
     pub fn block_at_y(&self, y: f32) -> Option<usize> {
         let line = self.summary.line_at_y(y)?;

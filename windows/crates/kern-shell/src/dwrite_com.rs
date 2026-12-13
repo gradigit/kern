@@ -1,0 +1,1226 @@
+//! The DirectWrite backend: shaped text metrics and text painting, with a GDI
+//! fallback.
+//!
+//! [`DirectWriteMetrics`] implements [`TextMetrics`] over
+//! `IDWriteFactory`/`IDWriteTextFormat`/`IDWriteTextLayout`: a run is shaped by
+//! creating one layout at the run's style format, reading
+//! `GetClusterMetrics` and converting the UTF-16 cluster map through
+//! [`shaped_run_from_clusters`](crate::dwrite::shaped_run_from_clusters). The
+//! line height and baseline come from the layout's line metrics, so they are
+//! the numbers DirectWrite itself would draw with.
+//!
+//! [`DwriteTextSink`] is the painter half: inside the GDI painter it draws one
+//! line's text through an `IDWriteBitmapRenderTarget`, whose memory DC is a
+//! copy of the frame's line band (text is blended against the real
+//! background), and copies the band back. Every run keeps the x the layout
+//! measured it at, so the caret and selection geometry stay the layout's.
+//!
+//! Fallback policy: [`platform_metrics`] tries DirectWrite first and, on any
+//! failure (COM initialization, factory creation, font or format creation, or
+//! a missing GDI interop/rendering parameters without which text could not be
+//! painted), falls back to the GDI metrics - and reports which path is active
+//! through [`FallbackMetrics::path`] and the `KERN_RENDER_LOG` file. The
+//! backend is chosen once for both measuring and painting: while DirectWrite
+//! is active every measurement is DirectWrite, never GDI, so a line is never
+//! laid out by one engine and painted by the other. A paint-time failure
+//! (render target or layout creation) degrades that line to GDI text; the
+//! target is then released so the next attempt rebuilds it.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io::Write as _;
+use std::rc::Rc;
+
+use kern_core::WidgetKind;
+use kern_layout::{ShapeStyle, ShapedRun, TextMetrics};
+use windows::core::{implement, BOOL, PCWSTR};
+use windows::Win32::Foundation::COLORREF;
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteBitmapRenderTarget, IDWriteFactory, IDWriteFontCollection,
+    IDWriteGdiInterop, IDWriteRenderingParams, IDWriteTextFormat, IDWriteTextLayout,
+    IDWriteTextRenderer, IDWriteTextRenderer_Impl, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_GLYPH_RUN,
+    DWRITE_GLYPH_RUN_DESCRIPTION, DWRITE_LINE_METRICS, DWRITE_MEASURING_MODE,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_STRIKETHROUGH, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_METRICS, DWRITE_UNDERLINE, DWRITE_WORD_WRAPPING_NO_WRAP,
+};
+use windows::Win32::Graphics::Gdi::{BitBlt, HDC, SRCCOPY};
+use windows_sys::Win32::Graphics::Gdi::HDC as SysHdc;
+
+use crate::config::Config;
+use crate::dwrite::{shaped_run_from_clusters, DwriteCluster};
+use crate::gdi::{colorref, wide, GdiFont, GdiMetrics, LineTextSink};
+use crate::metrics::{ConfigMetrics, TabbedMetrics};
+use crate::paint::{Color, LinePaint, TextRun};
+use crate::text_backend::{attempt, TextPath};
+use crate::theme::Palette;
+
+/// The proportional UI face.
+const PROPORTIONAL_FAMILY: &str = "Segoe UI";
+/// The monospace code face.
+const MONOSPACE_FAMILY: &str = "Consolas";
+
+/// Environment variable naming the file the active text backend is reported
+/// to (appended one line per (re)selection).
+pub const RENDER_LOG_ENV: &str = "KERN_RENDER_LOG";
+
+/// Environment variable that forces a text backend: `gdi` disables
+/// DirectWrite, anything else (or unset) tries it first.
+///
+/// The switch exists so a broken DirectWrite driver can be escaped without a
+/// rebuild, and so an A/B of the two backends runs the same binary.
+pub const TEXT_BACKEND_ENV: &str = "KERN_TEXT_BACKEND";
+
+/// A generous layout bound: runs never wrap in this backend (the layout engine
+/// decides wrapping), so the only limit is avoiding `f32::MAX` arithmetic.
+const LAYOUT_LIMIT: f32 = 1.0e6;
+
+/// The DirectWrite factory and the per-style formats/caches built on it.
+///
+/// Shared through `Rc` by every metrics and painter copy: the formats are
+/// created once per style and the line metrics are measured once, so a copy
+/// never disagrees with the original.
+struct DwriteText {
+    factory: IDWriteFactory,
+    /// The GDI interop for the bitmap render target. Required: a backend that
+    /// cannot paint is not selected at all, so the reported path is the
+    /// painted one.
+    gdi_interop: IDWriteGdiInterop,
+    /// Rendering parameters for `DrawGlyphRun`. Required for the same reason.
+    rendering_params: IDWriteRenderingParams,
+    formats: RefCell<HashMap<ShapeStyle, IDWriteTextFormat>>,
+    line_height: f32,
+    ascent: f32,
+    dpi: u32,
+    font_size: f32,
+    /// The font size in device pixels (`font_size` scaled to `dpi`).
+    pixels: f32,
+}
+
+impl DwriteText {
+    /// Create the backend for `dpi`, or `None` when COM or DirectWrite cannot
+    /// be initialized.
+    ///
+    /// # Safety
+    ///
+    /// COM must be initialized on this thread (the host calls
+    /// `CoInitializeEx` at startup); DirectWrite creation is otherwise plain
+    /// COM.
+    fn new(dpi: u32, font_size: f32) -> Option<Self> {
+        // SAFETY: DWrite creation is a plain COM call with no Rust-side
+        // preconditions; every returned object is owned by the result.
+        unsafe {
+            let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+            // Both are required: without them text could be measured by
+            // DirectWrite and painted by GDI, a hybrid the fallback policy
+            // forbids. A host without them gets the whole GDI backend.
+            let gdi_interop = factory.GetGdiInterop().ok()?;
+            let rendering_params = factory.CreateRenderingParams().ok()?;
+            let pixels =
+                crate::paint::scale_for_dpi(font_size.round().max(1.0) as i32, dpi).max(1) as f32;
+            let regular = create_format(&factory, ShapeStyle::REGULAR, pixels)?;
+            let (line_height, ascent) = vertical_metrics(&factory, &regular)?;
+            let mut formats = HashMap::new();
+            formats.insert(ShapeStyle::REGULAR, regular);
+            Some(Self {
+                factory,
+                gdi_interop,
+                rendering_params,
+                formats: RefCell::new(formats),
+                line_height,
+                ascent,
+                dpi,
+                font_size,
+                pixels,
+            })
+        }
+    }
+
+    /// The text format of `style`, created on first use.
+    fn format(&self, style: ShapeStyle) -> Option<IDWriteTextFormat> {
+        if let Some(format) = self.formats.borrow().get(&style) {
+            return Some(format.clone());
+        }
+        // SAFETY: format creation is a plain COM call; the result is cached
+        // and owns its object.
+        let format = unsafe { create_format(&self.factory, style, self.pixels) }?;
+        self.formats.borrow_mut().insert(style, format.clone());
+        Some(format)
+    }
+
+    /// One text layout of `text` at `style`, or `None` when the format or the
+    /// layout cannot be created.
+    fn layout(&self, text: &str, style: ShapeStyle) -> Option<IDWriteTextLayout> {
+        let format = self.format(style)?;
+        let units: Vec<u16> = text.encode_utf16().collect();
+        // SAFETY: the units and format are live for the call; the layout owns
+        // its own copy of the text.
+        unsafe {
+            self.factory
+                .CreateTextLayout(&units, &format, LAYOUT_LIMIT, LAYOUT_LIMIT)
+        }
+        .ok()
+    }
+
+    /// The layout's cluster metrics as the shared conversion's input.
+    fn clusters(layout: &IDWriteTextLayout) -> Option<Vec<DwriteCluster>> {
+        let mut count = 0u32;
+        // SAFETY: a null buffer asks for the count only. DirectWrite answers
+        // E_NOT_SUFFICIENT_BUFFER on that query but still fills the count, so
+        // only the count is trusted here.
+        let _ = unsafe { layout.GetClusterMetrics(None, &mut count) };
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        let mut metrics = vec![
+                windows::Win32::Graphics::DirectWrite::DWRITE_CLUSTER_METRICS::default();
+                count as usize
+            ];
+        // SAFETY: the buffer is exactly the reported count.
+        unsafe { layout.GetClusterMetrics(Some(&mut metrics), &mut count) }.ok()?;
+        metrics.truncate(count as usize);
+        Some(
+            metrics
+                .iter()
+                .map(|metric| DwriteCluster::new(metric.length, metric.width))
+                .collect(),
+        )
+    }
+
+    /// Shape `text` at `style`, or `None` when COM fails or the cluster map is
+    /// not convertible (a corrupt map, RTL visual order without a bidi level).
+    fn try_shape(&self, text: &str, style: ShapeStyle) -> Option<ShapedRun> {
+        let layout = self.layout(text, style)?;
+        let clusters = Self::clusters(&layout)?;
+        let run = shaped_run_from_clusters(&clusters, text).ok()?;
+        run.is_valid_for(text).then_some(run)
+    }
+
+    /// Shape `text` at `style` for a single char's advance.
+    fn try_advance(&self, ch: char, style: ShapeStyle) -> Option<f32> {
+        if ch.is_control() {
+            // Layout handles tabs and controls itself, exactly like the mock.
+            return Some(0.0);
+        }
+        let mut buffer = [0u8; 4];
+        self.try_shape(ch.encode_utf8(&mut buffer), style)
+            .map(|run| run.advance)
+    }
+
+    /// The per-char fallback: one cluster per char, advances from
+    /// [`try_advance`](Self::try_advance) (zero when even that fails).
+    fn shape_fallback(&self, text: &str, style: ShapeStyle) -> ShapedRun {
+        let clusters = text.char_indices().map(|(offset, ch)| {
+            (
+                offset..offset + ch.len_utf8(),
+                self.try_advance(ch, style).unwrap_or(0.0),
+            )
+        });
+        ShapedRun::from_clusters(clusters)
+    }
+
+    /// A digest of everything that decides this backend's measurements: equal
+    /// digests promise equal advances and line metrics.
+    fn fingerprint(&self) -> u64 {
+        let mut hash = u64::from(self.dpi);
+        for bits in [self.font_size, self.pixels, self.line_height, self.ascent] {
+            hash = hash
+                .wrapping_mul(0x0000_0100_0000_01b3)
+                .wrapping_add(u64::from(bits.to_bits()));
+        }
+        hash
+    }
+}
+
+/// Create the DirectWrite format of `style` at `pixels` device pixels.
+///
+/// # Safety
+///
+/// Plain COM calls; no Rust-side preconditions.
+unsafe fn create_format(
+    factory: &IDWriteFactory,
+    style: ShapeStyle,
+    pixels: f32,
+) -> Option<IDWriteTextFormat> {
+    let family = wide(if style.monospace {
+        MONOSPACE_FAMILY
+    } else {
+        PROPORTIONAL_FAMILY
+    });
+    let locale = wide("");
+    let weight = if style.bold {
+        DWRITE_FONT_WEIGHT_BOLD
+    } else {
+        DWRITE_FONT_WEIGHT_NORMAL
+    };
+    let slant = if style.italic {
+        DWRITE_FONT_STYLE_ITALIC
+    } else {
+        DWRITE_FONT_STYLE_NORMAL
+    };
+    // SAFETY: the wide strings live for the calls and every result is
+    // checked.
+    unsafe {
+        let format = factory
+            .CreateTextFormat(
+                PCWSTR(family.as_ptr()),
+                None::<&IDWriteFontCollection>,
+                weight,
+                slant,
+                DWRITE_FONT_STRETCH_NORMAL,
+                pixels,
+                PCWSTR(locale.as_ptr()),
+            )
+            .ok()?;
+        format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP).ok()?;
+        format
+            .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)
+            .ok()?;
+        format
+            .SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)
+            .ok()?;
+        Some(format)
+    }
+}
+
+/// The line height and baseline of `format`, from the line metrics of a
+/// sample layout (one line: no wrapping, no newline).
+///
+/// # Safety
+///
+/// Plain COM calls; no Rust-side preconditions.
+unsafe fn vertical_metrics(
+    factory: &IDWriteFactory,
+    format: &IDWriteTextFormat,
+) -> Option<(f32, f32)> {
+    let sample: Vec<u16> = "Mg".encode_utf16().collect();
+    // SAFETY: the sample and format are live for the call.
+    let layout =
+        unsafe { factory.CreateTextLayout(&sample, format, LAYOUT_LIMIT, LAYOUT_LIMIT) }.ok()?;
+    let mut line = [DWRITE_LINE_METRICS::default()];
+    let mut count = 0u32;
+    // SAFETY: the buffer is the requested size.
+    unsafe { layout.GetLineMetrics(Some(&mut line), &mut count) }.ok()?;
+    let first = line.first()?;
+    let height = if first.height.is_finite() && first.height > 0.0 {
+        first.height
+    } else {
+        1.0
+    };
+    let ascent = if first.baseline.is_finite() && first.baseline > 0.0 {
+        first.baseline.min(height)
+    } else {
+        // Degenerate metrics must not give a baseline above the line.
+        height * 0.8
+    };
+    Some((height, ascent))
+}
+
+/// The first line's baseline of `layout`, in the layout's units.
+///
+/// This is the ascent DirectWrite actually draws `layout`'s text with - it
+/// grows with font fallback (a CJK or emoji run's face can be taller than the
+/// format's) - so the painter shifts the layout by it instead of by a cached
+/// per-format value.
+fn layout_baseline(layout: &IDWriteTextLayout) -> Option<f32> {
+    let mut line = [DWRITE_LINE_METRICS::default()];
+    let mut count = 0u32;
+    // SAFETY: the buffer is the requested size.
+    unsafe { layout.GetLineMetrics(Some(&mut line), &mut count) }.ok()?;
+    let first = line.first()?;
+    (first.baseline.is_finite() && first.baseline > 0.0).then_some(first.baseline)
+}
+
+/// [`TextMetrics`] over DirectWrite.
+///
+/// A failed COM measurement measures zero (`advance_styled`) or an
+/// all-zero-advance run (`shape_styled`): this type never panics and never
+/// silently substitutes another engine. The platform stack wraps it in
+/// [`FallbackMetrics`], which is the supported entry point - the whole backend
+/// is GDI when DirectWrite cannot be created at all.
+#[derive(Clone)]
+pub struct DirectWriteMetrics {
+    text: Rc<DwriteText>,
+}
+
+impl DirectWriteMetrics {
+    /// Create the backend for `dpi` at `font_size` logical pixels, or `None`
+    /// when COM or DirectWrite cannot be initialized.
+    pub fn new(dpi: u32, font_size: f32) -> Option<Self> {
+        DwriteText::new(dpi, font_size).map(|text| Self {
+            text: Rc::new(text),
+        })
+    }
+
+    /// The DPI the formats are scaled to.
+    pub fn dpi(&self) -> u32 {
+        self.text.dpi
+    }
+
+    /// The logical font size the formats were created from.
+    pub fn font_size(&self) -> f32 {
+        self.text.font_size
+    }
+
+    /// The font size in device pixels.
+    pub fn pixels(&self) -> f32 {
+        self.text.pixels
+    }
+
+    /// The family `style` shapes with.
+    pub fn family(&self, style: ShapeStyle) -> &'static str {
+        if style.monospace {
+            MONOSPACE_FAMILY
+        } else {
+            PROPORTIONAL_FAMILY
+        }
+    }
+
+    /// The path these metrics measure through: always DirectWrite.
+    pub fn path(&self) -> TextPath {
+        TextPath::DirectWrite
+    }
+
+    /// The GDI interop used to create paint targets.
+    fn gdi_interop(&self) -> &IDWriteGdiInterop {
+        &self.text.gdi_interop
+    }
+
+    /// The rendering parameters for glyph painting.
+    fn rendering_params(&self) -> &IDWriteRenderingParams {
+        &self.text.rendering_params
+    }
+
+    /// The widget placeholder's width, or `None` when DirectWrite cannot
+    /// measure it (the caller then falls back to GDI).
+    fn try_widget_advance(&self, _widget: &WidgetKind) -> Option<f32> {
+        let placeholder = self.text.try_advance('\u{FFFC}', ShapeStyle::REGULAR)?;
+        let space = self.text.try_advance(' ', ShapeStyle::REGULAR)?;
+        Some(placeholder.max(space * 2.0))
+    }
+}
+
+impl std::fmt::Debug for DirectWriteMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectWriteMetrics")
+            .field("dpi", &self.text.dpi)
+            .field("font_size", &self.text.font_size)
+            .field("line_height", &self.text.line_height)
+            .field("ascent", &self.text.ascent)
+            .finish()
+    }
+}
+
+impl TextMetrics for DirectWriteMetrics {
+    fn advance(&self, ch: char) -> f32 {
+        self.advance_styled(ch, ShapeStyle::REGULAR)
+    }
+
+    fn advance_styled(&self, ch: char, style: ShapeStyle) -> f32 {
+        self.text.try_advance(ch, style).unwrap_or(0.0)
+    }
+
+    fn widget_advance(&self, widget: &WidgetKind) -> f32 {
+        // A widget is an inline object: the placeholder's width, at least two
+        // spaces, like the GDI backend; zero only when even that cannot be
+        // measured (the fallback wrapper substitutes GDI then).
+        self.try_widget_advance(widget).unwrap_or(0.0)
+    }
+
+    fn line_height(&self) -> f32 {
+        self.text.line_height
+    }
+
+    fn ascent(&self) -> f32 {
+        self.text.ascent
+    }
+
+    fn shape(&self, text: &str) -> ShapedRun {
+        self.shape_styled(text, ShapeStyle::REGULAR)
+    }
+
+    fn shape_styled(&self, text: &str, style: ShapeStyle) -> ShapedRun {
+        self.text
+            .try_shape(text, style)
+            .unwrap_or_else(|| self.text.shape_fallback(text, style))
+    }
+
+    fn fingerprint(&self) -> Option<u64> {
+        Some(self.text.fingerprint())
+    }
+}
+
+/// The Windows metrics backend: DirectWrite when it initialized, GDI
+/// otherwise.
+///
+/// This is the value inside [`PlatformMetrics`](crate::PlatformMetrics): the
+/// app always has one, and [`path`](Self::path) says which backend answered.
+///
+/// The backend is chosen once: while DirectWrite is active every measurement
+/// is DirectWrite (shaped, or per-char for a map the UTF-16 converter rejects),
+/// never GDI, so a line is never laid out by one engine and painted by the
+/// other. GDI is the whole-backend fallback, not a per-run one.
+#[derive(Clone)]
+pub struct FallbackMetrics {
+    gdi: GdiMetrics,
+    dwrite: Option<DirectWriteMetrics>,
+    /// `KERN_TEXT_BACKEND=gdi` was set: the escape hatch stays in force for
+    /// the process lifetime, settings changes included.
+    forced_gdi: bool,
+}
+
+impl FallbackMetrics {
+    /// The backend in use: DirectWrite only when it can both measure and
+    /// paint, so this describes what is actually drawn.
+    pub fn path(&self) -> TextPath {
+        match self.dwrite {
+            Some(_) => TextPath::DirectWrite,
+            None => TextPath::Gdi,
+        }
+    }
+
+    /// Whether the GDI path was forced by [`TEXT_BACKEND_ENV`].
+    pub fn forced_gdi(&self) -> bool {
+        self.forced_gdi
+    }
+
+    /// The GDI family (the painter's chrome font, and the text font when the
+    /// fallback is active).
+    pub fn gdi_font(&self) -> GdiFont {
+        self.gdi.font()
+    }
+
+    /// The DirectWrite backend, when it is active.
+    pub fn dwrite(&self) -> Option<&DirectWriteMetrics> {
+        self.dwrite.as_ref()
+    }
+}
+
+impl std::fmt::Debug for FallbackMetrics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FallbackMetrics")
+            .field("path", &self.path())
+            .field("forced_gdi", &self.forced_gdi)
+            .field("dwrite", &self.dwrite)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TextMetrics for FallbackMetrics {
+    fn advance(&self, ch: char) -> f32 {
+        self.advance_styled(ch, ShapeStyle::REGULAR)
+    }
+
+    fn advance_styled(&self, ch: char, style: ShapeStyle) -> f32 {
+        match &self.dwrite {
+            Some(dwrite) => dwrite.advance_styled(ch, style),
+            None => self.gdi.advance_styled(ch, style),
+        }
+    }
+
+    fn widget_advance(&self, widget: &WidgetKind) -> f32 {
+        match &self.dwrite {
+            Some(dwrite) => dwrite
+                .try_widget_advance(widget)
+                .unwrap_or_else(|| self.gdi.widget_advance(widget)),
+            None => self.gdi.widget_advance(widget),
+        }
+    }
+
+    fn line_height(&self) -> f32 {
+        match &self.dwrite {
+            Some(dwrite) => dwrite.line_height(),
+            None => self.gdi.line_height(),
+        }
+    }
+
+    fn ascent(&self) -> f32 {
+        match &self.dwrite {
+            Some(dwrite) => dwrite.ascent(),
+            None => self.gdi.ascent(),
+        }
+    }
+
+    fn shape(&self, text: &str) -> ShapedRun {
+        self.shape_styled(text, ShapeStyle::REGULAR)
+    }
+
+    fn shape_styled(&self, text: &str, style: ShapeStyle) -> ShapedRun {
+        match &self.dwrite {
+            // The DWrite backend itself degrades to per-char DWrite for a map
+            // it cannot convert; it never switches engine mid-line.
+            Some(dwrite) => dwrite.shape_styled(text, style),
+            None => self.gdi.shape_styled(text, style),
+        }
+    }
+
+    fn fingerprint(&self) -> Option<u64> {
+        let gdi = self.gdi.fingerprint()?;
+        let (path, dwrite) = match &self.dwrite {
+            Some(dwrite) => (1u64, dwrite.text.fingerprint()),
+            None => (0u64, 0u64),
+        };
+        Some(
+            gdi.wrapping_mul(0x0000_0100_0000_01b3)
+                .wrapping_add(dwrite)
+                .wrapping_mul(2)
+                .wrapping_add(path),
+        )
+    }
+}
+
+impl ConfigMetrics for FallbackMetrics {
+    /// A settings change rebuilds the GDI font at the configured size and
+    /// retries DirectWrite at the same DPI (unless the GDI path was forced);
+    /// a failed retry keeps the GDI path.
+    ///
+    /// The new backend is reported to the render log: a settings change can
+    /// change the active path, so the log must not keep the old line.
+    fn with_config(&self, config: &Config) -> Option<Self> {
+        let gdi = self.gdi.with_font_size(config.font_size)?;
+        let dpi = gdi.font().dpi();
+        let dwrite = if self.forced_gdi {
+            None
+        } else {
+            attempt(|| DirectWriteMetrics::new(dpi, config.font_size)).into_primary()
+        };
+        let configured = Self {
+            gdi,
+            dwrite,
+            forced_gdi: self.forced_gdi,
+        };
+        report_backend(&configured);
+        Some(configured)
+    }
+}
+
+impl ConfigMetrics for kern_view::CachingMetrics<FallbackMetrics> {
+    /// A settings change rebuilds the inner backend; the cache starts empty
+    /// because every key belongs to the old formats.
+    fn with_config(&self, config: &Config) -> Option<Self> {
+        self.inner()
+            .with_config(config)
+            .map(kern_view::CachingMetrics::new)
+    }
+}
+
+/// The platform metrics stack: tab stops over a cache over the
+/// DirectWrite-with-GDI-fallback backend.
+///
+/// [`TEXT_BACKEND_ENV`]`=gdi` forces the GDI path (the same binary can then be
+/// A/B compared); otherwise DirectWrite is tried and any failure falls back.
+pub fn platform_metrics(
+    font: &GdiFont,
+    tab_width: usize,
+) -> TabbedMetrics<kern_view::CachingMetrics<FallbackMetrics>> {
+    let gdi = font.metrics();
+    let forced_gdi = std::env::var_os(TEXT_BACKEND_ENV).is_some_and(|value| value == "gdi");
+    let dwrite = if forced_gdi {
+        None
+    } else {
+        attempt(|| DirectWriteMetrics::new(font.dpi(), font.font_size())).into_primary()
+    };
+    TabbedMetrics::new(
+        kern_view::CachingMetrics::new(FallbackMetrics {
+            gdi,
+            dwrite,
+            forced_gdi,
+        }),
+        tab_width,
+    )
+}
+
+/// One line of the report [`report_backend`] writes.
+///
+/// The measure and paint paths are both named: they are one decision (the
+/// DirectWrite backend is only built when it can paint), so a line that
+/// reports `text-backend=directwrite` also reports `paint=directwrite`.
+fn backend_line(path: TextPath, dwrite: Option<&DirectWriteMetrics>, forced_gdi: bool) -> String {
+    match dwrite {
+        Some(dwrite) => format!(
+            "text-backend={} paint={} dpi={} font-size={} pixels={} family={} mono={} line-height={} ascent={}",
+            path,
+            TextPath::DirectWrite,
+            dwrite.dpi(),
+            dwrite.font_size(),
+            dwrite.pixels(),
+            dwrite.family(ShapeStyle::REGULAR),
+            dwrite.family(ShapeStyle::MONOSPACE),
+            dwrite.line_height(),
+            dwrite.ascent(),
+        ),
+        None if forced_gdi => format!(
+            "text-backend={} paint={} (DirectWrite disabled by {TEXT_BACKEND_ENV}=gdi)",
+            path,
+            TextPath::Gdi,
+        ),
+        None => format!(
+            "text-backend={} paint={} (DirectWrite unavailable, using the GDI font)",
+            path,
+            TextPath::Gdi,
+        ),
+    }
+}
+
+/// Report the active text backend: one line on stderr, and appended to the
+/// file named by [`RENDER_LOG_ENV`] when it is set.
+///
+/// Best effort by design: a diagnostic must never block startup or editing, so
+/// an unusable path is ignored after the stderr note.
+pub fn report_backend(metrics: &FallbackMetrics) {
+    let forced_gdi = std::env::var_os(TEXT_BACKEND_ENV).is_some_and(|value| value == "gdi");
+    let line = backend_line(metrics.path(), metrics.dwrite(), forced_gdi);
+    eprintln!("kern-shell: {line}");
+    let Some(path) = std::env::var_os(RENDER_LOG_ENV) else {
+        return;
+    };
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{line}");
+    }
+}
+
+/// The `IDWriteBitmapRenderTarget` bound to one paint surface size, kept
+/// across paints and recreated only when the size changes.
+pub struct DwriteTarget {
+    target: IDWriteBitmapRenderTarget,
+    width: i32,
+    height: i32,
+}
+
+/// The cached render target for `dc`, created or resized as needed.
+fn ensure_target<'a>(
+    slot: &'a mut Option<DwriteTarget>,
+    text: &DirectWriteMetrics,
+    dc: HDC,
+    width: i32,
+    height: i32,
+) -> Option<&'a DwriteTarget> {
+    let matches = slot
+        .as_ref()
+        .is_some_and(|target| target.width == width && target.height == height);
+    if !matches {
+        // Whatever was cached is released: a target of the wrong size (or one
+        // whose creation is about to fail) must not stay alive.
+        *slot = None;
+        // SAFETY: `dc` is the painter's live device context; the target owns
+        // its own bitmap and is only used while it lives in the slot.
+        let target = unsafe {
+            text.gdi_interop()
+                .CreateBitmapRenderTarget(Some(dc), width.max(1) as u32, height.max(1) as u32)
+                .ok()?
+        };
+        // Font sizes already carry the DPI scale: one DIP is one pixel.
+        // SAFETY: plain call on an owned interface.
+        unsafe { target.SetPixelsPerDip(1.0).ok()? };
+        *slot = Some(DwriteTarget {
+            target,
+            width,
+            height,
+        });
+    }
+    slot.as_ref()
+}
+
+/// One piece of a paint run: text, or a tab whose advance depends on the pen.
+enum RunPiece<'a> {
+    Text(&'a str),
+    Tab,
+}
+
+/// Split a run's text at tabs, in order.
+///
+/// A paint run can merge a tab with its neighbours (the plan merges adjacent
+/// segments of one style), but a tab's advance is position-dependent: layout
+/// measured it with `tab_advance` from the line origin, not with DirectWrite's
+/// default tab stop inside a layout. Drawing the text pieces separately and
+/// advancing the pen with the same tab rule keeps glyphs after a tab where the
+/// layout measured them.
+fn split_tabs(text: &str) -> Vec<RunPiece<'_>> {
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    for (offset, ch) in text.char_indices() {
+        if ch == '\t' {
+            if start < offset {
+                pieces.push(RunPiece::Text(&text[start..offset]));
+            }
+            pieces.push(RunPiece::Tab);
+            start = offset + 1;
+        }
+    }
+    if start < text.len() {
+        pieces.push(RunPiece::Text(&text[start..]));
+    }
+    pieces
+}
+
+/// Draw one text piece of a run at `x` on the line's baseline.
+///
+/// Returns the piece's advance (the layout's width including trailing
+/// whitespace - the same total the cluster map sums to), or `None` when the
+/// layout or the draw failed.
+fn draw_piece(
+    target: &DwriteTarget,
+    text: &DirectWriteMetrics,
+    run: &TextRun,
+    piece: &str,
+    x: f32,
+    line: &LinePaint,
+    palette: &Palette,
+) -> Option<f32> {
+    if piece.is_empty() {
+        return Some(0.0);
+    }
+    let layout = text.text.layout(piece, run.shape)?;
+    // The layout's own baseline, not the format's: font fallback (CJK, emoji)
+    // can give the run a taller first line, and the glyphs must still land on
+    // the line's baseline.
+    let baseline = layout_baseline(&layout)?;
+    let origin_y = crate::paint::baseline_top(line.y, line.baseline, baseline);
+    let mut text_metrics = DWRITE_TEXT_METRICS::default();
+    // SAFETY: the out pointer is valid and the layout is live.
+    let advance = unsafe {
+        layout.GetMetrics(&mut text_metrics).ok()?;
+        text_metrics.widthIncludingTrailingWhitespace
+    };
+    let color: Color = palette.style_color(run.style);
+    let renderer: IDWriteTextRenderer = BitmapRenderer {
+        target: target.target.clone(),
+        rendering_params: text.rendering_params().clone(),
+        color: COLORREF(colorref(color)),
+        pixels_per_dip: 1.0,
+    }
+    .into();
+    // SAFETY: the renderer owns its target and parameters for the call; the
+    // layout and renderer are live.
+    unsafe { layout.Draw(None, &renderer, x, origin_y) }.ok()?;
+    Some(advance)
+}
+
+/// The painter's DirectWrite text: draws one line's runs through the bitmap
+/// render target and leaves everything else (fills, selection, caret, chrome)
+/// to the GDI painter around it.
+pub struct DwriteTextSink<'a> {
+    text: &'a DirectWriteMetrics,
+    /// Tab stops of the line's metrics: the same rule the layout measured
+    /// tabs with.
+    tabs: TabbedMetrics<DirectWriteMetrics>,
+    target: &'a mut Option<DwriteTarget>,
+    width: i32,
+    height: i32,
+}
+
+impl<'a> DwriteTextSink<'a> {
+    /// A sink for a `width` x `height` paint surface, reusing `target` and
+    /// measuring tabs at `tab_width` columns.
+    pub fn new(
+        text: &'a DirectWriteMetrics,
+        target: &'a mut Option<DwriteTarget>,
+        width: i32,
+        height: i32,
+        tab_width: usize,
+    ) -> Self {
+        Self {
+            text,
+            tabs: TabbedMetrics::new(text.clone(), tab_width),
+            target,
+            width,
+            height,
+        }
+    }
+}
+
+impl LineTextSink for DwriteTextSink<'_> {
+    fn draw_line(&mut self, dc: SysHdc, line: &LinePaint, palette: &Palette) -> bool {
+        if line.runs.is_empty() && line.composition.is_none() {
+            // Nothing to shape: no band copy either.
+            return true;
+        }
+        // The line band, clamped to the surface (a partially visible line
+        // draws only its visible part).
+        let top = line.y.floor().max(0.0) as i32;
+        let bottom = (((line.y + line.height).ceil()) as i32).min(self.height);
+        if bottom <= top {
+            return true;
+        }
+        // SAFETY: the HDC is the painter's live device context, cast to the
+        // same handle type the DirectWrite interop takes.
+        let hdc = HDC(dc);
+        let Some(target) = ensure_target(self.target, self.text, hdc, self.width, self.height)
+        else {
+            return false;
+        };
+        // SAFETY: the memory DC belongs to the target and the frame DC is
+        // live; both bitmaps are at least the surface size.
+        unsafe {
+            let memory = target.target.GetMemoryDC();
+            let height = bottom - top;
+            if BitBlt(
+                memory,
+                0,
+                top,
+                self.width,
+                height,
+                Some(hdc),
+                0,
+                top,
+                SRCCOPY,
+            )
+            .is_err()
+            {
+                return false;
+            }
+            let mut drawn = true;
+            for run in line.runs.iter().chain(line.composition.iter()) {
+                let mut x = run.x;
+                for piece in split_tabs(&run.text) {
+                    match piece {
+                        RunPiece::Tab => x += self.tabs.tab_advance(x - line.x),
+                        RunPiece::Text(piece) => {
+                            match draw_piece(target, self.text, run, piece, x, line, palette) {
+                                Some(advance) => x += advance,
+                                None => {
+                                    drawn = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !drawn {
+                    break;
+                }
+            }
+            // Only copy back a fully drawn band: a partial one is discarded
+            // and the GDI painter draws the whole line instead.
+            drawn
+                && BitBlt(
+                    hdc,
+                    0,
+                    top,
+                    self.width,
+                    height,
+                    Some(memory),
+                    0,
+                    top,
+                    SRCCOPY,
+                )
+                .is_ok()
+        }
+    }
+}
+
+/// The `IDWriteTextRenderer` that sends glyph runs to the bitmap render
+/// target.
+#[implement(IDWriteTextRenderer)]
+struct BitmapRenderer {
+    target: IDWriteBitmapRenderTarget,
+    rendering_params: IDWriteRenderingParams,
+    color: COLORREF,
+    pixels_per_dip: f32,
+}
+
+impl windows::Win32::Graphics::DirectWrite::IDWritePixelSnapping_Impl for BitmapRenderer_Impl {
+    fn IsPixelSnappingDisabled(
+        &self,
+        _client_drawing_context: *const core::ffi::c_void,
+    ) -> windows::core::Result<BOOL> {
+        // Snapping stays enabled (FALSE = not disabled): glyph origins land on
+        // whole pixels, the same grid the GDI painter rounds the caret and
+        // selection rectangles to. Text is therefore pixel-snapped, not drawn
+        // at the layout's exact fractional x.
+        Ok(false.into())
+    }
+
+    fn GetCurrentTransform(
+        &self,
+        _client_drawing_context: *const core::ffi::c_void,
+        transform: *mut windows::Win32::Graphics::DirectWrite::DWRITE_MATRIX,
+    ) -> windows::core::Result<()> {
+        // SAFETY: the caller provides a valid out pointer.
+        unsafe {
+            *transform = windows::Win32::Graphics::DirectWrite::DWRITE_MATRIX {
+                m11: 1.0,
+                m12: 0.0,
+                m21: 0.0,
+                m22: 1.0,
+                dx: 0.0,
+                dy: 0.0,
+            };
+        }
+        Ok(())
+    }
+
+    fn GetPixelsPerDip(
+        &self,
+        _client_drawing_context: *const core::ffi::c_void,
+    ) -> windows::core::Result<f32> {
+        Ok(self.pixels_per_dip)
+    }
+}
+
+impl IDWriteTextRenderer_Impl for BitmapRenderer_Impl {
+    fn DrawGlyphRun(
+        &self,
+        _client_drawing_context: *const core::ffi::c_void,
+        baseline_origin_x: f32,
+        baseline_origin_y: f32,
+        measuring_mode: DWRITE_MEASURING_MODE,
+        glyph_run: *const DWRITE_GLYPH_RUN,
+        _glyph_run_description: *const DWRITE_GLYPH_RUN_DESCRIPTION,
+        _client_drawing_effect: windows::core::Ref<'_, windows::core::IUnknown>,
+    ) -> windows::core::Result<()> {
+        // SAFETY: the caller (DirectWrite) passes a valid glyph run for the
+        // duration of the call; the target and parameters are owned by self.
+        unsafe {
+            self.target.DrawGlyphRun(
+                baseline_origin_x,
+                baseline_origin_y,
+                measuring_mode,
+                glyph_run,
+                &self.rendering_params,
+                self.color,
+                None,
+            )
+        }
+    }
+
+    fn DrawUnderline(
+        &self,
+        _client_drawing_context: *const core::ffi::c_void,
+        _baseline_origin_x: f32,
+        _baseline_origin_y: f32,
+        _underline: *const DWRITE_UNDERLINE,
+        _client_drawing_effect: windows::core::Ref<'_, windows::core::IUnknown>,
+    ) -> windows::core::Result<()> {
+        // No layout this backend draws carries an underline decoration (the
+        // paint plan has no underline style); the composition's underline is
+        // painted by the GDI pass.
+        Ok(())
+    }
+
+    fn DrawStrikethrough(
+        &self,
+        _client_drawing_context: *const core::ffi::c_void,
+        _baseline_origin_x: f32,
+        _baseline_origin_y: f32,
+        _strikethrough: *const DWRITE_STRIKETHROUGH,
+        _client_drawing_effect: windows::core::Ref<'_, windows::core::IUnknown>,
+    ) -> windows::core::Result<()> {
+        // Strikethrough is a paint decoration, not a metrics style: no layout
+        // drawn here carries it (the paint plan has no strike decoration), and
+        // the strikethrough text color comes from the palette role. Nothing to
+        // draw on top of the glyphs.
+        Ok(())
+    }
+
+    fn DrawInlineObject(
+        &self,
+        _client_drawing_context: *const core::ffi::c_void,
+        _origin_x: f32,
+        _origin_y: f32,
+        _inline_object: windows::core::Ref<
+            '_,
+            windows::Win32::Graphics::DirectWrite::IDWriteInlineObject,
+        >,
+        _is_sideways: BOOL,
+        _is_right_to_left: BOOL,
+        _client_drawing_effect: windows::core::Ref<'_, windows::core::IUnknown>,
+    ) -> windows::core::Result<()> {
+        // Widgets are placeholder chars in this renderer, not inline objects.
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DEFAULT_FONT_SIZE;
+    use kern_core::WidgetKind;
+
+    /// Initialize COM on this test thread (each test runs on a fresh thread;
+    /// a failure - e.g. an already-initialized apartment - is not fatal).
+    fn com() {
+        // SAFETY: the thread lives for the test and no COM object outlives it.
+        let _ = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+            )
+        };
+    }
+
+    fn image() -> WidgetKind {
+        WidgetKind::Image {
+            destination: "i.png".to_string(),
+            title: None,
+            alt: "i".to_string(),
+        }
+    }
+
+    #[test]
+    fn the_gdi_backend_line_names_the_path() {
+        let line = backend_line(TextPath::Gdi, None, false);
+        assert!(line.contains("text-backend=gdi paint=gdi"), "{line}");
+        assert!(line.contains("DirectWrite unavailable"), "{line}");
+        // Forced off is reported as a choice, not a failure.
+        let forced = backend_line(TextPath::Gdi, None, true);
+        assert!(
+            forced.contains("disabled by KERN_TEXT_BACKEND=gdi"),
+            "{forced}"
+        );
+    }
+
+    #[test]
+    fn directwrite_metrics_shape_real_text() {
+        com();
+        let metrics =
+            DirectWriteMetrics::new(96, DEFAULT_FONT_SIZE).expect("DirectWrite on Windows");
+        // A combining mark stays one two-unit cluster with its base.
+        let run = metrics.shape_styled("e\u{301}x", ShapeStyle::REGULAR);
+        assert!(run.is_valid_for("e\u{301}x"), "{run:?}");
+        assert_eq!(run.clusters.len(), 2, "{run:?}");
+        assert_eq!(run.clusters[0].range, 0..3, "{run:?}");
+        // An astral char is one two-unit cluster between one-unit ones.
+        let astral = metrics.shape_styled("a🙂b", ShapeStyle::REGULAR);
+        assert_eq!(astral.clusters.len(), 3, "{astral:?}");
+        assert_eq!(astral.clusters[1].range, 1..5, "{astral:?}");
+        // Real advances and vertical metrics. The space advance is what tab
+        // stops are built from, so it must be positive.
+        assert!(metrics.advance('W') > 0.0);
+        assert!(metrics.advance(' ') > 0.0);
+        assert!(metrics.ascent() > 0.0);
+        assert!(
+            metrics.line_height() > metrics.ascent(),
+            "{} {}",
+            metrics.line_height(),
+            metrics.ascent()
+        );
+        // The bold and monospace faces are not the regular one.
+        assert!(
+            metrics.advance_styled('M', ShapeStyle::BOLD)
+                > metrics.advance_styled('M', ShapeStyle::REGULAR)
+        );
+        assert!(
+            metrics.advance_styled('i', ShapeStyle::MONOSPACE)
+                > metrics.advance_styled('i', ShapeStyle::REGULAR)
+        );
+    }
+
+    #[test]
+    fn fallback_metrics_selects_one_backend() {
+        com();
+        let Some(font) = GdiFont::new_for_dpi(96, DEFAULT_FONT_SIZE) else {
+            panic!("GDI font creation failed");
+        };
+        let gdi = font.metrics();
+        // The injected failure: no DirectWrite backend.
+        let forced = FallbackMetrics {
+            gdi: gdi.clone(),
+            dwrite: None,
+            forced_gdi: true,
+        };
+        assert_eq!(forced.path(), TextPath::Gdi);
+        assert!(forced.widget_advance(&image()) > 0.0, "GDI widget width");
+        // The force survives a settings change: no silent re-enable.
+        let configured = forced
+            .with_config(&Config {
+                font_size: 20.0,
+                ..Config::default()
+            })
+            .expect("GDI can represent the config");
+        assert_eq!(configured.path(), TextPath::Gdi);
+        // With DirectWrite available, one backend covers measure and paint.
+        let dwrite = DirectWriteMetrics::new(96, DEFAULT_FONT_SIZE).expect("DirectWrite");
+        let active = FallbackMetrics {
+            gdi,
+            dwrite: Some(dwrite),
+            forced_gdi: false,
+        };
+        assert_eq!(active.path(), TextPath::DirectWrite);
+        assert!(active.advance(' ') > 0.0);
+        assert!(active.widget_advance(&image()) > 0.0);
+        let line = backend_line(active.path(), active.dwrite(), false);
+        assert!(
+            line.contains("text-backend=directwrite paint=directwrite"),
+            "{line}"
+        );
+    }
+
+    /// Split runs at tabs: a tab is never drawn as part of a text piece.
+    #[test]
+    fn runs_split_at_tabs() {
+        let pieces: Vec<RunPiece<'_>> = split_tabs("abc\tdef\t\t");
+        assert_eq!(pieces.len(), 5, "abc, tab, def, tab, tab: {}", pieces.len());
+        match &pieces[0] {
+            RunPiece::Text(text) => assert_eq!(*text, "abc"),
+            RunPiece::Tab => panic!("first piece is text"),
+        }
+        assert!(matches!(pieces[1], RunPiece::Tab));
+        assert!(matches!(pieces[2], RunPiece::Text("def")));
+        assert!(matches!(pieces[3], RunPiece::Tab));
+        assert!(matches!(pieces[4], RunPiece::Tab));
+        // Plain text is one piece; the empty run is no piece.
+        assert_eq!(split_tabs("abc").len(), 1);
+        assert!(split_tabs("").is_empty());
+    }
+
+    /// Record cluster maps for the pure conversion fixtures in
+    /// [`crate::dwrite`].
+    ///
+    /// Ignored because it needs a real Windows text stack; run it on the
+    /// Windows host and paste the printed entries into the fixture table:
+    ///
+    /// ```text
+    /// cargo test -p kern-shell --lib record_cluster_maps -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore = "records fixtures on a Windows host"]
+    fn record_cluster_maps() {
+        // Each test runs on its own thread: COM is per thread.
+        com();
+        let Some(text) = DwriteText::new(96, DEFAULT_FONT_SIZE) else {
+            panic!("DirectWrite is not available on this host");
+        };
+        for (sample, style) in [
+            ("Hello, world", ShapeStyle::REGULAR),
+            ("e\u{301}x", ShapeStyle::REGULAR),
+            ("a🙂b", ShapeStyle::REGULAR),
+            ("fi fl AV", ShapeStyle::MONOSPACE),
+        ] {
+            let Some(layout) = text.layout(sample, style) else {
+                panic!("layout failed for {sample:?}");
+            };
+            let Some(clusters) = DwriteText::clusters(&layout) else {
+                panic!("cluster metrics for {sample:?}");
+            };
+            let mut text_metrics =
+                windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
+            // SAFETY: the out pointer is valid.
+            unsafe { layout.GetMetrics(&mut text_metrics) }.expect("text metrics");
+            let mut sum = 0.0f32;
+            let entries: Vec<String> = clusters
+                .iter()
+                .map(|cluster| {
+                    sum += cluster.width;
+                    format!("({}, {:?})", cluster.length, cluster.width)
+                })
+                .collect();
+            println!(
+                "text: {sample:?} family: {:?}\nclusters: &[{}]\ncluster-sum: {sum:?} layout-width: {:?} trailing: {:?}",
+                if style.monospace {
+                    MONOSPACE_FAMILY
+                } else {
+                    PROPORTIONAL_FAMILY
+                },
+                entries.join(", "),
+                text_metrics.width,
+                text_metrics.widthIncludingTrailingWhitespace
+            );
+        }
+    }
+}

@@ -120,6 +120,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use kern_core::DisplayKind;
+use kern_layout::ShapeStyle;
 use kern_view::{
     keymap, link_url, Affinity, BlockIndex, Caret, Command, Composition, CopyFlavor, EditOutcome,
     EditorState, FindQuery, FindState, Key, KeyEvent, LineStops, LinkInfo, Modifiers, Point,
@@ -4078,6 +4079,7 @@ impl<M: TextMetrics + Clone> App<M> {
             }
             lines.push(LinePaint {
                 line: index,
+                x: line.x,
                 y,
                 height: line.height,
                 baseline: line.baseline,
@@ -4097,6 +4099,7 @@ impl<M: TextMetrics + Clone> App<M> {
                         width: piece.width,
                         text: piece.text.clone(),
                         style: Style::Composition,
+                        shape: ShapeStyle::REGULAR,
                     }),
                 caret_visible: caret.is_some(),
                 caret,
@@ -4112,6 +4115,7 @@ impl<M: TextMetrics + Clone> App<M> {
                 .then(|| kern_view::Rect::new(inset, 0.0, 1.0, height));
             lines.push(LinePaint {
                 line: 0,
+                x: inset,
                 y: 0.0,
                 height,
                 baseline: self.state.metrics().ascent(),
@@ -4126,6 +4130,7 @@ impl<M: TextMetrics + Clone> App<M> {
                     width: piece.width,
                     text: piece.text.clone(),
                     style: Style::Composition,
+                    shape: ShapeStyle::REGULAR,
                 }),
                 caret_visible: caret.is_some(),
                 caret,
@@ -4759,6 +4764,12 @@ fn line_runs<M: TextMetrics + Clone>(
     let Some(map) = layout.block_display_map(line.block) else {
         return Vec::new();
     };
+    // The block base style is the other half of every run's shaping style:
+    // layout measured the run with `base.union(inline)`, so paint must shape
+    // it with the same value.
+    let base = layout
+        .block_base_style(line.block)
+        .unwrap_or(ShapeStyle::REGULAR);
     let buffer = state.index().text_buffer();
     let mut runs: Vec<TextRun> = Vec::new();
     for segment in stops.segments() {
@@ -4784,6 +4795,7 @@ fn line_runs<M: TextMetrics + Clone>(
                     &text,
                     segment.advance,
                     Style::from_set(*styles),
+                    base.union(ShapeStyle::from_set(*styles)),
                 );
             }
             DisplayKind::Widget { .. } => runs.push(TextRun {
@@ -4791,6 +4803,7 @@ fn line_runs<M: TextMetrics + Clone>(
                 width: segment.advance,
                 text: "\u{FFFC}".to_string(),
                 style: Style::Widget,
+                shape: base,
             }),
             DisplayKind::Hidden | DisplayKind::LineBreak => {}
         }
@@ -4799,9 +4812,16 @@ fn line_runs<M: TextMetrics + Clone>(
 }
 
 /// Append `text` to the last run when the style matches, else start a run.
-fn push_text(runs: &mut Vec<TextRun>, x: f32, text: &str, advance: f32, style: Style) {
+fn push_text(
+    runs: &mut Vec<TextRun>,
+    x: f32,
+    text: &str,
+    advance: f32,
+    style: Style,
+    shape: ShapeStyle,
+) {
     if let Some(last) = runs.last_mut() {
-        if last.style == style {
+        if last.style == style && last.shape == shape {
             last.text.push_str(text);
             last.width += advance;
             return;
@@ -4812,6 +4832,7 @@ fn push_text(runs: &mut Vec<TextRun>, x: f32, text: &str, advance: f32, style: S
         width: advance,
         text: text.to_string(),
         style,
+        shape,
     });
 }
 

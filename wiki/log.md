@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-13] unit | KU-win-041 DirectWrite renderer accepted
+- DirectWrite metrics (cluster maps via `clusters_from_utf16`) and bitmap-target painting, coherent GDI fallback, style-carrying paint runs. Validated on the real Windows host; GDI-forced client area byte-identical to baseline. S2 style mismatch fixed after review. 1,218 Linux tests, 136 native Windows shell tests.
+
 ## [2026-12-13] eval | OKF pilot run (4 tasks x 2 conditions)
 - Pre-registered rubric. Control 32/33 required facts (96.9%), treatment 33/33 (100%), no forbidden claims. Ceiling effect, n=1 per cell: a pilot, not evidence of benefit.
 

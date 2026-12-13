@@ -10,8 +10,9 @@
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use kern_view::{keymap, CachingMetrics, Key, KeyEvent, Modifiers, TextMetrics};
+use kern_view::{keymap, Key, KeyEvent, Modifiers, TextMetrics};
 
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
@@ -72,7 +73,6 @@ use crate::file::write_atomic_bytes;
 use crate::gdi::{wide, GdiBrushes, GdiFont, GdiPainter};
 use crate::ime::{ImeMessage, ImeState, ImeTransition};
 use crate::latency::setup_from_env;
-use crate::metrics::TabbedMetrics;
 use crate::paint::Painter;
 use crate::theme::Palette;
 use crate::PlatformMetrics;
@@ -90,6 +90,9 @@ struct Host {
     brushes: GdiBrushes,
     /// The double buffer, kept across paints and recreated only on resize.
     buffer: BackBuffer,
+    /// DirectWrite's paint target for the buffer, kept across paints and
+    /// recreated only on resize (or dropped when the backend falls back).
+    text_target: Option<crate::dwrite_com::DwriteTarget>,
     /// The IME message state: which character messages are IME echoes.
     ime: ImeState,
     /// High surrogate of an astral character split across two `WM_CHAR`s.
@@ -131,6 +134,10 @@ pub fn run() {
     // SAFETY: this is the process entry point; every handle is checked and
     // the window procedure owns everything created here.
     unsafe {
+        // DirectWrite is COM: initialize the UI thread once, before any
+        // factory is created. A failure is not fatal - the text backend falls
+        // back to GDI when DirectWrite cannot initialize.
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let instance = GetModuleHandleW(ptr::null());
         let class_name = wide("KernShellWindow");
@@ -396,7 +403,8 @@ unsafe extern "system" fn wndproc(
                 crate::config::DEFAULT_TAB_WIDTH,
             ));
             if let Some(font) = GdiFont::new_at(hwnd, font_size) {
-                let metrics = TabbedMetrics::new(CachingMetrics::new(font.metrics()), tab_width);
+                let metrics = crate::dwrite_com::platform_metrics(&font, tab_width);
+                crate::dwrite_com::report_backend(metrics.base().inner());
                 // The app owns the metrics (and through them the font family
                 // the painter draws with): there is no second host font to
                 // keep in sync.
@@ -745,13 +753,41 @@ unsafe fn paint_frame(hwnd: HWND, dc: HDC, host: &mut Host) {
         right: width,
         bottom: height,
     };
-    // SAFETY: the buffer and brushes belong to the live host.
+    // Draw with the font family the app measures with: the metrics own it, so
+    // a font-size change cannot leave layout and painting disagreeing. The
+    // DirectWrite handle is cloned out so the app borrow ends before the
+    // paint target is borrowed.
+    let (font, dwrite, tab_width) = {
+        let metrics = host.app.state().metrics();
+        let text = metrics.base().inner();
+        (text.gdi_font(), text.dwrite().cloned(), metrics.tab_width())
+    };
+    // SAFETY: the buffer, brushes and text target belong to the live host.
     unsafe {
         FillRect(memory, &full, host.brushes.background());
-        // Draw with the font family the app measures with: the metrics own it,
-        // so a font-size change cannot leave layout and painting disagreeing.
-        let font = host.app.state().metrics().base().inner().font();
-        GdiPainter::new(memory, &font, &host.brushes).paint(&plan);
+        match &dwrite {
+            Some(dwrite) => {
+                // Shaped text inside the GDI frame: the sink draws one line's
+                // runs and the painter keeps every fill, highlight, caret and
+                // chrome around them.
+                let mut sink = crate::dwrite_com::DwriteTextSink::new(
+                    dwrite,
+                    &mut host.text_target,
+                    width,
+                    height,
+                    tab_width,
+                );
+                GdiPainter::new(memory, &font, &host.brushes)
+                    .with_text_sink(&mut sink)
+                    .paint(&plan);
+            }
+            None => {
+                // No shaping backend: release its cached paint target, the
+                // frame is drawn entirely by GDI.
+                host.text_target = None;
+                GdiPainter::new(memory, &font, &host.brushes).paint(&plan);
+            }
+        }
         BitBlt(dc, 0, 0, width, height, memory, 0, 0, SRCCOPY);
     }
 }
@@ -772,7 +808,8 @@ unsafe fn create_host(hwnd: HWND) -> bool {
     let Some(font) = GdiFont::new_at(hwnd, config.font_size) else {
         return false;
     };
-    let metrics = TabbedMetrics::new(CachingMetrics::new(font.metrics()), config.tab_width);
+    let metrics = crate::dwrite_com::platform_metrics(&font, config.tab_width);
+    crate::dwrite_com::report_backend(metrics.base().inner());
     let mut client = windows_sys::Win32::Foundation::RECT::default();
     GetClientRect(hwnd, &mut client);
     let width = (client.right - client.left) as f32;
@@ -801,6 +838,7 @@ unsafe fn create_host(hwnd: HWND) -> bool {
         palette,
         brushes,
         buffer: BackBuffer::new(),
+        text_target: None,
         ime: ImeState::default(),
         surrogate: None,
         in_size_move: false,
