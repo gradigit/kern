@@ -144,10 +144,11 @@ box. Include the log file (and what you did) in a bug report.
 
 ## Known limitations
 
-This is the short version; the repository's `windows/BRING-UP.md` has the
-authoritative list, and anything not on it that fails is a bug.
+This is the short version; `windows/LIMITATIONS.md` is the authoritative v1
+scope, and anything not on it that fails is a bug.
 
-- Rendering is GDI monospace: one font, no DirectWrite shaping or font picker.
+- Rendering is DirectWrite (Segoe UI / Consolas) with a GDI fallback; no font
+  picker.
 - Images, math and Mermaid are not rendered (a placeholder is painted), and
   some inline chrome (e.g. strikethrough) is not painted.
 - One document per window: no tabs, no split view, no drag-and-drop open.

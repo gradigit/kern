@@ -331,7 +331,10 @@ rules).
 
 ## Known limitations (NOT regressions)
 
-- Renderer is GDI monospace: no DirectWrite shaping or font picker; one font.
+The authoritative v1 scope is `windows/LIMITATIONS.md`. Highlights:
+
+- Renderer is DirectWrite (Segoe UI / Consolas) with a coherent GDI fallback;
+  there is no font picker yet.
 - Images, math and Mermaid are not rendered (widgets paint as a placeholder);
   some inline chrome (e.g. strikethrough) is not painted yet.
 - One document per window: no tabs, no split view, no drag-and-drop open.
@@ -348,7 +351,7 @@ rules).
 - No accessibility tree (UIA) or screen-reader support.
 - Portable zip only: no installer, no code signing.
 - Latin-1 is a fallback decode: a save can upgrade it to UTF-8.
-- No cross-editor benchmark numbers on Windows yet.
+- Cross-editor numbers exist only for open-to-window on this machine (Kern 37 ms vs VS Code 315 ms / Notepad++ 337 ms, p50 of 5); the recorded benchmark packet is diagnostic because the variance gate fails on a busy desktop. Zed and Sublime are not installed here.
 
 Anything outside this list that fails is a bring-up bug: capture it, do not
 explain it away as "known".
