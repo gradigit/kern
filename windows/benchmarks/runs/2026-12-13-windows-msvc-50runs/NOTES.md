@@ -47,6 +47,14 @@ support statements about the headless layers only. No timing claim is marked `ve
 - No cross-editor comparison is made from this report. The cross-editor open timings recorded in
   `wiki/windows-bring-up.md` used a different metric (window readiness) and are labelled as such.
 
+## Second run (report-loaded.json): environmental variance
+
+A repeat 50-run run on the same machine failed the gate on **every** metric (CV 14.6-21.1%) while
+the p50s stayed stable (edit_rope 0.85 vs 0.87 ms, parse 20.4 vs 19.9 ms). The Windows desktop was
+in active use (HWiNFO64 sensor polling, the Paseo app, Firefox, Explorer), so the spread is
+environmental, not metric-specific. It confirms that a claim-safe packet needs an idle machine, or
+a gate policy based on the precision of the median rather than raw sample CV.
+
 ## What would make this claim-safe
 
 1. Re-run on an idle machine with fixed refresh, AC power and a stable CPU frequency.
