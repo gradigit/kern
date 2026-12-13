@@ -1,4 +1,5 @@
-//! Claim gates: the variance (CV) gate and baseline regression detection.
+//! Claim gates: the variance gate (CV or median precision) and baseline
+//! regression detection.
 //!
 //! Both gates are deliberately strict and simple. A run that fails either one
 //! is diagnostic data, not a claim.
@@ -7,25 +8,34 @@ use std::collections::BTreeMap;
 
 use crate::metrics::MetricStats;
 use crate::report::{
-    BaselineReport, BenchReport, RegressionRecord, VarianceFailure, VarianceGateReport,
+    BaselineReport, BenchReport, GatePolicy, RegressionRecord, VarianceFailure, VarianceGateReport,
     SCHEMA_VERSION, TOOL,
 };
 
 /// Default maximum coefficient of variation for a claim-safe run.
 pub const DEFAULT_MAX_CV_PCT: f64 = 10.0;
+/// Maximum median-CI half-width (percent of the median) under
+/// [`GatePolicy::MedianPrecision`].
+pub const MAX_MEDIAN_CI_PCT: f64 = 5.0;
 /// Minimum measured runs before the variance gate can pass at all.
 pub const MIN_RUNS_FOR_GATE: usize = 3;
 
 /// Variance gate.
 ///
 /// Passes only when there are at least [`MIN_RUNS_FOR_GATE`] measured runs and
-/// every metric has `cv_pct <= max_cv_pct`. A non-finite CV always fails: a
-/// NaN or infinite coefficient of variation is a broken measurement, never a
-/// stable one.
+/// every metric satisfies the selected policy:
+///
+/// - [`GatePolicy::StrictCv`] (default): `cv_pct <= max_cv_pct`.
+/// - [`GatePolicy::MedianPrecision`]: the 95% bootstrap CI half-width of the
+///   median is `<= MAX_MEDIAN_CI_PCT`.
+///
+/// A non-finite statistic the policy judges always fails: a NaN or infinite
+/// CV / median CI is a broken measurement, never a stable one.
 pub fn variance_gate(
     metrics: &BTreeMap<String, MetricStats>,
     runs: usize,
     max_cv_pct: f64,
+    policy: GatePolicy,
 ) -> VarianceGateReport {
     let mut failures = Vec::new();
     let mut reasons = Vec::new();
@@ -38,23 +48,58 @@ pub fn variance_gate(
     }
 
     for (metric, stats) in metrics {
-        if !stats.cv_pct.is_finite() {
-            failures.push(VarianceFailure {
-                metric: metric.clone(),
-                cv_pct: None,
-                reason: "non-finite coefficient of variation".to_string(),
-            });
-        } else if stats.cv_pct > max_cv_pct {
-            failures.push(VarianceFailure {
-                metric: metric.clone(),
-                cv_pct: Some(stats.cv_pct),
-                reason: format!("cv {:.1}% > {:.1}%", stats.cv_pct, max_cv_pct),
-            });
+        match policy {
+            GatePolicy::StrictCv => {
+                if !stats.cv_pct.is_finite() {
+                    failures.push(VarianceFailure {
+                        metric: metric.clone(),
+                        cv_pct: None,
+                        median_ci_pct: None,
+                        reason: "non-finite coefficient of variation".to_string(),
+                    });
+                } else if stats.cv_pct > max_cv_pct {
+                    failures.push(VarianceFailure {
+                        metric: metric.clone(),
+                        cv_pct: Some(stats.cv_pct),
+                        median_ci_pct: None,
+                        reason: format!("cv {:.1}% > {:.1}%", stats.cv_pct, max_cv_pct),
+                    });
+                }
+            }
+            GatePolicy::MedianPrecision => {
+                if !stats.p50.is_finite() {
+                    failures.push(VarianceFailure {
+                        metric: metric.clone(),
+                        cv_pct: None,
+                        median_ci_pct: None,
+                        reason: "non-finite median".to_string(),
+                    });
+                } else if !stats.median_ci_pct.is_finite() {
+                    failures.push(VarianceFailure {
+                        metric: metric.clone(),
+                        cv_pct: None,
+                        median_ci_pct: None,
+                        reason: "non-finite median CI".to_string(),
+                    });
+                } else if stats.median_ci_pct > MAX_MEDIAN_CI_PCT {
+                    failures.push(VarianceFailure {
+                        metric: metric.clone(),
+                        cv_pct: None,
+                        median_ci_pct: Some(stats.median_ci_pct),
+                        reason: format!(
+                            "median 95% CI +/-{:.1}% > {:.1}%",
+                            stats.median_ci_pct, MAX_MEDIAN_CI_PCT
+                        ),
+                    });
+                }
+            }
         }
     }
 
     VarianceGateReport {
+        policy,
         max_cv_pct,
+        max_median_ci_pct: MAX_MEDIAN_CI_PCT,
         min_runs: MIN_RUNS_FOR_GATE,
         runs,
         passed: failures.is_empty() && reasons.is_empty(),
@@ -246,6 +291,7 @@ mod tests {
             mean: p50,
             sd: 0.0,
             cv_pct: 0.0,
+            median_ci_pct: 0.0,
         }
     }
 
@@ -258,10 +304,16 @@ mod tests {
 
     #[test]
     fn variance_gate_passes_when_all_metrics_are_stable() {
-        let gate = variance_gate(&metrics(&[("a", 10.0), ("b", 20.0)]), 3, 10.0);
+        let gate = variance_gate(
+            &metrics(&[("a", 10.0), ("b", 20.0)]),
+            3,
+            10.0,
+            GatePolicy::StrictCv,
+        );
         assert!(gate.passed);
         assert!(gate.failures.is_empty());
         assert!(gate.reasons.is_empty());
+        assert_eq!(gate.policy, GatePolicy::StrictCv);
     }
 
     #[test]
@@ -271,7 +323,7 @@ mod tests {
         noisy.cv_pct = 15.0;
         samples.insert("noisy".to_string(), noisy);
 
-        let gate = variance_gate(&samples, 3, 10.0);
+        let gate = variance_gate(&samples, 3, 10.0, GatePolicy::StrictCv);
         assert!(!gate.passed);
         assert_eq!(gate.failures.len(), 1);
         assert_eq!(gate.failures[0].metric, "noisy");
@@ -283,16 +335,16 @@ mod tests {
         // "CV > 10% fails": exactly 10% passes.
         let mut samples = metrics(&[("m", 10.0)]);
         samples.get_mut("m").expect("present").cv_pct = 10.0;
-        assert!(variance_gate(&samples, 3, 10.0).passed);
+        assert!(variance_gate(&samples, 3, 10.0, GatePolicy::StrictCv).passed);
         samples.get_mut("m").expect("present").cv_pct = 10.001;
-        assert!(!variance_gate(&samples, 3, 10.0).passed);
+        assert!(!variance_gate(&samples, 3, 10.0, GatePolicy::StrictCv).passed);
     }
 
     #[test]
     fn variance_gate_requires_at_least_three_runs() {
         let samples = metrics(&[("m", 10.0)]);
         for runs in [0, 1, 2] {
-            let gate = variance_gate(&samples, runs, 10.0);
+            let gate = variance_gate(&samples, runs, 10.0, GatePolicy::StrictCv);
             assert!(!gate.passed, "n={runs} must not pass");
             assert!(
                 gate.reasons
@@ -302,7 +354,7 @@ mod tests {
                 gate.reasons
             );
         }
-        assert!(variance_gate(&samples, 3, 10.0).passed);
+        assert!(variance_gate(&samples, 3, 10.0, GatePolicy::StrictCv).passed);
     }
 
     #[test]
@@ -310,11 +362,66 @@ mod tests {
         for cv in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let mut samples = metrics(&[("m", 10.0)]);
             samples.get_mut("m").expect("present").cv_pct = cv;
-            let gate = variance_gate(&samples, 3, 10.0);
+            let gate = variance_gate(&samples, 3, 10.0, GatePolicy::StrictCv);
             assert!(!gate.passed, "cv {cv} must fail");
             assert_eq!(gate.failures.len(), 1);
             assert_eq!(gate.failures[0].cv_pct, None);
         }
+    }
+
+    #[test]
+    fn median_policy_passes_a_tight_median_despite_a_noisy_sample() {
+        // CV 25% fails the strict gate, but a 2% median CI is precise.
+        let mut samples = metrics(&[("m", 10.0)]);
+        let stats = samples.get_mut("m").expect("present");
+        stats.cv_pct = 25.0;
+        stats.median_ci_pct = 2.0;
+        assert!(!variance_gate(&samples, 3, 10.0, GatePolicy::StrictCv).passed);
+        let median = variance_gate(&samples, 3, 10.0, GatePolicy::MedianPrecision);
+        assert!(median.passed);
+        assert_eq!(median.policy, GatePolicy::MedianPrecision);
+        assert_eq!(median.max_median_ci_pct, MAX_MEDIAN_CI_PCT);
+    }
+
+    #[test]
+    fn strict_policy_passes_a_low_cv_despite_a_wide_median() {
+        // CV 5% passes strict, but an 8% median CI is not precise.
+        let mut samples = metrics(&[("m", 10.0)]);
+        let stats = samples.get_mut("m").expect("present");
+        stats.cv_pct = 5.0;
+        stats.median_ci_pct = 8.0;
+        assert!(variance_gate(&samples, 3, 10.0, GatePolicy::StrictCv).passed);
+        let median = variance_gate(&samples, 3, 10.0, GatePolicy::MedianPrecision);
+        assert!(!median.passed);
+        assert_eq!(median.failures.len(), 1);
+        assert_eq!(median.failures[0].median_ci_pct, Some(8.0));
+        assert!(median.failures[0].cv_pct.is_none());
+    }
+
+    #[test]
+    fn median_policy_boundary_is_strict() {
+        // "half-width > 5% fails": exactly 5% passes.
+        let mut samples = metrics(&[("m", 10.0)]);
+        samples.get_mut("m").expect("present").median_ci_pct = 5.0;
+        assert!(variance_gate(&samples, 3, 10.0, GatePolicy::MedianPrecision).passed);
+        samples.get_mut("m").expect("present").median_ci_pct = 5.001;
+        assert!(!variance_gate(&samples, 3, 10.0, GatePolicy::MedianPrecision).passed);
+    }
+
+    #[test]
+    fn median_policy_fails_on_non_finite_values() {
+        for ci in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut samples = metrics(&[("m", 10.0)]);
+            samples.get_mut("m").expect("present").median_ci_pct = ci;
+            let gate = variance_gate(&samples, 3, 10.0, GatePolicy::MedianPrecision);
+            assert!(!gate.passed, "median CI {ci} must fail");
+            assert_eq!(gate.failures[0].median_ci_pct, None);
+        }
+        let mut samples = metrics(&[("m", 10.0)]);
+        samples.get_mut("m").expect("present").p50 = f64::NAN;
+        let gate = variance_gate(&samples, 3, 10.0, GatePolicy::MedianPrecision);
+        assert!(!gate.passed);
+        assert!(gate.failures[0].reason.contains("non-finite median"));
     }
 
     #[test]
@@ -461,7 +568,9 @@ mod tests {
             metrics: samples,
             batch_repetitions: BTreeMap::new(),
             variance_gate: VarianceGateReport {
+                policy: GatePolicy::StrictCv,
                 max_cv_pct: 10.0,
+                max_median_ci_pct: MAX_MEDIAN_CI_PCT,
                 min_runs: MIN_RUNS_FOR_GATE,
                 runs: 3,
                 passed: true,

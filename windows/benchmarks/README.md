@@ -33,6 +33,10 @@ cargo run -p kern-shell --bin shell-bench --release -- --json
 # Same, with an explicit fixture and more samples
 cargo run -p kern-shell --bin shell-bench --release -- \
   --fixture ../test-fixtures/stress-test.md --runs 50 --warmup 5 --json
+
+# Core rows under the opt-in median-precision variance policy
+KERN_BENCH_MIN_BATCH_MS=500 cargo run -p kern-bench --release -- \
+  --runs 50 --warmup 5 --json --gate-policy median
 ```
 
 `KERN_BENCH_FIXTURE` overrides the fixture for both harnesses. Both write the
@@ -79,7 +83,8 @@ A claim is a sentence about the product backed by a run. To be claim-safe:
 2. **Quiet machine, AC power, fixed refresh rate.** Timing rows on a busy or
    battery-throttled machine are diagnostics, not claims.
 3. **N >= 50 for a claim.** Both harnesses gate variance (`kern-bench` with
-   its CV gate; `shell-bench` requires n >= 3 and CV <= 10%, and reports
+   its variance gate - CV by default, or the documented median-precision
+   policy; `shell-bench` requires n >= 3 and CV <= 10%, and reports
    `claim_safe`), but a passing gate is a floor, not a sufficiency proof:
    short runs are for smoke checks only.
 4. **Raw data published with the claim.** Attach the JSON report (or its
@@ -94,6 +99,25 @@ A claim is a sentence about the product backed by a run. To be claim-safe:
    never a Windows statement.
 7. **No claim without a row.** If it is not in `CLAIMS-TEMPLATE.md` with
    evidence, do not say it in a doc, a commit message or a release note.
+
+## Variance policies
+
+`kern-bench` decides its variance gate with one of two policies
+(`--gate-policy strict|median`, echoed in every report as
+`variance_gate.policy`):
+
+| Policy | Statistic | Passes when | Use for a claim |
+|---|---|---|---|
+| `strict` (default) | Coefficient of variation of each metric's samples | `cv_pct <= 10%` for every metric | Yes: this is the claim-safe default. |
+| `median` | 95% percentile-bootstrap CI of each metric's median: 10,000 resamples with replacement, fixed SplitMix64 seed, half-width relative to p50 | CI half-width `<= 5%` of the median for every metric | Only when the report states the policy and the strict failure is explained by sample spread, not by an unstable median. |
+
+The median CI answers "how precisely is the p50 measured?", not "how spread
+are the samples?": on a busy desktop the CV can exceed 10% while the median is
+still pinned to a few percent. The median policy is a documented opt-in, never
+a silent relaxation: a report that used it says so, and the strict verdict is
+recorded alongside it. Non-finite statistics always fail under either policy.
+A passing gate - under either policy - is a floor, not a sufficiency proof:
+N >= 50 on a quiet machine is still required for a claim (see Claim rules).
 
 ## Baseline policy
 

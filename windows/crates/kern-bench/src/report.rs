@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::env::EnvironmentRecord;
 use crate::metrics::MetricStats;
 
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 pub const TOOL: &str = "kern-bench";
 /// This harness measures in-process library work after warmup. There is no
 /// process-level cold/warm harness yet, so every report says so explicitly.
@@ -58,13 +58,43 @@ pub struct VarianceFailure {
     pub metric: String,
     /// CV when finite; `null` for a non-finite CV, which always fails.
     pub cv_pct: Option<f64>,
+    /// Median 95% CI half-width in percent when finite; `null` for a
+    /// non-finite one, which always fails.
+    pub median_ci_pct: Option<f64>,
     pub reason: String,
 }
 
-/// Verdict of the coefficient-of-variation gate.
+/// Which variance policy decided the gate.
+///
+/// `StrictCv` is the claim-safe default: every metric must have
+/// `cv_pct <= max_cv_pct`. `MedianPrecision` is the documented opt-in: every
+/// metric's bootstrap median CI half-width must be <= `max_median_ci_pct`,
+/// i.e. the median is measured precisely even when the raw sample spread is
+/// large.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GatePolicy {
+    #[serde(rename = "strict")]
+    StrictCv,
+    #[serde(rename = "median")]
+    MedianPrecision,
+}
+
+impl std::fmt::Display for GatePolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::StrictCv => "strict",
+            Self::MedianPrecision => "median",
+        })
+    }
+}
+
+/// Verdict of the variance gate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VarianceGateReport {
+    pub policy: GatePolicy,
     pub max_cv_pct: f64,
+    /// Median-CI threshold; only applied under [`GatePolicy::MedianPrecision`].
+    pub max_median_ci_pct: f64,
     /// Fewer measured runs than this can never pass.
     pub min_runs: usize,
     pub runs: usize,
@@ -185,30 +215,39 @@ impl BenchReport {
 
         let _ = writeln!(
             out,
-            "{:<40} {:>3} {:>10} {:>10} {:>10} {:>10} {:>10} {:>7}",
-            "metric", "n", "p50", "p95", "p99", "mean", "sd", "cv%"
+            "{:<40} {:>3} {:>10} {:>10} {:>10} {:>10} {:>10} {:>7} {:>7}",
+            "metric", "n", "p50", "p95", "p99", "mean", "sd", "cv%", "ci95%"
         );
         for (name, stats) in &self.metrics {
             let _ = writeln!(
                 out,
-                "{:<40} {:>3} {:>10.3} {:>10.3} {:>10.3} {:>10.3} {:>10.3} {:>7.1}",
-                name, stats.n, stats.p50, stats.p95, stats.p99, stats.mean, stats.sd, stats.cv_pct
+                "{:<40} {:>3} {:>10.3} {:>10.3} {:>10.3} {:>10.3} {:>10.3} {:>7.1} {:>7.1}",
+                name,
+                stats.n,
+                stats.p50,
+                stats.p95,
+                stats.p99,
+                stats.mean,
+                stats.sd,
+                stats.cv_pct,
+                stats.median_ci_pct
             );
         }
 
         let gate = &self.variance_gate;
-        if gate.passed {
-            let _ = writeln!(
-                out,
-                "variance_gate = PASS (CV <= {:.1}%, n >= {})",
-                gate.max_cv_pct, gate.min_runs
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "variance_gate = FAIL (CV <= {:.1}%, n >= {})",
-                gate.max_cv_pct, gate.min_runs
-            );
+        let criterion = match gate.policy {
+            GatePolicy::StrictCv => format!("CV <= {:.1}%", gate.max_cv_pct),
+            GatePolicy::MedianPrecision => {
+                format!("median 95% CI <= {:.1}%", gate.max_median_ci_pct)
+            }
+        };
+        let verdict = if gate.passed { "PASS" } else { "FAIL" };
+        let _ = writeln!(
+            out,
+            "variance_gate = {verdict} (policy {}, {criterion}, n >= {})",
+            gate.policy, gate.min_runs
+        );
+        if !gate.passed {
             for reason in &gate.reasons {
                 let _ = writeln!(out, "  {reason}");
             }
@@ -279,6 +318,7 @@ mod tests {
                 mean: 3.133_333_333_333_333,
                 sd: 0.152_752_525_666_208_16,
                 cv_pct: 4.875_079_160_444_082,
+                median_ci_pct: 2.5,
             },
         );
         metrics.insert(
@@ -293,6 +333,7 @@ mod tests {
                 mean: 30.25,
                 sd: 0.75,
                 cv_pct: 2.479_338_842_975_207,
+                median_ci_pct: 1.1,
             },
         );
         let mut batch_repetitions = BTreeMap::new();
@@ -334,7 +375,9 @@ mod tests {
             metrics,
             batch_repetitions,
             variance_gate: VarianceGateReport {
+                policy: GatePolicy::StrictCv,
                 max_cv_pct: 10.0,
+                max_median_ci_pct: 5.0,
                 min_runs: 3,
                 runs: 3,
                 passed: true,
@@ -388,11 +431,30 @@ mod tests {
         assert_eq!(value["config"]["warmup"], 1);
         assert_eq!(value["batch_repetitions"]["parse_ms"][0], 7);
         let stats = &value["metrics"]["rope_build_ms"];
-        for field in ["p50", "p95", "p99", "mean", "sd", "cv_pct"] {
+        for field in ["p50", "p95", "p99", "mean", "sd", "cv_pct", "median_ci_pct"] {
             assert!(stats[field].is_number(), "missing {field}");
         }
         assert_eq!(value["variance_gate"]["passed"], true);
+        assert_eq!(value["variance_gate"]["policy"], "strict");
+        assert_eq!(value["variance_gate"]["max_median_ci_pct"], 5.0);
         assert_eq!(value["variance_gate"]["min_runs"], 3);
+    }
+
+    #[test]
+    fn strict_policy_metric_statistics_are_otherwise_unchanged() {
+        // The schema-3 addition is `median_ci_pct`; every pre-existing field
+        // keeps its value for a fixed sample.
+        let stats = MetricStats::from_samples(&[1.0, 2.0, 3.0, 4.0]).expect("non-empty");
+        assert_eq!(stats.n, 4);
+        assert_eq!(stats.min, 1.0);
+        assert_eq!(stats.max, 4.0);
+        assert_eq!(stats.p50, 2.5);
+        assert!((stats.p95 - 3.85).abs() < 1e-12, "p95 {}", stats.p95);
+        assert!((stats.p99 - 3.97).abs() < 1e-12, "p99 {}", stats.p99);
+        assert_eq!(stats.mean, 2.5);
+        assert!((stats.sd - 1.290_994_448_735_805_6).abs() < 1e-12);
+        assert!((stats.cv_pct - 51.639_777_949_432_22).abs() < 1e-12);
+        assert!(stats.median_ci_pct.is_finite() && stats.median_ci_pct > 0.0);
     }
 
     #[test]
@@ -411,7 +473,8 @@ mod tests {
         assert!(table.contains("parse events"));
         assert!(table.contains("rope_build_ms"));
         assert!(table.contains("p50"));
-        assert!(table.contains("variance_gate = PASS"));
+        assert!(table.contains("ci95%"));
+        assert!(table.contains("variance_gate = PASS (policy strict, CV <= 10.0%"));
         assert!(table.contains("baseline = /tmp/opencode/base.json: FAIL"));
         assert!(table.contains("edit_equivalence = ok"));
     }

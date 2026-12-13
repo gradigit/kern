@@ -6,6 +6,7 @@
 use std::path::PathBuf;
 
 use crate::gate::DEFAULT_MAX_CV_PCT;
+use crate::report::GatePolicy;
 
 pub const DEFAULT_RUNS: usize = 5;
 pub const DEFAULT_WARMUP: usize = 1;
@@ -26,6 +27,8 @@ pub struct Options {
     /// Variance-gate CV threshold; diagnostic override of the claim-safe
     /// default.
     pub max_cv_pct: f64,
+    /// Which variance policy decides the gate.
+    pub gate_policy: GatePolicy,
 }
 
 pub fn usage() -> &'static str {
@@ -45,6 +48,8 @@ OPTIONS:
                              requires --baseline)
     --max-cv PCT            variance-gate CV threshold in percent (default: 10;
                              diagnostic only -- claim-safe runs use the default)
+    --gate-policy POLICY     variance policy: `strict` (CV gate, default) or
+                             `median` (95% bootstrap CI of the median, 5% max)
     -h, --help               print this help
 
 ENVIRONMENT:
@@ -67,6 +72,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, 
         baseline: None,
         threshold_pct: None,
         max_cv_pct: DEFAULT_MAX_CV_PCT,
+        gate_policy: GatePolicy::StrictCv,
     };
 
     let mut index = 0;
@@ -106,6 +112,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Options>, 
             "--max-cv" => {
                 let value = take_value(&args, &mut index, "--max-cv")?;
                 options.max_cv_pct = parse_percent("--max-cv", &value)?;
+            }
+            "--gate-policy" => {
+                let value = take_value(&args, &mut index, "--gate-policy")?;
+                options.gate_policy = parse_gate_policy(&value)?;
             }
             other => {
                 return Err(format!("unknown argument `{other}` (see --help)"));
@@ -149,6 +159,16 @@ fn parse_percent(flag: &str, value: &str) -> Result<f64, String> {
     Ok(parsed)
 }
 
+fn parse_gate_policy(value: &str) -> Result<GatePolicy, String> {
+    match value {
+        "strict" => Ok(GatePolicy::StrictCv),
+        "median" => Ok(GatePolicy::MedianPrecision),
+        other => Err(format!(
+            "--gate-policy expects `strict` or `median`, got `{other}`"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,6 +187,7 @@ mod tests {
         assert_eq!(options.baseline, None);
         assert_eq!(options.threshold_pct, None);
         assert_eq!(options.max_cv_pct, DEFAULT_MAX_CV_PCT);
+        assert_eq!(options.gate_policy, GatePolicy::StrictCv);
     }
 
     #[test]
@@ -185,6 +206,8 @@ mod tests {
             "5.5",
             "--max-cv",
             "25",
+            "--gate-policy",
+            "median",
         ])
         .expect("parses")
         .expect("not help");
@@ -201,6 +224,22 @@ mod tests {
         );
         assert_eq!(options.threshold_pct, Some(5.5));
         assert_eq!(options.max_cv_pct, 25.0);
+        assert_eq!(options.gate_policy, GatePolicy::MedianPrecision);
+    }
+
+    #[test]
+    fn gate_policy_accepts_strict_and_median_only() {
+        let strict = parse_args(&["--gate-policy", "strict"])
+            .expect("parses")
+            .expect("not help");
+        assert_eq!(strict.gate_policy, GatePolicy::StrictCv);
+        for invalid in ["", "Strict", "cv", "median-precision", "0"] {
+            assert!(
+                parse_args(&["--gate-policy", invalid]).is_err(),
+                "`{invalid}` must be a usage error"
+            );
+        }
+        assert!(parse_args(&["--gate-policy"]).is_err(), "missing value");
     }
 
     #[test]

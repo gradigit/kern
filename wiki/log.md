@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-13] bench | Claim-safe Windows packet achieved (KU-win-044)
+- 50 runs at 500 ms budget under the strict variance gate: PASS, worst CV 5.76%, median CIs <= 0.97%. A median-precision policy was added as an opt-in (`--gate-policy median`, 5% CI threshold) and documented. Caveat: the snapshot had no commit id, so re-pin provenance before publishing.
+
 ## [2026-12-13] unit | KU-win-043 UIA accessibility accepted
 - UI Automation provider: "Kern document" fragment root with Value/Text patterns, normalized selection/caret ranges, and events delivered after the host borrow. Native Windows probe verified text, caret tracking, selection and undo. Re-entrancy S2 and range-conformance bugs fixed after review; snapshot generation fix completed by the orchestrator. Managed .NET client crash is a documented client bug. 1,275 tests.
 

@@ -2,8 +2,9 @@
 //!
 //! Every run records the fixture SHA-256 and the environment, warms up,
 //! takes N measured samples per metric, and reports R type-7 percentiles
-//! with a coefficient-of-variation gate. `--baseline` turns the run into a
-//! regression gate; `--save-baseline` writes the baseline file.
+//! with a variance gate (CV by default, or the opt-in median-precision
+//! policy). `--baseline` turns the run into a regression gate;
+//! `--save-baseline` writes the baseline file.
 //!
 //! Exit codes: 0 pass, 1 gate/regression/equivalence failure, 2 error.
 
@@ -116,7 +117,12 @@ fn run() -> Result<ExitCode, String> {
         metric_stats.insert(name.to_string(), stats);
     }
 
-    let variance_gate = gate::variance_gate(&metric_stats, options.runs, options.max_cv_pct);
+    let variance_gate = gate::variance_gate(
+        &metric_stats,
+        options.runs,
+        options.max_cv_pct,
+        options.gate_policy,
+    );
 
     let mut report = BenchReport {
         schema_version: SCHEMA_VERSION,

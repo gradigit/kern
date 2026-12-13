@@ -42,6 +42,8 @@ fn exit_2_on_usage_errors() {
         &["--runs", "0"],
         &["--runs", "10001"],
         &["--threshold", "5"], // --threshold requires --baseline
+        &["--gate-policy", "bogus"],
+        &["--gate-policy"],
     ];
     for args in cases {
         let status = bench().args(*args).status().expect("spawns");
@@ -136,6 +138,7 @@ fn json_combines_with_save_and_compare_baseline() {
     assert_eq!(save.status.code(), Some(0));
     let saved: serde_json::Value = serde_json::from_slice(&save.stdout).expect("valid JSON");
     assert!(saved["schema_version"].is_number());
+    assert_eq!(saved["variance_gate"]["policy"], "strict");
     assert_eq!(saved["variance_gate"]["passed"], true);
     assert!(baseline.exists(), "baseline file must be written");
 
