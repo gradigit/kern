@@ -16,6 +16,27 @@ kern-shell.exe [path\to\document.md]
 - A second instance is just another window; there is no single-instance
   hand-off.
 
+### Installing
+
+There are two ways to install Kern for the current user (no administrator
+rights needed):
+
+- **Portable zip:** unpack it anywhere and run `Kern.exe` (or
+  `kern-shell.exe`).
+- **Install script** (from a source checkout or the repo):
+
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File windows\scripts\install-windows.ps1
+  ```
+
+  It copies `Kern.exe` and the docs into `%LOCALAPPDATA%\Programs\Kern`,
+  creates a Start Menu shortcut, and adds the directory to your user `PATH`.
+  Pass `-NoShortcut -NoPath` for a minimal copy, or `-Destination <dir>` to
+  choose the location. `uninstall-windows.ps1` removes exactly what it made.
+
+There is no compiled installer (MSI/MSIX) and the binaries are unsigned, so
+SmartScreen may warn on first run.
+
 ## Files
 
 | Shortcut | Action |
