@@ -59,7 +59,7 @@ Config after the session (`%APPDATA%\Kern\config.json`): `"theme": "dark"` (the 
 ### Native file dialogs
 - **Open dialog: driven end-to-end.** Ctrl+O raised the Windows "Open" dialog (owned by the app), the filename field (control id 1148) was set to `C:\kern-build\stress-1x.md`, OK was sent, and the window title changed to `stress-1x.md - Kern`.
 - **Save As dialog: driven end-to-end.** Ctrl+Shift+S raised the "Save As" dialog; the target path was typed into its focused filename field with real key events and confirmed with Enter. The window title changed to `saved-as.md - Kern` and `C:\kern-build\saved-as.md` exists (8,724 bytes). Clean exit 0.
-- **IME: not driven on the host.** A Korean IME is installed, but switching the user's input language and composing text would change their live input settings; the IME host arms stay type-checked and the composition policy is covered headlessly.
+- **IME: attempted twice, not exercised.** A Korean IME is installed and the Korean layout is the system default, but the app receives Latin text (`dkssud` saved as ASCII, not Hangul) even after a per-window `WM_INPUTLANGCHANGEREQUEST` and a synthetic Right-Alt Hangul/English toggle. The IME host arms stay type-checked and the composition policy is covered headlessly; a real session needs interactive IME mode handling that synthetic input does not reach.
 - **DPI change: not driven on the host.** It requires a display-settings change; the metrics seam is covered headlessly.
 
 ## Cross-editor open benchmark (real Windows, 3.8 MB fixture, warm, p50 of 5)
