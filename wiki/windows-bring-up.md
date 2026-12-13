@@ -94,6 +94,33 @@ Result: **diagnostic, not claim-safe** - the variance gate failed only on `edit_
 ## Windows-native benchmark (kern-bench, 3.8 MB fixture, 3 runs)
 `parse_ms` 22.46 · `incremental_reparse_ms` 0.055 · `edit_rope_ms` 0.98 · `inline_parse_ms` 0.416 · `display_map_ms` 1.87 · `decoration_cache_hit_ms` 1.37 · `decoration_uncached_ms` 2.44. The variance gate failed only on `rope_build_ms` (CV 22.3%), so the packet is diagnostic, not claim-safe yet.
 
+## Final figures (2026-12-13, after KU-win-041)
+
+| Measure | Windows (MSVC) | Linux host |
+|---|---|---|
+| Full Markdown parse (3.8 MB) | 20.4 ms p50 | ~28 ms |
+| Incremental block reparse | 0.168 ms p50 | ~0.05-0.17 ms |
+| Display map | 1.85 ms p50 | ~1.6-1.9 ms |
+| Inline parse (stratified sample) | 0.43 ms p50 | ~0.4 ms |
+| Decoration cached / uncached | 1.37 / 2.47 ms | ~1.1 / 2.3 ms |
+| Rope 2000 random edits | 0.85 ms p50 (CV 16.5%) | ~0.6 ms |
+| Flat buffer, same edits | 601 ms (`Vec<char>`) / 2243 ms (String) | 262 / 2312 ms |
+| One-block layout sync | 3.4 ms at 37.9 MB | 0.09-0.26 ms at 3.8 MB |
+| Command mix | - | 2,670-2,886 cmd/s |
+| Engine / EditorState / RSS memory | - | 89.7 / 107.6 / ~113 MB |
+
+Open and stress (Windows, this machine):
+
+| Size | Open-to-window | RSS | Steady edit |
+|---|---:|---:|---:|
+| 3.8 MB | 141 ms | 142 MB | ~15 ms |
+| 19 MB | 52 ms | 573 MB | ~47 ms |
+| 38 MB | 43 ms | 642 MB | ~94 ms |
+
+Cross-editor open-to-window on the same 3.8 MB fixture (p50 of 5): **Kern 37 ms**, VS Code 315 ms, Notepad++ 337 ms. Zed and Sublime are not installed, so no claim is made against them.
+
+Test totals: **1,218 Linux tests**, **136 native Windows `kern-shell` tests**, all passing; clippy `-D warnings` and fmt clean on both targets.
+
 ## What this proves
 - The MSVC build, Win32 window creation, message loop, GDI painting, keyboard text input, backspace, dirty-title updates, and clean shutdown work on real Windows.
 - Find, quick open, outline, command palette, settings sheet, mouse click, wheel scroll, typing and saving all function end-to-end on real Windows.
