@@ -92,6 +92,16 @@ After the final (conservative) KU-win-039 code, re-measured on an idle machine:
 
 Staged open keeps open-to-window flat, and memory improved at 1x/5x. Edit latency at 19/38 MB regressed (the per-slot audit is O(n) per sync), which is an open item for the next optimization round; the 3.8 MB case is unchanged. The first edit after open can take seconds while staged promotion completes.
 
+Engine-sync profile (2026-12-17, Linux release build, `MockMetrics::monospace`, probe `.swarm/scratch/KU-win-047/probe`, uncommitted): a document of headings, paragraphs, lists, fences and tables, median of 20 iterations after warm-up.
+
+| Document | Blocks | Caret move (reveal change) | One-char edit + sync |
+|---|---:|---:|---:|
+| 46.6 KB | 1,400 | 0.015 ms | 0.075 ms |
+| 466 KB | 14,000 | 0.131 ms | 0.194 ms |
+| 2.33 MB | 70,000 | 0.857 ms | 0.943 ms |
+
+Both paths scale linearly (~12 ns per block) - the O(n) audits are cheap per block, so the engine's share of a 38 MB keystroke extrapolates to ~15 ms, not 94 ms. The rest of the app-level figure is not attributed yet; profile the view/paint path before optimizing further. A caret move could be made O(window) by trusting the lineage contract (revision unchanged means no block restructured), but the full-slot audit is a deliberate correctness guard for real edits and should stay there.
+
 ## Windows benchmark packet (50 runs, 500 ms batch budget)
 First packet: `windows/benchmarks/runs/2026-12-13-windows-msvc-50runs/` - diagnostic (one metric, `edit_rope_ms`, failed at CV 16.5%).
 
