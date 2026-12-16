@@ -3206,8 +3206,12 @@ impl<M: TextMetrics + Clone> App<M> {
     /// length, so the full text is only materialized when a comparison could
     /// actually succeed (undo to the save point, retyping deleted text).
     fn refresh_dirty(&mut self) {
-        self.dirty =
-            self.state.byte_len() != self.saved_text.len() || self.state.text() != self.saved_text;
+        // Exact, but never materializes the document: a rope-vs-string
+        // comparison with an early exit at the first difference. At 38 MB the
+        // old `state.text() != saved_text` allocated a full copy on every
+        // same-length edit (backspace to the save point, undo, redo).
+        self.dirty = self.state.byte_len() != self.saved_text.len()
+            || !self.state.index().text_buffer().eq_str(&self.saved_text);
     }
 
     /// Seal the undo run and request a save.

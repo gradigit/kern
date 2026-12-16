@@ -115,6 +115,28 @@ impl TextBuffer {
         self.rope.chars()
     }
 
+    /// Whether the buffer's text is exactly `other`.
+    ///
+    /// Exact and allocation-free: the rope's chunks are compared against
+    /// `other`'s bytes, so it stops at the first difference. Unlike
+    /// `to_string() == other` it never materializes the document - the
+    /// shell's dirty check calls it after every same-length edit.
+    pub fn eq_str(&self, other: &str) -> bool {
+        if self.len_bytes() != other.len() {
+            return false;
+        }
+        let other = other.as_bytes();
+        let mut offset = 0;
+        for chunk in self.rope.chunks() {
+            let end = offset + chunk.len();
+            if other[offset..end] != *chunk.as_bytes() {
+                return false;
+            }
+            offset = end;
+        }
+        true
+    }
+
     /// Copy of the text in `range`, clamped to the buffer.
     pub fn slice(&self, range: Range<usize>) -> String {
         let len = self.rope.len_chars();
@@ -511,5 +533,39 @@ mod tests {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<TextBuffer>();
         assert_send_sync::<Rope>();
+    }
+
+    #[test]
+    fn eq_str_is_exact() {
+        let buffer = TextBuffer::from("hello world\nsecond line");
+        assert!(buffer.eq_str("hello world\nsecond line"));
+        assert!(!buffer.eq_str("hello world\nsecond lin"));
+        assert!(!buffer.eq_str("hello world\nsecond line!"));
+        assert!(!buffer.eq_str("hello world\nsecond lan"));
+        assert!(!buffer.eq_str("hello"));
+        assert!(!buffer.eq_str(""));
+        assert!(TextBuffer::new().eq_str(""));
+        assert!(!TextBuffer::new().eq_str("x"));
+    }
+
+    #[test]
+    fn eq_str_handles_multibyte_and_fragmented_ropes() {
+        // Multi-byte text: the comparison is byte-wise, so a difference that
+        // shares a prefix inside one char must still be detected.
+        let buffer = TextBuffer::from("héllo ✓ 日本語");
+        assert!(buffer.eq_str("héllo ✓ 日本語"));
+        assert!(!buffer.eq_str("héllo ✓ 日本"));
+        assert!(!buffer.eq_str("héllo ✓ 日本話"));
+        assert!(!buffer.eq_str("hello ✓ 日本語"));
+
+        // A rope fragmented by many small edits still compares exactly.
+        let mut edited = TextBuffer::from("");
+        for piece in ["alpha ", "beta ", "gamma ", "δelta ", "epsilon"] {
+            let end = edited.len_chars();
+            edited.insert(end, piece);
+        }
+        let expected = edited.to_string();
+        assert!(edited.eq_str(&expected));
+        assert!(!edited.eq_str(&expected.replace("gamma", "gama")));
     }
 }

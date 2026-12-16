@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-17] perf | KU-win-047 exact rope comparison in the dirty check
+- The shell's dirty check no longer materializes the document on same-length edits: `TextBuffer::eq_str` compares the rope's chunks byte-wise against the saved text (exact, allocation-free, early exit). Headless attribution: the view engine is ~3 ms per edit and 5-7 ms per caret move at 37.9 MB, while shell-bench command_mix is linear (70 / 794 / 1,915 ms at 1x/5x/10x) - the shell event path, not the engine, carries the O(n) cost. The change removes a 38 MB transient allocation per same-length edit but did not move the 10x mix (1,885 ms, within noise); the dominant cost is the engine's O(n) reveal-only sync on caret moves, recorded as the next target.
+
 ## [2026-12-17] unit | KU-win-046 native Mermaid flowchart renderer accepted
 - A fenced `mermaid` block that parses as a flowchart renders as one tall atomic widget: typed parser in `kern-core` (nodes/shapes/edges/labels/direction, caps 4 KiB / 64 nodes / 128 edges), deterministic cycle-tolerant layered layout in `kern-layout`, paint model with node rects, edge polylines, arrowheads and labels through GDI geometry and the DirectWrite text sink, five contrast-checked diagram roles. Anything invalid or unsupported falls back to the exact code block (A/B tests). Windows capture: 1,306 node-border + 482 edge pixels for a valid flowchart vs 1/21 artifact pixels for the fallback. 45 new tests; 1,366 Linux tests in the builder run, re-verified on the combined tree at 1,367 passed / 0 failed / 4 ignored with clippy (host + GNU), the GNU check and fmt clean.
 
