@@ -610,17 +610,26 @@ fn mix_script() -> Vec<Event> {
     ]
 }
 
-/// Apply the command script [`MIX_STEPS`] times to a fresh app.
+/// Apply the command script [`MIX_STEPS`] times to a fresh app, recording the
+/// time each script event class took (printed to stderr).
 fn command_mix(path: &Path) -> Result<f64, String> {
     let mut app = open_app(path)?;
     let script = mix_script();
+    let mut per_event = [0.0f64; 8];
     let start = Instant::now();
     for _ in 0..MIX_STEPS {
-        for event in &script {
+        for (event_index, event) in script.iter().enumerate() {
+            let event_start = Instant::now();
             let _effects = app.handle(event.clone());
+            per_event[event_index] += event_start.elapsed().as_secs_f64() * 1000.0;
         }
     }
-    Ok(elapsed_ms(start))
+    let total = elapsed_ms(start);
+    let names = ["text", "left", "right", "backspace", "down", "up", "undo", "redo"];
+    for (name, ms) in names.iter().zip(per_event) {
+        eprintln!("mix/{name:<10} {ms:9.2} ms total over {MIX_STEPS} steps");
+    }
+    Ok(total)
 }
 
 /// Open find, type the query and walk to the first match.

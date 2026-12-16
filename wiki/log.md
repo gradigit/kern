@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-17] perf | KU-win-049 per-event attribution of the command mix
+- `shell-bench` now times each event class of its command mix. At 37.9 MB (20 steps, first run): text 205, backspace 272, undo 185, redo 271, down 59, up 56, left/right < 1 ms. Per event that is 10-16 ms per edit while the editor command itself is ~2.3 ms, so the residual linear cost is App-level per-edit bookkeeping spread across every edit - no single dominant phase remains. Backspace/redo are worst (same-length edits: the exact dirty comparison scans 38 MB). Next target: a content digest or incremental text mirror for the dirty check.
+
 ## [2026-12-17] perf | KU-win-048 reveal-only sync is O(window)
 - Caret moves no longer audit every slot: when the index revision and the layout request are unchanged, the lineage contract says the blocks are unchanged, and only the blocks around either caret (plus previously revealed ones) are re-keyed and rebuilt. `command-bench` p50 at 37.9 MB: move-right 5.21 -> 0.008 ms, move-down 7.04 -> 0.485 ms, mixed 202 -> 1,092 cmd/s; at 3.8 MB mixed 2,679 -> 4,435 cmd/s. `shell-bench` command_mix: 5x 794 -> 348 ms, 10x 1,915 -> 1,163 ms (the remaining linear share is the edit path's deliberate audits and the exact dirty comparison). New regression test asserts a <= 5 block window, <= 3 rebuilt blocks and equality with a fresh full layout on a 10k+ block document.
 
