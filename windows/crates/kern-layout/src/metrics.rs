@@ -83,7 +83,8 @@ impl ShapeStyle {
     pub fn from_set(styles: StyleSet) -> Self {
         Self {
             bold: styles.contains(StyleSet::STRONG),
-            italic: styles.contains(StyleSet::EMPHASIS),
+            // Math letters are italic like TeX math variables.
+            italic: styles.contains(StyleSet::EMPHASIS) || styles.contains(StyleSet::MATH),
             underline: false,
             monospace: styles.contains(StyleSet::CODE),
         }
@@ -182,12 +183,21 @@ pub trait TextMetrics {
     /// [`height`](WidgetSize::height) (a tall image makes its line tall, which
     /// grows the block and shifts every later line).
     ///
-    /// The default is the pre-height model: the advance from
-    /// [`widget_advance`](Self::widget_advance) and exactly one line height.
-    /// A backend that sizes widgets overrides this; layout never calls
-    /// `widget_advance` itself.
+    /// A Mermaid diagram is not text and not a font glyph: its geometry comes
+    /// from the deterministic layered layout (see
+    /// [`layout_diagram`](crate::layout_diagram)), measured with this
+    /// backend's advances. Every other widget uses the pre-height model: the
+    /// advance from [`widget_advance`](Self::widget_advance) and exactly one
+    /// line height. A backend that sizes widgets overrides this; layout never
+    /// calls `widget_advance` itself.
     fn widget_size(&self, widget: &WidgetKind) -> WidgetSize {
-        WidgetSize::new(self.widget_advance(widget), self.line_height())
+        match widget {
+            WidgetKind::Mermaid { diagram } => {
+                crate::mermaid::layout_diagram(diagram, self, crate::mermaid::MAX_DIAGRAM_WIDTH)
+                    .size()
+            }
+            _ => WidgetSize::new(self.widget_advance(widget), self.line_height()),
+        }
     }
 
     /// Height in pixels of one line.

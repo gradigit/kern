@@ -135,7 +135,8 @@ fn heading_text(map: &DisplayMap) -> String {
     }
 }
 
-/// The first source byte a heading shows: its first visible text or widget.
+/// The first source byte a heading shows: its first visible text, widget or
+/// normalized math.
 ///
 /// Container markers, the ATX hash run and leading inline delimiters are
 /// hidden entries, so this lands on the heading content. A heading with
@@ -145,7 +146,7 @@ fn heading_content_start(map: &DisplayMap) -> usize {
     for entry in map.entries() {
         if matches!(
             entry.kind,
-            DisplayKind::Text { .. } | DisplayKind::Widget { .. }
+            DisplayKind::Text { .. } | DisplayKind::Widget { .. } | DisplayKind::Math { .. }
         ) {
             return entry.source.start;
         }

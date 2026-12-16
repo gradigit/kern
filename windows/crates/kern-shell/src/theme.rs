@@ -33,6 +33,8 @@ pub enum Role {
     Code,
     /// Widget placeholders.
     Widget,
+    /// Normalized math text.
+    Math,
     /// The caret.
     Caret,
     /// The selection highlight behind text.
@@ -45,23 +47,39 @@ pub enum Role {
     FindBar,
     /// Provisional IME composition text and its underline.
     Composition,
+    /// The fill of a Mermaid diagram node.
+    DiagramNodeFill,
+    /// The outline of a Mermaid diagram node.
+    DiagramNodeBorder,
+    /// Mermaid diagram node labels.
+    DiagramNodeText,
+    /// Mermaid diagram edges (lines and arrowheads).
+    DiagramEdge,
+    /// Mermaid diagram edge labels.
+    DiagramEdgeText,
 }
 
 impl Role {
     /// Every role, in palette-field order: a palette defines exactly these.
-    pub const ALL: [Role; 12] = [
+    pub const ALL: [Role; 18] = [
         Role::Background,
         Role::Text,
         Role::Marker,
         Role::Link,
         Role::Code,
         Role::Widget,
+        Role::Math,
         Role::Caret,
         Role::Selection,
         Role::FindHit,
         Role::FindActive,
         Role::FindBar,
         Role::Composition,
+        Role::DiagramNodeFill,
+        Role::DiagramNodeBorder,
+        Role::DiagramNodeText,
+        Role::DiagramEdge,
+        Role::DiagramEdgeText,
     ];
 }
 
@@ -109,6 +127,8 @@ pub struct Palette {
     pub code: Color,
     /// Widget placeholders.
     pub widget: Color,
+    /// Normalized math text.
+    pub math: Color,
     /// The caret.
     pub caret: Color,
     /// The selection highlight behind text.
@@ -121,6 +141,16 @@ pub struct Palette {
     pub find_bar: Color,
     /// Provisional IME composition text and its underline.
     pub composition: Color,
+    /// The fill of a Mermaid diagram node.
+    pub diagram_node_fill: Color,
+    /// The outline of a Mermaid diagram node.
+    pub diagram_node_border: Color,
+    /// Mermaid diagram node labels.
+    pub diagram_node_text: Color,
+    /// Mermaid diagram edges (lines and arrowheads).
+    pub diagram_edge: Color,
+    /// Mermaid diagram edge labels.
+    pub diagram_edge_text: Color,
 }
 
 impl Palette {
@@ -133,12 +163,18 @@ impl Palette {
         link: Color::rgb(0, 102, 204),
         code: Color::rgb(0, 128, 128),
         widget: Color::rgb(120, 90, 160),
+        math: Color::rgb(0x7b, 0x2d, 0x8e),
         caret: Color::BLACK,
         selection: Color::rgb(0x33, 0x99, 0xFF),
         find_hit: Color::rgb(255, 238, 140),
         find_active: Color::rgb(255, 170, 60),
         find_bar: Color::rgb(242, 242, 242),
         composition: Color::rgb(30, 30, 30),
+        diagram_node_fill: Color::rgb(0xee, 0xf3, 0xf9),
+        diagram_node_border: Color::rgb(0x3f, 0x66, 0x93),
+        diagram_node_text: Color::rgb(0x1c, 0x2b, 0x3a),
+        diagram_edge: Color::rgb(0x55, 0x63, 0x6f),
+        diagram_edge_text: Color::rgb(0x40, 0x4a, 0x54),
     };
 
     /// The dark palette: light text on near-black.
@@ -150,6 +186,7 @@ impl Palette {
         link: Color::rgb(86, 156, 214),
         code: Color::rgb(78, 201, 176),
         widget: Color::rgb(197, 134, 192),
+        math: Color::rgb(0xd9, 0xa6, 0xe0),
         caret: Color::rgb(255, 255, 255),
         selection: Color::rgb(38, 79, 120),
         // Both fills stay dark enough for light text over them: the old
@@ -158,6 +195,11 @@ impl Palette {
         find_active: Color::rgb(0x7a, 0x4a, 0x00),
         find_bar: Color::rgb(37, 37, 38),
         composition: Color::rgb(212, 212, 212),
+        diagram_node_fill: Color::rgb(0x25, 0x31, 0x3d),
+        diagram_node_border: Color::rgb(0x8f, 0xb4, 0xd9),
+        diagram_node_text: Color::rgb(0xe8, 0xee, 0xf5),
+        diagram_edge: Color::rgb(0xa9, 0xbc, 0xcd),
+        diagram_edge_text: Color::rgb(0xcd, 0xd9, 0xe5),
     };
 
     /// The high-contrast palette: white on black with saturated highlights.
@@ -172,12 +214,18 @@ impl Palette {
         link: Color::rgb(0, 255, 255),
         code: Color::rgb(0, 255, 0),
         widget: Color::rgb(255, 0, 255),
+        math: Color::rgb(255, 159, 255),
         caret: Color::rgb(255, 255, 0),
         selection: Color::rgb(0x40, 0x40, 0xFF),
         find_hit: Color::rgb(0x80, 0x60, 0x00),
         find_active: Color::rgb(0xB0, 0x00, 0xB0),
         find_bar: Color::BLACK,
         composition: Color::WHITE,
+        diagram_node_fill: Color::rgb(0x10, 0x10, 0x10),
+        diagram_node_border: Color::rgb(0, 255, 255),
+        diagram_node_text: Color::WHITE,
+        diagram_edge: Color::rgb(255, 255, 0),
+        diagram_edge_text: Color::WHITE,
     };
 
     /// The color of one role.
@@ -189,12 +237,18 @@ impl Palette {
             Role::Link => self.link,
             Role::Code => self.code,
             Role::Widget => self.widget,
+            Role::Math => self.math,
             Role::Caret => self.caret,
             Role::Selection => self.selection,
             Role::FindHit => self.find_hit,
             Role::FindActive => self.find_active,
             Role::FindBar => self.find_bar,
             Role::Composition => self.composition,
+            Role::DiagramNodeFill => self.diagram_node_fill,
+            Role::DiagramNodeBorder => self.diagram_node_border,
+            Role::DiagramNodeText => self.diagram_node_text,
+            Role::DiagramEdge => self.diagram_edge,
+            Role::DiagramEdgeText => self.diagram_edge_text,
         }
     }
 
@@ -260,12 +314,18 @@ mod tests {
                         Role::Link => palette.link,
                         Role::Code => palette.code,
                         Role::Widget => palette.widget,
+                        Role::Math => palette.math,
                         Role::Caret => palette.caret,
                         Role::Selection => palette.selection,
                         Role::FindHit => palette.find_hit,
                         Role::FindActive => palette.find_active,
                         Role::FindBar => palette.find_bar,
                         Role::Composition => palette.composition,
+                        Role::DiagramNodeFill => palette.diagram_node_fill,
+                        Role::DiagramNodeBorder => palette.diagram_node_border,
+                        Role::DiagramNodeText => palette.diagram_node_text,
+                        Role::DiagramEdge => palette.diagram_edge,
+                        Role::DiagramEdgeText => palette.diagram_edge_text,
                     }
                 );
             }
@@ -363,6 +423,7 @@ mod tests {
                 ("link", palette.link),
                 ("code", palette.code),
                 ("widget", palette.widget),
+                ("math", palette.math),
                 ("composition", palette.composition),
             ] {
                 let ratio = color.contrast_ratio(palette.background);
@@ -386,6 +447,35 @@ mod tests {
                     "{theme}: caret on {name} is {ratio:.2}:1 (needs 3)"
                 );
             }
+            // Mermaid diagrams: labels are text on their box fill and on the
+            // background; borders and edges are indicators (3:1).
+            let node_ratio = palette
+                .diagram_node_text
+                .contrast_ratio(palette.diagram_node_fill);
+            assert!(
+                node_ratio >= 4.5,
+                "{theme}: diagram node text on its fill is {node_ratio:.2}:1 (needs 4.5)"
+            );
+            for (name, color) in [
+                ("diagram node text", palette.diagram_node_text),
+                ("diagram edge text", palette.diagram_edge_text),
+            ] {
+                let ratio = color.contrast_ratio(palette.background);
+                assert!(
+                    ratio >= 4.5,
+                    "{theme}: {name} on background is {ratio:.2}:1 (needs 4.5)"
+                );
+            }
+            for (name, color) in [
+                ("diagram node border", palette.diagram_node_border),
+                ("diagram edge", palette.diagram_edge),
+            ] {
+                let ratio = color.contrast_ratio(palette.background);
+                assert!(
+                    ratio >= 3.0,
+                    "{theme}: {name} on background is {ratio:.2}:1 (needs 3)"
+                );
+            }
         }
     }
 
@@ -406,5 +496,21 @@ mod tests {
         assert_eq!(palette.style_color(text(true, true, true)), palette.marker);
         assert_eq!(palette.style_color(Style::Widget), palette.widget);
         assert_eq!(palette.style_color(Style::Composition), palette.composition);
+        assert_eq!(
+            palette.style_color(Style::Math { display: false }),
+            palette.math
+        );
+        assert_eq!(
+            palette.style_color(Style::Math { display: true }),
+            palette.math
+        );
+        assert_eq!(
+            palette.style_color(Style::DiagramLabel { edge: false }),
+            palette.diagram_node_text
+        );
+        assert_eq!(
+            palette.style_color(Style::DiagramLabel { edge: true }),
+            palette.diagram_edge_text
+        );
     }
 }

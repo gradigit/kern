@@ -12,7 +12,7 @@
 //! `TabbedMetrics` is how a headless test exercises tab width.
 
 use kern_core::WidgetKind;
-use kern_layout::{ShapeStyle, ShapedRun};
+use kern_layout::{ShapeStyle, ShapedRun, WidgetSize};
 use kern_view::{MockMetrics, TextMetrics};
 
 use crate::config::{Config, DEFAULT_FONT_SIZE};
@@ -89,6 +89,10 @@ impl<M: TextMetrics> TextMetrics for TabbedMetrics<M> {
 
     fn widget_advance(&self, widget: &WidgetKind) -> f32 {
         self.base.widget_advance(widget)
+    }
+
+    fn widget_size(&self, widget: &WidgetKind) -> WidgetSize {
+        self.base.widget_size(widget)
     }
 
     fn line_height(&self) -> f32 {

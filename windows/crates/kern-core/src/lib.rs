@@ -14,6 +14,8 @@ pub mod decoration;
 pub mod definitions;
 pub mod display;
 pub mod inline;
+pub mod math;
+pub mod mermaid;
 pub mod parser;
 pub mod rng;
 
@@ -30,5 +32,11 @@ pub use inline::{
     parse_inline_tree, parse_inline_tree_in_block, parse_inline_tree_in_block_with,
     parse_inline_tree_with, parse_inlines, parse_inlines_in_block, parse_inlines_in_block_with,
     parse_inlines_with, InlineKind, InlineNode, InlineParse, InlineSpan, LinkInfo, LinkTarget,
+};
+pub use math::{normalize_latex, MAX_MATH_SOURCE};
+pub use mermaid::{
+    parse as parse_mermaid, Diagram, DiagramEdge, DiagramNode, Direction as MermaidDirection,
+    EdgeStyle as MermaidEdgeStyle, MermaidError, NodeShape as MermaidNodeShape, MAX_DIAGRAM_EDGES,
+    MAX_DIAGRAM_NODES, MAX_LABEL_CHARS as MAX_MERMAID_LABEL_CHARS, MAX_MERMAID_SOURCE,
 };
 pub use parser::{count_events, parse_markdown, parse_with_offsets};

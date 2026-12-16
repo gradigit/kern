@@ -20,14 +20,15 @@ use std::rc::Rc;
 use kern_core::WidgetKind;
 use kern_view::{CachingMetrics, TextMetrics};
 
-use windows_sys::Win32::Foundation::{COLORREF, HWND, RECT, SIZE};
+use windows_sys::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateFontW, CreateSolidBrush, DeleteDC, DeleteObject, FillRect, GetDC,
-    GetTextExtentPoint32W, GetTextMetricsW, IntersectClipRect, ReleaseDC, RestoreDC, SaveDC,
-    SelectObject, SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchDIBits,
-    TextOutW, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, DEFAULT_CHARSET,
-    DIB_RGB_COLORS, FF_MODERN, FW_BOLD, FW_NORMAL, HALFTONE, HBRUSH, HDC, HFONT, HGDIOBJ, SRCCOPY,
-    TEXTMETRICW, TMPF_FIXED_PITCH, TRANSPARENT,
+    CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, FillRect,
+    GetDC, GetTextExtentPoint32W, GetTextMetricsW, IntersectClipRect, LineTo, MoveToEx, Polygon,
+    Rectangle, ReleaseDC, RestoreDC, RoundRect, SaveDC, SelectObject, SetBkMode, SetBrushOrgEx,
+    SetStretchBltMode, SetTextColor, StretchDIBits, TextOutW, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    CLEARTYPE_QUALITY, DEFAULT_CHARSET, DIB_RGB_COLORS, FF_MODERN, FW_BOLD, FW_NORMAL, HALFTONE,
+    HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, PS_DOT, PS_SOLID, SRCCOPY, TEXTMETRICW, TMPF_FIXED_PITCH,
+    TRANSPARENT,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 
@@ -35,8 +36,8 @@ use crate::app::FindField;
 use crate::config::{Config, DEFAULT_FONT_SIZE};
 use crate::metrics::ConfigMetrics;
 use crate::paint::{
-    baseline_top, guarded_height, scale_for_dpi, Color, ImagePaint, LinePaint, PaintPlan, Painter,
-    Style, OVERLAY_TEXT_MARGIN,
+    baseline_top, guarded_height, scale_for_dpi, Color, DiagramPaint, DiagramShape, ImagePaint,
+    LinePaint, PaintPlan, Painter, Style, OVERLAY_TEXT_MARGIN,
 };
 use crate::theme::Palette;
 
@@ -79,7 +80,9 @@ impl Variant {
                 (false, true) => Variant::Italic,
                 (false, false) => Variant::Regular,
             },
-            Style::Widget | Style::Composition => Variant::Regular,
+            // Math is drawn slanted like TeX math variables.
+            Style::Math { .. } => Variant::Italic,
+            Style::Widget | Style::Composition | Style::DiagramLabel { .. } => Variant::Regular,
         }
     }
 }
@@ -441,11 +444,12 @@ pub fn colorref(color: Color) -> COLORREF {
     u32::from(color.r) | (u32::from(color.g) << 8) | (u32::from(color.b) << 16)
 }
 
-/// Solid brushes reused across frames.
+/// Solid brushes and pens reused across frames.
 ///
 /// The host recreates the set when the palette changes (a settings change),
-/// so a frame allocates no brush: one `CreateSolidBrush`/`DeleteObject` pair
-/// per color per theme, not per paint (plus one per caret).
+/// so a frame allocates no GDI object: one `CreateSolidBrush` or `CreatePen`,
+/// deleted with `DeleteObject`, per color per theme - not per paint (plus one
+/// per caret).
 pub struct GdiBrushes {
     background: HBRUSH,
     selection: HBRUSH,
@@ -455,7 +459,12 @@ pub struct GdiBrushes {
     composition: HBRUSH,
     caret: HBRUSH,
     marker: HBRUSH,
-    /// The palette the brushes were created from: the painter checks it
+    diagram_node_fill: HBRUSH,
+    diagram_node_border: HPEN,
+    diagram_edge: HPEN,
+    diagram_edge_dotted: HPEN,
+    diagram_edge_thick: HPEN,
+    /// The palette the objects were created from: the painter checks it
     /// against the plan's palette.
     palette: Palette,
 }
@@ -472,15 +481,15 @@ impl GdiBrushes {
         self.background
     }
 
-    /// The palette these brushes were created from.
+    /// The palette these objects were created from.
     pub fn palette(&self) -> Palette {
         self.palette
     }
 
-    /// Create every brush of `palette`; `None` when GDI cannot create one (a
-    /// partial set is deleted, never leaked).
+    /// Create every brush and pen of `palette`; `None` when GDI cannot create
+    /// one (a partial set is deleted, never leaked).
     pub fn new(palette: &Palette) -> Option<Self> {
-        let colors = [
+        let brush_colors = [
             colorref(palette.background),
             colorref(palette.selection),
             colorref(palette.find_hit),
@@ -489,16 +498,41 @@ impl GdiBrushes {
             colorref(palette.composition),
             colorref(palette.caret),
             colorref(palette.marker),
+            colorref(palette.diagram_node_fill),
+        ];
+        // (width, style, color) of every pen.
+        let pen_specs = [
+            (1, PS_SOLID, colorref(palette.diagram_node_border)),
+            (1, PS_SOLID, colorref(palette.diagram_edge)),
+            (1, PS_DOT, colorref(palette.diagram_edge)),
+            (2, PS_SOLID, colorref(palette.diagram_edge)),
         ];
         // SAFETY: plain GDI object creation/deletion on owned handles.
         unsafe {
-            let mut brushes: [HBRUSH; 8] = [std::ptr::null_mut(); 8];
-            for (brush, color) in brushes.iter_mut().zip(colors) {
+            let mut brushes: [HBRUSH; 9] = [std::ptr::null_mut(); 9];
+            for (brush, color) in brushes.iter_mut().zip(brush_colors) {
                 *brush = CreateSolidBrush(color);
                 if brush.is_null() {
                     for brush in brushes {
                         if !brush.is_null() {
                             DeleteObject(brush);
+                        }
+                    }
+                    return None;
+                }
+            }
+            let mut pens: [HPEN; 4] = [std::ptr::null_mut(); 4];
+            for (pen, (width, style, color)) in pens.iter_mut().zip(pen_specs) {
+                *pen = CreatePen(style, width, color);
+                if pen.is_null() {
+                    for brush in brushes {
+                        if !brush.is_null() {
+                            DeleteObject(brush);
+                        }
+                    }
+                    for pen in pens {
+                        if !pen.is_null() {
+                            DeleteObject(pen);
                         }
                     }
                     return None;
@@ -513,6 +547,11 @@ impl GdiBrushes {
                 composition: brushes[5],
                 caret: brushes[6],
                 marker: brushes[7],
+                diagram_node_fill: brushes[8],
+                diagram_node_border: pens[0],
+                diagram_edge: pens[1],
+                diagram_edge_dotted: pens[2],
+                diagram_edge_thick: pens[3],
                 palette: *palette,
             })
         }
@@ -521,7 +560,7 @@ impl GdiBrushes {
 
 impl Drop for GdiBrushes {
     fn drop(&mut self) {
-        // SAFETY: deletes the brushes this value created; nothing uses them
+        // SAFETY: deletes the objects this value created; nothing uses them
         // afterwards.
         unsafe {
             for brush in [
@@ -533,9 +572,20 @@ impl Drop for GdiBrushes {
                 self.composition,
                 self.caret,
                 self.marker,
+                self.diagram_node_fill,
             ] {
                 if !brush.is_null() {
                     DeleteObject(brush);
+                }
+            }
+            for pen in [
+                self.diagram_node_border,
+                self.diagram_edge,
+                self.diagram_edge_dotted,
+                self.diagram_edge_thick,
+            ] {
+                if !pen.is_null() {
+                    DeleteObject(pen);
                 }
             }
         }
@@ -642,6 +692,11 @@ impl Painter for GdiPainter<'_> {
             SetBkMode(self.dc, TRANSPARENT as i32);
             for line in &plan.lines {
                 let y = line.y.round() as i32;
+                // Diagram geometry sits under its highlights and labels:
+                // boxes and edges first, then the fills, then the text pass.
+                for diagram in &line.diagrams {
+                    draw_diagram(self.dc, diagram, brushes);
+                }
                 // Inactive find matches sit under the selection.
                 for hit in line.hits.iter().filter(|hit| !hit.active) {
                     if hit.width <= 0.0 {
@@ -704,6 +759,28 @@ impl Painter for GdiPainter<'_> {
                         TextOutW(
                             self.dc,
                             run.x.round() as i32,
+                            draw_y,
+                            units.as_ptr(),
+                            units.len() as i32,
+                        );
+                    }
+                    // Diagram labels carry their own top edge (a diagram has
+                    // many text lines inside one tall widget line).
+                    for label in line.diagrams.iter().flat_map(|diagram| &diagram.labels) {
+                        let style = Style::DiagramLabel { edge: label.edge };
+                        let font = self.font.handle_for(style);
+                        if font != selected {
+                            SelectObject(self.dc, font);
+                            selected = font;
+                        }
+                        SetTextColor(self.dc, colorref(plan.palette.style_color(style)));
+                        let draw_y =
+                            baseline_top(label.y, line.baseline, self.font.ascent_for(style))
+                                .round() as i32;
+                        let units: Vec<u16> = label.text.encode_utf16().collect();
+                        TextOutW(
+                            self.dc,
+                            label.x.round() as i32,
                             draw_y,
                             units.as_ptr(),
                             units.len() as i32,
@@ -1062,6 +1139,120 @@ fn draw_image(dc: HDC, paint: &ImagePaint, background: Color) {
         );
         if saved != 0 {
             RestoreDC(dc, saved);
+        }
+    }
+}
+
+/// Draw one Mermaid diagram's geometry: edges and arrowheads under the node
+/// boxes, in window pixels.
+///
+/// Labels are not drawn here: they are text lines of the paint plan's text
+/// pass, so the shaping backend draws them when it is active and GDI does
+/// otherwise. Everything is clipped by the painter's frame clip.
+fn draw_diagram(dc: HDC, diagram: &DiagramPaint, brushes: &GdiBrushes) {
+    // SAFETY: `dc` is the painter's live device context; every GDI object
+    // selected is owned by `brushes` and restored before returning.
+    unsafe {
+        for edge in &diagram.edges {
+            let pen = if edge.dotted {
+                brushes.diagram_edge_dotted
+            } else if edge.thick {
+                brushes.diagram_edge_thick
+            } else {
+                brushes.diagram_edge
+            };
+            let previous = SelectObject(dc, pen);
+            if let Some((first, rest)) = edge.points.split_first() {
+                MoveToEx(
+                    dc,
+                    first.x.round() as i32,
+                    first.y.round() as i32,
+                    std::ptr::null_mut(),
+                );
+                for point in rest {
+                    LineTo(dc, point.x.round() as i32, point.y.round() as i32);
+                }
+                if edge.arrow {
+                    if let Some((tip, before)) = rest.split_last() {
+                        if let Some(previous) = before.last() {
+                            draw_arrowhead(dc, *tip, *previous);
+                        }
+                    }
+                }
+            }
+            SelectObject(dc, previous);
+        }
+        for node in &diagram.nodes {
+            let previous_brush = SelectObject(dc, brushes.diagram_node_fill);
+            let previous_pen = SelectObject(dc, brushes.diagram_node_border);
+            let left = node.rect.x.round() as i32;
+            let top = node.rect.y.round() as i32;
+            let right = (node.rect.x + node.rect.width).round() as i32;
+            let bottom = (node.rect.y + node.rect.height).round() as i32;
+            if right > left && bottom > top {
+                match node.shape {
+                    DiagramShape::Rectangle => {
+                        Rectangle(dc, left, top, right, bottom);
+                    }
+                    DiagramShape::Rounded => {
+                        RoundRect(dc, left, top, right, bottom, 10, 10);
+                    }
+                    DiagramShape::Diamond => {
+                        let points = [
+                            POINT {
+                                x: (left + right) / 2,
+                                y: top,
+                            },
+                            POINT {
+                                x: right,
+                                y: (top + bottom) / 2,
+                            },
+                            POINT {
+                                x: (left + right) / 2,
+                                y: bottom,
+                            },
+                            POINT {
+                                x: left,
+                                y: (top + bottom) / 2,
+                            },
+                        ];
+                        Polygon(dc, points.as_ptr(), points.len() as i32);
+                    }
+                }
+            }
+            SelectObject(dc, previous_pen);
+            SelectObject(dc, previous_brush);
+        }
+    }
+}
+
+/// Two short wings from `tip` back towards `from`: the arrowhead of a directed
+/// edge. The stroke is the pen already selected into `dc`.
+fn draw_arrowhead(dc: HDC, tip: kern_layout::Point, from: kern_layout::Point) {
+    let dx = tip.x - from.x;
+    let dy = tip.y - from.y;
+    let length = (dx * dx + dy * dy).sqrt();
+    if !length.is_finite() || length <= 0.01 {
+        return;
+    }
+    let ux = dx / length;
+    let uy = dy / length;
+    // Wing length and half-angle: a readable head on a 1-2 px stroke.
+    const SIZE: f32 = 7.0;
+    const HALF_ANGLE: f32 = 0.5;
+    // SAFETY: `dc` is live; the pen was selected by the caller.
+    unsafe {
+        for sign in [-1.0f32, 1.0] {
+            let (sin, cos) = (HALF_ANGLE * sign).sin_cos();
+            let wing_x = tip.x - SIZE * (ux * cos - uy * sin);
+            let wing_y = tip.y - SIZE * (ux * sin + uy * cos);
+            MoveToEx(
+                dc,
+                tip.x.round() as i32,
+                tip.y.round() as i32,
+                std::ptr::null_mut(),
+            );
+            LineTo(dc, wing_x.round() as i32, wing_y.round() as i32);
         }
     }
 }

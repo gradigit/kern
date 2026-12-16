@@ -16,12 +16,31 @@ The app never claims more than this file says.
   capped at 4096 px per side; only regular files up to 64 MiB are read.
   A file replaced in place while keeping its modification time, length and
   (on Windows) creation time can stay cached until it changes again.
-- **Math: documented limitation.** Inline and block math are parsed and kept as
-  source; no TeX layout engine is shipped. The macOS app has an approximation
-  renderer; the Windows app does not.
-- **Mermaid: documented limitation.** Diagram source is kept as text in a code
-  block; no diagram renderer is shipped (the macOS app has a native subset
-  renderer plus an optional external CLI).
+- **Math: an approximation, not a TeX engine.** Inline and block math render as
+  normalized Unicode text (`\frac{a}{b}` → `a/b`, `\sqrt{x}` → `√x`, Greek and
+  operators to their symbols, `x^2` → `x²`) through a portable normalizer; the
+  source stays canonical for export and is revealed on the caret's line.
+  Documented limitations: no stacked fractions or real math layout/fonts, a
+  formula is one unbreakable unit in the hidden view (a formula wider than the
+  line overflows rather than wrapping), scripts with no Unicode form fall back
+  to `^(...)`/`_(...)`, unknown commands stay verbatim, formulas over 4 KiB are
+  truncated, and an unbalanced-brace formula shows its source unchanged.
+- **Mermaid: a native flowchart subset; the rest is a documented limitation.**
+  A fenced `mermaid` block whose body is a `graph`/`flowchart` in TD/TB, BT, LR
+  or RL direction renders natively as one tall, atomic diagram widget: node
+  boxes with wrapped labels in `[]`, `()` and `{}` shapes, directed edges
+  (`-->`, `---`, `-.->`, `-.-`, `==>`, `===`) with `|label|` text. The diagram
+  is laid out
+  deterministically by `kern-layout` (layered ranks, cycle-tolerant) and
+  painted by both the GDI and DirectWrite paths. The source stays canonical:
+  it is revealed as the ordinary code block while the caret is on one of its
+  lines, and saving/exporting is unchanged. Everything else falls back to the
+  code block: sequence/pie/gantt/class/state and other diagram kinds,
+  subgraphs, styling/`classDef`/click directives, other node shapes
+  (`((circle))`, `[[subroutine]]`, cylinders, ...), and edge forms such as
+  `A -- text --> B`. A diagram is capped at 4096 bytes of source, 64 nodes and
+  128 edges; the layout is capped at 560 x 4096 px (a pathological diagram is
+  scaled down, and labels are elided when painted).
 - **Syntax highlighting: not implemented** beyond monospace styling.
 - **Bidi/RTL text: documented limitation.** The display map and DirectWrite
   path are LTR-oriented; an RTL cluster map is rejected rather than mis-rendered.
@@ -66,7 +85,9 @@ The app never claims more than this file says.
   layout, undo/redo, find/replace, outline, quick open, command palette,
   settings and themes, encoding/line-ending preservation, file lifecycle with
   prompts and atomic saves, and the GDI/DirectWrite renderer with a coherent
-  fallback - all covered by 1,275 Linux tests and 182 native Windows tests.
+  fallback - all covered by 1,366 Linux tests and the native Windows suite
+  (1,370 passed in the full run; two known failures are environmental or a
+  pre-existing test portability bug).
 
 If a limitation above blocks your work, open an issue with the exact command
 and the expected behavior; it becomes a regression test before it is fixed.

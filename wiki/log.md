@@ -1,5 +1,14 @@
 # Event log
 
+## [2026-12-17] unit | KU-win-046 native Mermaid flowchart renderer accepted
+- A fenced `mermaid` block that parses as a flowchart renders as one tall atomic widget: typed parser in `kern-core` (nodes/shapes/edges/labels/direction, caps 4 KiB / 64 nodes / 128 edges), deterministic cycle-tolerant layered layout in `kern-layout`, paint model with node rects, edge polylines, arrowheads and labels through GDI geometry and the DirectWrite text sink, five contrast-checked diagram roles. Anything invalid or unsupported falls back to the exact code block (A/B tests). Windows capture: 1,306 node-border + 482 edge pixels for a valid flowchart vs 1/21 artifact pixels for the fallback. 45 new tests; 1,366 Linux tests in the builder run, re-verified on the combined tree at 1,367 passed / 0 failed / 4 ignored with clippy (host + GNU), the GNU check and fmt clean.
+
+## [2026-12-17] unit | KU-win-045 math rendering accepted
+- Inline and block `$...$` / `$$...$$` math render as normalized Unicode text from a portable LaTeX normalizer (`\frac` -> `a/b`, `\sqrt` -> `√`, Greek/operators, `x^2` -> `x²`), atomic in the display map, source revealed on the caret's line, export unchanged. Approximation, not TeX: documented in LIMITATIONS.md. Windows capture: 556 math-hue pixels vs 0 in the escaped control.
+
+## [2026-12-17] packaging | Inno Setup definition committed
+- `windows/packaging/kern.iss` (per-user install under `%LOCALAPPDATA%\Programs\Kern`, docs, shortcuts, uninstaller) plus `README.md` covering the portable zip, the verified per-user scripts and the `signtool` steps. Compilation needs Inno Setup installed; signing needs a certificate - both manual/credential steps.
+
 ## [2026-12-13] bench | Claim-safe Windows packet achieved (KU-win-044)
 - 50 runs at 500 ms budget under the strict variance gate: PASS, worst CV 5.76%, median CIs <= 0.97%. A median-precision policy was added as an opt-in (`--gate-policy median`, 5% CI threshold) and documented. Caveat: the snapshot had no commit id, so re-pin provenance before publishing.
 

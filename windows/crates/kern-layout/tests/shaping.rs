@@ -592,6 +592,14 @@ fn oracle_stops(
                 pen += metrics.widget_advance(widget);
                 out.push((end, pen));
             }
+            kern_core::DisplayKind::Math { text, .. } => {
+                // One atom for the whole formula: a stop at each end and the
+                // shaped advance of the normalized text between them (the
+                // default metrics ignore the shape style).
+                out.push((start, pen));
+                pen += text.chars().map(|ch| metrics.advance(ch)).sum::<f32>();
+                out.push((end, pen));
+            }
             kern_core::DisplayKind::Hidden | kern_core::DisplayKind::LineBreak => {}
         }
     }

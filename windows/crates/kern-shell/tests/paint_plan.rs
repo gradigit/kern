@@ -158,6 +158,57 @@ fn markdown_runs_carry_style_and_widgets() {
 }
 
 #[test]
+fn math_paints_normalized_text_with_the_math_style() {
+    use kern_view::{Caret, Selection};
+
+    // The caret starts on the last line, so the formula's line stays
+    // unrevealed and renders normalized.
+    let text = "before $\\frac{a}{b}$ after\n\nsecond line\n";
+    let mut app = app_with(text, 800.0, 300.0);
+    let end = app.state().byte_len();
+    app.state_mut()
+        .set_selection(Selection::new(Caret::before(end), Caret::before(end)));
+    let plan = app.paint_plan();
+    let painted: String = plan
+        .lines
+        .iter()
+        .flat_map(|line| line.runs.iter().map(|run| run.text.as_str()))
+        .collect();
+    assert!(painted.contains("a/b"), "{painted:?}");
+    assert!(!painted.contains("\\frac"), "raw LaTeX is never painted");
+    let math = plan
+        .lines
+        .iter()
+        .flat_map(|line| &line.runs)
+        .find(|run| matches!(run.style, Style::Math { display: false }))
+        .expect("an inline math run");
+    assert!(math.text.contains("a/b"), "{math:?}");
+    assert!(math.shape.italic, "math shapes italic: {:?}", math.shape);
+
+    // Block math: the `$$` fences are hidden and the formula paints with the
+    // display flag.
+    let mut app = app_with("$$\n\\sqrt{x}\n$$\n\nsecond line\n", 800.0, 300.0);
+    let end = app.state().byte_len();
+    app.state_mut()
+        .set_selection(Selection::new(Caret::before(end), Caret::before(end)));
+    let plan = app.paint_plan();
+    let painted: String = plan
+        .lines
+        .iter()
+        .flat_map(|line| line.runs.iter().map(|run| run.text.as_str()))
+        .collect();
+    assert!(painted.contains("√x"), "{painted:?}");
+    assert!(!painted.contains("$$"), "the fences are hidden");
+    assert!(
+        plan.lines
+            .iter()
+            .flat_map(|line| &line.runs)
+            .any(|run| matches!(run.style, Style::Math { display: true })),
+        "the block formula carries the display math style"
+    );
+}
+
+#[test]
 fn empty_viewport_paints_nothing() {
     let app = app_with("some text", 400.0, 0.0);
     let plan = app.paint_plan();
@@ -365,4 +416,110 @@ fn a_line_break_selection_paints_nothing_past_the_line() {
             );
         }
     }
+}
+
+/// A valid Mermaid fence is one atomic diagram widget: the plan carries the
+/// node boxes, edge polylines and labels, and the reserved line height is the
+/// diagram's.
+#[test]
+fn mermaid_paints_as_one_diagram_widget() {
+    let text = "before\n\n```mermaid\nflowchart LR\n  A[Open] -->|yes| B{Decide?}\n  B --> C(Done)\n```\n\nafter\n";
+    let app = app_with(text, 800.0, 500.0);
+    let plan = app.paint_plan();
+    let diagram_line = plan
+        .lines
+        .iter()
+        .find(|line| !line.diagrams.is_empty())
+        .expect("the mermaid block paints a diagram");
+    let diagram = &diagram_line.diagrams[0];
+    // The widget owns its line: no text run stands in for it.
+    assert!(diagram_line.runs.is_empty(), "{:?}", diagram_line.runs);
+    assert!(
+        diagram.rect.height > 20.0,
+        "a diagram is taller than one line"
+    );
+    assert_eq!(diagram.rect.height, diagram_line.height);
+    // Nodes, edges and labels are all in the plan.
+    assert_eq!(diagram.nodes.len(), 3, "{:?}", diagram.nodes);
+    assert_eq!(diagram.edges.len(), 2, "{:?}", diagram.edges);
+    for edge in &diagram.edges {
+        assert!(edge.points.len() >= 2);
+        assert!(edge.arrow);
+    }
+    let labels: Vec<&str> = diagram
+        .labels
+        .iter()
+        .map(|label| label.text.as_str())
+        .collect();
+    assert!(labels.contains(&"Open"), "{labels:?}");
+    assert!(labels.contains(&"Decide?"), "{labels:?}");
+    assert!(labels.contains(&"Done"), "{labels:?}");
+    assert!(labels.contains(&"yes"), "{labels:?}");
+    // Node labels paint with the node role, the edge label with the edge one.
+    assert!(diagram
+        .labels
+        .iter()
+        .any(|label| label.text == "Open" && !label.edge));
+    assert!(diagram
+        .labels
+        .iter()
+        .any(|label| label.text == "yes" && label.edge));
+    // Every box and point stays inside the widget cell.
+    for node in &diagram.nodes {
+        assert!(node.rect.x >= diagram.rect.x - 0.01);
+        assert!(node.rect.y >= diagram.rect.y - 0.01);
+        assert!(node.rect.x + node.rect.width <= diagram.rect.x + diagram.rect.width + 0.01);
+        assert!(node.rect.y + node.rect.height <= diagram.rect.y + diagram.rect.height + 0.01);
+    }
+}
+
+/// An invalid or unsupported Mermaid block paints exactly like the code block
+/// it was: no diagram, the source text as runs.
+#[test]
+fn mermaid_fallback_paints_the_code_block_exactly() {
+    use kern_view::{Caret, Selection};
+
+    let invalid = "```mermaid\nflowchart TD\n  subgraph one\n  A --> B\n```\n\nafter\n";
+    let plain = "```plainxx\nflowchart TD\n  subgraph one\n  A --> B\n```\n\nafter\n";
+    // The caret is outside the block, so the fence lines are hidden in both
+    // documents and the info word cannot show up in the painted runs.
+    let mut rendered_app = app_with(invalid, 800.0, 400.0);
+    let end = rendered_app.state().byte_len();
+    rendered_app
+        .state_mut()
+        .set_selection(Selection::new(Caret::before(end), Caret::before(end)));
+    let mut code_app = app_with(plain, 800.0, 400.0);
+    code_app
+        .state_mut()
+        .set_selection(Selection::new(Caret::before(end), Caret::before(end)));
+    let rendered = rendered_app.paint_plan();
+    let code = code_app.paint_plan();
+    assert_eq!(rendered.lines.len(), code.lines.len());
+    for (rendered, code) in rendered.lines.iter().zip(&code.lines) {
+        assert!(rendered.diagrams.is_empty());
+        assert_eq!(rendered.runs, code.runs, "same bytes, same runs");
+        assert_eq!(rendered.height, code.height, "same reserved height");
+    }
+}
+
+/// The caret's line reveals the Mermaid source: no diagram, the fence text
+/// painted instead.
+#[test]
+fn mermaid_source_reveals_on_the_caret_line() {
+    use kern_view::{Caret, Selection};
+
+    let text = "```mermaid\nflowchart TD\n  A --> B\n```\n\nafter\n";
+    let mut app = app_with(text, 800.0, 400.0);
+    let inside = text.find("A --> B").expect("edge text");
+    app.state_mut()
+        .set_selection(Selection::new(Caret::before(inside), Caret::before(inside)));
+    let plan = app.paint_plan();
+    assert!(plan.lines.iter().all(|line| line.diagrams.is_empty()));
+    let painted: String = plan
+        .lines
+        .iter()
+        .flat_map(|line| line.runs.iter().map(|run| run.text.as_str()))
+        .collect();
+    assert!(painted.contains("flowchart TD"), "{painted:?}");
+    assert!(painted.contains("A --> B"), "{painted:?}");
 }

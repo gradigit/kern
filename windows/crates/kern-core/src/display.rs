@@ -28,8 +28,11 @@
 //! breaks become their own [`DisplayKind::LineBreak`] entries (the `\r` of a
 //! CRLF stays with the break when it is in the same piece). A `Widget` is one
 //! atomic entry and is never split, even when its source contains a newline.
-//! Entries are ordered and tile the block source range; their display ranges
-//! are contiguous from `display_base`.
+//! A `Text` piece carrying [`StyleSet::MATH`](crate::StyleSet::MATH) becomes
+//! [`DisplayKind::Math`]: it keeps its source range but displays the
+//! normalized Unicode text of [`normalize_latex`], still split at `\n` so the
+//! line table stays exact. Entries are ordered and tile the block source
+//! range; their display ranges are contiguous from `display_base`.
 //!
 //! # Affinity
 //!
@@ -78,6 +81,7 @@ use crate::cache::InlineCache;
 use crate::decoration::{
     decorate_block, decorate_block_cached, DecorationPiece, PieceKind, Reveal, StyleSet, WidgetKind,
 };
+use crate::math::normalize_latex;
 
 /// Which side of an ambiguous source position a caret belongs to.
 ///
@@ -113,6 +117,14 @@ pub enum DisplayKind {
     /// One source line break (`\n` or `\r\n`). Its display width is the UTF-16
     /// length of its source when the break is visible and zero when hidden.
     LineBreak,
+    /// Math content: the source bytes render as the normalized Unicode text in
+    /// `text`, not as themselves (see [`normalize_latex`]). The entry is
+    /// atomic for caret mapping, like a widget: a source offset inside it maps
+    /// to its display start (`Before`) or end (`After`), and a display offset
+    /// inside it maps back to its source start or end. When the caret reaches
+    /// the formula the decoration reveals the raw source, so the atomic view
+    /// only exists while the caret is elsewhere.
+    Math { styles: StyleSet, text: Box<str> },
 }
 
 /// One contiguous entry of the display map.
@@ -164,8 +176,9 @@ pub struct DisplayMapMemory {
     pub entries: usize,
     /// Line vector capacity.
     pub lines: usize,
-    /// Heap of the boxed widget payloads: each widget entry's `WidgetKind`
-    /// plus its owned strings (the `Box` pointer lives in `entries`).
+    /// Heap of the boxed entry payloads: each widget entry's `WidgetKind`
+    /// plus its owned strings, and each math entry's normalized text (the
+    /// `Box` pointer lives in `entries`).
     pub widget_payload: usize,
 }
 
@@ -317,6 +330,14 @@ impl DisplayMap {
                 piece.range
             );
             match &piece.kind {
+                PieceKind::Text { styles } if styles.contains(StyleSet::MATH) => push_split(
+                    &mut entries,
+                    &mut display,
+                    source,
+                    block_range.start,
+                    local,
+                    SplitKind::Math(*styles),
+                ),
                 PieceKind::Text { styles } => push_split(
                     &mut entries,
                     &mut display,
@@ -382,21 +403,37 @@ impl DisplayMap {
     /// Counts capacities, not lengths, and includes the boxed widget payloads
     /// (their `WidgetKind` and owned strings) behind the entries.
     pub fn memory_stats(&self) -> DisplayMapMemory {
+        // Boxed payloads: widget strings and normalized math text.
         let widget_payload = self
             .entries
             .iter()
             .map(|entry| match &entry.kind {
-                DisplayKind::Widget { widget, .. } => {
-                    let WidgetKind::Image {
+                DisplayKind::Widget { widget, .. } => match widget.as_ref() {
+                    WidgetKind::Image {
                         destination,
                         title,
                         alt,
-                    } = widget.as_ref();
-                    std::mem::size_of::<WidgetKind>()
-                        + destination.capacity()
-                        + title.as_ref().map_or(0, |title| title.capacity())
-                        + alt.capacity()
-                }
+                    } => {
+                        std::mem::size_of::<WidgetKind>()
+                            + destination.capacity()
+                            + title.as_ref().map_or(0, |title| title.capacity())
+                            + alt.capacity()
+                    }
+                    WidgetKind::Mermaid { diagram } => {
+                        std::mem::size_of::<WidgetKind>()
+                            + diagram
+                                .nodes
+                                .iter()
+                                .map(|node| node.id.capacity() + node.label.capacity())
+                                .sum::<usize>()
+                            + diagram
+                                .edges
+                                .iter()
+                                .map(|edge| edge.label.as_ref().map_or(0, |label| label.capacity()))
+                                .sum::<usize>()
+                    }
+                },
+                DisplayKind::Math { text, .. } => text.len(),
                 _ => 0,
             })
             .sum();
@@ -461,7 +498,7 @@ impl DisplayMap {
             DisplayKind::Text { .. } | DisplayKind::LineBreak => {
                 entry.display.start + self.utf16_prefix(entry, offset)
             }
-            DisplayKind::Widget { .. } => {
+            DisplayKind::Widget { .. } | DisplayKind::Math { .. } => {
                 if offset <= entry.source.start {
                     entry.display.start
                 } else if offset >= entry.source.end {
@@ -502,6 +539,14 @@ impl DisplayMap {
             .partition_point(|entry| entry.display.end <= offset);
         if let Some(entry) = self.entries.get(next) {
             if entry.display.start < offset && offset < entry.display.end {
+                // Math is atomic like a widget: an interior display offset
+                // answers the entry's source start or end by affinity.
+                if matches!(entry.kind, DisplayKind::Math { .. }) {
+                    return match affinity {
+                        Affinity::Before => entry.source.start,
+                        Affinity::After => entry.source.end,
+                    };
+                }
                 return self.source_at_prefix(entry, offset - entry.display.start);
             }
         }
@@ -629,6 +674,7 @@ impl DisplayMap {
         for entry in &self.entries {
             match &entry.kind {
                 DisplayKind::Text { .. } => out.push_str(self.source_slice(&entry.source)),
+                DisplayKind::Math { text, .. } => out.push_str(text),
                 DisplayKind::Widget { .. } => out.push('\u{FFFC}'),
                 DisplayKind::LineBreak => {
                     if !entry.display.is_empty() {
@@ -732,6 +778,8 @@ impl DisplayMap {
 enum SplitKind {
     Text(StyleSet),
     Hidden,
+    /// Math content: rendered as normalized text, mapped atomically.
+    Math(StyleSet),
 }
 
 /// Split one decoration piece at its `\n` bytes into display entries.
@@ -770,7 +818,7 @@ fn push_split(
         }
         let break_end = at + 1;
         let width = match kind {
-            SplitKind::Text(_) => utf16_len(&source[break_start..break_end]),
+            SplitKind::Text(_) | SplitKind::Math(_) => utf16_len(&source[break_start..break_end]),
             SplitKind::Hidden => 0,
         };
         let end = checked_end(*display, width);
@@ -807,6 +855,17 @@ fn push_run(
     let (width, kind) = match kind {
         SplitKind::Text(styles) => (utf16_len(slice), DisplayKind::Text { styles }),
         SplitKind::Hidden => (0, DisplayKind::Hidden),
+        SplitKind::Math(styles) => {
+            let text = normalize_latex(slice);
+            let width = utf16_len(&text);
+            (
+                width,
+                DisplayKind::Math {
+                    styles,
+                    text: text.into(),
+                },
+            )
+        }
     };
     let end = checked_end(*display, width);
     entries.push(DisplayEntry {
@@ -898,7 +957,9 @@ fn build_lines(
                 // UTF-16 unit in visible text and zero in hidden text.
                 DisplayKind::Text { .. } => (1, true),
                 DisplayKind::Hidden => (0, true),
-                DisplayKind::Widget { .. } => (0, false),
+                // A math entry's display width is the normalized text's, not
+                // its last source byte's, so it never retracts a `\r`.
+                DisplayKind::Widget { .. } | DisplayKind::Math { .. } => (0, false),
                 DisplayKind::LineBreak => unreachable!("handled above"),
             };
             last_byte = Some((pos, width, retractable));
@@ -975,6 +1036,12 @@ mod tests {
                     width,
                     utf16_len(&source[entry.source.clone()]),
                     "text entry {:?} width",
+                    entry.source
+                ),
+                DisplayKind::Math { text, .. } => assert_eq!(
+                    width,
+                    utf16_len(text),
+                    "math entry {:?} width",
                     entry.source
                 ),
                 DisplayKind::Hidden => assert_eq!(width, 0, "hidden entry is not zero width"),
@@ -1081,7 +1148,10 @@ mod tests {
                 continue;
             };
             let at_boundary = entry.source.start == x || entry.source.end == x;
-            let widget_inside = matches!(entry.kind, DisplayKind::Widget { .. }) && !at_boundary;
+            let widget_inside = matches!(
+                entry.kind,
+                DisplayKind::Widget { .. } | DisplayKind::Math { .. }
+            ) && !at_boundary;
             if widget_inside {
                 assert_eq!(before, entry.display.start);
                 assert_eq!(after, entry.display.end);
@@ -1116,6 +1186,26 @@ mod tests {
             let before = map.display_to_source_with(d, Affinity::Before);
             let after = map.display_to_source_with(d, Affinity::After);
             assert!(before <= after, "preimage order at display {d}");
+            let interior_math = map.entries().iter().find(|entry| {
+                entry.display.start < d
+                    && d < entry.display.end
+                    && matches!(entry.kind, DisplayKind::Math { .. })
+            });
+            if let Some(entry) = interior_math {
+                // Atomic like a widget, but several units wide: the two
+                // affinities are the entry's source ends and map forward to
+                // its display ends.
+                assert_eq!((before, after), (entry.source.start, entry.source.end));
+                assert_eq!(
+                    map.source_to_display(before, Affinity::Before),
+                    entry.display.start
+                );
+                assert_eq!(
+                    map.source_to_display(after, Affinity::After),
+                    entry.display.end
+                );
+                continue;
+            }
             let expected = mid_surrogate(map, d);
             let forward_before = map.source_to_display(before, Affinity::Before);
             let forward_after = map.source_to_display(after, Affinity::After);
@@ -1256,6 +1346,49 @@ mod tests {
                 "display {d} mapped inside the widget to {s}"
             );
         }
+    }
+
+    #[test]
+    fn math_renders_normalized_text_and_maps_atomically() {
+        let source = "a $x^2$ b";
+        let map = map(source);
+        assert_tiling(source, &map);
+        assert_lines(source, &map);
+        assert_mapping(source, &map);
+        assert_eq!(map.display_text(), "a x² b");
+        let math = entry_kinds(&map, |kind| matches!(kind, DisplayKind::Math { .. }));
+        assert_eq!(math.len(), 1, "{:?}", map.entries());
+        let entry = math[0];
+        // The `$` delimiters are hidden markers; the entry is the expression.
+        assert_eq!(entry.source, 3..6);
+        assert_eq!(
+            entry.display.end - entry.display.start,
+            "x²".encode_utf16().count()
+        );
+        // Atomic mapping: an interior source offset snaps to the entry ends.
+        assert_eq!(
+            map.source_to_display(4, Affinity::Before),
+            entry.display.start
+        );
+        assert_eq!(map.source_to_display(4, Affinity::After), entry.display.end);
+        assert_eq!(
+            map.display_to_source(entry.display.start + 1),
+            entry.source.start
+        );
+        assert_eq!(
+            map.display_to_source_with(entry.display.start + 1, Affinity::After),
+            entry.source.end
+        );
+    }
+
+    #[test]
+    fn math_memory_is_accounted_with_the_payloads() {
+        let map = map("$\\frac{a}{b}$");
+        let stats = map.memory_stats();
+        assert!(
+            stats.widget_payload >= "a/b".len(),
+            "{stats:?}: the normalized text is retained"
+        );
     }
 
     #[test]

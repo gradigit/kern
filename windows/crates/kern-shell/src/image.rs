@@ -147,6 +147,9 @@ pub enum ImageError {
     Unreadable(String),
     /// The bytes are not an image format this build decodes (only PNG).
     UnsupportedFormat,
+    /// The widget is not an image at all (a Mermaid diagram, for instance):
+    /// the image store has no pixels for it.
+    NotAnImage,
     /// The PNG is malformed or exceeds the decode limits.
     Decode(String),
 }
@@ -169,6 +172,7 @@ impl std::fmt::Display for ImageError {
             ImageError::TooLarge => write!(f, "image exceeds the size limit"),
             ImageError::Unreadable(message) => write!(f, "cannot read image: {message}"),
             ImageError::UnsupportedFormat => write!(f, "unsupported image format (PNG only)"),
+            ImageError::NotAnImage => write!(f, "not an image widget"),
             ImageError::Decode(message) => write!(f, "cannot decode image: {message}"),
         }
     }
@@ -370,7 +374,9 @@ impl ImageStore {
     /// the same version hits. A failed decode is remembered under the same
     /// key, so a broken image does not retry every frame.
     pub fn lookup(&self, widget: &WidgetKind) -> ImageLookup {
-        let WidgetKind::Image { destination, .. } = widget;
+        let WidgetKind::Image { destination, .. } = widget else {
+            return ImageLookup::failed(None, ImageError::NotAnImage);
+        };
         let document_dir = self.document_dir();
         let path = match resolve_image_path(document_dir.as_deref(), destination) {
             Ok(path) => path,
@@ -422,7 +428,9 @@ impl ImageStore {
 
     /// Record what layout measured for `widget`, for the paint plan.
     fn record_layout(&self, widget: &WidgetKind, lookup: &ImageLookup) {
-        let WidgetKind::Image { destination, .. } = widget;
+        let WidgetKind::Image { destination, .. } = widget else {
+            return;
+        };
         let column = self.max_width().to_bits();
         let mut inner = self.inner.borrow_mut();
         inner.layout_snapshot.insert(
@@ -441,7 +449,9 @@ impl ImageStore {
     /// since been evicted: paint then draws the placeholder instead of pixels
     /// that no longer match the reserved cell.
     pub fn layout_image(&self, widget: &WidgetKind) -> Option<(PathBuf, Rc<DecodedImage>)> {
-        let WidgetKind::Image { destination, .. } = widget;
+        let WidgetKind::Image { destination, .. } = widget else {
+            return None;
+        };
         let column = self.max_width().to_bits();
         let inner = self.inner.borrow();
         let laid_out = inner.layout_snapshot.get(&(destination.clone(), column))?;
@@ -689,6 +699,9 @@ pub fn placeholder_text(widget: &WidgetKind) -> String {
                 format!("[image: {alt}]")
             }
         }
+        // Diagrams are painted as geometry, never as this placeholder: the
+        // arm is total for callers that only have a widget.
+        WidgetKind::Mermaid { .. } => "[mermaid diagram]".to_string(),
     }
 }
 
@@ -958,6 +971,11 @@ impl<M: TextMetrics + Clone> TextMetrics for ImageMetrics<M> {
     }
 
     fn widget_size(&self, widget: &WidgetKind) -> WidgetSize {
+        let WidgetKind::Image { .. } = widget else {
+            // A diagram is not an image: the base metrics size it from the
+            // deterministic Mermaid layout.
+            return self.base.widget_size(widget);
+        };
         let lookup = self.images.lookup(widget);
         // Pin what layout measured: paint reads this snapshot, never a fresh
         // decode, so a file changing mid-frame cannot desync the cell.
@@ -1436,7 +1454,9 @@ mod tests {
             .collect();
         let rgba = [3u8, 4, 5, 255].repeat(64);
         for widget in &widgets {
-            let WidgetKind::Image { destination, .. } = widget;
+            let WidgetKind::Image { destination, .. } = widget else {
+                panic!("image widget");
+            };
             std::fs::write(dir.join(destination), encode_png(8, 8, &rgba)).expect("write");
         }
         for widget in &widgets {
@@ -1468,7 +1488,9 @@ mod tests {
             .map(|i| image_widget(&format!("big-{i}.png"), "big"))
             .collect();
         for widget in &widgets {
-            let WidgetKind::Image { destination, .. } = widget;
+            let WidgetKind::Image { destination, .. } = widget else {
+                panic!("image widget");
+            };
             std::fs::write(dir.join(destination), &bytes).expect("write");
         }
         for widget in &widgets {

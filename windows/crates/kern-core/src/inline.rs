@@ -82,6 +82,10 @@ pub enum InlineKind {
     Autolink,
     /// GFM strikethrough `~~gone~~`.
     Strikethrough,
+    /// Inline math `$...$` (Kern extension, the pulldown-cmark math rules).
+    Math,
+    /// Display math `$$...$$` (Kern extension; may span several lines).
+    MathBlock,
     /// Backslash escape `\X` (both bytes).
     Escape,
 }
@@ -444,6 +448,22 @@ fn fold_frames<'a, F: BrokenLinkCallback<'a>>(
                     push_content(&mut frames, &stack, range);
                 }
             }
+            Event::InlineMath(_) => {
+                if let Some(idx) = push_leaf(&mut frames, &stack, InlineKind::Math, range) {
+                    if collect {
+                        let full = frames[idx].full.clone();
+                        frames[idx].content = math_content(source, &full);
+                    }
+                }
+            }
+            Event::DisplayMath(_) => {
+                if let Some(idx) = push_leaf(&mut frames, &stack, InlineKind::MathBlock, range) {
+                    if collect {
+                        let full = frames[idx].full.clone();
+                        frames[idx].content = math_content(source, &full);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -742,6 +762,46 @@ fn is_escapable(byte: u8) -> bool {
         byte,
         b'!'..=b'/' | b':'..=b'@' | b'['..=b'`' | b'{'..=b'~'
     )
+}
+
+/// The expression range of a math event: everything between the `$` runs.
+///
+/// `pulldown-cmark` reports the whole construct (delimiters included) as the
+/// event range, so the content is derived from the source like a code span's.
+/// The closing run is counted from the end honoring escapes (`\$` is content,
+/// not a delimiter). When the range is not dollar-delimited (a different
+/// pulldown behavior), the whole range is content - nothing is hidden rather
+/// than hiding everything.
+fn math_content(source: &str, range: &Range<usize>) -> Vec<Range<usize>> {
+    let text = &source[range.clone()];
+    let open = text.bytes().take_while(|&byte| byte == b'$').count().min(2);
+    let mut close = 0usize;
+    let bytes = text.as_bytes();
+    let mut pos = bytes.len();
+    while pos > open && close < 2 {
+        if bytes[pos - 1] != b'$' {
+            break;
+        }
+        let mut backslashes = 0usize;
+        let mut before = pos - 1;
+        while before > 0 && bytes[before - 1] == b'\\' {
+            backslashes += 1;
+            before -= 1;
+        }
+        if backslashes % 2 == 1 {
+            // An escaped dollar is content, not a closing delimiter.
+            break;
+        }
+        close += 1;
+        pos -= 1;
+    }
+    if open > 0 && close > 0 && open + close <= text.len() {
+        let content = (range.start + open)..(range.end - close);
+        if content.start < content.end {
+            return range_list(content);
+        }
+    }
+    range_list(range.clone())
 }
 
 /// The text range of a code span: everything between the backtick runs.

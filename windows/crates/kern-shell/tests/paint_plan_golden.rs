@@ -138,6 +138,10 @@ fn style_name(style: Style) -> String {
     match style {
         Style::Widget => "widget".to_string(),
         Style::Composition => "composition".to_string(),
+        Style::Math { display } => format!("math{}", if display { "-block" } else { "" }),
+        Style::DiagramLabel { edge } => {
+            format!("diagram-label{}", if edge { "-edge" } else { "-node" })
+        }
         Style::Text {
             emphasis,
             strong,
@@ -224,6 +228,46 @@ fn render_line(out: &mut String, paint: &LinePaint) {
     }
     for span in &paint.selection {
         let _ = writeln!(out, " sel x={} width={}", span.x, span.width);
+    }
+    for diagram in &paint.diagrams {
+        let _ = writeln!(
+            out,
+            " diagram x={} y={} width={} height={}",
+            diagram.rect.x, diagram.rect.y, diagram.rect.width, diagram.rect.height
+        );
+        for node in &diagram.nodes {
+            let _ = writeln!(
+                out,
+                "  node x={} y={} width={} height={} shape={:?}",
+                node.rect.x, node.rect.y, node.rect.width, node.rect.height, node.shape
+            );
+        }
+        for edge in &diagram.edges {
+            let points: Vec<String> = edge
+                .points
+                .iter()
+                .map(|point| format!("{},{}", point.x, point.y))
+                .collect();
+            let _ = writeln!(
+                out,
+                "  edge arrow={} dotted={} thick={} points={}",
+                edge.arrow,
+                edge.dotted,
+                edge.thick,
+                points.join(" ")
+            );
+        }
+        for label in &diagram.labels {
+            let _ = writeln!(
+                out,
+                "  label x={} y={} width={} edge={} text={}",
+                label.x,
+                label.y,
+                label.width,
+                label.edge,
+                quote(&label.text)
+            );
+        }
     }
     if let Some(composition) = &paint.composition {
         let _ = writeln!(

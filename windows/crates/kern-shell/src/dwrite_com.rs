@@ -52,7 +52,7 @@ use crate::config::Config;
 use crate::dwrite::{shaped_run_from_clusters, DwriteCluster};
 use crate::gdi::{colorref, wide, GdiFont, GdiMetrics, LineTextSink};
 use crate::metrics::{ConfigMetrics, TabbedMetrics};
-use crate::paint::{Color, LinePaint, TextRun};
+use crate::paint::{Color, LinePaint, Style};
 use crate::text_backend::{attempt, TextPath};
 use crate::theme::Palette;
 
@@ -758,7 +758,23 @@ fn split_tabs(text: &str) -> Vec<RunPiece<'_>> {
     pieces
 }
 
-/// Draw one text piece of a run at `x` on the line's baseline.
+/// One piece of text to draw: what, where and how.
+struct PieceDraw<'a> {
+    /// The text of the piece.
+    piece: &'a str,
+    /// Left edge in window pixels.
+    x: f32,
+    /// Top of the text cell in window pixels.
+    cell_top: f32,
+    /// The line baseline the layout used.
+    line_baseline: f32,
+    /// Semantic style: the palette role and the font variant.
+    style: Style,
+    /// The shaping style the layout measured it with.
+    shape: ShapeStyle,
+}
+
+/// Draw one text piece at its cell top and the line baseline the layout used.
 ///
 /// Returns the piece's advance (the layout's width including trailing
 /// whitespace - the same total the cluster map sums to), or `None` when the
@@ -766,28 +782,25 @@ fn split_tabs(text: &str) -> Vec<RunPiece<'_>> {
 fn draw_piece(
     target: &DwriteTarget,
     text: &DirectWriteMetrics,
-    run: &TextRun,
-    piece: &str,
-    x: f32,
-    line: &LinePaint,
+    draw: &PieceDraw<'_>,
     palette: &Palette,
 ) -> Option<f32> {
-    if piece.is_empty() {
+    if draw.piece.is_empty() {
         return Some(0.0);
     }
-    let layout = text.text.layout(piece, run.shape)?;
+    let layout = text.text.layout(draw.piece, draw.shape)?;
     // The layout's own baseline, not the format's: font fallback (CJK, emoji)
     // can give the run a taller first line, and the glyphs must still land on
     // the line's baseline.
     let baseline = layout_baseline(&layout)?;
-    let origin_y = crate::paint::baseline_top(line.y, line.baseline, baseline);
+    let origin_y = crate::paint::baseline_top(draw.cell_top, draw.line_baseline, baseline);
     let mut text_metrics = DWRITE_TEXT_METRICS::default();
     // SAFETY: the out pointer is valid and the layout is live.
     let advance = unsafe {
         layout.GetMetrics(&mut text_metrics).ok()?;
         text_metrics.widthIncludingTrailingWhitespace
     };
-    let color: Color = palette.style_color(run.style);
+    let color: Color = palette.style_color(draw.style);
     let renderer: IDWriteTextRenderer = BitmapRenderer {
         target: target.target.clone(),
         rendering_params: text.rendering_params().clone(),
@@ -797,7 +810,7 @@ fn draw_piece(
     .into();
     // SAFETY: the renderer owns its target and parameters for the call; the
     // layout and renderer are live.
-    unsafe { layout.Draw(None, &renderer, x, origin_y) }.ok()?;
+    unsafe { layout.Draw(None, &renderer, draw.x, origin_y) }.ok()?;
     Some(advance)
 }
 
@@ -836,7 +849,11 @@ impl<'a> DwriteTextSink<'a> {
 
 impl LineTextSink for DwriteTextSink<'_> {
     fn draw_line(&mut self, dc: SysHdc, line: &LinePaint, palette: &Palette) -> bool {
-        if line.runs.is_empty() && line.composition.is_none() {
+        let has_labels = line
+            .diagrams
+            .iter()
+            .any(|diagram| !diagram.labels.is_empty());
+        if line.runs.is_empty() && line.composition.is_none() && !has_labels {
             // Nothing to shape: no band copy either.
             return true;
         }
@@ -881,7 +898,15 @@ impl LineTextSink for DwriteTextSink<'_> {
                     match piece {
                         RunPiece::Tab => x += self.tabs.tab_advance(x - line.x),
                         RunPiece::Text(piece) => {
-                            match draw_piece(target, self.text, run, piece, x, line, palette) {
+                            let draw = PieceDraw {
+                                piece,
+                                x,
+                                cell_top: line.y,
+                                line_baseline: line.baseline,
+                                style: run.style,
+                                shape: run.shape,
+                            };
+                            match draw_piece(target, self.text, &draw, palette) {
                                 Some(advance) => x += advance,
                                 None => {
                                     drawn = false;
@@ -893,6 +918,30 @@ impl LineTextSink for DwriteTextSink<'_> {
                 }
                 if !drawn {
                     break;
+                }
+            }
+            // Diagram labels are text lines inside one tall widget line:
+            // each carries its own cell top, and the line baseline is the
+            // ascent the diagram layout measured with.
+            if drawn {
+                'labels: for diagram in &line.diagrams {
+                    for label in &diagram.labels {
+                        let draw = PieceDraw {
+                            piece: &label.text,
+                            x: label.x,
+                            cell_top: label.y,
+                            line_baseline: line.baseline,
+                            style: Style::DiagramLabel { edge: label.edge },
+                            shape: ShapeStyle::REGULAR,
+                        };
+                        match draw_piece(target, self.text, &draw, palette) {
+                            Some(_) => {}
+                            None => {
+                                drawn = false;
+                                break 'labels;
+                            }
+                        }
+                    }
                 }
             }
             // Only copy back a fully drawn band: a partial one is discarded

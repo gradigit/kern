@@ -50,10 +50,12 @@ use kern_core::{parse_inline_tree, BlockIndex, BlockKind, ContainerKind, InlineP
 use pulldown_cmark::{Event, Options, Parser};
 use serde_json::{json, Value};
 
-/// Same explicit GFM option set the core uses.
+/// Same explicit GFM option set the core uses, math included: it is a Kern
+/// extension, and the oracle must read `$...$` exactly as the editor does.
 const GFM: Options = Options::ENABLE_TABLES
     .union(Options::ENABLE_STRIKETHROUGH)
-    .union(Options::ENABLE_TASKLISTS);
+    .union(Options::ENABLE_TASKLISTS)
+    .union(Options::ENABLE_MATH);
 
 /// Cap per example so one broken example cannot flood the report.
 const MAX_FAILURES_PER_EXAMPLE: usize = 8;
@@ -482,6 +484,16 @@ fn check_display_map(
                     return Err(format!("widget {:?} has width {width}", entry.source));
                 }
             }
+            DisplayKind::Math { text, .. } => {
+                // The display text is the normalized formula, not the source.
+                if width != utf16_len(text) {
+                    return Err(format!(
+                        "math entry {:?} has width {width}, not its normalized UTF-16 length {}",
+                        entry.source,
+                        utf16_len(text)
+                    ));
+                }
+            }
             DisplayKind::LineBreak => {
                 stats.break_entries += 1;
                 if width == 0 {
@@ -673,14 +685,23 @@ fn check_display_map(
             return Err(format!("affinity inverts the forward map at {offset}"));
         }
         let entry = map.entry_at_source(offset).map(|i| &map.entries()[i]);
-        let widget_inside = entry.is_some_and(|entry| {
-            matches!(entry.kind, DisplayKind::Widget { .. })
-                && entry.source.start < offset
+        let atomic_inside = entry.is_some_and(|entry| {
+            matches!(
+                entry.kind,
+                DisplayKind::Widget { .. } | DisplayKind::Math { .. }
+            ) && entry.source.start < offset
                 && offset < entry.source.end
         });
-        if widget_inside {
-            if after != before + 1 {
-                return Err(format!("widget interior {offset} does not jump by one"));
+        if atomic_inside {
+            let entry = entry.expect("checked above");
+            if matches!(entry.kind, DisplayKind::Widget { .. }) {
+                if after != before + 1 {
+                    return Err(format!("widget interior {offset} does not jump by one"));
+                }
+            } else if before != entry.display.start || after != entry.display.end {
+                return Err(format!(
+                    "math interior {offset} maps to [{before}, {after}], not the entry ends"
+                ));
             }
             continue;
         }
@@ -710,6 +731,25 @@ fn check_display_map(
         }
         let forward_before = map.source_to_display(inv_before, Affinity::Before);
         let forward_after = map.source_to_display(inv_after, Affinity::After);
+        // Math is atomic and several units wide: an interior display offset
+        // resolves to the entry's source ends, which map back to its display
+        // ends.
+        let math_interior = map.entries().iter().find(|entry| {
+            entry.display.start < offset
+                && offset < entry.display.end
+                && matches!(entry.kind, DisplayKind::Math { .. })
+        });
+        if let Some(entry) = math_interior {
+            if (inv_before, inv_after) != (entry.source.start, entry.source.end)
+                || forward_before != entry.display.start
+                || forward_after != entry.display.end
+            {
+                return Err(format!(
+                    "math interior {offset} does not clamp to the entry ends: [{inv_before}, {inv_after}] -> [{forward_before}, {forward_after}]"
+                ));
+            }
+            continue;
+        }
         match mid_surrogate(source, &map, offset) {
             Some(pair_start) => {
                 if forward_before != pair_start || forward_after != pair_start {
@@ -1497,6 +1537,21 @@ fn encode_piece(piece: &DecorationPiece) -> Value {
                 "destination": destination,
                 "title": title,
                 "alt": alt,
+            }),
+            WidgetKind::Mermaid { diagram } => json!({
+                "kind": "widget",
+                "range": range,
+                "node": node,
+                "mermaid": {
+                    "direction": format!("{:?}", diagram.direction),
+                    "nodes": diagram.nodes.iter().map(|n| json!({
+                        "id": n.id, "label": n.label, "shape": format!("{:?}", n.shape),
+                    })).collect::<Vec<_>>(),
+                    "edges": diagram.edges.iter().map(|e| json!({
+                        "from": e.from, "to": e.to, "label": e.label,
+                        "style": format!("{:?}", e.style), "arrow": e.arrow,
+                    })).collect::<Vec<_>>(),
+                },
             }),
         },
     }

@@ -178,7 +178,9 @@ fn the_default_widget_size_is_one_line() {
 /// A deterministic widget size derived from the destination, so a full and an
 /// incremental layout with the same metrics agree without shared tables.
 fn derived_size(widget: &WidgetKind) -> WidgetSize {
-    let WidgetKind::Image { destination, .. } = widget;
+    let WidgetKind::Image { destination, .. } = widget else {
+        return WidgetSize::new(1.0, 1.0);
+    };
     let seed = destination
         .bytes()
         .fold(0usize, |sum, b| sum.wrapping_add(b as usize));
@@ -283,4 +285,32 @@ fn seeded_randomized_image_widgets_across_edits() {
         saw_tall_line,
         "the document exercised a taller-than-line widget"
     );
+}
+
+/// A Mermaid widget is sized by the deterministic diagram layout, not by the
+/// metrics' generic widget advance: the default `widget_size` hook knows the
+/// diagram.
+#[test]
+fn a_mermaid_widget_reserves_the_diagram_size() {
+    let source = "graph LR\n A[one] --> B[two]\n B --> C[three]";
+    let diagram = kern_core::mermaid::parse(source).expect("diagram");
+    let widget = WidgetKind::Mermaid {
+        diagram: diagram.clone(),
+    };
+    let metrics = MockMetrics::monospace();
+    let expected = kern_layout::layout_diagram(&diagram, &metrics, kern_layout::MAX_DIAGRAM_WIDTH);
+    let size = metrics.widget_size(&widget);
+    assert_eq!(size, expected.size());
+    assert!(size.height > metrics.line_height(), "taller than one line");
+
+    // In a document, the widget's line reserves exactly that height.
+    let text = format!("before\n\n```mermaid\n{source}\n```\n\nafter");
+    let layout = Layout::build_with_metrics(&kern_core::BlockIndex::new(&text), 1000.0, metrics);
+    assert_tiling(&layout);
+    let widget_line = layout
+        .lines()
+        .iter()
+        .find(|line| line.height > layout.metrics().line_height())
+        .expect("the diagram line");
+    assert_eq!(widget_line.height, size.height);
 }

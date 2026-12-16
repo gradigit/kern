@@ -141,8 +141,9 @@ use crate::metrics::ConfigMetrics;
 use crate::outline::outline_rows;
 use crate::overlay::{ListItem, ListOverlay};
 use crate::paint::{
-    FindStrip, HitSpan, ImagePaint, LinePaint, OverlayPaint, OverlayRowPaint, PaintPlan,
-    SelectionSpan, SheetPaint, SheetRowPaint, StatusPaint, Style, TextRun, OVERLAY_TEXT_MARGIN,
+    DiagramEdgePaint, DiagramLabelPaint, DiagramNodePaint, DiagramPaint, DiagramShape, FindStrip,
+    HitSpan, ImagePaint, LinePaint, OverlayPaint, OverlayRowPaint, PaintPlan, SelectionSpan,
+    SheetPaint, SheetRowPaint, StatusPaint, Style, TextRun, OVERLAY_TEXT_MARGIN,
 };
 use crate::settings_sheet::{self, SettingsSheet};
 use crate::status::{caret_line_column, range_chars, StatusInfo};
@@ -4190,7 +4191,7 @@ impl<M: TextMetrics + Clone> App<M> {
                 });
                 next_selection += 1;
             }
-            let (runs, images) = line_runs(
+            let (runs, images, diagrams) = line_runs(
                 &self.state,
                 index,
                 y,
@@ -4206,6 +4207,7 @@ impl<M: TextMetrics + Clone> App<M> {
                 baseline: line.baseline,
                 runs,
                 images,
+                diagrams,
                 hits: hits.get(offset).cloned().unwrap_or_default(),
                 selection,
                 composition: composition
@@ -4238,6 +4240,7 @@ impl<M: TextMetrics + Clone> App<M> {
                 baseline: self.state.metrics().ascent(),
                 runs: Vec::new(),
                 images: Vec::new(),
+                diagrams: Vec::new(),
                 hits: Vec::new(),
                 selection: Vec::new(),
                 // The view synthesizes the composition piece for the empty
@@ -4859,18 +4862,20 @@ fn title_for(path: Option<&Path>, dirty: bool) -> String {
     }
 }
 
-/// Build the text runs and image paints of one visual line from the layout's
-/// caret stops.
+/// Build the text runs, image paints and diagram paints of one visual line
+/// from the layout's caret stops.
 ///
 /// Every segment between two stops is one atom (a shaped cluster, a tab, a
 /// widget) at the exact x and width the layout measured - the same walk hit
 /// testing uses, never a per-char re-measure. Segments are merged into runs by
 /// style; hidden runs have no display width and produce nothing.
 ///
-/// A widget is atomic: with a wired [`ImageStore`] and a decodable image it
-/// becomes an [`ImagePaint`] over its whole cell (no text run), a failed one
-/// becomes its placeholder text, and with no store at all it stays the
-/// `U+FFFC` placeholder the pre-image renderer drew.
+/// A widget is atomic: an image with a wired [`ImageStore`] and a decodable
+/// file becomes an [`ImagePaint`] over its whole cell (no text run), a failed
+/// one becomes its placeholder text, and with no store at all it stays the
+/// `U+FFFC` placeholder the pre-image renderer drew. A Mermaid widget is
+/// re-laid out with the same metrics and width cap the layout sized it with,
+/// so its painted geometry is exactly the reserved cell.
 fn line_runs<M: TextMetrics + Clone>(
     state: &EditorState<M>,
     line_index: usize,
@@ -4878,16 +4883,16 @@ fn line_runs<M: TextMetrics + Clone>(
     stops: Option<&kern_view::LineStops>,
     start_x: f32,
     images: Option<&ImageStore>,
-) -> (Vec<TextRun>, Vec<ImagePaint>) {
+) -> (Vec<TextRun>, Vec<ImagePaint>, Vec<DiagramPaint>) {
     let Some(stops) = stops else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     };
     let layout = state.layout();
     let Some(line) = layout.line(line_index) else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     };
     let Some(map) = layout.block_display_map(line.block) else {
-        return (Vec::new(), Vec::new());
+        return (Vec::new(), Vec::new(), Vec::new());
     };
     // The block base style is the other half of every run's shaping style:
     // layout measured the run with `base.union(inline)`, so paint must shape
@@ -4898,6 +4903,7 @@ fn line_runs<M: TextMetrics + Clone>(
     let buffer = state.index().text_buffer();
     let mut runs: Vec<TextRun> = Vec::new();
     let mut painted: Vec<ImagePaint> = Vec::new();
+    let mut diagrams: Vec<DiagramPaint> = Vec::new();
     for segment in stops.segments() {
         // The line owns its break in `display` but not in `content_display`:
         // the break segment has zero advance and is not drawn.
@@ -4907,10 +4913,11 @@ fn line_runs<M: TextMetrics + Clone>(
         if segment.display.end <= line.content_display.start {
             continue;
         }
-        let Some(entry) = map.entry_at_source(segment.source.start) else {
+        let Some(entry_index) = map.entry_at_source(segment.source.start) else {
             continue;
         };
-        match &map.entries()[entry].kind {
+        let entry = &map.entries()[entry_index];
+        match &entry.kind {
             DisplayKind::Text { styles } => {
                 let chars = buffer.byte_to_char(segment.source.start)
                     ..buffer.byte_to_char(segment.source.end);
@@ -4924,45 +4931,179 @@ fn line_runs<M: TextMetrics + Clone>(
                     base.union(ShapeStyle::from_set(*styles)),
                 );
             }
-            DisplayKind::Widget { widget, .. } => {
-                let alt = match widget.as_ref() {
-                    WidgetKind::Image { alt, .. } => alt,
-                };
-                // Paint draws exactly what layout measured: the cell comes
-                // from the stops, the pixels from the layout snapshot. A file
-                // that changed since then is not re-decoded here.
-                match images.and_then(|store| store.layout_image(widget)) {
-                    Some((source, image)) => painted.push(ImagePaint {
-                        rect: kern_view::Rect::new(
-                            start_x + segment.x,
-                            line_y,
-                            segment.advance.max(0.0),
-                            segment.widget_height.max(0.0).min(line.height),
-                        ),
-                        source: source.display().to_string(),
-                        alt: alt.clone(),
-                        image,
-                    }),
-                    None => runs.push(TextRun {
-                        x: start_x + segment.x,
-                        width: segment.advance,
-                        // The placeholder is measured in the regular style
-                        // even on a heading line, so shape it the same way or
-                        // its glyphs overflow the reserved advance.
-                        text: if images.is_some() {
-                            placeholder_text(widget)
-                        } else {
-                            "\u{FFFC}".to_string()
-                        },
-                        style: Style::Widget,
-                        shape: images.map_or(base, |_| ShapeStyle::REGULAR),
-                    }),
-                }
+            DisplayKind::Math { styles, text } => {
+                // The math entry is one atom, so the segment is the whole
+                // entry: the normalized text is painted at the measured
+                // advance with the math style.
+                debug_assert!(
+                    segment.display.start >= entry.display.start
+                        && segment.display.end <= entry.display.end,
+                    "math segment outside its entry"
+                );
+                push_text(
+                    &mut runs,
+                    start_x + segment.x,
+                    text,
+                    segment.advance,
+                    Style::from_set(*styles),
+                    base.union(ShapeStyle::from_set(*styles)),
+                );
             }
+            DisplayKind::Widget { widget, .. } => match widget.as_ref() {
+                WidgetKind::Image { alt, .. } => {
+                    // Paint draws exactly what layout measured: the cell comes
+                    // from the stops, the pixels from the layout snapshot. A
+                    // file that changed since then is not re-decoded here.
+                    match images.and_then(|store| store.layout_image(widget)) {
+                        Some((source, image)) => painted.push(ImagePaint {
+                            rect: kern_view::Rect::new(
+                                start_x + segment.x,
+                                line_y,
+                                segment.advance.max(0.0),
+                                segment.widget_height.max(0.0).min(line.height),
+                            ),
+                            source: source.display().to_string(),
+                            alt: alt.clone(),
+                            image,
+                        }),
+                        None => runs.push(TextRun {
+                            x: start_x + segment.x,
+                            width: segment.advance,
+                            // The placeholder is measured in the regular
+                            // style even on a heading line, so shape it the
+                            // same way or its glyphs overflow the reserved
+                            // advance.
+                            text: if images.is_some() {
+                                placeholder_text(widget)
+                            } else {
+                                "\u{FFFC}".to_string()
+                            },
+                            style: Style::Widget,
+                            shape: images.map_or(base, |_| ShapeStyle::REGULAR),
+                        }),
+                    }
+                }
+                WidgetKind::Mermaid { diagram } => {
+                    diagrams.push(diagram_paint(
+                        state.metrics(),
+                        diagram,
+                        start_x + segment.x,
+                        line_y,
+                        segment.advance,
+                        segment.widget_height.min(line.height),
+                    ));
+                }
+            },
             DisplayKind::Hidden | DisplayKind::LineBreak => {}
         }
     }
-    (runs, painted)
+    (runs, painted, diagrams)
+}
+
+/// The paint geometry of one Mermaid widget: the same deterministic layout
+/// the widget sized with, translated into window space.
+fn diagram_paint<M: TextMetrics>(
+    metrics: &M,
+    diagram: &kern_core::mermaid::Diagram,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+) -> DiagramPaint {
+    let layout = kern_layout::layout_diagram(diagram, metrics, kern_layout::MAX_DIAGRAM_WIDTH);
+    let cell = kern_view::Rect::new(x, y, width.max(0.0), height.max(0.0));
+    let mut nodes = Vec::with_capacity(layout.nodes.len());
+    let mut labels = Vec::new();
+    for node in &layout.nodes {
+        let rect = kern_view::Rect::new(
+            x + node.rect.x,
+            y + node.rect.y,
+            node.rect.width,
+            node.rect.height,
+        );
+        nodes.push(DiagramNodePaint {
+            rect,
+            shape: match node.shape {
+                kern_core::mermaid::NodeShape::Rectangle => DiagramShape::Rectangle,
+                kern_core::mermaid::NodeShape::Rounded => DiagramShape::Rounded,
+                kern_core::mermaid::NodeShape::Diamond => DiagramShape::Diamond,
+            },
+        });
+        for label in &node.labels {
+            push_diagram_label(&mut labels, metrics, x, y, label, rect.width - 4.0, false);
+        }
+    }
+    let mut edges = Vec::with_capacity(layout.edges.len());
+    for edge in &layout.edges {
+        edges.push(DiagramEdgePaint {
+            points: edge
+                .points
+                .iter()
+                .map(|point| kern_layout::Point::new(x + point.x, y + point.y))
+                .collect(),
+            arrow: edge.arrow,
+            dotted: edge.style == kern_core::mermaid::EdgeStyle::Dotted,
+            thick: edge.style == kern_core::mermaid::EdgeStyle::Thick,
+        });
+        if let Some(label) = &edge.label {
+            push_diagram_label(&mut labels, metrics, x, y, label, cell.width, true);
+        }
+    }
+    DiagramPaint {
+        rect: cell,
+        nodes,
+        edges,
+        labels,
+    }
+}
+
+/// Push one diagram label, elided to `budget` pixels.
+fn push_diagram_label<M: TextMetrics>(
+    labels: &mut Vec<DiagramLabelPaint>,
+    metrics: &M,
+    origin_x: f32,
+    origin_y: f32,
+    label: &kern_layout::LabelLine,
+    budget: f32,
+    edge: bool,
+) {
+    let text = elide_advance(metrics, &label.text, budget);
+    if text.is_empty() {
+        return;
+    }
+    labels.push(DiagramLabelPaint {
+        x: origin_x + label.x,
+        y: origin_y + label.y,
+        width: kern_layout::text_advance(metrics, &text, 0.0),
+        text,
+        edge,
+    });
+}
+
+/// `text` shortened with a trailing ellipsis until it fits `budget` pixels.
+fn elide_advance<M: TextMetrics>(metrics: &M, text: &str, budget: f32) -> String {
+    if budget <= 0.0 || !budget.is_finite() {
+        return String::new();
+    }
+    if kern_layout::text_advance(metrics, text, 0.0) <= budget {
+        return text.to_string();
+    }
+    let ellipsis = "…";
+    let mut width = kern_layout::text_advance(metrics, ellipsis, 0.0);
+    if width > budget {
+        return String::new();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        let advance = metrics.advance(ch);
+        if width + advance > budget {
+            break;
+        }
+        out.push(ch);
+        width += advance;
+    }
+    out.push('…');
+    out
 }
 
 /// Append `text` to the last run when the style matches, else start a run.

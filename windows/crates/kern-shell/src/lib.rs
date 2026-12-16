@@ -80,7 +80,8 @@ pub use metrics::{ConfigMetrics, TabbedMetrics};
 pub use outline::{outline_items, outline_rows, OutlineItem, EMPTY_HEADING};
 pub use overlay::{ListItem, ListOverlay};
 pub use paint::{
-    Color, FindStrip, HitSpan, LinePaint, OverlayPaint, OverlayRowPaint, PaintPlan, Painter,
+    Color, DiagramEdgePaint, DiagramLabelPaint, DiagramNodePaint, DiagramPaint, DiagramShape,
+    FindStrip, HitSpan, LinePaint, OverlayPaint, OverlayRowPaint, PaintPlan, Painter,
     SelectionSpan, SheetPaint, SheetRowPaint, StatusPaint, Style, TextRun,
 };
 pub use panic_hook::{

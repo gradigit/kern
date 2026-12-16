@@ -6,10 +6,13 @@
 //! against.
 //!
 //! The enabled option set is explicit GFM: tables, strikethrough and task
-//! lists. Angle-bracket autolinks (`<https://...>`, `<user@example.com>`) are
-//! core CommonMark and always on; GFM bare-URL autolink literals are **not**
-//! enabled. Smart punctuation, YAML metadata blocks, math and wikilinks are
-//! deliberately off so parsing never rewrites the author's text.
+//! lists, plus math (`$...$` / `$$...$$`), which the editor renders. Math is a
+//! Kern extension with pulldown-cmark's own delimiter rules; the events keep
+//! the source text, so parsing still never rewrites the author's text.
+//! Angle-bracket autolinks (`<https://...>`, `<user@example.com>`) are core
+//! CommonMark and always on; GFM bare-URL autolink literals are **not**
+//! enabled. Smart punctuation, YAML metadata blocks and wikilinks are
+//! deliberately off.
 
 use std::ops::Range;
 
@@ -18,7 +21,8 @@ use pulldown_cmark::{Event, Options, Parser};
 /// The GFM extensions Kern enables, and nothing else.
 pub(crate) const GFM_OPTIONS: Options = Options::ENABLE_TABLES
     .union(Options::ENABLE_STRIKETHROUGH)
-    .union(Options::ENABLE_TASKLISTS);
+    .union(Options::ENABLE_TASKLISTS)
+    .union(Options::ENABLE_MATH);
 
 /// Parse `src` as GitHub-flavored Markdown and return every event.
 pub fn parse_markdown(src: &str) -> Vec<Event<'_>> {
@@ -92,18 +96,12 @@ mod tests {
     }
 
     #[test]
-    fn does_not_enable_yaml_metadata_math_or_wikilinks() {
+    fn does_not_enable_yaml_metadata_or_wikilinks() {
         // YAML frontmatter stays ordinary Markdown (thematic break + text).
         let yaml = "---\ntitle: x\n---\n";
         assert!(!parse_markdown(yaml)
             .iter()
             .any(|event| matches!(event, Event::Start(Tag::MetadataBlock(_)))));
-
-        // Math stays literal text.
-        let math_events = parse_markdown("$x^2$");
-        assert!(!math_events
-            .iter()
-            .any(|event| matches!(event, Event::InlineMath(_) | Event::DisplayMath(_))));
 
         // Wikilinks stay literal text.
         let wikilink_events = parse_markdown("[[foo]]");
@@ -118,6 +116,27 @@ mod tests {
             })
             .collect();
         assert_eq!(wikilink_text, "[[foo]]");
+    }
+
+    #[test]
+    fn enables_math_but_keeps_the_source_text() {
+        let inline = parse_markdown("$x^2$");
+        assert!(inline
+            .iter()
+            .any(|event| matches!(event, Event::InlineMath(text) if text.as_ref() == "x^2")));
+        let display = parse_markdown("$$\n\\frac{a}{b}\n$$");
+        assert!(display
+            .iter()
+            .any(|event| matches!(event, Event::DisplayMath(_))));
+        // The math text is the author's, not a rendered substitute.
+        let text: String = inline
+            .iter()
+            .filter_map(|event| match event {
+                Event::InlineMath(text) | Event::Text(text) => Some(text.as_ref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "x^2");
     }
 
     #[test]

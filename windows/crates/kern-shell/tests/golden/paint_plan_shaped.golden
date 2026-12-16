@@ -3,7 +3,7 @@
 # Metrics: ReplayMetrics over "e\u{301}x AV" (clusters 12/8/4/10, run 33, breaks [4])
 == scenario shaped
 plan width=240 height=176
-palette #ffffff #1e1e1e #6b6b6b #0066cc #008080 #785aa0 #000000 #3399ff #ffee8c #ffaa3c #f2f2f2 #1e1e1e
+palette #ffffff #1e1e1e #6b6b6b #0066cc #008080 #785aa0 #7b2d8e #000000 #3399ff #ffee8c #ffaa3c #f2f2f2 #1e1e1e #eef3f9 #3f6693 #1c2b3a #55636f #404a54
 find none
 status x=0 y=176 width=240 height=24
  item label=file value="Untitled"

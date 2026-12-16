@@ -10,19 +10,6 @@ Goal: a Windows-native WYSIWYG Markdown editor that is the fastest WYSIWYG Markd
 ## Milestones
 - **2026-12-12: first real Windows run.** MSVC build + launch + typing/backspace verified by title and pixels + clean exit + native kern-shell tests. See `wiki/windows-bring-up.md`. Remaining: the rest of the GUI matrix (mouse, find, pickers, settings, IME, DPI, dialogs) and Windows benchmarks.
 
-| KU-win-039 | Optimize edit path + memory (checkpoints, marker guard, widget boxing, conservative sync) | accepted with partial |
-
-| KU-win-040 | Bound the layout audit to the actual reparse range | accepted |
-
-| KU-win-041 | DirectWrite text rendering (metrics + painter + GDI fallback) | accepted |
-
-| KU-win-042 | Local image rendering: decode, layout height, paint, cache | accepted |
-
-| KU-win-043 | UI Automation accessibility provider | accepted |
-
-| KU-win-044 | Median-precision variance policy (opt-in) + documented gate policy | accepted on gates |
-| KU-win-045 | Math rendering v0: LaTeX-to-Unicode normalizer + math decoration | in progress |
-
 ## Backlog (process)
 - `kern-bench` `cli_contract::json_combines_with_save_and_compare_baseline` is timing-flaky under load (pre-existing; excluded from Windows CI). Fix by using a very large `--threshold` in the plumbing test, in a small harness-maintenance unit.
 
@@ -76,3 +63,11 @@ Goal: a Windows-native WYSIWYG Markdown editor that is the fastest WYSIWYG Markd
 | KU-win-036 | Overlay mouse interaction: shared row hit test, click/accept/cancel/wheel | accepted (ed24251) |
 | KU-win-037 | Docs + packaging truth + panic visibility + Custom theme fallback | accepted (5bfcb62) |
 | KU-win-038 | New document: Ctrl+N, palette row, dirty prompt, full reset | accepted |
+| KU-win-039 | Optimize edit path + memory (checkpoints, marker guard, widget boxing, conservative sync) | accepted with partial |
+| KU-win-040 | Bound the layout audit to the actual reparse range | accepted |
+| KU-win-041 | DirectWrite text rendering (metrics + painter + GDI fallback) | accepted |
+| KU-win-042 | Local image rendering: decode, layout height, paint, cache | accepted |
+| KU-win-043 | UI Automation accessibility provider | accepted |
+| KU-win-044 | Median-precision variance policy (opt-in) + documented gate policy | accepted on gates |
+| KU-win-045 | Math rendering v0: LaTeX-to-Unicode normalizer + math decoration | accepted |
+| KU-win-046 | Native Mermaid flowchart renderer (parser, layered layout, paint, fallback) | accepted |

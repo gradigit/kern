@@ -52,6 +52,7 @@ mod fallback;
 mod geometry;
 mod hit;
 mod layout;
+mod mermaid;
 mod metrics;
 // Test-support replay of shaped metrics: compiled for this crate's own tests
 // and (through the `testkit` feature) for test harnesses of consumers; never
@@ -70,6 +71,10 @@ pub use fallback::{FallbackMetrics, Family, FamilyTable};
 pub use geometry::{Point, Rect};
 pub use layout::{
     centered_inset, content_width, text_advance, BlockLayout, Layout, LineBox, Viewport,
+};
+pub use mermaid::{
+    layout_diagram, DiagramLayout, LabelLine, LaidOutEdge, LaidOutNode, MAX_DIAGRAM_HEIGHT,
+    MAX_DIAGRAM_WIDTH,
 };
 pub use metrics::{
     CacheCounts, CachingMetrics, Cluster, CountingMetrics, MockFlavor, MockMetrics, ShapeStyle,

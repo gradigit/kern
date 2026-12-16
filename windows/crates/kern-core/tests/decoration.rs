@@ -27,10 +27,12 @@ use pulldown_cmark::{Event, Options, Parser};
 
 const FIXTURE: &str = "test-fixtures/native-editor-benchmark.md";
 
-/// Same explicit GFM option set the core uses.
+/// Same explicit GFM option set the core uses, math included (a Kern
+/// extension: the oracle must read `$...$` exactly as the editor does).
 const GFM: Options = Options::ENABLE_TABLES
     .union(Options::ENABLE_STRIKETHROUGH)
-    .union(Options::ENABLE_TASKLISTS);
+    .union(Options::ENABLE_TASKLISTS)
+    .union(Options::ENABLE_MATH);
 
 fn fixture_path() -> PathBuf {
     let start = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -64,6 +66,18 @@ fn pulldown_visible_ranges(source: &str) -> Vec<Range<usize>> {
                 let open = text.bytes().take_while(|&byte| byte == b'`').count();
                 let close = text.bytes().rev().take_while(|&byte| byte == b'`').count();
                 if open > 0 && close >= open && open + close <= text.len() {
+                    ranges.push((range.start + open)..(range.end - close));
+                } else {
+                    ranges.push(range);
+                }
+            }
+            // A math event covers its `$` delimiters too: the expression
+            // between them is the text, the delimiters are syntax.
+            Event::InlineMath(_) | Event::DisplayMath(_) => {
+                let text = &source[range.clone()];
+                let open = text.bytes().take_while(|&byte| byte == b'$').count();
+                let close = text.bytes().rev().take_while(|&byte| byte == b'$').count();
+                if open > 0 && close > 0 && open + close <= text.len() {
                     ranges.push((range.start + open)..(range.end - close));
                 } else {
                     ranges.push(range);

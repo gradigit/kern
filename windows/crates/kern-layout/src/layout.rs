@@ -743,6 +743,8 @@ pub(crate) enum AtomKind {
     Tab,
     Widget,
     Hidden,
+    /// A normalized math formula: one atom with a shaped advance.
+    Math,
 }
 
 /// Per-display-line atom cache and per-visual-line stop cache for hit testing.
@@ -959,6 +961,27 @@ pub(crate) fn display_line_atoms<M: TextMetrics>(
                     advance: size.width,
                     widget_height: size.height,
                     kind: AtomKind::Widget,
+                    break_after: false,
+                });
+            }
+            DisplayKind::Math { styles, text } => {
+                // One atom: a formula is an unbreakable unit in the hidden
+                // view (v1). It is measured as a whole so the painted advance
+                // and the caret stops agree exactly.
+                let style = base.union(ShapeStyle::from_set(*styles));
+                let shaped = metrics.shape_styled(text, style);
+                let advance = if shaped.is_valid_for(text) {
+                    shaped.advance
+                } else {
+                    text.chars()
+                        .fold(0.0f32, |x, ch| x + metrics.advance_styled(ch, style))
+                };
+                atoms.push(Atom {
+                    source: start..end,
+                    display: entry.display.clone(),
+                    advance,
+                    widget_height: 0.0,
+                    kind: AtomKind::Math,
                     break_after: false,
                 });
             }

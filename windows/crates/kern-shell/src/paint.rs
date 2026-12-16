@@ -94,6 +94,16 @@ pub enum Style {
     /// Provisional IME composition text: drawn like text, underlined. It is
     /// an overlay, never part of the document.
     Composition,
+    /// Normalized math text (`$...$` rendered as Unicode, never raw LaTeX).
+    Math {
+        /// Display math (`$$...$$`): the formula owns its block lines.
+        display: bool,
+    },
+    /// A label of a rendered Mermaid diagram: a node label or an edge label.
+    DiagramLabel {
+        /// Whether this is an edge label (as opposed to a node label).
+        edge: bool,
+    },
 }
 
 impl Style {
@@ -108,14 +118,24 @@ impl Style {
     };
 
     /// The style of a display map text entry.
+    ///
+    /// Math keeps its own kind (a renderer draws it as normalized text with the
+    /// math role) unless it is revealed Markdown syntax, which always wins.
     pub fn from_set(set: StyleSet) -> Self {
-        Self::Text {
+        let text = Self::Text {
             emphasis: set.contains(StyleSet::EMPHASIS),
             strong: set.contains(StyleSet::STRONG),
             strikethrough: set.contains(StyleSet::STRIKETHROUGH),
             code: set.contains(StyleSet::CODE),
             link: set.contains(StyleSet::LINK) || set.contains(StyleSet::AUTOLINK),
             marker: set.contains(StyleSet::MARKER),
+        };
+        if set.contains(StyleSet::MATH) && !set.contains(StyleSet::MARKER) {
+            Self::Math {
+                display: set.contains(StyleSet::MATH_BLOCK),
+            }
+        } else {
+            text
         }
     }
 
@@ -128,6 +148,9 @@ impl Style {
         match self {
             Style::Widget => Role::Widget,
             Style::Composition => Role::Composition,
+            Style::Math { .. } => Role::Math,
+            Style::DiagramLabel { edge: true } => Role::DiagramEdgeText,
+            Style::DiagramLabel { edge: false } => Role::DiagramNodeText,
             Style::Text { marker: true, .. } => Role::Marker,
             Style::Text { code: true, .. } => Role::Code,
             Style::Text { link: true, .. } => Role::Link,
@@ -196,6 +219,68 @@ pub struct HitSpan {
     pub active: bool,
 }
 
+/// The outline of one painted diagram node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DiagramShape {
+    /// A rectangle (`A[text]`).
+    Rectangle,
+    /// A rounded rectangle (`A(text)`).
+    Rounded,
+    /// A diamond (`A{text}`).
+    Diamond,
+}
+
+/// One node box of a painted diagram, in window pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiagramNodePaint {
+    /// The box rectangle.
+    pub rect: Rect,
+    /// The outline to draw.
+    pub shape: DiagramShape,
+}
+
+/// One routed edge of a painted diagram, in window pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiagramEdgePaint {
+    /// The polyline: first point at the tail box, last at the head box.
+    pub points: Vec<kern_layout::Point>,
+    /// Whether the head end has an arrowhead.
+    pub arrow: bool,
+    /// Whether the stroke is dotted (`-.->`).
+    pub dotted: bool,
+    /// Whether the stroke is thick (`==>`).
+    pub thick: bool,
+}
+
+/// One label line of a painted diagram.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiagramLabelPaint {
+    /// Left edge in window pixels.
+    pub x: f32,
+    /// Top edge in window pixels (the text cell's top).
+    pub y: f32,
+    /// Measured advance in pixels.
+    pub width: f32,
+    /// The text to draw.
+    pub text: String,
+    /// Whether this is an edge label (as opposed to a node label).
+    pub edge: bool,
+}
+
+/// One Mermaid diagram painted on a line: its cell, node boxes, edges and
+/// labels, in window pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiagramPaint {
+    /// The widget cell the diagram was laid out for.
+    pub rect: Rect,
+    /// Node boxes, in diagram order.
+    pub nodes: Vec<DiagramNodePaint>,
+    /// Routed edges, in source order.
+    pub edges: Vec<DiagramEdgePaint>,
+    /// Every label line (node labels first, then edge labels).
+    pub labels: Vec<DiagramLabelPaint>,
+}
+
 /// One visible line of the plan.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LinePaint {
@@ -214,6 +299,8 @@ pub struct LinePaint {
     pub runs: Vec<TextRun>,
     /// Decoded images drawn on this line, left to right, over the text.
     pub images: Vec<ImagePaint>,
+    /// Mermaid diagrams drawn on this line: their boxes, edges and labels.
+    pub diagrams: Vec<DiagramPaint>,
     /// Find-match highlight spans in window pixels, drawn under the text.
     /// A match crossing a soft wrap has one span per line; the active match's
     /// spans carry `active` and are drawn over the selection.
@@ -620,7 +707,8 @@ mod tests {
                 .filter(|(on, _)| *on)
                 .map(|(_, name)| *name)
                 .collect(),
-                Style::Widget | Style::Composition => Vec::new(),
+                Style::Widget | Style::Composition | Style::Math { .. } => Vec::new(),
+                Style::DiagramLabel { .. } => Vec::new(),
             };
             assert_eq!(set, [style], "bit {style}");
         }
@@ -799,7 +887,13 @@ mod tests {
         use crate::theme::{Palette, Role};
         // Total over the style space: plain, each bit alone, combinations,
         // widget and composition.
-        let mut styles = vec![Style::PLAIN, Style::Widget, Style::Composition];
+        let mut styles = vec![
+            Style::PLAIN,
+            Style::Widget,
+            Style::Composition,
+            Style::DiagramLabel { edge: false },
+            Style::DiagramLabel { edge: true },
+        ];
         for bit in [
             StyleSet::EMPHASIS,
             StyleSet::STRONG,
@@ -824,5 +918,13 @@ mod tests {
         assert_eq!(Style::PLAIN.role(), Role::Text);
         assert_eq!(Style::Composition.role(), Role::Composition);
         assert_eq!(Style::Widget.role(), Role::Widget);
+        assert_eq!(
+            Style::DiagramLabel { edge: false }.role(),
+            Role::DiagramNodeText
+        );
+        assert_eq!(
+            Style::DiagramLabel { edge: true }.role(),
+            Role::DiagramEdgeText
+        );
     }
 }

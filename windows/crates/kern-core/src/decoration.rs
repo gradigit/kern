@@ -44,6 +44,11 @@
 //! inside it is re-partitioned into revealed source. Hidden pieces merge only
 //! with the same `marker_of`.
 //!
+//! A fenced `mermaid` block that parses as a flowchart is a block-level
+//! widget instead: the whole block is one [`PieceKind::Widget`] covering every
+//! byte (container prefixes included), and the caret on any of its lines
+//! reveals the ordinary code block again (see [`decorate_block`]).
+//!
 //! The byte-level guarantee is therefore: every marker byte is hidden exactly
 //! when no enclosing node contains the caret; content is always text.
 //!
@@ -53,6 +58,18 @@
 //! of its own kind's style and every ancestor's, so `***x***` gives `x` both
 //! [`StyleSet::EMPHASIS`] and [`StyleSet::STRONG`] - the ancestry the flat
 //! span view loses.
+//!
+//! # Math
+//!
+//! `$...$` and `$$...$$` are Kern extensions (pulldown-cmark's math rules).
+//! Their expression content is text with [`StyleSet::MATH`] (plus
+//! [`StyleSet::MATH_BLOCK`] for display math), and the `$` delimiters are
+//! markers. Unlike every other construct, math reveals by **line**: the raw
+//! source is shown while the caret is on any line of the formula (the
+//! block-level entry points know the caret's line; the inline primitive falls
+//! back to the node-scoped rule). Revealed math is plain source text - the
+//! `MATH` style is what tells the display map to normalize, so it is dropped
+//! while editing.
 //!
 //! # Block-level decoration (v2)
 //!
@@ -117,6 +134,10 @@ impl StyleSet {
     pub const AUTOLINK: StyleSet = StyleSet(1 << 5);
     /// Revealed Markdown marker (delimiter, destination, escape backslash).
     pub const MARKER: StyleSet = StyleSet(1 << 6);
+    /// Math content: drawn as normalized Unicode text, not raw source.
+    pub const MATH: StyleSet = StyleSet(1 << 7);
+    /// Display (`$$...$$`) math, on top of [`MATH`](Self::MATH).
+    pub const MATH_BLOCK: StyleSet = StyleSet(1 << 8);
 
     /// The style a construct of `kind` contributes to its content.
     pub fn of_kind(kind: InlineKind) -> StyleSet {
@@ -127,6 +148,8 @@ impl StyleSet {
             InlineKind::Code => Self::CODE,
             InlineKind::Link => Self::LINK,
             InlineKind::Autolink => Self::AUTOLINK,
+            InlineKind::Math => Self::MATH,
+            InlineKind::MathBlock => Self::MATH.union(Self::MATH_BLOCK),
             // Images render as widgets, escapes as literal text; neither
             // styles its content.
             InlineKind::Image | InlineKind::Escape => Self::EMPTY,
@@ -172,6 +195,14 @@ pub enum WidgetKind {
         destination: String,
         title: Option<String>,
         alt: String,
+    },
+    /// A fenced `mermaid` code block rendered as a flowchart: the parsed
+    /// diagram the layout turns into geometry. The block's source stays the
+    /// canonical text: it is shown again while the caret is on one of its
+    /// lines and is never rewritten.
+    Mermaid {
+        /// The parsed flowchart.
+        diagram: crate::mermaid::Diagram,
     },
 }
 
@@ -267,9 +298,29 @@ pub fn decorate(
     block_range: Range<usize>,
     caret: Option<usize>,
 ) -> Vec<DecorationPiece> {
+    decorate_with_line_reveal(parse, block_range, caret, None)
+}
+
+/// Line context for the line-scoped reveal of math (see [`Reveal`]).
+struct LineReveal<'a> {
+    /// The caret's document line.
+    caret_line: usize,
+    /// Document line of an absolute byte offset.
+    line_of: &'a dyn Fn(usize) -> usize,
+}
+
+/// [`decorate`] with an optional caret line: math is revealed when the caret
+/// is on one of its lines, every other construct keeps the node-scoped rule.
+fn decorate_with_line_reveal(
+    parse: &InlineParse,
+    block_range: Range<usize>,
+    caret: Option<usize>,
+    line_reveal: Option<LineReveal<'_>>,
+) -> Vec<DecorationPiece> {
     let mut decorator = Decorator {
         parse,
         pieces: Vec::new(),
+        line_reveal,
     };
     decorator.emit_roots(block_range, caret);
     decorator.pieces
@@ -410,7 +461,22 @@ fn decorate_block_with_parse(
     let caret_line = reveal
         .caret
         .map(|caret| buffer.char_to_line(buffer.byte_to_char(caret)));
-    let inline = decorate(parse, block_range.clone(), reveal.caret);
+    // Math reveals by line, not by node: the raw `$...$` / `$$...$$` source
+    // is shown while the caret is anywhere on one of its lines, so a formula
+    // is editable as soon as the caret reaches it.
+    let line_of = |offset: usize| buffer.char_to_line(buffer.byte_to_char(offset));
+    let line_reveal = caret_line.map(|caret_line| LineReveal {
+        caret_line,
+        line_of: &line_of,
+    });
+    // A valid Mermaid fence is one atomic block widget: the whole block
+    // becomes a single display unit the layout sizes from the diagram. The
+    // caret's line reveals the source instead (the code block as before), so
+    // the diagram collapses again when the caret leaves.
+    if let Some(widget) = mermaid_block_widget(index, block_index, &block_range, caret_line) {
+        return vec![widget];
+    }
+    let inline = decorate_with_line_reveal(parse, block_range.clone(), reveal.caret, line_reveal);
     let claims = block_claims(index, block_index, &block_range, definition_spans);
     let claims = subtract_widgets(claims, &inline);
     let mut pieces = Vec::with_capacity(inline.len() + claims.len());
@@ -818,6 +884,125 @@ fn fence_claims(lines: &[LineInfo<'_>], content_starts: &[usize], claims: &mut V
     }
 }
 
+/// A whole-block Mermaid widget, when `block_index` is a `mermaid` fence, its
+/// body parses into a flowchart with at least one node, and the caret is not
+/// on one of its lines.
+///
+/// The returned piece covers the block exactly (container prefixes included),
+/// so the display map turns it into one atomic widget entry and the layout
+/// reserves the diagram's size on a single tall line. When the caret is on a
+/// line of the block - or the body is invalid or unsupported - `None` is
+/// returned and the ordinary code-block decoration runs unchanged, which is
+/// the fallback guarantee: a Mermaid block that does not render is exactly
+/// the code block it was before.
+fn mermaid_block_widget(
+    index: &BlockIndex,
+    block_index: usize,
+    block_range: &Range<usize>,
+    caret_line: Option<usize>,
+) -> Option<DecorationPiece> {
+    let block = index.blocks().get(block_index)?;
+    if block.leaf != BlockKind::FencedCode {
+        return None;
+    }
+    let buffer = index.text_buffer();
+    let source = buffer.slice(block_range.clone());
+    if source.is_empty() {
+        return None;
+    }
+    // Split the block into lines, like `block_claims` does.
+    let mut lines: Vec<LineInfo<'_>> = Vec::new();
+    let mut local = 0usize;
+    while local < source.len() {
+        let rest = &source[local..];
+        let line_len = rest.find('\n').map_or(rest.len(), |pos| pos + 1);
+        let raw = &rest[..line_len];
+        let content = raw.strip_suffix('\n').unwrap_or(raw);
+        let content = content.strip_suffix('\r').unwrap_or(content);
+        let start = block_range.start + local;
+        lines.push(LineInfo {
+            start,
+            end: start + line_len,
+            content,
+            number: buffer.char_to_line(buffer.byte_to_char(start)),
+        });
+        local += line_len;
+    }
+    let first_number = lines.first()?.number;
+    let last_number = lines.last()?.number;
+    if caret_line.is_some_and(|caret| caret >= first_number && caret <= last_number) {
+        return None;
+    }
+    // Where each line's content starts after the container prefix.
+    let containers = block.container_path();
+    let mut content_starts: Vec<usize> = Vec::with_capacity(lines.len());
+    for line in &lines {
+        let mut scratch = Vec::new();
+        content_starts.push(container_prefix_claims(
+            line.content,
+            line.start,
+            containers,
+            line.number,
+            &mut scratch,
+        ));
+    }
+    let first = lines.first()?;
+    let first_content = *content_starts.first()?;
+    let (body, body_start) = leaf_body(first, first_content)?;
+    let (fence, fence_len) = fence_open(body)?;
+    // Indentation the fence itself carries: content lines strip up to it.
+    let indent = body_start.saturating_sub(first.start + first_content);
+    let info_raw = &body[fence_len..];
+    let info = info_raw.trim_start();
+    let info_word = info.split_whitespace().next().unwrap_or("");
+    if !info_word.eq_ignore_ascii_case("mermaid") {
+        return None;
+    }
+    // The rest of the opening line after the info word (usually empty).
+    let first_line_content = &info[info_word.len()..];
+    // The closing fence is not content.
+    let mut content_end = lines.len();
+    if lines.len() > 1 {
+        let last = lines.last()?;
+        let last_content = *content_starts.last()?;
+        let tail = &last.content[last_content..];
+        let p = skip_spaces(tail.as_bytes(), 0, 3);
+        if fence_close(&tail[p..], fence, fence_len) {
+            content_end -= 1;
+        }
+    }
+    let mut text = String::new();
+    for (i, line) in lines.iter().enumerate().take(content_end) {
+        let content = if i == 0 {
+            first_line_content
+        } else {
+            let rest = &line.content[content_starts[i]..];
+            let strip = count_spaces(rest.as_bytes(), 0).min(indent);
+            &rest[strip..]
+        };
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(content.trim_end());
+    }
+    if text.len() > crate::mermaid::MAX_MERMAID_SOURCE {
+        return None;
+    }
+    let diagram = crate::mermaid::parse(&text).ok()?;
+    if diagram.nodes.is_empty() {
+        return None;
+    }
+    Some(DecorationPiece {
+        range: block_range.clone(),
+        kind: PieceKind::Widget {
+            // A block widget is not owned by an inline node; the field is
+            // only meaningful for inline widgets (images).
+            node: 0,
+            widget: WidgetKind::Mermaid { diagram },
+        },
+    })
+}
+
 /// Claim a table's delimiter row and style its cell pipes.
 fn table_claims(lines: &[LineInfo<'_>], content_starts: &[usize], claims: &mut Vec<Claim>) {
     for (line_number, (line, content_start)) in lines.iter().zip(content_starts).enumerate() {
@@ -1020,12 +1205,15 @@ enum Segment {
     Child(usize),
 }
 
-struct Decorator<'a> {
+struct Decorator<'a, 'r> {
     parse: &'a InlineParse,
     pieces: Vec<DecorationPiece>,
+    /// Caret line for the line-scoped math reveal; `None` falls back to the
+    /// node-scoped rule.
+    line_reveal: Option<LineReveal<'r>>,
 }
 
-impl Decorator<'_> {
+impl Decorator<'_, '_> {
     /// Emit every root node, filling the gaps with plain text.
     fn emit_roots(&mut self, block_range: Range<usize>, caret: Option<usize>) {
         if block_range.start >= block_range.end {
@@ -1059,14 +1247,19 @@ impl Decorator<'_> {
         idx: usize,
         clip: Range<usize>,
         caret: Option<usize>,
-        styles: StyleSet,
+        inherited: StyleSet,
     ) {
         let parse = self.parse;
         let node = &parse.nodes[idx];
-        let styles = styles.union(StyleSet::of_kind(node.kind));
+        let styles = inherited.union(StyleSet::of_kind(node.kind));
+        let math = matches!(node.kind, InlineKind::Math | InlineKind::MathBlock);
         // Closed interval: the delimiters stay revealed at both edges.
-        let revealed =
-            caret.is_some_and(|caret| node.range.start <= caret && caret <= node.range.end);
+        // Math uses the line-scoped rule instead (see [`LineReveal`]).
+        let revealed = if math {
+            self.math_revealed(idx, caret)
+        } else {
+            caret.is_some_and(|caret| node.range.start <= caret && caret <= node.range.end)
+        };
 
         if node.kind == InlineKind::Image && !revealed {
             if let Some(widget) = image_widget(parse, idx) {
@@ -1084,14 +1277,44 @@ impl Decorator<'_> {
                         self.push_hidden(range, idx);
                     }
                 }
-                Segment::Content(range) => self.push_text(range, styles),
+                Segment::Content(range) => {
+                    if math && revealed {
+                        // Raw source while editing: no math style, so the
+                        // display map does not normalize it.
+                        self.push_text(range, inherited);
+                    } else {
+                        self.push_text(range, styles);
+                    }
+                }
                 Segment::Child(child) => {
                     let range = intersect(&parse.nodes[child].range, &clip);
                     if range.start < range.end {
-                        self.emit_node(child, range, caret, styles);
+                        // Inside a revealed formula a child is plain source
+                        // too, so it never inherits the math style.
+                        let child_styles = if math && revealed { inherited } else { styles };
+                        self.emit_node(child, range, caret, child_styles);
                     }
                 }
             }
+        }
+    }
+
+    /// Whether math node `idx` is revealed.
+    ///
+    /// With a caret line: any line of the node (the closed line interval)
+    /// contains the caret's line. Without one (the inline primitive): the
+    /// caret is inside the node range, the closed-interval rule every other
+    /// construct uses.
+    fn math_revealed(&self, idx: usize, caret: Option<usize>) -> bool {
+        let node = &self.parse.nodes[idx];
+        match &self.line_reveal {
+            Some(reveal) => {
+                let start = (reveal.line_of)(node.range.start);
+                let last = node.range.end.saturating_sub(1).max(node.range.start);
+                let end = (reveal.line_of)(last);
+                reveal.caret_line >= start && reveal.caret_line <= end
+            }
+            None => caret.is_some_and(|caret| node.range.start <= caret && caret <= node.range.end),
         }
     }
 
@@ -1610,6 +1833,386 @@ mod tests {
             .map(|(range, _)| &source[range.clone()])
             .collect();
         assert_eq!(text, source);
+    }
+
+    /// Pieces of block 0 of `source` with the block-level (line-scoped) reveal.
+    fn block_pieces(source: &str, caret: Option<usize>) -> Vec<DecorationPiece> {
+        let index = BlockIndex::new(source);
+        let reveal = caret.map_or(Reveal::NONE, Reveal::caret);
+        decorate_block(&index, 0, reveal)
+    }
+
+    #[test]
+    fn inline_math_hides_delimiters_and_styles_the_expression() {
+        let source = "a $x^2$ b";
+        let pieces = pieces(source, None);
+        assert_tiling(source, 0..source.len(), &pieces);
+        // The `$` delimiters are markers; the expression is math text.
+        assert_eq!(hidden_ranges(&pieces), vec![(2..3, 0), (6..7, 0)]);
+        assert_eq!(
+            text_ranges(&pieces),
+            vec![
+                (0..2, StyleSet::EMPTY),
+                (3..6, StyleSet::MATH),
+                (7..9, StyleSet::EMPTY),
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_math_reveals_its_source_at_the_caret() {
+        let source = "a $x^2$ b";
+        let pieces = pieces(source, Some(4));
+        assert_tiling(source, 0..source.len(), &pieces);
+        assert!(hidden_ranges(&pieces).is_empty(), "{pieces:?}");
+        // Every byte of the construct is visible source: no math style on the
+        // revealed text, the delimiters are markers.
+        let math_styled = pieces.iter().any(|piece| {
+            matches!(piece.kind, PieceKind::Text { styles } if styles.contains(StyleSet::MATH))
+        });
+        assert!(!math_styled, "{pieces:?}");
+        let text: String = text_ranges(&pieces)
+            .iter()
+            .map(|(range, _)| &source[range.clone()])
+            .collect();
+        assert_eq!(text, source);
+    }
+
+    #[test]
+    fn math_reveal_is_line_scoped() {
+        // Two formulas on two lines of one paragraph: the caret's line
+        // reveals only its own formula, unlike the node-scoped inline rule.
+        let source = "a $x$ b\nc $y$ d\n";
+        let x = source.find("$x$").expect("first formula");
+        let y = source.find("$y$").expect("second formula");
+        let pieces = block_pieces(source, Some(y + 1));
+        assert_tiling(source, 0..source.len(), &pieces);
+        let math_text: Vec<Range<usize>> = text_ranges(&pieces)
+            .into_iter()
+            .filter(|(_, styles)| styles.contains(StyleSet::MATH))
+            .map(|(range, _)| range)
+            .collect();
+        // Only the first formula renders as math; the caret's line is source.
+        assert_eq!(math_text, vec![x + 1..x + 2]);
+        // The caret's formula has no hidden bytes left.
+        assert!(
+            !pieces.iter().any(|piece| {
+                matches!(piece.kind, PieceKind::Hidden { .. })
+                    && piece.range.start >= y
+                    && piece.range.end <= y + 3
+            }),
+            "{pieces:?}"
+        );
+    }
+
+    #[test]
+    fn block_math_hides_its_fences_and_normalizes_its_lines() {
+        let source = "$$\n\\frac{a}{b}\n$$\n";
+        let pieces = block_pieces(source, None);
+        assert_tiling(source, 0..source.len(), &pieces);
+        // Both `$$` runs (with their newlines) are hidden.
+        let hidden: Vec<Range<usize>> = hidden_ranges(&pieces)
+            .into_iter()
+            .map(|(range, _)| range)
+            .collect();
+        let closing = source.rfind("$$").expect("closing fence");
+        assert!(hidden.iter().any(|range| range.start == 0), "{hidden:?}");
+        assert!(
+            hidden.iter().any(|range| range.start >= closing),
+            "{hidden:?}"
+        );
+        // The expression line carries the display-math style.
+        let expression = source.find("\\frac").unwrap();
+        let piece = pieces
+            .iter()
+            .find(|piece| piece.range.start <= expression && expression < piece.range.end)
+            .expect("expression piece");
+        assert!(
+            matches!(
+                piece.kind,
+                PieceKind::Text { styles } if styles.contains(StyleSet::MATH | StyleSet::MATH_BLOCK)
+            ),
+            "{piece:?}"
+        );
+    }
+
+    #[test]
+    fn block_math_reveals_when_the_caret_is_on_any_of_its_lines() {
+        let source = "$$\n\\frac{a}{b}\n$$\n";
+        let frac = source.find("\\frac").unwrap();
+        let pieces = block_pieces(source, Some(frac + 2));
+        assert_tiling(source, 0..source.len(), &pieces);
+        let math_styled = pieces.iter().any(|piece| {
+            matches!(piece.kind, PieceKind::Text { styles } if styles.contains(StyleSet::MATH))
+        });
+        assert!(
+            !math_styled,
+            "the caret on the expression line reveals all of it"
+        );
+        // Every byte is visible: hidden markers are gone.
+        assert!(hidden_ranges(&pieces).is_empty(), "{pieces:?}");
+        // A caret on a far line of another block reveals nothing here.
+        let far_source = "$$\na\n$$\n\nfar\n";
+        let far = block_pieces(far_source, Some(far_source.len() - 1));
+        assert!(far
+            .iter()
+            .any(|piece| matches!(piece.kind, PieceKind::Hidden { .. })));
+    }
+
+    #[test]
+    fn math_export_is_unchanged_by_rendering() {
+        let source = "text $\\frac{a}{b}$ and\n\n$$\n\\sqrt{x}\n$$\n";
+        let index = BlockIndex::new(source);
+        // Decoration and display never touch the document: the buffer is the
+        // canonical source, byte for byte.
+        for block in 0..index.blocks().len() {
+            for caret in [None, Some(0), Some(index.text_buffer().len_chars())] {
+                let reveal = caret.map_or(Reveal::NONE, Reveal::caret);
+                let _ = decorate_block(&index, block, reveal);
+            }
+        }
+        let text: String = index
+            .text_buffer()
+            .slice(0..index.text_buffer().len_chars());
+        assert_eq!(text, source);
+    }
+
+    #[test]
+    fn seeded_random_math_documents_tile_and_never_panic() {
+        use crate::rng::SplitMix64;
+
+        let atoms = [
+            "a",
+            "$",
+            "$$",
+            "\\frac",
+            "{",
+            "}",
+            "^",
+            "_",
+            "\\",
+            "\n",
+            "\\sqrt{2}",
+            "é",
+            "🙂",
+        ];
+        let mut rng = SplitMix64::new(0x0045_0045);
+        for _ in 0..300 {
+            let len = rng.below(40);
+            let source: String = (0..len).map(|_| atoms[rng.below(atoms.len())]).collect();
+            if source.is_empty() {
+                continue;
+            }
+            let index = BlockIndex::new(&source);
+            for block in 0..index.blocks().len() {
+                let range = index.block_byte_range(block).expect("block range");
+                for caret in [
+                    Reveal::NONE,
+                    Reveal::caret(range.start),
+                    Reveal::caret(range.end.min(source.len())),
+                    Reveal::caret(range.start + (range.end - range.start) / 2),
+                ] {
+                    let pieces = decorate_block(&index, block, caret);
+                    assert_tiling(&source, range.clone(), &pieces);
+                    // Math pieces are always source ranges; nothing is
+                    // invented or dropped.
+                    for piece in &pieces {
+                        if let PieceKind::Text { styles } = piece.kind {
+                            if styles.contains(StyleSet::MATH) {
+                                assert!(source.is_char_boundary(piece.range.start));
+                                assert!(source.is_char_boundary(piece.range.end));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // -- Mermaid ---------------------------------------------------------
+
+    /// A Mermaid fixture with `info` as the fence info word.
+    fn mermaid_source(info: &str) -> String {
+        format!("```{info}\nflowchart TD\n  A[Open] --> B{{Decide?}}\n  B -->|yes| C(Done)\n```\n")
+    }
+
+    /// The widget pieces of a decoration.
+    fn widgets(pieces: &[DecorationPiece]) -> Vec<&DecorationPiece> {
+        pieces
+            .iter()
+            .filter(|piece| matches!(piece.kind, PieceKind::Widget { .. }))
+            .collect()
+    }
+
+    /// The parsed diagram of a Mermaid widget piece.
+    fn mermaid_diagram(piece: &DecorationPiece) -> &crate::mermaid::Diagram {
+        match &piece.kind {
+            PieceKind::Widget {
+                widget: WidgetKind::Mermaid { diagram },
+                ..
+            } => diagram,
+            other => panic!("not a mermaid widget: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mermaid_fence_becomes_one_block_widget() {
+        let source = mermaid_source("mermaid");
+        let pieces = block_pieces(&source, None);
+        assert_tiling(&source, 0..source.len(), &pieces);
+        let widgets = widgets(&pieces);
+        assert_eq!(widgets.len(), 1, "{pieces:?}");
+        assert_eq!(widgets[0].range, 0..source.len());
+        let diagram = mermaid_diagram(widgets[0]);
+        assert_eq!(diagram.nodes.len(), 3);
+        assert_eq!(diagram.edges.len(), 2);
+        assert_eq!(diagram.nodes[0].label, "Open");
+        assert_eq!(diagram.nodes[1].shape, crate::mermaid::NodeShape::Diamond);
+        assert_eq!(diagram.nodes[2].shape, crate::mermaid::NodeShape::Rounded);
+    }
+
+    #[test]
+    fn mermaid_widget_is_one_atomic_display_entry() {
+        use crate::display::{DisplayKind, DisplayMap};
+
+        let source = mermaid_source("mermaid");
+        let index = BlockIndex::new(&source);
+        let pieces = decorate_block(&index, 0, Reveal::NONE);
+        let map = DisplayMap::from_pieces(&source, 0..source.len(), &pieces, 0);
+        let widget_entries: Vec<_> = map
+            .entries()
+            .iter()
+            .filter(|entry| matches!(entry.kind, DisplayKind::Widget { .. }))
+            .collect();
+        assert_eq!(widget_entries.len(), 1, "{:?}", map.entries());
+        assert_eq!(widget_entries[0].source, 0..source.len());
+        // The widget owns every line break of the block: one display line.
+        assert_eq!(map.lines().len(), 1, "{:?}", map.lines());
+    }
+
+    #[test]
+    fn mermaid_widget_reveals_the_source_on_its_lines() {
+        let source = mermaid_source("mermaid");
+        let inside = source.find("A[Open]").expect("node text");
+        let pieces = block_pieces(&source, Some(inside));
+        assert_tiling(&source, 0..source.len(), &pieces);
+        assert!(widgets(&pieces).is_empty(), "the source is revealed");
+        // Every byte of the block is text or a marker: nothing is dropped.
+        let text: String = text_ranges(&pieces)
+            .iter()
+            .map(|(range, _)| &source[range.clone()])
+            .collect();
+        assert!(text.contains("flowchart TD"));
+        assert!(text.contains("A[Open]"));
+        assert!(text.contains("B{Decide?}"));
+        // A caret on a far line collapses it back to the widget: the block is
+        // followed by a paragraph and the caret sits in it.
+        let document = format!("{source}\nafter\n");
+        let far_start = source.len() + 2;
+        let index = BlockIndex::new(&document);
+        let pieces = decorate_block(&index, 0, Reveal::caret(far_start));
+        assert_eq!(widgets(&pieces).len(), 1);
+    }
+
+    #[test]
+    fn invalid_mermaid_falls_back_to_exactly_the_code_block() {
+        // Same bytes except the 7-char info word: an unsupported statement
+        // must paint exactly like a plain fence.
+        let invalid = "```mermaid\nflowchart TD\n  subgraph one\n  A --> B\n```\n";
+        let plain = "```plainxx\nflowchart TD\n  subgraph one\n  A --> B\n```\n";
+        assert_eq!(invalid.len(), plain.len());
+        for caret in [None, Some(invalid.find("A -->").expect("edge"))] {
+            let rendered = block_pieces(invalid, caret);
+            let code = block_pieces(plain, caret);
+            assert_eq!(rendered, code, "caret {caret:?}");
+            assert!(widgets(&rendered).is_empty());
+        }
+    }
+
+    #[test]
+    fn unparsable_mermaid_falls_back_too() {
+        let source = mermaid_source("mermaid").replace("A[Open]", "A[unclosed");
+        let pieces = block_pieces(&source, None);
+        assert_tiling(&source, 0..source.len(), &pieces);
+        assert!(widgets(&pieces).is_empty());
+    }
+
+    #[test]
+    fn mermaid_export_is_unchanged_by_rendering() {
+        let source = mermaid_source("mermaid");
+        let index = BlockIndex::new(&source);
+        for caret in [None, Some(0), Some(source.find("B -->").expect("edge"))] {
+            let reveal = caret.map_or(Reveal::NONE, Reveal::caret);
+            let _ = decorate_block(&index, 0, reveal);
+        }
+        // The buffer is the canonical source, byte for byte.
+        let text = index
+            .text_buffer()
+            .slice(0..index.text_buffer().len_chars());
+        assert_eq!(text, source);
+    }
+
+    #[test]
+    fn mermaid_in_a_quote_is_still_one_widget() {
+        let source = "> ```mermaid\n> graph TD\n> A --> B\n> ```\n";
+        let pieces = block_pieces(source, None);
+        assert_tiling(source, 0..source.len(), &pieces);
+        assert_eq!(widgets(&pieces).len(), 1, "{pieces:?}");
+    }
+
+    #[test]
+    fn an_unclosed_mermaid_fence_still_renders() {
+        // A fence runs to the end of the document, so the body is complete.
+        let source = "```mermaid\ngraph TD\n A --> B\n";
+        let pieces = block_pieces(source, None);
+        assert_tiling(source, 0..source.len(), &pieces);
+        assert_eq!(widgets(&pieces).len(), 1);
+    }
+
+    #[test]
+    fn a_mermaid_header_without_nodes_is_not_a_widget() {
+        let source = "```mermaid\ngraph TD\n```\n";
+        let pieces = block_pieces(source, None);
+        assert_tiling(source, 0..source.len(), &pieces);
+        assert!(widgets(&pieces).is_empty(), "nothing to draw");
+    }
+
+    #[test]
+    fn seeded_random_mermaid_documents_tile_and_never_panic() {
+        use crate::rng::SplitMix64;
+
+        let atoms = [
+            "```mermaid\n",
+            "```\n",
+            "graph TD\n",
+            "flowchart LR\n",
+            "A --> B\n",
+            "B{?} -->|x| C\n",
+            "D(round)\n",
+            "%% comment\n",
+            "subgraph x\n",
+            "end\n",
+            "A[unclosed\n",
+            "é🙂 --> Z\n",
+            "\n",
+        ];
+        let mut rng = SplitMix64::new(0x0046_0046);
+        for _ in 0..300 {
+            let len = rng.below(12);
+            let source: String = (0..len).map(|_| atoms[rng.below(atoms.len())]).collect();
+            let index = BlockIndex::new(&source);
+            for block in 0..index.blocks().len() {
+                let range = index.block_byte_range(block).expect("block range");
+                for caret in [
+                    Reveal::NONE,
+                    Reveal::caret(range.start),
+                    Reveal::caret(range.end.min(source.len())),
+                ] {
+                    let pieces = decorate_block(&index, block, caret);
+                    assert_tiling(&source, range.clone(), &pieces);
+                }
+            }
+        }
     }
 
     #[test]
