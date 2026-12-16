@@ -72,3 +72,4 @@ Goal: a Windows-native WYSIWYG Markdown editor that is the fastest WYSIWYG Markd
 | KU-win-045 | Math rendering v0: LaTeX-to-Unicode normalizer + math decoration | accepted |
 | KU-win-046 | Native Mermaid flowchart renderer (parser, layered layout, paint, fallback) | accepted |
 | KU-win-047 | Exact rope comparison in the dirty check (no per-keystroke document copy) | accepted |
+| KU-win-048 | Reveal-only sync: caret moves are O(window), not O(n) | accepted |

@@ -558,6 +558,38 @@ fn reveal_changes_relayout_only_affected_blocks() {
 }
 
 #[test]
+fn a_caret_move_in_a_large_document_touches_only_the_caret_window() {
+    let document = "# heading\n\npara one\n\n> quote *em*\n\n- item one\n- item two\n\nlast para\n"
+        .repeat(2000);
+    let index = index(&document);
+    let metrics = MockMetrics::monospace();
+    let mut engine = LayoutEngine::new(&index, 100.0, metrics);
+    let count = engine.block_count();
+    assert!(count > 10_000, "{count} blocks");
+
+    let range = index.block_byte_range(count / 2).unwrap();
+    engine.sync(&index, 100.0, Reveal::caret(range.start));
+    // No edit, same width and metrics: the sync must be bounded by the caret
+    // window, never by the document.
+    let stats = engine.sync(&index, 100.0, Reveal::caret(range.start + 1));
+    let window = stats.bounded_window.clone().expect("a bounded window");
+    assert!(
+        window.len() <= 5,
+        "{window:?} in a {count}-block document: {stats:?}"
+    );
+    assert!(stats.blocks_rebuilt <= 3, "{stats:?}");
+
+    let mut rng = SplitMix64::new(11);
+    let oracle = Layout::build_with_metrics_and_reveal(
+        &index,
+        100.0,
+        metrics,
+        Reveal::caret(range.start + 1),
+    );
+    assert_view_matches(&engine.layout(), &oracle, &mut rng, "large reveal move");
+}
+
+#[test]
 fn definition_changes_invalidate_every_slot() {
     let document = "[foo]: /url\n\nplain text\n\nsee [foo] here\n\nmore\n";
     let mut index = index(document);

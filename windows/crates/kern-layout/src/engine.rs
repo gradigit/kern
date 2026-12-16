@@ -1442,6 +1442,137 @@ impl<M: TextMetrics> LayoutEngine<M> {
         Some(())
     }
 
+    /// Reveal-only in-place sync: re-key the blocks the old or new caret can
+    /// touch and every block that carried a reveal key, rebuilding only the
+    /// ones whose key actually changed.
+    ///
+    /// Only valid when the index revision and every layout request match the
+    /// last sync (the caller checks): the blocks are then unchanged by the
+    /// lineage contract, so no slot audit is needed. Returns `None` only for
+    /// an empty document, which the general path handles.
+    fn reveal_only_sync(
+        &mut self,
+        index: &BlockIndex,
+        reveal: Reveal,
+        old_reveal: Reveal,
+        stats: &mut SyncStats,
+        wrap_width: f32,
+    ) -> Option<()> {
+        let blocks = index.blocks();
+        let new_len = blocks.len();
+        if new_len == 0 || new_len != self.slots.len() {
+            return None;
+        }
+        let text_buffer = index.text_buffer();
+        let text_bytes = text_buffer.len_bytes();
+
+        // The window: the blocks containing either caret (the closed interval
+        // plus one neighbour for safety at block boundaries) and every block
+        // that carried a reveal key at the last sync.
+        let mut window_start = new_len;
+        let mut window_end = 0usize;
+        let mut expand = |low: usize, high: usize| {
+            window_start = window_start.min(low);
+            window_end = window_end.max(high.min(new_len));
+        };
+        for caret in [old_reveal.caret, reveal.caret].into_iter().flatten() {
+            let char_offset = text_buffer.byte_to_char(caret.min(text_bytes));
+            let position = blocks
+                .partition_point(|block| block.range.start <= char_offset)
+                .saturating_sub(1)
+                .min(new_len - 1);
+            expand(position.saturating_sub(1), position + 2);
+        }
+        for &position in &self.revealed {
+            expand(position.saturating_sub(1), position + 2);
+        }
+        if window_start >= window_end {
+            // No caret and no revealed block: nothing can have changed.
+            window_start = 0;
+            window_end = 0;
+        }
+
+        let mut next_generation = self.next_generation;
+        let mut inline_cache = std::mem::take(&mut self.inline_cache);
+        let mut revealed = std::mem::take(&mut self.revealed);
+        revealed.retain(|&position| position < window_start);
+        let mut first_dirty: Option<usize> = None;
+        let mut line_delta: isize = 0;
+        let mut display_delta: isize = 0;
+        let mut dirty_count = 0usize;
+        for position in window_start..window_end {
+            let source = index
+                .block_byte_range(position)
+                .expect("an indexed block has a byte range");
+            let key = reveal_key(&source, text_bytes, reveal);
+            if self.slots[position].reveal_key == key {
+                if key.is_some() {
+                    revealed.push(position);
+                }
+                continue;
+            }
+            let old_lines = self.slots[position].lines.len();
+            let old_display = self.slots[position].map.display_len();
+            let affects = self.slots[position].affects_definitions;
+            let overlap = self.slots[position].definition_overlap;
+            let definitions_stamp = self.slots[position].definitions_stamp;
+            stats.blocks_rebuilt += 1;
+            stats.lines_removed += old_lines;
+            let new_slot = build_slot(
+                &mut inline_cache,
+                index,
+                position,
+                &source,
+                if key.is_some() { reveal } else { Reveal::NONE },
+                key,
+                definitions_stamp,
+                affects,
+                overlap,
+                &self.definitions,
+                &self.metrics,
+                wrap_width,
+                &mut next_generation,
+                stats,
+            );
+            line_delta += new_slot.lines.len() as isize - old_lines as isize;
+            display_delta += new_slot.map.display_len() as isize - old_display as isize;
+            if self.slots[position].height != new_slot.height {
+                self.heights.update(position, new_slot.height);
+                stats.summary_updates += 1;
+            }
+            self.slots[position] = new_slot;
+            first_dirty.get_or_insert(position);
+            dirty_count += 1;
+        }
+        self.next_generation = next_generation;
+        self.inline_cache = inline_cache;
+        self.revealed = revealed;
+
+        // Where a block's line or display count moved, re-derive the tail.
+        if let Some(first) =
+            first_dirty.filter(|_| line_delta != 0 || display_delta != 0 || dirty_count > 1)
+        {
+            let mut lines = self.line_starts[first];
+            let mut display = self.display_starts[first];
+            for position in first..new_len {
+                lines += self.slots[position].lines.len();
+                self.line_starts[position + 1] = lines;
+                display += self.slots[position].map.display_len();
+                self.display_starts[position + 1] = display;
+            }
+        }
+        stats.blocks_reused = new_len - stats.blocks_rebuilt;
+        stats.lines_reused = stats.lines_before - stats.lines_removed;
+        stats.lines_after = stats.lines_reused + stats.lines_inserted;
+        stats.bounded_window = Some(window_start..window_end);
+        debug_assert_eq!(
+            self.line_starts.last().copied().unwrap_or(0),
+            stats.lines_after,
+            "line prefix matches the slots"
+        );
+        Some(())
+    }
+
     fn sync_inner(
         &mut self,
         index: &BlockIndex,
@@ -1494,11 +1625,12 @@ impl<M: TextMetrics> LayoutEngine<M> {
         // and the early-outs only need to run when no edit happened (or when
         // the fast path cannot prove the change).
         let revision_delta = index.revision().wrapping_sub(self.last_revision);
-        // Idle early-out: same request, same text sizes and every block
-        // unchanged in place. The scan is O(n) but allocation- and
-        // measurement-free, unlike the full path below. Its result is kept:
-        // a reveal-only sync may take the in-place fast path when no block
-        // changed.
+        // Idle and reveal-only early-outs: same request, same text sizes and
+        // the same block count. The lineage contract (see the module docs)
+        // says the blocks are unchanged when the revision is: an engine is
+        // only ever synced with its own evolving document, so no per-block
+        // scan is needed. A reveal change then re-keys only the caret window
+        // below; anything else returns here.
         let blocks_unchanged = revision_delta == 0
             && external_is_current
             && !self.metrics_dirty
@@ -1506,12 +1638,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
             && width == self.width
             && text_chars == self.text_chars
             && text_bytes == self.text_bytes
-            && new_len == self.slots.len()
-            && self.slots.iter().zip(new_blocks).all(|(slot, block)| {
-                slot.id == block.id
-                    && slot.content_hash == block.content_hash
-                    && slot.char_range == block.range
-            });
+            && new_len == self.slots.len();
         if blocks_unchanged && reveal == self.last_reveal {
             let lines = self.line_count();
             return SyncStats {
@@ -1541,6 +1668,18 @@ impl<M: TextMetrics> LayoutEngine<M> {
         self.last_reveal = reveal;
         stats.blocks_total = new_len;
         stats.lines_before = self.line_count();
+
+        // Reveal-only sync: no edit happened (the lineage contract), so every
+        // slot still matches its block and only the blocks the caret or a
+        // previous reveal key can touch are re-keyed. This is the common caret
+        // move, and it stays O(window), not O(n).
+        if blocks_unchanged
+            && self
+                .reveal_only_sync(index, reveal, old_reveal, &mut stats, wrap_width)
+                .is_some()
+        {
+            return stats;
+        }
 
         // One edit whose reparse the index bounded: audit and rebuild only
         // that window, then shift the untouched suffix. Anything this path

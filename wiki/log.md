@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-17] perf | KU-win-048 reveal-only sync is O(window)
+- Caret moves no longer audit every slot: when the index revision and the layout request are unchanged, the lineage contract says the blocks are unchanged, and only the blocks around either caret (plus previously revealed ones) are re-keyed and rebuilt. `command-bench` p50 at 37.9 MB: move-right 5.21 -> 0.008 ms, move-down 7.04 -> 0.485 ms, mixed 202 -> 1,092 cmd/s; at 3.8 MB mixed 2,679 -> 4,435 cmd/s. `shell-bench` command_mix: 5x 794 -> 348 ms, 10x 1,915 -> 1,163 ms (the remaining linear share is the edit path's deliberate audits and the exact dirty comparison). New regression test asserts a <= 5 block window, <= 3 rebuilt blocks and equality with a fresh full layout on a 10k+ block document.
+
 ## [2026-12-17] perf | KU-win-047 exact rope comparison in the dirty check
 - The shell's dirty check no longer materializes the document on same-length edits: `TextBuffer::eq_str` compares the rope's chunks byte-wise against the saved text (exact, allocation-free, early exit). Headless attribution: the view engine is ~3 ms per edit and 5-7 ms per caret move at 37.9 MB, while shell-bench command_mix is linear (70 / 794 / 1,915 ms at 1x/5x/10x) - the shell event path, not the engine, carries the O(n) cost. The change removes a 38 MB transient allocation per same-length edit but did not move the 10x mix (1,885 ms, within noise); the dominant cost is the engine's O(n) reveal-only sync on caret moves, recorded as the next target.
 
