@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-22] perf | KU-win-052 in-place suffix splice in BlockIndex::apply_edit
+- `BlockIndex::apply_edit` no longer drains the suffix into three temporary vectors and pushes it back: it splices the replaced range in place (`Vec::splice`) and shifts the kept suffix in one pass, with zero suffix moves when the replaced block count matches. `command-bench` at 37.9 MB (270,960 blocks): insert p50 0.66-0.72 -> 0.139 ms, backspace 0.65-0.69 -> 0.128 ms, undo ~0.65 -> 0.110 ms, mixed 4,380 -> 20,390 commands/s. `shell-bench` 10 runs / 2 warmup: command_mix p50 126.445 -> 33.797 ms (CV 1.37%; 37x vs KU-win-049's 1,257 ms), variance gate passed on all rows; per-event text ~0.22 ms, backspace/redo ~0.59 ms. 1,373 workspace tests pass.
+
 ## [2026-12-22] perf | KU-win-051 rope-snapshot dirty check
 - `App::saved_text` is now a `TextBuffer` rope snapshot; `TextBuffer::eq_buffer` compares rope chunks and proves shared chunks equal by address, so a cancelled edit returning to the save point is O(changed chunk), not a 38 MB scan. `shell-bench` command_mix p50 at 37.9 MB: 207.311 -> 126.445 ms (10 runs, variance gate passed); backspace/redo ~3.5 -> ~1.7 ms per event. Also gated shell-bench per-event attribution behind `KERN_BENCH_MIX_ATTRIBUTION` to restore the empty-stderr contract (fixes 3 `shell_bench` tests). 1,373 workspace tests pass.
 

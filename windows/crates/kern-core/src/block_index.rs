@@ -519,45 +519,41 @@ impl BlockIndex {
         };
 
         // Splice: keep the prefix, replace the dirty region, keep (and shift)
-        // the converged suffix. Resume checkpoints ride along with their
-        // blocks: the suffix's checkpoints stay exact (their state is a
+        // the converged suffix in place. Resume checkpoints ride along with
+        // their blocks: the suffix's checkpoints stay exact (their state is a
         // function of the text before them, and convergence proves the parse
         // reached them in the same state).
+        //
+        // `splice` moves the suffix at most once (and not at all when the
+        // replaced region keeps its block count) instead of draining the
+        // suffix into three temporary vectors and pushing it back.
         let suffix_start = suffix_idx.unwrap_or(self.blocks.len());
-        let suffix_blocks: Vec<Block> = self.blocks.drain(suffix_start..).collect();
-        let suffix_convergeable: Vec<bool> = self.convergeable.drain(suffix_start..).collect();
-        let suffix_checkpoints: Vec<Option<Box<ResumeState>>> =
-            self.checkpoints.drain(suffix_start..).collect();
-        let replaced: Vec<(u64, BlockKind)> = self.blocks[from_idx..]
-            .iter()
-            .map(|block| (block.id, block.kind))
-            .collect();
-        self.blocks.truncate(from_idx);
-        self.convergeable.truncate(from_idx);
-        self.checkpoints.truncate(from_idx);
-
+        let replaced_len = suffix_start - from_idx;
         let mut new_blocks = new_blocks;
-        if replaced.len() == new_blocks.len()
-            && replaced
+        if replaced_len == new_blocks.len()
+            && self.blocks[from_idx..suffix_start]
                 .iter()
                 .zip(&new_blocks)
-                .all(|((_, kind), new)| *kind == new.kind)
+                .all(|(old, new)| old.kind == new.kind)
         {
-            for ((id, _), new) in replaced.iter().zip(new_blocks.iter_mut()) {
-                new.id = *id;
+            for (old, new) in self.blocks[from_idx..suffix_start]
+                .iter()
+                .zip(new_blocks.iter_mut())
+            {
+                new.id = old.id;
             }
         }
         self.next_id = self.next_id.max(next_id);
-        self.blocks.extend(new_blocks);
-        self.convergeable.extend(new_convergeable);
-        self.checkpoints.extend(scanner.checkpoints);
-        for mut block in suffix_blocks {
+        self.blocks.splice(from_idx..suffix_start, new_blocks);
+        self.convergeable
+            .splice(from_idx..suffix_start, new_convergeable);
+        self.checkpoints
+            .splice(from_idx..suffix_start, scanner.checkpoints);
+        let suffix_new_start = from_idx + reparse_len;
+        for block in &mut self.blocks[suffix_new_start..] {
             block.range.start = (block.range.start as isize + delta) as usize;
             block.range.end = (block.range.end as isize + delta) as usize;
-            self.blocks.push(block);
         }
-        self.convergeable.extend(suffix_convergeable);
-        self.checkpoints.extend(suffix_checkpoints);
         // The document changed: any cached definition map is stale.
         self.definitions.take();
         self.revision += 1;
