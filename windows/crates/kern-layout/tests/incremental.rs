@@ -1323,3 +1323,244 @@ fn f_vf_004_seed_2452_matches_a_fresh_layout() {
     let idle = engine.sync(&index, width, Reveal::NONE);
     assert!(idle.is_empty(), "{idle:?}");
 }
+
+// ---------------------------------------------------------------------------
+// KU-win-050: lazy suffix range shifts + Fenwick line/display prefix indexes
+// ---------------------------------------------------------------------------
+
+/// A single-character edit at the start or middle of a large document updates
+/// only its reparse window: the suffix keeps its rebuild generations, its
+/// source queries include the lazy shift, and the view matches a fresh layout.
+#[test]
+fn typing_edits_do_not_touch_the_suffix_in_a_large_document() {
+    let document = "# heading\n\npara one\n\n> quote *em*\n\n- item one\n- item two\n\nlast para\n"
+        .repeat(1200);
+    let mut index = index(&document);
+    let metrics = MockMetrics::monospace();
+    let mut engine = LayoutEngine::new(&index, 100.0, metrics);
+    let count = engine.block_count();
+    assert!(count > 5_000, "{count} blocks");
+    let mut rng = SplitMix64::new(50);
+    let mut generations: Vec<u64> = (0..count)
+        .map(|block| engine.block_generation(block).unwrap())
+        .collect();
+
+    // Insert at the document start, in the middle, and at the end; after each
+    // edit call sync at the new caret, then move the caret once (reveal-only)
+    // and confirm both stay bounded and leave the suffix untouched.
+    for (edit_at, context) in [
+        (0usize, "start insert"),
+        (index.blocks()[count / 2].range.start + 2, "middle insert"),
+        (index.text_buffer().len_chars() - 1, "near-end insert"),
+    ] {
+        let before = index.blocks().len();
+        index.apply_edit(edit_at..edit_at, "x");
+        let caret_byte = index.text_buffer().char_to_byte(edit_at + 1);
+        let stats = engine.sync(&index, 100.0, Reveal::caret(caret_byte));
+        let window = stats
+            .bounded_window
+            .clone()
+            .expect("single-char edit takes the bounded path");
+        assert!(
+            window.len() <= 64,
+            "{context}: window {window:?} in {before} blocks: {stats:?}"
+        );
+        assert!(
+            stats.blocks_rebuilt <= 64 && stats.blocks_inserted == 0 && stats.blocks_removed == 0,
+            "{context}: {stats:?}"
+        );
+        assert_eq!(engine.block_count(), before, "{context}");
+        // Every suffix slot kept its rebuild generation: the lazy shift tree
+        // updated no trailing slot. Allow the window plus its caret/reveal
+        // expansion only.
+        let mut point_fixed = 0usize;
+        for (block, generation) in generations.iter_mut().enumerate() {
+            let now = engine.block_generation(block).unwrap();
+            if now == *generation {
+                continue;
+            }
+            if !window.contains(&block) {
+                // The only edits outside the window are point fixes for the
+                // previously revealed caret block in the untouched prefix.
+                assert!(
+                    block < window.start,
+                    "{context}: suffix block {block} was rebuilt outside {window:?}"
+                );
+                point_fixed += 1;
+            }
+            *generation = now;
+        }
+        assert!(point_fixed <= 2, "{context}: {point_fixed} point fixes");
+        assert!(
+            stats.blocks_rebuilt <= window.len() + point_fixed,
+            "{context}: rebuilt count {} exceeds window {} plus {point_fixed} point fixes",
+            stats.blocks_rebuilt,
+            window.len()
+        );
+        generations = (0..engine.block_count())
+            .map(|block| engine.block_generation(block).unwrap())
+            .collect();
+
+        // Even with a lazy shift present, the source query and full view
+        // match a fresh layout (built with the same reveal).
+        let oracle = Layout::build_with_metrics_and_reveal(
+            &index,
+            100.0,
+            metrics,
+            Reveal::caret(caret_byte),
+        );
+        assert_view_matches(
+            &engine.layout(),
+            &oracle,
+            &mut rng,
+            &format!("large {context}"),
+        );
+
+        let move_to = (edit_at + 5).min(index.text_buffer().len_chars());
+        let move_byte = index.text_buffer().char_to_byte(move_to);
+        let reveal_stats = engine.sync(&index, 100.0, Reveal::caret(move_byte));
+        let reveal_window = reveal_stats
+            .bounded_window
+            .clone()
+            .expect("caret move takes the reveal-only path");
+        assert!(
+            reveal_window.len() <= 5,
+            "{context}: reveal window {reveal_window:?}: {reveal_stats:?}"
+        );
+        let oracle =
+            Layout::build_with_metrics_and_reveal(&index, 100.0, metrics, Reveal::caret(move_byte));
+        assert_view_matches(
+            &engine.layout(),
+            &oracle,
+            &mut rng,
+            &format!("large {context} after caret move"),
+        );
+        // Backspace the inserted character: the lazy shifts must reverse
+        // exactly and the layout round-trips.
+        let inserted_end = (edit_at + 1).min(index.text_buffer().len_chars());
+        index.apply_edit(edit_at..inserted_end, "");
+        let back_byte = index.text_buffer().char_to_byte(edit_at);
+        let stats = engine.sync(&index, 100.0, Reveal::caret(back_byte));
+        assert!(
+            stats.blocks_rebuilt <= 64 && stats.blocks_inserted == 0,
+            "{context} backspace: {stats:?}"
+        );
+        let oracle =
+            Layout::build_with_metrics_and_reveal(&index, 100.0, metrics, Reveal::caret(back_byte));
+        assert_view_matches(
+            &engine.layout(),
+            &oracle,
+            &mut rng,
+            &format!("large {context} after backspace"),
+        );
+    }
+}
+
+/// Structural edits after lazy shifts (and alternating same-count edits)
+/// materialize the shifts; line/display lookups stay identical to a fresh
+/// layout and to a direct prefix-array rebuild at every line boundary.
+#[test]
+fn line_and_display_lookups_match_a_rebuilt_prefix_after_edits() {
+    let mut rng = SplitMix64::new(0x5050);
+    let mut document = String::new();
+    for _ in 0..60 {
+        document.push_str(&generate(&mut rng, 6));
+        document.push('\n');
+    }
+    let mut index = index(&document);
+    let metrics = MockMetrics::monospace();
+    let mut engine = LayoutEngine::new(&index, 46.0, metrics);
+
+    for step in 0..45 {
+        let len = index.text_buffer().len_chars();
+        let block_count = index.blocks().len().max(1);
+        let block = &index.blocks()[step % block_count];
+        let middle = block.range.start + (block.range.end - block.range.start) / 2;
+        match step % 6 {
+            0 => {
+                // Same-count single-character insertion.
+                index.apply_edit(middle..middle, "x");
+            }
+            1 => {
+                // Same-count insertion of a multibyte character: char delta 1,
+                // byte delta 2.
+                index.apply_edit(middle..middle, "é");
+            }
+            2 => {
+                // Length-preserving replacement.
+                let end = (middle + 1).min(block.range.end).max(middle);
+                if end > middle {
+                    index.apply_edit(middle..end, "Z");
+                } else {
+                    index.apply_edit(middle..middle, "W");
+                }
+            }
+            3 => {
+                // Structural split: forces materialization of lazy shifts.
+                index.apply_edit(middle..middle, "\n\n");
+            }
+            4 => {
+                // Delete a byte range (may collapse blocks).
+                let end = (middle + 3).min(block.range.end).max(middle + 1).min(len);
+                if end > middle {
+                    index.apply_edit(middle..end, "");
+                }
+            }
+            _ => {
+                index.apply_edit(0..0, "");
+            }
+        }
+        let reveal = if step % 2 == 0 {
+            let at = middle.min(index.text_buffer().len_chars());
+            Reveal::caret(index.text_buffer().char_to_byte(at))
+        } else {
+            Reveal::NONE
+        };
+        engine.sync(&index, 46.0, reveal);
+        let oracle = Layout::build_with_metrics_and_reveal(&index, 46.0, metrics, reveal);
+        assert_view_matches(
+            &engine.layout(),
+            &oracle,
+            &mut rng,
+            &format!("mixed edit step {step}"),
+        );
+        let view = engine.layout();
+        // Every line boundary resolves to the same line through both the
+        // display and source lookups, for both affinities.
+        for (line, box_) in oracle.lines().iter().enumerate() {
+            assert_eq!(
+                view.line_at_display_with(box_.display.start, Affinity::Before),
+                oracle.line_at_display_with(box_.display.start, Affinity::Before),
+                "step {step} line {line} display start before"
+            );
+            assert_eq!(
+                view.line_at_display_with(box_.display.end, Affinity::After),
+                oracle.line_at_display_with(box_.display.end, Affinity::After),
+                "step {step} line {line} display end after"
+            );
+            assert_eq!(
+                view.line_at_source(box_.source.start),
+                oracle.line_at_source(box_.source.start),
+                "step {step} line {line} source start"
+            );
+            assert_eq!(
+                view.display_at_source(box_.source.start),
+                oracle.display_at_source(box_.source.start),
+                "step {step} line {line} source display offset"
+            );
+            let _ = line;
+        }
+        for block in 0..oracle.block_count() {
+            assert_eq!(
+                view.block(block).unwrap().lines,
+                oracle.blocks()[block].lines,
+                "step {step} block {block} line index range"
+            );
+            assert_eq!(
+                view.block(block).unwrap().display,
+                oracle.blocks()[block].display,
+                "step {step} block {block} display range"
+            );
+        }
+    }
+}

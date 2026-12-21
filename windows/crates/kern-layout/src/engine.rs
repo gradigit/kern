@@ -410,10 +410,12 @@ pub struct EngineMemory {
     pub slot_atoms: usize,
     /// The block-height Fenwick tree plus its value array.
     pub heights: usize,
-    /// Block start line prefix array.
+    /// Block start line prefix Fenwick tree.
     pub line_starts: usize,
-    /// Block start display prefix array.
+    /// Block start display prefix Fenwick tree.
     pub display_starts: usize,
+    /// Lazy suffix range shift Fenwick trees.
+    pub shifts: usize,
     /// Retained sync scratch buffers.
     pub scratch: usize,
     /// Inline cache entry count. Its bytes are shared with live parses and
@@ -445,6 +447,7 @@ impl EngineMemory {
             + self.heights
             + self.line_starts
             + self.display_starts
+            + self.shifts
             + self.scratch
             + self.definitions
     }
@@ -568,6 +571,181 @@ impl BlockHeights {
     }
 }
 
+/// Prefix index over per-block counts (visual lines or display units), with
+/// point updates and order-statistic descent.
+///
+/// Replaces the two document-wide prefix arrays the engine used to rewrite
+/// from the first changed block to the end: a same-count edit updates one
+/// block in `O(log n)`, and `lines[block]` becomes `prefix(block)`.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct BlockCounts {
+    len: usize,
+    tree: Vec<usize>,
+    total: usize,
+}
+
+impl BlockCounts {
+    fn total(&self) -> usize {
+        self.total
+    }
+
+    fn rebuild(&mut self, values: impl Iterator<Item = usize>) {
+        self.len = 0;
+        self.total = 0;
+        self.tree.clear();
+        self.tree.push(0);
+        for value in values {
+            self.total += value;
+            self.tree.push(value);
+            self.len += 1;
+        }
+        for i in 1..=self.len {
+            let parent = i + (i & i.wrapping_neg());
+            if parent <= self.len {
+                self.tree[parent] += self.tree[i];
+            }
+        }
+    }
+
+    fn add(&mut self, index: usize, delta: isize) {
+        debug_assert!(index < self.len, "block {index} out of range");
+        if delta == 0 {
+            return;
+        }
+        self.total = self
+            .total
+            .checked_add_signed(delta)
+            .expect("block count stays non-negative");
+        let mut i = index + 1;
+        while i <= self.len {
+            self.tree[i] = self.tree[i]
+                .checked_add_signed(delta)
+                .expect("block count stays non-negative");
+            i += i & i.wrapping_neg();
+        }
+    }
+
+    fn prefix(&self, count: usize) -> usize {
+        let mut i = count.min(self.len);
+        let mut sum = 0usize;
+        while i > 0 {
+            sum += self.tree[i];
+            i -= i & i.wrapping_neg();
+        }
+        sum
+    }
+
+    /// Largest `k` in `0..=len` with `prefix(k) <= value`.
+    fn prefix_le(&self, value: usize) -> usize {
+        if self.len == 0 {
+            return 0;
+        }
+        let mut index = 0usize;
+        let mut accumulated = 0usize;
+        let mut bit = 1usize << (usize::BITS - 1 - self.len.leading_zeros());
+        while bit > 0 {
+            let next = index + bit;
+            if next <= self.len {
+                let next_sum = accumulated + self.tree[next];
+                if next_sum <= value {
+                    index = next;
+                    accumulated = next_sum;
+                }
+            }
+            bit >>= 1;
+        }
+        index
+    }
+}
+
+/// Suffix range shifts keyed by block position: `add(index, delta)` shifts
+/// every slot at position `>= index` by `delta` without touching them, and
+/// `shift_at(position)` returns the accumulated delta.
+///
+/// Same-count edits add one byte/char delta to the untouched suffix instead of
+/// rewriting every trailing slot's source range. Structural edits materialize
+/// the shifts (they already rewrite the slot vector) and reset the tree.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct RangeShifts {
+    len: usize,
+    tree: Vec<isize>,
+    nonzero: bool,
+}
+
+impl RangeShifts {
+    fn resize(&mut self, len: usize) {
+        self.len = len;
+        self.tree.clear();
+        self.nonzero = false;
+    }
+
+    fn is_zero(&self) -> bool {
+        !self.nonzero
+    }
+
+    fn add(&mut self, index: usize, delta: isize) {
+        if index >= self.len || delta == 0 {
+            return;
+        }
+        if self.tree.len() != self.len + 1 {
+            self.tree.clear();
+            self.tree.resize(self.len + 1, 0);
+        }
+        self.nonzero = true;
+        let mut i = index + 1;
+        while i <= self.len {
+            self.tree[i] = self.tree[i].saturating_add(delta);
+            i += i & i.wrapping_neg();
+        }
+    }
+
+    fn shift_at(&self, position: usize) -> isize {
+        if self.tree.is_empty() {
+            return 0;
+        }
+        let mut i = position.saturating_add(1).min(self.len);
+        let mut sum = 0isize;
+        while i > 0 {
+            sum = sum.saturating_add(self.tree[i]);
+            i -= i & i.wrapping_neg();
+        }
+        sum
+    }
+
+    /// Cancel the accumulated shift at exactly `position`, leaving every other
+    /// position's shift unchanged. A rewritten slot then stores its absolute
+    /// range and the tree's shift there is zero, so the stored range can never
+    /// saturate against a positive shift.
+    fn reset_at(&mut self, position: usize) {
+        let shift = self.shift_at(position);
+        if shift != 0 {
+            self.add(position, -shift);
+            self.add(position + 1, shift);
+        }
+    }
+
+    /// Write `prefix(1), prefix(2), ..., prefix(len)` into `out` in `O(n)`.
+    fn prefixes(&self, out: &mut Vec<isize>) {
+        out.clear();
+        out.push(0);
+        for i in 1..=self.len {
+            let low = i & i.wrapping_neg();
+            out.push(out[i - low].saturating_add(self.tree[i]));
+        }
+    }
+
+    fn memory_bytes(&self) -> usize {
+        self.tree.capacity() * std::mem::size_of::<isize>()
+    }
+}
+
+fn shifted_range(range: &Range<usize>, delta: isize) -> Range<usize> {
+    if delta == 0 {
+        return range.clone();
+    }
+    range.start.saturating_add_signed(delta)..range.end.saturating_add_signed(delta)
+}
+
 /// Incremental layout over a [`BlockIndex`].
 ///
 /// Build with [`new`](Self::new), then call [`sync`](Self::sync) after every
@@ -593,12 +771,14 @@ pub struct LayoutEngine<M: TextMetrics = MockMetrics> {
     inset_dirty: bool,
     slots: Vec<BlockSlot>,
     heights: BlockHeights,
-    /// Block start line indices; `line_starts[block]` is the first flat line,
-    /// `line_starts[block_count]` the line count.
-    line_starts: Vec<usize>,
-    /// Block start display offsets; `display_starts[block_count]` is the
-    /// document display length.
-    display_starts: Vec<usize>,
+    /// Per-block visual line counts as a prefix Fenwick tree.
+    line_counts: BlockCounts,
+    /// Per-block display-unit counts as a prefix Fenwick tree.
+    display_counts: BlockCounts,
+    /// Lazy byte shifts for suffix block source ranges.
+    source_shifts: RangeShifts,
+    /// Lazy char shifts for suffix block char ranges.
+    char_shifts: RangeShifts,
     definitions_stamp: u64,
     /// Context fold the retained map was last reconciled against (see
     /// [`definition_context_stamp`]).
@@ -628,6 +808,7 @@ pub struct LayoutEngine<M: TextMetrics = MockMetrics> {
     scratch_heights: Vec<f64>,
     scratch_candidates: Vec<Option<usize>>,
     scratch_flags: Vec<bool>,
+    scratch_shifts: Vec<isize>,
 }
 
 impl<M: TextMetrics> std::fmt::Debug for LayoutEngine<M> {
@@ -681,8 +862,10 @@ impl<M: TextMetrics> LayoutEngine<M> {
             inset_dirty: false,
             slots: Vec::new(),
             heights: BlockHeights::default(),
-            line_starts: vec![0],
-            display_starts: vec![0],
+            line_counts: BlockCounts::default(),
+            display_counts: BlockCounts::default(),
+            source_shifts: RangeShifts::default(),
+            char_shifts: RangeShifts::default(),
             definitions_stamp,
             definitions_context,
             definitions,
@@ -699,6 +882,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
             scratch_heights: Vec::new(),
             scratch_candidates: Vec::new(),
             scratch_flags: Vec::new(),
+            scratch_shifts: Vec::new(),
         };
         engine.sync(index, width, Reveal::NONE);
         engine
@@ -763,7 +947,61 @@ impl<M: TextMetrics> LayoutEngine<M> {
 
     /// Number of visual lines currently laid out.
     pub fn line_count(&self) -> usize {
-        self.line_starts.last().copied().unwrap_or(0)
+        self.line_counts.total()
+    }
+
+    /// Current absolute byte range of block `position` (stored base plus any
+    /// lazy suffix shift).
+    fn source_range(&self, position: usize) -> Range<usize> {
+        let slot = &self.slots[position];
+        shifted_range(&slot.source, self.source_shifts.shift_at(position))
+    }
+
+    /// Current absolute char range of block `position`.
+    fn char_range(&self, position: usize) -> Range<usize> {
+        let slot = &self.slots[position];
+        shifted_range(&slot.char_range, self.char_shifts.shift_at(position))
+    }
+
+    /// Fold every lazy suffix shift into the slots and reset the trees.
+    ///
+    /// Only structural edits or the general sync path call this: same-count
+    /// edits keep the shifts lazy.
+    fn materialize_ranges(&mut self) {
+        if self.source_shifts.is_zero() && self.char_shifts.is_zero() {
+            return;
+        }
+        let len = self.slots.len();
+        let mut shifts = std::mem::take(&mut self.scratch_shifts);
+        if !self.source_shifts.is_zero() {
+            self.source_shifts.prefixes(&mut shifts);
+            for (position, slot) in self.slots.iter_mut().enumerate() {
+                let delta = shifts.get(position + 1).copied().unwrap_or(0);
+                if delta != 0 {
+                    slot.source = shifted_range(&slot.source, delta);
+                }
+            }
+        }
+        if !self.char_shifts.is_zero() {
+            self.char_shifts.prefixes(&mut shifts);
+            for (position, slot) in self.slots.iter_mut().enumerate() {
+                let delta = shifts.get(position + 1).copied().unwrap_or(0);
+                if delta != 0 {
+                    slot.char_range = shifted_range(&slot.char_range, delta);
+                }
+            }
+        }
+        self.scratch_shifts = shifts;
+        self.source_shifts.resize(len);
+        self.char_shifts.resize(len);
+    }
+
+    /// Rebuild both count Fenwick trees from the current slots.
+    fn rebuild_counts(&mut self) {
+        self.line_counts
+            .rebuild(self.slots.iter().map(|slot| slot.lines.len()));
+        self.display_counts
+            .rebuild(self.slots.iter().map(|slot| slot.map.display_len()));
     }
 
     /// Total height in pixels.
@@ -809,12 +1047,14 @@ impl<M: TextMetrics> LayoutEngine<M> {
         }
         stats.heights = self.heights.values.capacity() * std::mem::size_of::<f64>()
             + self.heights.tree.capacity() * std::mem::size_of::<f64>();
-        stats.line_starts = self.line_starts.capacity() * std::mem::size_of::<usize>();
-        stats.display_starts = self.display_starts.capacity() * std::mem::size_of::<usize>();
+        stats.line_starts = self.line_counts.tree.capacity() * std::mem::size_of::<usize>();
+        stats.display_starts = self.display_counts.tree.capacity() * std::mem::size_of::<usize>();
+        stats.shifts = self.source_shifts.memory_bytes() + self.char_shifts.memory_bytes();
         stats.scratch = self.scratch_old.capacity() * std::mem::size_of::<Option<BlockSlot>>()
             + self.scratch_heights.capacity() * std::mem::size_of::<f64>()
             + self.scratch_candidates.capacity() * std::mem::size_of::<Option<usize>>()
-            + self.scratch_flags.capacity() * std::mem::size_of::<bool>();
+            + self.scratch_flags.capacity() * std::mem::size_of::<bool>()
+            + self.scratch_shifts.capacity() * std::mem::size_of::<isize>();
         stats.inline_cache_entries = self.inline_cache.len();
         stats.definitions = self.definitions.heap_bytes();
         stats.definition_span_count = self.definitions.spans().len();
@@ -866,7 +1106,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
             .min(slot.lines.len() - 1);
         Some(AnchorPosition {
             block,
-            line: self.line_starts[block] + line,
+            line: self.line_counts.prefix(block) + line,
             y: (self.heights.prefix(block) + slot.lines[line].y) as f32,
             offset: anchor.offset,
         })
@@ -951,6 +1191,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
         let text_chars = index.text_buffer().len_chars();
         let text_bytes = index.text_buffer().len_bytes();
         let byte_delta = text_bytes as isize - self.text_bytes as isize;
+        let char_delta = text_chars as isize - self.text_chars as isize;
         if range.start > range.end || range.end > new_len || new_len - range.end > old_len {
             return None;
         }
@@ -1062,6 +1303,14 @@ impl<M: TextMetrics> LayoutEngine<M> {
             window_end = new_len;
         }
 
+        // Fold lazy suffix shifts into the slots before the audits and the
+        // window rewrite: the suffix logic below applies the new edit's delta
+        // eagerly when the block count changes, and the overlap audit adds the
+        // edit delta to the slot's current pre-edit range.
+        if shift != 0 {
+            self.materialize_ranges();
+        }
+
         // The overlap key is block-relative, so a uniform shift preserves it -
         // but a span can move relative to a block (a caller's rebased map, an
         // edit between the two) while the position-free stamp stays equal.
@@ -1095,9 +1344,9 @@ impl<M: TextMetrics> LayoutEngine<M> {
                     } else {
                         byte_delta
                     };
-                    let source = &self.slots[old].source;
-                    let start = source.start.checked_add_signed(delta);
-                    let end = source.end.checked_add_signed(delta);
+                    let stored = self.source_range(old);
+                    let start = stored.start.checked_add_signed(delta);
+                    let end = stored.end.checked_add_signed(delta);
                     let source = match (start, end) {
                         (Some(start), Some(end)) => start..end,
                         _ => {
@@ -1119,9 +1368,14 @@ impl<M: TextMetrics> LayoutEngine<M> {
             window_end = new_len;
         }
 
-        // Caret and reveal-key blocks cannot be reused without re-keying.
+        // Caret and reveal-key blocks outside the edit window cannot be
+        // reused without re-keying, but merging them into the contiguous
+        // reparse window would make a click far from the edit O(span). Collect
+        // them as point fixes processed after the window instead.
         let initial_window_start = window_start;
         let initial_suffix_start = old_suffix_start;
+        let old_revealed = std::mem::take(&mut self.revealed);
+        let mut reveal_extra: Vec<usize> = Vec::new();
         if new_len > 0 {
             for caret in [old_reveal.caret, reveal.caret].into_iter().flatten() {
                 let char_offset = text_buffer.byte_to_char(caret.min(text_bytes));
@@ -1129,11 +1383,12 @@ impl<M: TextMetrics> LayoutEngine<M> {
                     .partition_point(|block| block.range.start <= char_offset)
                     .saturating_sub(1)
                     .min(new_len - 1);
-                window_start = window_start.min(position.saturating_sub(1));
-                window_end = window_end.max((position + 2).min(new_len));
+                for extra in position.saturating_sub(1)..=(position + 1).min(new_len - 1) {
+                    reveal_extra.push(extra);
+                }
             }
         }
-        for &position in &self.revealed {
+        for &position in &old_revealed {
             let mapped = if position < initial_window_start {
                 Some(position)
             } else if position >= initial_suffix_start {
@@ -1142,10 +1397,13 @@ impl<M: TextMetrics> LayoutEngine<M> {
                 None
             };
             if let Some(mapped) = mapped {
-                window_start = window_start.min(mapped.saturating_sub(1));
-                window_end = window_end.max((mapped + 2).min(new_len));
+                if mapped < new_len {
+                    reveal_extra.push(mapped);
+                }
             }
         }
+        reveal_extra.sort_unstable();
+        reveal_extra.dedup();
 
         // The suffix boundary after every expansion: blocks from here on are
         // the old blocks shifted by `shift` positions and `byte_delta` bytes.
@@ -1161,12 +1419,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
         let mut next_generation = self.next_generation;
         let mut inline_cache = std::mem::take(&mut self.inline_cache);
         let mut inserted_slots: Vec<BlockSlot> = Vec::new();
-        let mut revealed = std::mem::take(&mut self.revealed);
-        revealed.retain(|&position| position < window_start);
-        let mut first_dirty: Option<usize> = None;
-        let mut line_delta: isize = 0;
-        let mut display_delta: isize = 0;
-        let mut dirty_count = 0usize;
+        let mut revealed: Vec<usize> = Vec::new();
 
         // Positions that exist in both the old and new document. The old slot
         // sitting at the same position is only reused when it is the same
@@ -1178,6 +1431,8 @@ impl<M: TextMetrics> LayoutEngine<M> {
             let source = index
                 .block_byte_range(position)
                 .expect("an indexed block has a byte range");
+            let source_shift = self.source_shifts.shift_at(position);
+            let char_shift = self.char_shifts.shift_at(position);
             let key = reveal_key(&source, text_bytes, reveal);
             let same_content = {
                 let slot = &self.slots[position];
@@ -1198,8 +1453,14 @@ impl<M: TextMetrics> LayoutEngine<M> {
                     && slot.containers.as_slice() == block.container_path()
             };
             if key_matches {
+                if source_shift != 0 {
+                    self.source_shifts.reset_at(position);
+                }
+                if char_shift != 0 {
+                    self.char_shifts.reset_at(position);
+                }
                 let slot = &mut self.slots[position];
-                slot.source = source;
+                slot.source = source.clone();
                 slot.char_range = block.range.clone();
                 slot.reveal_key = key;
                 slot.definitions_stamp = definitions_stamp;
@@ -1233,8 +1494,8 @@ impl<M: TextMetrics> LayoutEngine<M> {
                     &mut next_generation,
                     stats,
                 );
-                line_delta += new_slot.lines.len() as isize - old_lines as isize;
-                display_delta += new_slot.map.display_len() as isize - old_display as isize;
+                let line_delta = new_slot.lines.len() as isize - old_lines as isize;
+                let display_delta = new_slot.map.display_len() as isize - old_display as isize;
                 if shift == 0 && self.heights.value(position) != new_slot.height {
                     self.heights.update(position, new_slot.height);
                     stats.summary_updates += 1;
@@ -1243,8 +1504,18 @@ impl<M: TextMetrics> LayoutEngine<M> {
                     revealed.push(position);
                 }
                 self.slots[position] = new_slot;
-                first_dirty.get_or_insert(position);
-                dirty_count += 1;
+                if source_shift != 0 {
+                    self.source_shifts.reset_at(position);
+                }
+                if char_shift != 0 {
+                    self.char_shifts.reset_at(position);
+                }
+                self.slots[position].source = source;
+                self.slots[position].char_range = block.range.clone();
+                if shift == 0 {
+                    self.line_counts.add(position, line_delta);
+                    self.display_counts.add(position, display_delta);
+                }
             }
         }
 
@@ -1277,8 +1548,6 @@ impl<M: TextMetrics> LayoutEngine<M> {
                 revealed.push(position);
             }
             inserted_slots.push(new_slot);
-            first_dirty.get_or_insert(position);
-            dirty_count += 1;
         }
 
         if shift != 0 {
@@ -1295,6 +1564,8 @@ impl<M: TextMetrics> LayoutEngine<M> {
             self.slots.truncate(suffix_new);
             self.slots.append(&mut inserted_slots);
             self.slots.extend(suffix_slots);
+            self.source_shifts.resize(new_len);
+            self.char_shifts.resize(new_len);
         }
 
         // The suffix is the old layout shifted: content unchanged, source
@@ -1302,37 +1573,107 @@ impl<M: TextMetrics> LayoutEngine<M> {
         // embeds the caret's local position, so a caret that moved relative to
         // the block is re-keyed (and, if it really changed, rebuilt below - a
         // safety net, since the caret blocks were expanded into the window).
-        let mut stale_reveal: Vec<usize> = Vec::new();
-        for (position, block) in blocks.iter().enumerate().take(new_len).skip(suffix_new) {
-            let slot = &mut self.slots[position];
-            debug_assert_eq!(slot.id, block.id, "the kept suffix stays aligned");
-            if byte_delta != 0 {
-                let start = slot.source.start.checked_add_signed(byte_delta);
-                let end = slot.source.end.checked_add_signed(byte_delta);
-                slot.source = match (start, end) {
-                    (Some(start), Some(end)) => start..end,
-                    _ => index
-                        .block_byte_range(position)
-                        .expect("an indexed block has a byte range"),
-                };
+        // A same-count edit records the suffix shifts in the lazy trees
+        // instead and point-fixes any reveal-keyed suffix block afterwards.
+        if shift != 0 {
+            let mut stale_reveal: Vec<usize> = Vec::new();
+            for (position, block) in blocks.iter().enumerate().take(new_len).skip(suffix_new) {
+                let slot = &mut self.slots[position];
+                debug_assert_eq!(slot.id, block.id, "the kept suffix stays aligned");
+                if byte_delta != 0 {
+                    let start = slot.source.start.checked_add_signed(byte_delta);
+                    let end = slot.source.end.checked_add_signed(byte_delta);
+                    slot.source = match (start, end) {
+                        (Some(start), Some(end)) => start..end,
+                        _ => index
+                            .block_byte_range(position)
+                            .expect("an indexed block has a byte range"),
+                    };
+                }
+                slot.char_range = block.range.clone();
+                if reveal_key(&slot.source, text_bytes, reveal) != slot.reveal_key {
+                    stale_reveal.push(position);
+                } else if slot.reveal_key.is_some() {
+                    revealed.push(position);
+                }
             }
-            slot.char_range = block.range.clone();
-            if reveal_key(&slot.source, text_bytes, reveal) != slot.reveal_key {
-                stale_reveal.push(position);
-            } else if slot.reveal_key.is_some() {
-                revealed.push(position);
+            for position in stale_reveal {
+                let source = self.slots[position].source.clone();
+                let key = reveal_key(&source, text_bytes, reveal);
+                let old_lines = self.slots[position].lines.len();
+                let affects = self.slots[position].affects_definitions;
+                let overlap = self.slots[position].definition_overlap;
+                stats.blocks_rebuilt += 1;
+                stats.lines_removed += old_lines;
+                let new_slot = build_slot(
+                    &mut inline_cache,
+                    index,
+                    position,
+                    &source,
+                    if key.is_some() { reveal } else { Reveal::NONE },
+                    key,
+                    definitions_stamp,
+                    affects,
+                    overlap,
+                    &self.definitions,
+                    &self.metrics,
+                    wrap_width,
+                    &mut next_generation,
+                    stats,
+                );
+                if key.is_some() {
+                    revealed.push(position);
+                }
+                self.slots[position] = new_slot;
+            }
+        } else {
+            if byte_delta != 0 {
+                self.source_shifts.add(suffix_new, byte_delta);
+            }
+            if char_delta != 0 {
+                self.char_shifts.add(suffix_new, char_delta);
             }
         }
-        for position in stale_reveal {
-            let source = self.slots[position].source.clone();
+
+        // Point-fix the reveal keys outside the contiguous window. With a
+        // structural edit every block from the window start on is already
+        // re-keyed by the window and suffix passes; with a same-count edit
+        // both the prefix before the window and the lazily shifted suffix are
+        // untouched except for these few caret-adjacent blocks.
+        for position in reveal_extra {
+            if position >= window_start && position < suffix_new {
+                continue;
+            }
+            if shift != 0 && position >= window_start {
+                continue;
+            }
+            let block = &blocks[position];
+            let source = index
+                .block_byte_range(position)
+                .expect("an indexed block has a byte range");
             let key = reveal_key(&source, text_bytes, reveal);
-            let old_lines = self.slots[position].lines.len();
-            let old_display = self.slots[position].map.display_len();
-            let affects = self.slots[position].affects_definitions;
-            let overlap = self.slots[position].definition_overlap;
+            let slot = &self.slots[position];
+            if slot.reveal_key == key {
+                if key.is_some() {
+                    revealed.push(position);
+                }
+                continue;
+            }
+            let old_lines = slot.lines.len();
+            let old_display = slot.map.display_len();
+            let affects = slot.affects_definitions;
+            let overlap = slot.definition_overlap;
+            let source_shift = self.source_shifts.shift_at(position);
+            let char_shift = self.char_shifts.shift_at(position);
+            if source_shift != 0 {
+                self.source_shifts.reset_at(position);
+            }
+            if char_shift != 0 {
+                self.char_shifts.reset_at(position);
+            }
             stats.blocks_rebuilt += 1;
             stats.lines_removed += old_lines;
-            let new_slot = build_slot(
+            let mut new_slot = build_slot(
                 &mut inline_cache,
                 index,
                 position,
@@ -1348,51 +1689,39 @@ impl<M: TextMetrics> LayoutEngine<M> {
                 &mut next_generation,
                 stats,
             );
-            line_delta += new_slot.lines.len() as isize - old_lines as isize;
-            display_delta += new_slot.map.display_len() as isize - old_display as isize;
+            new_slot.source = source;
+            new_slot.char_range = block.range.clone();
+            let line_delta = new_slot.lines.len() as isize - old_lines as isize;
+            let display_delta = new_slot.map.display_len() as isize - old_display as isize;
             if shift == 0 {
-                self.heights.update(position, new_slot.height);
-                stats.summary_updates += 1;
+                if self.heights.value(position) != new_slot.height {
+                    self.heights.update(position, new_slot.height);
+                    stats.summary_updates += 1;
+                }
+                if line_delta != 0 {
+                    self.line_counts.add(position, line_delta);
+                }
+                if display_delta != 0 {
+                    self.display_counts.add(position, display_delta);
+                }
             }
             if key.is_some() {
                 revealed.push(position);
             }
             self.slots[position] = new_slot;
-            first_dirty = Some(first_dirty.map_or(position, |first| first.min(position)));
-            dirty_count += 1;
         }
+        revealed.sort_unstable();
+        revealed.dedup();
 
         self.next_generation = next_generation;
         self.inline_cache = inline_cache;
         self.revealed = revealed;
 
-        // Prefix arrays: wherever a block's line or display count moved, the
-        // tail is re-derived; a shifted tail needs it from the window on.
         if shift != 0 {
-            self.line_starts.resize(new_len + 1, 0);
-            self.display_starts.resize(new_len + 1, 0);
-        }
-        let first = if shift != 0 {
-            Some(first_dirty.unwrap_or(window_start).min(window_start))
-        } else {
-            first_dirty
-        };
-        if let Some(first) =
-            first.filter(|_| shift != 0 || line_delta != 0 || display_delta != 0 || dirty_count > 1)
-        {
-            let mut lines = self.line_starts[first];
-            let mut display = self.display_starts[first];
-            for position in first..new_len {
-                lines += self.slots[position].lines.len();
-                self.line_starts[position + 1] = lines;
-                display += self.slots[position].map.display_len();
-                self.display_starts[position + 1] = display;
-            }
-        }
-
-        if shift != 0 {
-            // One full pass over the shifted heights is cheaper than moving
-            // the Fenwick tree entry by entry.
+            // Structural edit: the block count changed, so rebuild the prefix
+            // indexes and heights from the slots (the slot vector itself was
+            // already rewritten).
+            self.rebuild_counts();
             self.scratch_heights.clear();
             self.scratch_heights
                 .extend(self.slots.iter().map(|slot| slot.height));
@@ -1401,6 +1730,9 @@ impl<M: TextMetrics> LayoutEngine<M> {
             self.scratch_heights = heights;
             stats.summary_rebuilt = true;
             stats.blocks_moved += new_len - suffix_new;
+        } else {
+            debug_assert_eq!(self.source_shifts.len, new_len);
+            debug_assert_eq!(self.char_shifts.len, new_len);
         }
 
         stats.lines_reused = stats.lines_before - stats.lines_removed;
@@ -1419,14 +1751,25 @@ impl<M: TextMetrics> LayoutEngine<M> {
             .iter()
             .zip(blocks)
             .enumerate()
-            .find(|(_, (slot, block))| slot.id != block.id || slot.char_range != block.range)
+            .find(|&(position, (slot, block))| {
+                slot.id != block.id || self.char_range(position) != block.range
+            })
             .map(|(position, (slot, block))| (position, slot, block))
         {
             panic!(
                 "every slot matches its block after the bounded sync: position {position} \
-                 slot id {} range {:?}, block id {} range {:?}; window {window_start}..{window_end} \
+                 slot id {} base source {:?} base char {:?} source_shift {} char_shift {} \
+                 absolute source {:?} char {:?}, block id {} range {:?}; window {window_start}..{window_end} \
                  suffix {suffix_new}/{suffix_old} shift {shift}",
-                slot.id, slot.char_range, block.id, block.range
+                slot.id,
+                slot.source,
+                slot.char_range,
+                self.source_shifts.shift_at(position),
+                self.char_shifts.shift_at(position),
+                self.source_range(position),
+                self.char_range(position),
+                block.id,
+                block.range
             );
         }
         debug_assert_eq!(
@@ -1435,7 +1778,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
             "line accounting before"
         );
         debug_assert_eq!(
-            self.line_starts.last().copied().unwrap_or(0),
+            self.line_counts.total(),
             stats.lines_after,
             "line prefix matches the slots"
         );
@@ -1496,11 +1839,12 @@ impl<M: TextMetrics> LayoutEngine<M> {
         let mut inline_cache = std::mem::take(&mut self.inline_cache);
         let mut revealed = std::mem::take(&mut self.revealed);
         revealed.retain(|&position| position < window_start);
-        let mut first_dirty: Option<usize> = None;
-        let mut line_delta: isize = 0;
-        let mut display_delta: isize = 0;
-        let mut dirty_count = 0usize;
-        for position in window_start..window_end {
+        for (position, block) in blocks
+            .iter()
+            .enumerate()
+            .take(window_end)
+            .skip(window_start)
+        {
             let source = index
                 .block_byte_range(position)
                 .expect("an indexed block has a byte range");
@@ -1518,7 +1862,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
             let definitions_stamp = self.slots[position].definitions_stamp;
             stats.blocks_rebuilt += 1;
             stats.lines_removed += old_lines;
-            let new_slot = build_slot(
+            let mut new_slot = build_slot(
                 &mut inline_cache,
                 index,
                 position,
@@ -1534,39 +1878,34 @@ impl<M: TextMetrics> LayoutEngine<M> {
                 &mut next_generation,
                 stats,
             );
-            line_delta += new_slot.lines.len() as isize - old_lines as isize;
-            display_delta += new_slot.map.display_len() as isize - old_display as isize;
+            let line_delta = new_slot.lines.len() as isize - old_lines as isize;
+            let display_delta = new_slot.map.display_len() as isize - old_display as isize;
+            self.source_shifts.reset_at(position);
+            self.char_shifts.reset_at(position);
+            new_slot.source = source;
+            new_slot.char_range = block.range.clone();
             if self.slots[position].height != new_slot.height {
                 self.heights.update(position, new_slot.height);
                 stats.summary_updates += 1;
             }
+            if line_delta != 0 {
+                self.line_counts.add(position, line_delta);
+            }
+            if display_delta != 0 {
+                self.display_counts.add(position, display_delta);
+            }
             self.slots[position] = new_slot;
-            first_dirty.get_or_insert(position);
-            dirty_count += 1;
         }
         self.next_generation = next_generation;
         self.inline_cache = inline_cache;
         self.revealed = revealed;
 
-        // Where a block's line or display count moved, re-derive the tail.
-        if let Some(first) =
-            first_dirty.filter(|_| line_delta != 0 || display_delta != 0 || dirty_count > 1)
-        {
-            let mut lines = self.line_starts[first];
-            let mut display = self.display_starts[first];
-            for position in first..new_len {
-                lines += self.slots[position].lines.len();
-                self.line_starts[position + 1] = lines;
-                display += self.slots[position].map.display_len();
-                self.display_starts[position + 1] = display;
-            }
-        }
         stats.blocks_reused = new_len - stats.blocks_rebuilt;
         stats.lines_reused = stats.lines_before - stats.lines_removed;
         stats.lines_after = stats.lines_reused + stats.lines_inserted;
         stats.bounded_window = Some(window_start..window_end);
         debug_assert_eq!(
-            self.line_starts.last().copied().unwrap_or(0),
+            self.line_counts.total(),
             stats.lines_after,
             "line prefix matches the slots"
         );
@@ -1698,6 +2037,9 @@ impl<M: TextMetrics> LayoutEngine<M> {
             return stats;
         }
 
+        // The general path reads and rewrites slot ranges eagerly; fold any
+        // lazy suffix shifts in first.
+        self.materialize_ranges();
         let old_len = self.slots.len();
 
         // Common prefix/suffix by id: local edits leave almost everything
@@ -1928,13 +2270,6 @@ impl<M: TextMetrics> LayoutEngine<M> {
             }
 
             let mut next_generation = self.next_generation;
-            let mut first_dirty: Option<usize> = None;
-            // One changed block whose line and display counts did not move
-            // leaves both prefix arrays untouched; anything else re-derives
-            // the tail from the first change.
-            let mut line_delta: isize = 0;
-            let mut display_delta: isize = 0;
-            let mut dirty_count = 0usize;
             for (position, block) in new_blocks
                 .iter()
                 .enumerate()
@@ -2018,12 +2353,12 @@ impl<M: TextMetrics> LayoutEngine<M> {
                     slot.definitions_stamp = definitions_stamp;
                     slot.definition_overlap = overlap;
                     stats.lines_inserted += slot.lines.len();
-                    line_delta += slot.lines.len() as isize - lines_before as isize;
+                    let lines_after = slot.lines.len();
                     let height = slot.height;
+                    self.line_counts
+                        .add(position, lines_after as isize - lines_before as isize);
                     self.heights.update(position, height);
                     stats.summary_updates += 1;
-                    first_dirty.get_or_insert(position);
-                    dirty_count += 1;
                 } else {
                     stats.blocks_rebuilt += 1;
                     let old_lines = self.slots[position].lines.len();
@@ -2049,28 +2384,20 @@ impl<M: TextMetrics> LayoutEngine<M> {
                         &mut next_generation,
                         &mut stats,
                     );
-                    line_delta += new_slot.lines.len() as isize - old_lines as isize;
-                    display_delta += new_slot.map.display_len() as isize - old_display as isize;
+                    let line_delta = new_slot.lines.len() as isize - old_lines as isize;
+                    let display_delta = new_slot.map.display_len() as isize - old_display as isize;
+                    if line_delta != 0 {
+                        self.line_counts.add(position, line_delta);
+                    }
+                    if display_delta != 0 {
+                        self.display_counts.add(position, display_delta);
+                    }
                     self.heights.update(position, new_slot.height);
                     stats.summary_updates += 1;
                     self.slots[position] = new_slot;
-                    first_dirty.get_or_insert(position);
-                    dirty_count += 1;
                 }
             }
             self.next_generation = next_generation;
-            if let Some(first) =
-                first_dirty.filter(|_| line_delta != 0 || display_delta != 0 || dirty_count > 1)
-            {
-                let mut lines = self.line_starts[first];
-                let mut display = self.display_starts[first];
-                for position in first..new_len {
-                    lines += self.slots[position].lines.len();
-                    self.line_starts[position + 1] = lines;
-                    display += self.slots[position].map.display_len();
-                    self.display_starts[position + 1] = display;
-                }
-            }
             // Re-record the blocks carrying a reveal key: every stale one was
             // in the window, so the window is the complete new set.
             self.revealed.clear();
@@ -2093,8 +2420,9 @@ impl<M: TextMetrics> LayoutEngine<M> {
             debug_assert!(
                 self.slots
                     .iter()
+                    .enumerate()
                     .zip(new_blocks)
-                    .all(|(slot, block)| slot.char_range == block.range),
+                    .all(|((position, _), block)| self.char_range(position) == block.range),
                 "every slot range matches its block after sync"
             );
             debug_assert_eq!(
@@ -2103,7 +2431,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                 "line accounting before"
             );
             debug_assert_eq!(
-                self.line_starts.last().copied().unwrap_or(0),
+                self.line_counts.total(),
                 stats.lines_after,
                 "line prefix matches the slots"
             );
@@ -2337,16 +2665,9 @@ impl<M: TextMetrics> LayoutEngine<M> {
             "line accounting after"
         );
 
-        self.line_starts.clear();
-        self.line_starts.push(0);
-        self.display_starts.clear();
-        self.display_starts.push(0);
-        for slot in &self.slots {
-            let lines = self.line_starts.last().copied().unwrap_or(0);
-            self.line_starts.push(lines + slot.lines.len());
-            let display = self.display_starts.last().copied().unwrap_or(0);
-            self.display_starts.push(display + slot.map.display_len());
-        }
+        self.rebuild_counts();
+        self.source_shifts.resize(new_len);
+        self.char_shifts.resize(new_len);
 
         if heights.len() == self.heights.len() {
             for (block, &height) in heights.iter().enumerate() {
@@ -2640,7 +2961,7 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
 
     /// Number of visual lines.
     pub fn line_count(&self) -> usize {
-        self.engine.line_starts.last().copied().unwrap_or(0)
+        self.engine.line_count()
     }
 
     /// Total height in pixels.
@@ -2666,7 +2987,7 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
 
     /// The document's absolute display range (UTF-16 units).
     pub fn display(&self) -> Range<usize> {
-        0..self.engine.display_starts.last().copied().unwrap_or(0)
+        0..self.engine.display_counts.total()
     }
 
     /// One visual line by flat index, in absolute document geometry.
@@ -2674,8 +2995,8 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         let (block, local) = self.locate(line)?;
         let slot = &self.engine.slots[block];
         let slot_line = &slot.lines[local];
-        let source_base = slot.source.start;
-        let display_base = self.engine.display_starts[block];
+        let source_base = self.engine.source_range(block).start;
+        let display_base = self.engine.display_counts.prefix(block);
         let top = self.line_top(block, local);
         let end = self.line_end(block, local);
         Some(LineBox {
@@ -2710,11 +3031,13 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
             let next = slot.lines.get(local + 1).map_or(slot.height, |line| line.y);
             height += (base + next) as f32 - top;
         }
+        let line_base = self.engine.line_counts.prefix(block);
+        let display_base = self.engine.display_counts.prefix(block);
         Some(BlockLayout {
             block,
-            source: slot.source.clone(),
-            display: self.engine.display_starts[block]..self.engine.display_starts[block + 1],
-            lines: self.engine.line_starts[block]..self.engine.line_starts[block + 1],
+            source: self.engine.source_range(block),
+            display: display_base..display_base + slot.map.display_len(),
+            lines: line_base..line_base + slot.lines.len(),
             height,
         })
     }
@@ -2788,7 +3111,7 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
 
     /// Byte range of block `block` in the document.
     pub fn block_source_range(&self, block: usize) -> Option<Range<usize>> {
-        self.engine.slots.get(block).map(|slot| slot.source.clone())
+        (block < self.engine.slots.len()).then(|| self.engine.source_range(block))
     }
 
     /// The block's base shaping style: the style of its block kind, which the
@@ -2819,10 +3142,11 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
     /// its offset conversions take and return absolute offsets.
     pub fn block_display_map(&self, block: usize) -> Option<BlockMap<'_>> {
         let slot = self.engine.slots.get(block)?;
+        let display_base = self.engine.display_counts.prefix(block);
         Some(BlockMap {
             map: &slot.map,
-            source: slot.source.clone(),
-            display: self.engine.display_starts[block]..self.engine.display_starts[block + 1],
+            source: self.engine.source_range(block),
+            display: display_base..display_base + slot.map.display_len(),
         })
     }
 
@@ -2855,8 +3179,8 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
             &atoms,
             &local_line,
             &self.engine.metrics,
-            slot.source.start,
-            self.engine.display_starts[block],
+            self.engine.source_range(block).start,
+            self.engine.display_counts.prefix(block),
         ))
     }
 
@@ -2871,12 +3195,12 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         }
         let (block, source) = self.block_for_source(source)?;
         let slot = &self.engine.slots[block];
-        let local = source - slot.source.start;
+        let local = source - self.engine.source_range(block).start;
         let position = slot
             .lines
             .iter()
             .rposition(|line| line.source.start <= local)?;
-        Some(self.engine.line_starts[block] + position)
+        Some(self.engine.line_counts.prefix(block) + position)
     }
 
     /// Flat index of the line containing display offset `display`, with the
@@ -2898,17 +3222,16 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         }
         let block = self
             .engine
-            .display_starts
-            .partition_point(|&start| start <= display)
-            .saturating_sub(1)
+            .display_counts
+            .prefix_le(display)
             .min(self.block_count() - 1);
-        let base = self.engine.display_starts[block];
+        let base = self.engine.display_counts.prefix(block);
         let slot = &self.engine.slots[block];
         let local = slot
             .lines
             .partition_point(|line| base + line.display.start <= display)
             .saturating_sub(1);
-        let mut index = self.engine.line_starts[block] + local;
+        let mut index = self.engine.line_counts.prefix(block) + local;
         if affinity == Affinity::Before {
             while index > 0 && self.line(index - 1).map(|line| line.display.end) == Some(display) {
                 index -= 1;
@@ -2922,10 +3245,11 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         let (block, source) = self.block_for_source(source)?;
         let slot = &self.engine.slots[block];
         Some(
-            self.engine.display_starts[block]
-                + slot
-                    .map
-                    .source_to_display(source - slot.source.start, Affinity::Before),
+            self.engine.display_counts.prefix(block)
+                + slot.map.source_to_display(
+                    source - self.engine.source_range(block).start,
+                    Affinity::Before,
+                ),
         )
     }
 
@@ -2942,14 +3266,14 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         }
         let (block, source) = self.block_for_source(source)?;
         let slot = &self.engine.slots[block];
-        let local_source = source - slot.source.start;
+        let local_source = source - self.engine.source_range(block).start;
         let display = slot.map.source_to_display(local_source, affinity);
         let display = slot.map.normalize_caret_position(display);
         let line_index = self.caret_line(block, local_source, affinity)?;
         let line = self.local_line(line_index)?;
         // Local line index: the slot cache is cleared on re-wrap, and the
         // stops are block-relative, so a moved slot still hits.
-        let key = line_index - self.engine.line_starts[block];
+        let key = line_index - self.engine.line_counts.prefix(block);
         let stops = crate::hit::cached_stops(
             &slot.atoms,
             &slot.map,
@@ -2988,7 +3312,7 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         } else {
             (point.x - line.x).clamp(0.0, max_x)
         };
-        let key = line_index - self.engine.line_starts[line.block];
+        let key = line_index - self.engine.line_counts.prefix(line.block);
         let stops = crate::hit::cached_stops(
             &slot.atoms,
             &slot.map,
@@ -3001,7 +3325,10 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         )?;
         let display = stops.nearest_display(x, affinity)?;
         let source = slot.map.display_to_source_with(display, affinity);
-        Some(source.clamp(line.source.start, line.source.end) + slot.source.start)
+        Some(
+            source.clamp(line.source.start, line.source.end)
+                + self.engine.source_range(line.block).start,
+        )
     }
 
     /// Rebuild generation of block `block` (see
@@ -3012,32 +3339,39 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
 
     /// Block containing `source`, with the offset clamped into it.
     fn block_for_source(&self, source: usize) -> Option<(usize, usize)> {
-        if self.engine.slots.is_empty() {
+        let len = self.engine.slots.len();
+        if len == 0 {
             return None;
         }
-        let index = self
-            .engine
-            .slots
-            .partition_point(|slot| slot.source.start <= source)
-            .saturating_sub(1)
-            .min(self.engine.slots.len() - 1);
-        let slot = &self.engine.slots[index];
-        Some((index, source.clamp(slot.source.start, slot.source.end)))
+        // The lazy suffix shifts make the stored base starts non-monotonic;
+        // query the effective starts (O(log^2 n), still tiny next to a walk).
+        let mut low = 0usize;
+        let mut high = len;
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if self.engine.source_range(mid).start <= source {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        let index = low.saturating_sub(1).min(len - 1);
+        let range = self.engine.source_range(index);
+        Some((index, source.clamp(range.start, range.end)))
     }
 
     /// Visual line owning `source` (block-relative) inside `block`.
     fn caret_line(&self, block: usize, source: usize, affinity: Affinity) -> Option<usize> {
         let position =
             crate::hit::caret_line_among(&self.engine.slots[block].lines, source, affinity)?;
-        Some(self.engine.line_starts[block] + position)
+        Some(self.engine.line_counts.prefix(block) + position)
     }
 
     /// One line with source and display ranges rebased to the block.
     fn local_line(&self, line: usize) -> Option<LineBox> {
         let (block, local) = self.locate(line)?;
-        let slot = &self.engine.slots[block];
-        let source_base = slot.source.start;
-        let display_base = self.engine.display_starts[block];
+        let source_base = self.engine.source_range(block).start;
+        let display_base = self.engine.display_counts.prefix(block);
         let absolute = self.line(line)?;
         Some(LineBox {
             block,
@@ -3061,12 +3395,8 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         if line >= self.line_count() {
             return None;
         }
-        let block = self
-            .engine
-            .line_starts
-            .partition_point(|&start| start <= line)
-            .saturating_sub(1);
-        Some((block, line - self.engine.line_starts[block]))
+        let block = self.engine.line_counts.prefix_le(line);
+        Some((block, line - self.engine.line_counts.prefix(block)))
     }
 
     fn block_prefix(&self, block: usize) -> f64 {
@@ -3102,7 +3432,7 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
                 break;
             }
         }
-        self.engine.line_starts[block] + last
+        self.engine.line_counts.prefix(block) + last
     }
 
     /// Number of lines `k` with `f32(top(k)) < y`: the largest such `k`.
@@ -3124,7 +3454,7 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
                 break;
             }
         }
-        self.engine.line_starts[block] + last
+        self.engine.line_counts.prefix(block) + last
     }
 
     fn lines_before(&self, y: f32) -> usize {

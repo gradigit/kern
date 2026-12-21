@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-22] perf | KU-win-050 lazy suffix shifts and Fenwick prefix counts
+- `LayoutEngine` no longer rewrites trailing slot ranges or flat line/display prefix arrays on same-count edits: `RangeShifts` Fenwick suffix-add trees record the delta lazily and `BlockCounts` Fenwick trees update one block in O(log n); caret/revealed blocks outside the reparse window are point-fixed. `RangeShifts::reset_at` cancels a slot's local shift before storing an absolute range (fixes a saturation bug at position 0 exposed by the randomized undo/redo suite). `shell-bench` command_mix p50 at 37.9 MB: 1,257 -> 207.311 ms; `command-bench` mixed 4,380 commands/s. 32 incremental layout tests pass.
+
 ## [2026-12-17] perf | KU-win-049 per-event attribution of the command mix
 - `shell-bench` now times each event class of its command mix. At 37.9 MB (20 steps, first run): text 205, backspace 272, undo 185, redo 271, down 59, up 56, left/right < 1 ms. Per event that is 10-16 ms per edit while the editor command itself is ~2.3 ms, so the residual linear cost is App-level per-edit bookkeeping spread across every edit - no single dominant phase remains. Backspace/redo are worst (same-length edits: the exact dirty comparison scans 38 MB). Next target: a content digest or incremental text mirror for the dirty check.
 
