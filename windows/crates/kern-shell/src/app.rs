@@ -119,7 +119,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use kern_core::{DisplayKind, WidgetKind};
+use kern_core::{DisplayKind, TextBuffer, WidgetKind};
 use kern_layout::ShapeStyle;
 use kern_view::{
     keymap, link_url, Affinity, BlockIndex, Caret, Command, Composition, CopyFlavor, EditOutcome,
@@ -690,7 +690,11 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
     /// The repair warning was already shown for this open.
     repair_warned: bool,
     /// The document text at the last confirmed save (the save point).
-    saved_text: String,
+    ///
+    /// A rope snapshot shares its untouched chunks with the live buffer, so
+    /// the exact dirty comparison after a cancelled edit stays local instead
+    /// of rescanning the document.
+    saved_text: TextBuffer,
     /// What a save requested from a prompt does once it confirms: close the
     /// window or start a new document. `None` when no prompt is waiting.
     after_save: Option<AfterSave>,
@@ -992,6 +996,7 @@ impl<M: TextMetrics + Clone> App<M> {
         );
         let reported_title = title_for(None, false);
         let reported_scroll = Some(scroll_metrics(&state));
+        let saved_text = state.index().text_buffer().clone();
         Self {
             state,
             path: None,
@@ -1003,7 +1008,7 @@ impl<M: TextMetrics + Clone> App<M> {
             original_bytes: None,
             repaired: false,
             repair_warned: false,
-            saved_text: text.to_string(),
+            saved_text,
             after_save: None,
             generation: 0,
             prompt_generation: None,
@@ -1167,7 +1172,7 @@ impl<M: TextMetrics + Clone> App<M> {
             original.filter(|bytes| encode(&decoded.text, &decoded.meta) != *bytes);
         self.repaired = decoded.repaired;
         self.repair_warned = false;
-        self.saved_text = decoded.text;
+        self.saved_text = self.state.index().text_buffer().clone();
         self.after_save = None;
         // Any answer to a prompt about the replaced document is stale now.
         self.advance_generation();
@@ -1854,7 +1859,17 @@ impl<M: TextMetrics + Clone> App<M> {
                     let recents_before = self.config.recent_files.clone();
                     // The save point is the text the host wrote, not the text
                     // now: edits made while the write was in flight stay dirty.
-                    self.saved_text = pending.text;
+                    // When nothing changed during the write, snapshot the live
+                    // rope so later undo/redo back to the save point can prove
+                    // equality from shared chunks instead of a full scan.
+                    let current = self.state.index().text_buffer();
+                    self.saved_text = if current.len_bytes() == pending.text.len()
+                        && current.eq_str(&pending.text)
+                    {
+                        current.clone()
+                    } else {
+                        TextBuffer::from_text(&pending.text)
+                    };
                     self.error = None;
                     if !pending.passthrough {
                         // The encoding actually written becomes the file's:
@@ -3206,12 +3221,13 @@ impl<M: TextMetrics + Clone> App<M> {
     /// length, so the full text is only materialized when a comparison could
     /// actually succeed (undo to the save point, retyping deleted text).
     fn refresh_dirty(&mut self) {
-        // Exact, but never materializes the document: a rope-vs-string
-        // comparison with an early exit at the first difference. At 38 MB the
-        // old `state.text() != saved_text` allocated a full copy on every
-        // same-length edit (backspace to the save point, undo, redo).
-        self.dirty = self.state.byte_len() != self.saved_text.len()
-            || !self.state.index().text_buffer().eq_str(&self.saved_text);
+        // Exact, but never materializes the document: a rope snapshot
+        // comparison with an early exit at the first difference. When the
+        // document returns to the save point (backspace the typed char, undo)
+        // the untouched chunks are shared with the snapshot, so equality is
+        // proven from those addresses instead of rescanning all 38 MB.
+        self.dirty = self.state.byte_len() != self.saved_text.len_bytes()
+            || !self.state.index().text_buffer().eq_buffer(&self.saved_text);
     }
 
     /// Seal the undo run and request a save.
@@ -3655,7 +3671,7 @@ impl<M: TextMetrics + Clone> App<M> {
         self.original_bytes = None;
         self.repaired = false;
         self.repair_warned = false;
-        self.saved_text = String::new();
+        self.saved_text = self.state.index().text_buffer().clone();
         self.after_save = None;
         // Any answer to a prompt about the replaced document is stale now.
         self.advance_generation();

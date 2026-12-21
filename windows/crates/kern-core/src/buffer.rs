@@ -137,6 +137,53 @@ impl TextBuffer {
         true
     }
 
+    /// Whether the buffer's text is exactly the text of `other`.
+    ///
+    /// Like [`eq_str`](Self::eq_str), exact and allocation-free, but when the
+    /// two buffers are related by a snapshot (the shell's save point) their
+    /// untouched rope chunks share the same allocation. A shared chunk is
+    /// proven equal by its address, so an edit that cancels out - type a
+    /// character then backspace it, undo back to the save point - compares
+    /// only the changed chunk instead of scanning the whole document.
+    pub fn eq_buffer(&self, other: &TextBuffer) -> bool {
+        if self.len_bytes() != other.len_bytes() {
+            return false;
+        }
+        let mut left = self.rope.chunks();
+        let mut right = other.rope.chunks();
+        let mut a = left.next().unwrap_or("").as_bytes();
+        let mut b = right.next().unwrap_or("").as_bytes();
+        loop {
+            if a.is_empty() {
+                match left.next() {
+                    Some(chunk) => {
+                        a = chunk.as_bytes();
+                        continue;
+                    }
+                    // Equal byte lengths and equal bytes consumed: exhausted.
+                    None => return b.is_empty(),
+                }
+            }
+            if b.is_empty() {
+                match right.next() {
+                    Some(chunk) => {
+                        b = chunk.as_bytes();
+                        continue;
+                    }
+                    None => return false,
+                }
+            }
+            let common = a.len().min(b.len());
+            // Same allocation implies the common prefix is identical; only
+            // chunks that were copied by an edit need a byte comparison.
+            if !std::ptr::eq(a.as_ptr(), b.as_ptr()) && a[..common] != b[..common] {
+                return false;
+            }
+            a = &a[common..];
+            b = &b[common..];
+        }
+    }
+
     /// Copy of the text in `range`, clamped to the buffer.
     pub fn slice(&self, range: Range<usize>) -> String {
         let len = self.rope.len_chars();
@@ -567,5 +614,58 @@ mod tests {
         let expected = edited.to_string();
         assert!(edited.eq_str(&expected));
         assert!(!edited.eq_str(&expected.replace("gamma", "gama")));
+    }
+
+    #[test]
+    fn eq_buffer_is_exact_and_skips_shared_snapshot_chunks() {
+        let mut buffer = TextBuffer::from("hello world\nsecond line");
+        let saved = buffer.clone();
+        assert!(buffer.eq_buffer(&saved));
+
+        // A cancelled edit returns to the save point: the comparison is exact
+        // even though the edited leaf is a new allocation.
+        buffer.insert(5, " there");
+        assert!(!buffer.eq_buffer(&saved));
+        buffer.remove(5..11);
+        assert!(buffer.eq_buffer(&saved));
+
+        // A replacement with the same bytes is still equal, a different byte
+        // is not.
+        buffer.insert(5, "x");
+        assert!(!buffer.eq_buffer(&saved));
+        buffer.remove(5..6);
+        assert!(buffer.eq_buffer(&saved));
+        let mut changed = buffer.clone();
+        changed.insert(0, "H");
+        assert!(!changed.eq_buffer(&saved));
+
+        // Separate allocations with equal text compare equal: the pointer
+        // shortcut must never hide a real difference.
+        let rebuilt = TextBuffer::from(buffer.to_string());
+        assert!(buffer.eq_buffer(&rebuilt));
+        assert!(rebuilt.eq_buffer(&buffer));
+
+        // Multibyte and fragmented ropes keep the byte-exact contract.
+        let mut unicode = TextBuffer::from("héllo ✓ 日本語");
+        let unicode_saved = unicode.clone();
+        unicode.insert(7, "!");
+        assert!(!unicode.eq_buffer(&unicode_saved));
+        unicode.remove(7..8);
+        assert!(unicode.eq_buffer(&unicode_saved));
+        let mut fragmented = TextBuffer::from("");
+        for piece in ["alpha ", "beta ", "gamma ", "δelta ", "epsilon"] {
+            let end = fragmented.len_chars();
+            fragmented.insert(end, piece);
+        }
+        let fragmented_saved = fragmented.clone();
+        assert!(fragmented.eq_buffer(&fragmented_saved));
+        fragmented.remove(11..16);
+        assert!(!fragmented.eq_buffer(&fragmented_saved));
+        fragmented.insert(11, "gamma");
+        assert!(fragmented.eq_buffer(&fragmented_saved));
+
+        assert!(TextBuffer::new().eq_buffer(&TextBuffer::new()));
+        assert!(!TextBuffer::new().eq_buffer(&TextBuffer::from("x")));
+        assert!(!TextBuffer::from("x").eq_buffer(&TextBuffer::new()));
     }
 }

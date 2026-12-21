@@ -1,5 +1,8 @@
 # Event log
 
+## [2026-12-22] perf | KU-win-051 rope-snapshot dirty check
+- `App::saved_text` is now a `TextBuffer` rope snapshot; `TextBuffer::eq_buffer` compares rope chunks and proves shared chunks equal by address, so a cancelled edit returning to the save point is O(changed chunk), not a 38 MB scan. `shell-bench` command_mix p50 at 37.9 MB: 207.311 -> 126.445 ms (10 runs, variance gate passed); backspace/redo ~3.5 -> ~1.7 ms per event. Also gated shell-bench per-event attribution behind `KERN_BENCH_MIX_ATTRIBUTION` to restore the empty-stderr contract (fixes 3 `shell_bench` tests). 1,373 workspace tests pass.
+
 ## [2026-12-22] perf | KU-win-050 lazy suffix shifts and Fenwick prefix counts
 - `LayoutEngine` no longer rewrites trailing slot ranges or flat line/display prefix arrays on same-count edits: `RangeShifts` Fenwick suffix-add trees record the delta lazily and `BlockCounts` Fenwick trees update one block in O(log n); caret/revealed blocks outside the reparse window are point-fixed. `RangeShifts::reset_at` cancels a slot's local shift before storing an absolute range (fixes a saturation bug at position 0 exposed by the randomized undo/redo suite). `shell-bench` command_mix p50 at 37.9 MB: 1,257 -> 207.311 ms; `command-bench` mixed 4,380 commands/s. 32 incremental layout tests pass.
 

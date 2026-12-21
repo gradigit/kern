@@ -625,9 +625,22 @@ fn command_mix(path: &Path) -> Result<f64, String> {
         }
     }
     let total = elapsed_ms(start);
-    let names = ["text", "left", "right", "backspace", "down", "up", "undo", "redo"];
-    for (name, ms) in names.iter().zip(per_event) {
-        eprintln!("mix/{name:<10} {ms:9.2} ms total over {MIX_STEPS} steps");
+    // Per-event attribution is opt-in so the bench contract (empty stderr on
+    // success, one JSON document on stdout) stays intact for callers.
+    if std::env::var_os("KERN_BENCH_MIX_ATTRIBUTION").is_some() {
+        let names = [
+            "text",
+            "left",
+            "right",
+            "backspace",
+            "down",
+            "up",
+            "undo",
+            "redo",
+        ];
+        for (name, ms) in names.iter().zip(per_event) {
+            eprintln!("mix/{name:<10} {ms:9.2} ms total over {MIX_STEPS} steps");
+        }
     }
     Ok(total)
 }
