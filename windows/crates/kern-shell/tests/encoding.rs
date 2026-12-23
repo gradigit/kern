@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use common::{app, key_with, scratch, type_text};
 use kern_shell::encoding::{
-    decode, decode_file, detect_line_ending, encode, encode_with_encoding, Encoding, FileMeta,
-    LineEnding,
+    decode, decode_file, decode_file_owned, detect_line_ending, encode, encode_with_encoding,
+    Encoding, FileMeta, LineEnding,
 };
 use kern_shell::{App, Effect, Event};
 use kern_view::{Key, MockMetrics, Modifiers};
@@ -654,4 +654,145 @@ fn event_text_normalizes_line_endings() {
     app.handle(Event::Saved);
     let reopened = App::open(MockMetrics::monospace(), &path, 320.0, 120.0).expect("reopen");
     assert_eq!(reopened.text(), app.text());
+}
+
+// -- owned decode / round-trip flag (KU-win-054) --------------------------
+
+/// Raw encoded bytes for `text` WITHOUT normalizing line endings, so tests
+/// can feed mixed endings in every supported encoding.
+fn raw_in(encoding: Encoding, text: &str) -> Vec<u8> {
+    match encoding {
+        Encoding::Utf8 => text.as_bytes().to_vec(),
+        Encoding::Utf8Bom => {
+            let mut bytes = b"\xEF\xBB\xBF".to_vec();
+            bytes.extend_from_slice(text.as_bytes());
+            bytes
+        }
+        Encoding::Utf16Le => {
+            let mut bytes = b"\xFF\xFE".to_vec();
+            bytes.extend(utf16_bytes(text, true));
+            bytes
+        }
+        Encoding::Utf16Be => {
+            let mut bytes = b"\xFE\xFF".to_vec();
+            bytes.extend(utf16_bytes(text, false));
+            bytes
+        }
+        Encoding::Latin1 => text
+            .chars()
+            .map(|ch| u8::try_from(u32::from(ch)).expect("latin1"))
+            .collect(),
+    }
+}
+
+#[test]
+fn round_trip_flag_matches_encode_and_owned_decode_matches_borrowed() {
+    let raw_samples = [
+        "",
+        "plain",
+        "a\nb\n",
+        "a\r\nb\r\n",
+        "a\rb\r",
+        "a\r\nb\n",
+        "a\nb\r\n",
+        "a\r\r\nb",
+        "\r\n\r",
+        "line\r\n\rline\n",
+        "é中🙂\n",
+    ];
+    for encoding in [
+        Encoding::Utf8,
+        Encoding::Utf8Bom,
+        Encoding::Utf16Le,
+        Encoding::Utf16Be,
+        Encoding::Latin1,
+    ] {
+        for sample in raw_samples {
+            if encoding == Encoding::Latin1 && sample.chars().any(|ch| u32::from(ch) > 0xFF) {
+                continue;
+            }
+            let bytes = raw_in(encoding, sample);
+            let borrowed = decode_file(&bytes);
+            let expected = encode(&borrowed.text, &borrowed.meta) == bytes;
+            assert_eq!(
+                borrowed.round_trips, expected,
+                "{encoding:?} {sample:?}: round_trips must equal actual encode comparison"
+            );
+            let (owned, original) = decode_file_owned(bytes.clone());
+            assert_eq!(owned, borrowed, "{encoding:?} {sample:?}");
+            assert_eq!(
+                original,
+                if expected { None } else { Some(bytes.clone()) },
+                "{encoding:?} {sample:?}: original bytes kept exactly when not round-tripping"
+            );
+        }
+    }
+}
+
+#[test]
+fn malformed_inputs_never_round_trip_and_keep_original_bytes() {
+    let cases: &[&[u8]] = &[
+        &[0xFF, 0xFE, b'A', 0x00, b'B'],       // odd UTF-16 length
+        &[0xFF, 0xFE, 0x00, 0xD8],             // lone UTF-16 surrogate
+        &[0xEF, 0xBB, 0xBF, 0xFF, 0xFE, 0x41], // invalid UTF-8 after BOM
+    ];
+    for bytes in cases {
+        let decoded = decode_file(bytes);
+        assert!(decoded.repaired);
+        assert!(!decoded.round_trips, "repaired bytes must not round-trip");
+        let (owned, original) = decode_file_owned(bytes.to_vec());
+        assert_eq!(owned, decoded);
+        assert_eq!(original.as_deref(), Some(*bytes));
+    }
+}
+
+#[test]
+fn encode_generates_round_tripping_files_and_open_skips_original_retention() {
+    let samples = ["", "plain", "a\nb\n", "a\r\nb\r\n", "café naïve"];
+    for encoding in [
+        Encoding::Utf8,
+        Encoding::Utf8Bom,
+        Encoding::Utf16Le,
+        Encoding::Utf16Be,
+        Encoding::Latin1,
+    ] {
+        for line_ending in [LineEnding::Lf, LineEnding::CrLf, LineEnding::Cr] {
+            let meta = FileMeta {
+                encoding,
+                line_ending,
+            };
+            for sample in samples {
+                if !encoding.can_represent(sample) {
+                    continue;
+                }
+                let bytes = encode(sample, &meta);
+                let decoded = decode_file(&bytes);
+                assert!(
+                    decoded.round_trips,
+                    "{encoding:?} {line_ending:?} {sample:?} should round-trip"
+                );
+                let (owned, original) = decode_file_owned(bytes);
+                assert_eq!(owned, decoded);
+                assert_eq!(original, None);
+            }
+        }
+    }
+}
+
+#[test]
+fn normalize_line_endings_matches_the_reference_and_is_invariant() {
+    for sample in [
+        "",
+        "plain",
+        "a\nb",
+        "a\r\nb",
+        "a\rb",
+        "a\r\r\nb",
+        "\r\n\r",
+        "é\r\n中\r🙂\r\n",
+    ] {
+        let reference = sample.replace("\r\n", "\n").replace('\r', "\n");
+        let actual = kern_shell::encoding::normalize_line_endings(sample);
+        assert_eq!(actual, reference, "sample {sample:?}");
+    }
 }

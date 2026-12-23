@@ -51,6 +51,8 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 
+use kern_core::TextBuffer;
+
 /// Default match cap: enough to navigate a real document, small enough that a
 /// one-character query does not allocate unboundedly.
 pub const DEFAULT_MATCH_CAP: usize = 10_000;
@@ -309,11 +311,36 @@ impl FindState {
         self.set_query(FindQuery::smart_case(text), haystack, cap);
     }
 
+    /// Like [`set_query_text`](Self::set_query_text), searching a rope
+    /// snapshot chunk by chunk instead of a flattened string.
+    pub fn set_query_text_in_buffer(&mut self, text: &str, haystack: &TextBuffer, cap: usize) {
+        self.set_query_in_buffer(FindQuery::smart_case(text), haystack, cap);
+    }
+
+    /// [`set_query`](Self::set_query), searching a rope snapshot chunk by
+    /// chunk instead of a flattened string.
+    pub fn set_query_in_buffer(&mut self, query: FindQuery, haystack: &TextBuffer, cap: usize) {
+        self.query = query;
+        let (matches, truncated) = search_buffer(haystack, &self.query, cap);
+        self.matches = matches;
+        self.truncated = truncated;
+        self.active = None;
+    }
+
     /// Recompute the matches for the current query after the document
     /// changed, keeping the active match when its exact range still exists.
     pub fn refresh(&mut self, haystack: &str, cap: usize) {
         let active = self.active_range();
         let (matches, truncated) = search(haystack, &self.query, cap);
+        self.matches = matches;
+        self.truncated = truncated;
+        self.active = active.and_then(|range| self.matches.iter().position(|m| *m == range));
+    }
+
+    /// Like [`refresh`](Self::refresh), searching a rope snapshot by chunk.
+    pub fn refresh_in_buffer(&mut self, haystack: &TextBuffer, cap: usize) {
+        let active = self.active_range();
+        let (matches, truncated) = search_buffer(haystack, &self.query, cap);
         self.matches = matches;
         self.truncated = truncated;
         self.active = active.and_then(|range| self.matches.iter().position(|m| *m == range));
@@ -529,6 +556,55 @@ pub fn replace_one(
     })
 }
 
+/// Replace the active match of `state` in a rope snapshot, without copying
+/// the document.
+///
+/// Semantics and the returned [`Replacement`] are identical to [`replace_one`]
+/// over the flattened text. The match is validated against the snapshot's byte
+/// range, and the post-replacement match list is recomputed over a
+/// copy-on-write rope with only the matched range substituted.
+pub fn replace_one_in_buffer(
+    state: &mut FindState,
+    haystack: &TextBuffer,
+    replacement: &str,
+    cap: usize,
+) -> Option<Replacement> {
+    let range = state.active_range()?;
+    let matched = haystack.slice_bytes(range.clone())?;
+    let starts_with_match = find_matches(&matched, &state.query, 1)
+        .first()
+        .is_some_and(|m| m.start == 0);
+    if !starts_with_match {
+        return None;
+    }
+    debug_assert!(
+        {
+            let prefix = haystack
+                .replace_byte_range_copy(range.end..haystack.len_bytes(), "")
+                .expect("active match end is on a char boundary within bounds");
+            let probe = find_matches_in_buffer(
+                &prefix,
+                &state.query,
+                state.matches.len().saturating_add(1),
+            );
+            probe.contains(&range)
+        },
+        "replace_one_in_buffer: {range:?} is not a match of {:?} in the given text",
+        state.query
+    );
+    let replaced = haystack.replace_byte_range_copy(range.clone(), replacement)?;
+    let offset = range.start + replacement.len();
+    let (matches, truncated) = search_buffer(&replaced, &state.query, cap);
+    state.matches = matches;
+    state.truncated = truncated;
+    state.active = None;
+    state.next_from_avoiding(offset, range.start..offset);
+    Some(Replacement {
+        range,
+        text: replacement.to_string(),
+    })
+}
+
 /// Search with a truncation signal: one extra match is requested to tell a
 /// list that exactly hit the cap from one that was cut.
 fn search(haystack: &str, query: &FindQuery, cap: usize) -> (Vec<Range<usize>>, bool) {
@@ -539,4 +615,182 @@ fn search(haystack: &str, query: &FindQuery, cap: usize) -> (Vec<Range<usize>>, 
     let truncated = matches.len() > cap;
     matches.truncate(cap);
     (matches, truncated)
+}
+
+/// [`search`] over a rope snapshot, streaming its chunks.
+fn search_buffer(
+    haystack: &TextBuffer,
+    query: &FindQuery,
+    cap: usize,
+) -> (Vec<Range<usize>>, bool) {
+    if cap == usize::MAX {
+        return (find_matches_in_buffer(haystack, query, cap), false);
+    }
+    let mut matches = find_matches_in_buffer(haystack, query, cap + 1);
+    let truncated = matches.len() > cap;
+    matches.truncate(cap);
+    (matches, truncated)
+}
+
+/// Every occurrence of `query` in a rope snapshot, without flattening it.
+fn find_matches_in_buffer(
+    haystack: &TextBuffer,
+    query: &FindQuery,
+    cap: usize,
+) -> Vec<Range<usize>> {
+    if cap == 0 || query.text.is_empty() {
+        return Vec::new();
+    }
+    if query.case_sensitive {
+        return case_sensitive_chunk_matches(haystack.chunks(), &query.text, cap);
+    }
+    if query.text.is_ascii() {
+        if let Some(matches) =
+            ascii_case_insensitive_chunk_matches(haystack.chunks(), &query.text, cap)
+        {
+            return matches;
+        }
+    }
+    let needle: Vec<char> = query.text.chars().map(fold).collect();
+    kmp_case_insensitive_chunk_matches(haystack.chunks(), &needle, cap)
+}
+
+/// Byte-level KMP failure table for exact/ASCII-folded streaming searches.
+fn byte_kmp_failure(needle: &[u8]) -> Vec<usize> {
+    let mut failure = vec![0; needle.len()];
+    let mut prefix = 0;
+    for index in 1..needle.len() {
+        while prefix > 0 && needle[index] != needle[prefix] {
+            prefix = failure[prefix - 1];
+        }
+        if needle[index] == needle[prefix] {
+            prefix += 1;
+        }
+        failure[index] = prefix;
+    }
+    failure
+}
+
+/// Exact byte match streaming over chunks; UTF-8 needles only match on char
+/// boundaries, so byte ranges are source ranges.
+fn case_sensitive_chunk_matches<'a>(
+    chunks: impl Iterator<Item = &'a str>,
+    needle: &str,
+    cap: usize,
+) -> Vec<Range<usize>> {
+    let needle = needle.as_bytes();
+    if needle.is_empty() || cap == 0 {
+        return Vec::new();
+    }
+    let failure = byte_kmp_failure(needle);
+    let mut matches = Vec::new();
+    let mut matched = 0;
+    let mut base = 0;
+    'outer: for chunk in chunks {
+        for (index, &byte) in chunk.as_bytes().iter().enumerate() {
+            while matched > 0 && needle[matched] != byte {
+                matched = failure[matched - 1];
+            }
+            if needle[matched] == byte {
+                matched += 1;
+            }
+            if matched == needle.len() {
+                let end = base + index + 1;
+                matches.push(end - needle.len()..end);
+                if matches.len() >= cap {
+                    break 'outer;
+                }
+                matched = 0;
+            }
+        }
+        base += chunk.len();
+    }
+    matches
+}
+
+/// ASCII case-insensitive byte streaming over chunks; returns `None` if the
+/// haystack has a non-ASCII byte so the caller falls back to Unicode folding.
+fn ascii_case_insensitive_chunk_matches<'a>(
+    chunks: impl Iterator<Item = &'a str>,
+    needle: &str,
+    cap: usize,
+) -> Option<Vec<Range<usize>>> {
+    let needle: Vec<u8> = needle
+        .bytes()
+        .map(|byte| byte.to_ascii_lowercase())
+        .collect();
+    if needle.is_empty() || cap == 0 {
+        return Some(Vec::new());
+    }
+    let failure = byte_kmp_failure(&needle);
+    let mut matches = Vec::new();
+    let mut matched = 0;
+    let mut base = 0;
+    'outer: for chunk in chunks {
+        for (index, &byte) in chunk.as_bytes().iter().enumerate() {
+            if !byte.is_ascii() {
+                return None;
+            }
+            let folded = byte.to_ascii_lowercase();
+            while matched > 0 && needle[matched] != folded {
+                matched = failure[matched - 1];
+            }
+            if needle[matched] == folded {
+                matched += 1;
+            }
+            if matched == needle.len() {
+                let end = base + index + 1;
+                matches.push(end - needle.len()..end);
+                if matches.len() >= cap {
+                    break 'outer;
+                }
+                matched = 0;
+            }
+        }
+        base += chunk.len();
+    }
+    Some(matches)
+}
+
+/// Case-insensitive KMP folding chars while streaming chunks.
+fn kmp_case_insensitive_chunk_matches<'a>(
+    chunks: impl Iterator<Item = &'a str>,
+    needle: &[char],
+    cap: usize,
+) -> Vec<Range<usize>> {
+    if needle.is_empty() || cap == 0 {
+        return Vec::new();
+    }
+    let failure = kmp_failure(needle);
+    let mut matches = Vec::new();
+    let mut matched = 0;
+    let mut window: VecDeque<usize> = VecDeque::with_capacity(needle.len());
+    let mut base = 0;
+    'outer: for chunk in chunks {
+        for (offset, ch) in chunk.char_indices() {
+            let global = base + offset;
+            window.push_back(global);
+            if window.len() > needle.len() {
+                window.pop_front();
+            }
+            let folded = fold(ch);
+            while matched > 0 && needle[matched] != folded {
+                matched = failure[matched - 1];
+            }
+            if needle[matched] == folded {
+                matched += 1;
+            }
+            if matched == needle.len() {
+                let start = window.front().copied().unwrap_or(global);
+                matches.push(start..global + ch.len_utf8());
+                if matches.len() >= cap {
+                    break 'outer;
+                }
+                matched = 0;
+                window.clear();
+            }
+        }
+        base += chunk.len();
+    }
+    matches
 }

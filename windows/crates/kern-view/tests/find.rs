@@ -5,7 +5,8 @@
 use std::ops::Range;
 
 use kern_core::rng::SplitMix64;
-use kern_view::{find_matches, FindQuery, FindState};
+use kern_core::TextBuffer;
+use kern_view::{find_matches, replace_one, replace_one_in_buffer, FindQuery, FindState};
 
 fn query(text: &str) -> FindQuery {
     FindQuery::smart_case(text)
@@ -259,4 +260,212 @@ fn seeded_random_documents_agree_with_the_reference_matcher() {
             );
         }
     }
+}
+
+/// Run `query` against a rope snapshot and compare its match list with the
+/// flattened-string implementation (including the truncation flag).
+fn assert_buffer_matches(text: &str, query: &FindQuery, cap: usize) {
+    let buffer = TextBuffer::from_text(text);
+    let flattened = FindState::new(query.clone(), text, cap);
+    let mut chunked = FindState::new(query.clone(), "", 0);
+    chunked.set_query_in_buffer(query.clone(), &buffer, cap);
+    assert_eq!(
+        chunked.matches(),
+        flattened.matches(),
+        "matches for {query:?} cap {cap} in {:?}...",
+        &text[..text.len().min(40)]
+    );
+    assert_eq!(
+        chunked.truncated(),
+        flattened.truncated(),
+        "truncation for {query:?} cap {cap}"
+    );
+}
+
+#[test]
+fn buffer_search_equals_string_search_across_chunk_boundaries() {
+    // Long enough for ropey to split into many chunks (~1 KiB max); every
+    // query covers exact, case-insensitive, Unicode and cap paths.
+    let patterns = [
+        "the quick brown fox\n",
+        "é中🙂 The THE the\r\n",
+        "aaaaab abab\n",
+    ];
+    for pattern in patterns {
+        for repeats in [1usize, 7, 64, 500] {
+            let text = pattern.repeat(repeats);
+            for needle in [
+                "the",
+                "THE",
+                "é",
+                "中",
+                "🙂",
+                "ab",
+                "aaaaa",
+                "zzz",
+                "the quick",
+            ] {
+                for case_sensitive in [false, true] {
+                    for cap in [0usize, 1, 5, 100, 10_000] {
+                        let query = FindQuery::new(needle, case_sensitive);
+                        assert_buffer_matches(&text, &query, cap);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn buffer_search_handles_edited_rope_chunks_and_long_queries() {
+    // Edits split and merge chunks; rebuilding a rope from inserts exercises
+    // boundaries that `from_text` alone would not produce.
+    let mut buffer = TextBuffer::from_text("The quick brown fox jumps over the lazy dog.\n");
+    for offset in [0usize, 1, 4, 9, 20, 35] {
+        let insert = format!("[{offset}] The quick é中 🙂\n");
+        buffer.insert(offset.min(buffer.len_chars()), &insert);
+    }
+    let text = buffer.slice(0..buffer.len_chars());
+    let long_needle = "x".repeat(2000);
+    for needle in [
+        "quick",
+        "QUICK",
+        "é中",
+        "中 🙂",
+        "The quick",
+        "[35]",
+        long_needle.as_str(),
+    ] {
+        for case_sensitive in [false, true] {
+            for cap in [1usize, 12, 1000] {
+                let query = FindQuery::new(needle, case_sensitive);
+                let expected = FindState::new(query.clone(), &text, cap);
+                let mut chunked = FindState::new(query.clone(), "", 0);
+                chunked.set_query_in_buffer(query.clone(), &buffer, cap);
+                assert_eq!(chunked.matches(), expected.matches(), "query {needle:?}");
+                assert_eq!(chunked.truncated(), expected.truncated());
+            }
+        }
+    }
+
+    // A long repeated query spanning many rope chunks.
+    let repeated = "abc".repeat(400);
+    let repeated_upper = repeated.to_uppercase();
+    let long_doc = "x".repeat(1500) + &repeated + &"y".repeat(300) + &repeated;
+    for needle in [repeated.as_str(), repeated_upper.as_str(), "bcxab"] {
+        let query = FindQuery::new(needle, false);
+        assert_buffer_matches(&long_doc, &query, 100);
+    }
+}
+
+#[test]
+fn buffer_search_refresh_keeps_a_vanished_active_match_like_the_string_path() {
+    let text = "alpha beta alpha beta";
+    let query = FindQuery::smart_case("alpha");
+    let mut flat = FindState::new(query.clone(), text, 100);
+    let mut chunked = FindState::new(query.clone(), "", 0);
+    let buffer = TextBuffer::from_text(text);
+    assert_eq!(flat.next(), Some(0..5));
+    chunked.set_query_in_buffer(query.clone(), &buffer, 100);
+    assert_eq!(chunked.next(), Some(0..5));
+    assert_eq!(flat.next(), Some(11..16));
+    assert_eq!(chunked.next(), Some(11..16));
+
+    let changed = TextBuffer::from_text("alpha beta xxxxx beta");
+    flat.refresh(&changed.slice(0..changed.len_chars()), 100);
+    chunked.refresh_in_buffer(&changed, 100);
+    assert_eq!(chunked.matches(), flat.matches());
+    assert_eq!(chunked.active_index(), flat.active_index());
+    // The second match moved, so the active match by exact range vanished.
+    assert_eq!(chunked.active_range(), None);
+    assert_eq!(flat.active_range(), None);
+}
+
+#[test]
+fn buffer_replace_one_matches_the_string_path_without_copying_the_document() {
+    let docs = [
+        "alpha beta alpha beta",
+        "é中 alpha é中 alpha\n",
+        "aaaa aaaa aaaa",
+        "no match here",
+    ];
+    for doc in docs {
+        for (needle, replacement) in [
+            ("alpha", "omega"),
+            ("alpha", "alpha alpha"),
+            ("é中", "x"),
+            ("a", ""),
+            ("missing", "x"),
+        ] {
+            for case_sensitive in [false, true] {
+                for cap in [1usize, 2, 100] {
+                    let query = FindQuery::new(needle, case_sensitive);
+                    let mut flat = FindState::new(query.clone(), doc, cap);
+                    let buffer = TextBuffer::from_text(doc);
+                    let mut chunked = FindState::new(query.clone(), "", 0);
+                    chunked.set_query_in_buffer(query.clone(), &buffer, cap);
+                    let steps = 3;
+                    for step in 0..steps {
+                        flat.next();
+                        chunked.next();
+                        flat.next();
+                        chunked.next();
+                        let a = replace_one(&mut flat, doc, replacement, cap);
+                        let b = replace_one_in_buffer(&mut chunked, &buffer, replacement, cap);
+                        assert_eq!(
+                            b, a,
+                            "doc {doc:?} query {needle:?} repl {replacement:?} cap {cap} step {step}"
+                        );
+                        assert_eq!(chunked.matches(), flat.matches());
+                        assert_eq!(chunked.truncated(), flat.truncated());
+                        assert_eq!(chunked.active_range(), flat.active_range());
+                        if a.is_none() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn buffer_byte_helpers_validate_bounds_and_char_boundaries() {
+    let buffer = TextBuffer::from_text("aé中🙂z");
+    assert_eq!(buffer.slice_bytes(0..1).as_deref(), Some("a"));
+    assert_eq!(buffer.slice_bytes(1..3).as_deref(), Some("é"));
+    assert_eq!(buffer.slice_bytes(3..6).as_deref(), Some("中"));
+    assert_eq!(buffer.slice_bytes(6..10).as_deref(), Some("🙂"));
+    assert_eq!(buffer.slice_bytes(10..11).as_deref(), Some("z"));
+    assert_eq!(buffer.slice_bytes(1..1).as_deref(), Some(""));
+    assert_eq!(
+        buffer.slice_bytes(0..buffer.len_bytes()).as_deref(),
+        Some("aé中🙂z")
+    );
+
+    assert_eq!(buffer.slice_bytes(2..3), None, "inside é");
+    assert_eq!(buffer.slice_bytes(4..6), None, "inside 中");
+    assert_eq!(buffer.slice_bytes(7..10), None, "inside 🙂");
+    assert_eq!(buffer.slice_bytes(0..12), None, "past end");
+    let (start, end) = (3usize, 2usize);
+    assert_eq!(buffer.slice_bytes(start..end), None, "inverted");
+
+    let edited = buffer
+        .replace_byte_range_copy(1..6, "XY")
+        .expect("valid range");
+    assert_eq!(edited.slice(0..edited.len_chars()), "aXY🙂z");
+    assert_eq!(
+        buffer.slice(0..buffer.len_chars()),
+        "aé中🙂z",
+        "original untouched"
+    );
+    assert_eq!(
+        buffer.replace_byte_range_copy(2..6, "x"),
+        None,
+        "boundary check"
+    );
+    let prefix = buffer
+        .replace_byte_range_copy(6..buffer.len_bytes(), "")
+        .expect("valid range");
+    assert_eq!(prefix.slice(0..prefix.len_chars()), "aé中");
 }

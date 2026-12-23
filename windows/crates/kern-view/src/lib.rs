@@ -38,8 +38,8 @@ mod state;
 pub use caret::{Caret, Selection};
 pub use command::{Command, Composition, CopyFlavor, EditOutcome, Motion};
 pub use find::{
-    find_matches, replace_all, replace_one, FindQuery, FindState, ReplaceResult, Replacement,
-    DEFAULT_MATCH_CAP,
+    find_matches, replace_all, replace_one, replace_one_in_buffer, FindQuery, FindState,
+    ReplaceResult, Replacement, DEFAULT_MATCH_CAP,
 };
 pub use history::{AppliedEdit, History};
 pub use input::{keymap, Key, KeyEvent, Modifiers};

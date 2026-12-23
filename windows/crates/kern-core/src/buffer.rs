@@ -24,7 +24,7 @@ use ropey::Rope;
 ///
 /// The buffer is `Send + Sync`: it holds only the rope and can be shared
 /// across threads (parser workers consume [`TextBuffer::snapshot`]s).
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct TextBuffer {
     rope: Rope,
 }
@@ -49,6 +49,62 @@ impl TextBuffer {
     /// touched chunks.
     pub fn snapshot(&self) -> Rope {
         self.rope.clone()
+    }
+
+    /// Borrow the UTF-8 text of the byte range, or `None` when the range is
+    /// out of bounds or either end is not a char boundary.
+    ///
+    /// This is the byte-addressed counterpart of [`slice`](Self::slice) for
+    /// callers (such as find/replace) whose offsets come from byte-based
+    /// scanners. A whole-document range still allocates; stream with
+    /// [`chunks`](Self::chunks) when the reader can consume chunks.
+    pub fn slice_bytes(&self, range: Range<usize>) -> Option<String> {
+        let (start, end) = self.byte_char_range(&range)?;
+        Some(self.rope.slice(start..end).to_string())
+    }
+
+    /// A copy of this buffer with the byte range replaced by `text`, or
+    /// `None` when the range is out of bounds or not on char boundaries.
+    ///
+    /// The copy shares every untouched rope chunk with `self` (copy-on-write
+    /// snapshots), so replacing a range is O(log n) in the document size
+    /// rather than O(document): find/replace can compute post-replacement
+    /// matches without flattening or cloning the whole text.
+    pub fn replace_byte_range_copy(&self, range: Range<usize>, text: &str) -> Option<Self> {
+        let (start, end) = self.byte_char_range(&range)?;
+        let mut rope = self.snapshot();
+        if start < end {
+            rope.remove(start..end);
+        }
+        if !text.is_empty() {
+            rope.insert(start, text);
+        }
+        Some(Self { rope })
+    }
+
+    /// Convert a valid UTF-8 byte range to a char range.
+    fn byte_char_range(&self, range: &Range<usize>) -> Option<(usize, usize)> {
+        if range.start > range.end || range.end > self.len_bytes() {
+            return None;
+        }
+        let start = self.rope.try_byte_to_char(range.start).ok()?;
+        let end = self.rope.try_byte_to_char(range.end).ok()?;
+        if start > end
+            || self.rope.char_to_byte(start) != range.start
+            || self.rope.char_to_byte(end) != range.end
+        {
+            return None;
+        }
+        Some((start, end))
+    }
+
+    /// The buffer's text as consecutive UTF-8 chunks, in document order.
+    ///
+    /// The chunks are borrowed slices of the rope and concatenate to
+    /// [`len_bytes`](Self::len_bytes) bytes; a reader can stream the text
+    /// without flattening it into a new `String`.
+    pub fn chunks(&self) -> impl Iterator<Item = &str> + '_ {
+        self.rope.chunks()
     }
 
     /// Number of characters (Unicode scalar values) in the buffer.

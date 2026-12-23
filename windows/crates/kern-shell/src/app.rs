@@ -132,7 +132,7 @@ use crate::config::{
     recent_key, Config, ConfigWarning, LoadedConfig, CONFIG_VERSION, MAX_RECENT_FILES,
 };
 use crate::encoding::{
-    decode_file, detect_line_ending, encode, encode_with_encoding, normalize_line_endings,
+    decode_file_owned, detect_line_ending, encode, encode_with_encoding, normalize_line_endings,
     DecodedFile, Encoding, FileMeta,
 };
 use crate::image::{placeholder_text, ImageStore};
@@ -543,8 +543,10 @@ pub struct FindBar {
     /// The source range the last replace-one inserted, so a following
     /// replace never wraps into its own output.
     last_replacement: Option<Range<usize>>,
-    /// Document text cached across keystrokes; refilled only when stale.
-    haystack: String,
+    /// Document text snapshot cached across keystrokes; refilled only when
+    /// stale. A rope snapshot is O(1) to clone, so find never flattens the
+    /// document into a new string just to search it.
+    haystack: TextBuffer,
     /// The cached text no longer matches the document.
     haystack_stale: bool,
     /// The next next/prev starts from the caret instead of the active index
@@ -1089,8 +1091,8 @@ impl<M: TextMetrics + Clone> App<M> {
     fn open_path_inner(&mut self, path: impl AsRef<Path>) -> std::io::Result<()> {
         let path = path.as_ref();
         let bytes = std::fs::read(path)?;
-        let decoded = decode_file(&bytes);
-        self.open_decoded(path.to_path_buf(), decoded, Some(bytes));
+        let (decoded, original) = decode_file_owned(bytes);
+        self.open_decoded(path.to_path_buf(), decoded, original);
         Ok(())
     }
 
@@ -1107,12 +1109,15 @@ impl<M: TextMetrics + Clone> App<M> {
     /// [`App::handle`] also reports the title and scrollbar changes).
     pub fn open_text(&mut self, path: PathBuf, text: &str) {
         let start = self.latency_start();
+        let normalized = normalize_line_endings(text);
+        let meta = FileMeta {
+            encoding: Encoding::Utf8,
+            line_ending: detect_line_ending(text),
+        };
         let decoded = DecodedFile {
-            text: normalize_line_endings(text),
-            meta: FileMeta {
-                encoding: Encoding::Utf8,
-                line_ending: detect_line_ending(text),
-            },
+            round_trips: encode(&normalized, &meta) == text.as_bytes(),
+            text: normalized,
+            meta,
             repaired: false,
         };
         self.open_decoded(path, decoded, Some(text.as_bytes().to_vec()));
@@ -1168,8 +1173,7 @@ impl<M: TextMetrics + Clone> App<M> {
         self.status_message = None;
         self.pending_save = None;
         self.file_meta = decoded.meta;
-        self.original_bytes =
-            original.filter(|bytes| encode(&decoded.text, &decoded.meta) != *bytes);
+        self.original_bytes = if decoded.round_trips { None } else { original };
         self.repaired = decoded.repaired;
         self.repair_warned = false;
         self.saved_text = self.state.index().text_buffer().clone();
@@ -2730,7 +2734,7 @@ impl<M: TextMetrics + Clone> App<M> {
             replace_visible,
             status: None,
             last_replacement: None,
-            haystack: String::new(),
+            haystack: TextBuffer::new(),
             haystack_stale: true,
             anchor_pending: true,
         });
@@ -2876,7 +2880,7 @@ impl<M: TextMetrics + Clone> App<M> {
         self.ensure_find_haystack();
         let find = self.find.as_mut().expect("checked above");
         find.state
-            .set_query_text(&text, &find.haystack, DEFAULT_MATCH_CAP);
+            .set_query_text_in_buffer(&text, &find.haystack, DEFAULT_MATCH_CAP);
         find.anchor_pending = true;
         effects.push(Effect::Repaint);
     }
@@ -2899,7 +2903,7 @@ impl<M: TextMetrics + Clone> App<M> {
         if self.find.as_ref().is_none_or(|find| !find.haystack_stale) {
             return;
         }
-        let document = self.state.text();
+        let document = self.state.index().text_buffer().clone();
         let find = self.find.as_mut().expect("checked above");
         find.haystack = document;
         find.haystack_stale = false;
@@ -3005,7 +3009,7 @@ impl<M: TextMetrics + Clone> App<M> {
         let Some(find) = &mut self.find else {
             return;
         };
-        let Some(replacement) = kern_view::replace_one(
+        let Some(replacement) = kern_view::replace_one_in_buffer(
             &mut find.state,
             &find.haystack,
             &find.replace,
@@ -3145,7 +3149,8 @@ impl<M: TextMetrics + Clone> App<M> {
         }
         self.ensure_find_haystack();
         let find = self.find.as_mut().expect("checked above");
-        find.state.refresh(&find.haystack, DEFAULT_MATCH_CAP);
+        find.state
+            .refresh_in_buffer(&find.haystack, DEFAULT_MATCH_CAP);
         // A vanished active range restarts navigation at the caret.
         find.anchor_pending = find.state.active_index().is_none();
     }

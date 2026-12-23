@@ -62,8 +62,8 @@ pub use config::{
     MIN_TAB_WIDTH,
 };
 pub use encoding::{
-    decode, decode_file, detect_line_ending, encode, encode_with_encoding, DecodedFile, Encoding,
-    FileMeta, LineEnding,
+    decode, decode_file, decode_file_owned, detect_line_ending, encode, encode_with_encoding,
+    DecodedFile, Encoding, FileMeta, LineEnding,
 };
 pub use file::{write_atomic, write_atomic_bytes};
 pub use image::{
