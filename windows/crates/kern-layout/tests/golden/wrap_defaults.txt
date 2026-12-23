@@ -1,40 +1,41 @@
 # KU-win-025 A/B oracle: wrapping and hit testing at the captured tree.
-# Re-captured for KU-win-045 (math rendering changes layout on purpose);
+# Re-captured for KU-win-045 (math rendering changes layout on purpose) and
+# KU-win-053 (Mermaid block source extraction fix);
 # regenerate only from a known-good tree with
 # KERN_CAPTURE_AB=1 cargo test -p kern-layout --test wrap_equivalence -- --ignored
-# capture-source-hash: 0x28d7a0c5c4c52b18
-layout width=40 metrics=mono reveal=none 96af02f054fba905
-hits width=40 metrics=mono reveal=none 0fbde1d6fe8511cb
-layout width=40 metrics=mono reveal=caret100000 60a1c989e9ea775c
-hits width=40 metrics=mono reveal=caret100000 4fd51b42055d788e
-layout width=40 metrics=prop reveal=none 848e036b5cc8fc3a
-hits width=40 metrics=prop reveal=none 2990c1ffc62f57e8
-layout width=40 metrics=prop reveal=caret100000 64b30ae16d8c2d27
-hits width=40 metrics=prop reveal=caret100000 cde1e0690efd539c
-layout width=120 metrics=mono reveal=none 70d9e2069872dafe
-hits width=120 metrics=mono reveal=none e04f469474b46ed4
-layout width=120 metrics=mono reveal=caret100000 6c0dc26cf3d2a88a
-hits width=120 metrics=mono reveal=caret100000 3a477c76d49c7f37
-layout width=120 metrics=prop reveal=none ddcc990694290110
-hits width=120 metrics=prop reveal=none 352fb09c28a38585
-layout width=120 metrics=prop reveal=caret100000 4d47329053dfb296
-hits width=120 metrics=prop reveal=caret100000 087a21e5df6faa16
-layout width=320 metrics=mono reveal=none a7dc6d6b242c759a
-hits width=320 metrics=mono reveal=none d0f89f7eeda177a0
-layout width=320 metrics=mono reveal=caret100000 f059fd66334b0b24
-hits width=320 metrics=mono reveal=caret100000 d0f89f7eeda177a0
-layout width=320 metrics=prop reveal=none b5e9f6968d410112
-hits width=320 metrics=prop reveal=none bc2568be06596e8c
-layout width=320 metrics=prop reveal=caret100000 70d65f310751551b
-hits width=320 metrics=prop reveal=caret100000 bc2568be06596e8c
-layout width=1000 metrics=mono reveal=none 1657530d07dad3d0
-hits width=1000 metrics=mono reveal=none d820460d8268c95f
-layout width=1000 metrics=mono reveal=caret100000 743cbae2f1cde05d
-hits width=1000 metrics=mono reveal=caret100000 d820460d8268c95f
-layout width=1000 metrics=prop reveal=none 6e2962171b748d4d
-hits width=1000 metrics=prop reveal=none f548eb60a45af7f8
-layout width=1000 metrics=prop reveal=caret100000 667fcfb3af6d666e
-hits width=1000 metrics=prop reveal=caret100000 f548eb60a45af7f8
-engine width=320 metrics=mono reveal=none 3c420dc9f425bc8d
-engine width=120 metrics=prop reveal=none 085ba0964e0ca46a
-engine-edited width=320 metrics=mono reveal=none 28bae4690e8c20ac
+# capture-source-hash: 0x5c81c75c5675da98
+layout width=40 metrics=mono reveal=none a8e3d165fcce3957
+hits width=40 metrics=mono reveal=none 4efe3f1c3ce8aedb
+layout width=40 metrics=mono reveal=caret100000 5069c8d8a81e1037
+hits width=40 metrics=mono reveal=caret100000 53f85653f66923c2
+layout width=40 metrics=prop reveal=none 42523f603c041757
+hits width=40 metrics=prop reveal=none 594e8341c6366203
+layout width=40 metrics=prop reveal=caret100000 3c02a931093e4bd2
+hits width=40 metrics=prop reveal=caret100000 00df4c87043ac79f
+layout width=120 metrics=mono reveal=none 28f988649db2bec3
+hits width=120 metrics=mono reveal=none d8c596c97000748a
+layout width=120 metrics=mono reveal=caret100000 fbff9576cc6d7607
+hits width=120 metrics=mono reveal=caret100000 4c66c353d49519ca
+layout width=120 metrics=prop reveal=none c7a66510dd8c053f
+hits width=120 metrics=prop reveal=none 02f6ce4ed3e79afd
+layout width=120 metrics=prop reveal=caret100000 e5ebc57cd193c349
+hits width=120 metrics=prop reveal=caret100000 2b09915c8d9f046a
+layout width=320 metrics=mono reveal=none 2b842c0a618a7517
+hits width=320 metrics=mono reveal=none 9aa6d6404b89b8e2
+layout width=320 metrics=mono reveal=caret100000 8c1d100528714487
+hits width=320 metrics=mono reveal=caret100000 9aa6d6404b89b8e2
+layout width=320 metrics=prop reveal=none 1b18cebfc2e49b23
+hits width=320 metrics=prop reveal=none d55d45a4cd3969db
+layout width=320 metrics=prop reveal=caret100000 2a9bbe34ff2bfbf0
+hits width=320 metrics=prop reveal=caret100000 d55d45a4cd3969db
+layout width=1000 metrics=mono reveal=none 13e401fe80b5c715
+hits width=1000 metrics=mono reveal=none 8cc820abb7e9a688
+layout width=1000 metrics=mono reveal=caret100000 32f52c3e9dce03aa
+hits width=1000 metrics=mono reveal=caret100000 8cc820abb7e9a688
+layout width=1000 metrics=prop reveal=none 46650d3173a18c33
+hits width=1000 metrics=prop reveal=none 9270c80fa246c111
+layout width=1000 metrics=prop reveal=caret100000 08528af02111c1aa
+hits width=1000 metrics=prop reveal=caret100000 9270c80fa246c111
+engine width=320 metrics=mono reveal=none 12ff3a4c092f04f8
+engine width=120 metrics=prop reveal=none 486952c6a1a321cf
+engine-edited width=320 metrics=mono reveal=none 9f18f943b413b3d2

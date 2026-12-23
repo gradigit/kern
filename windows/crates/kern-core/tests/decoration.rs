@@ -20,8 +20,9 @@ use std::path::{Path, PathBuf};
 use kern_core::decoration::{DecorationPiece, PieceKind};
 use kern_core::rng::SplitMix64;
 use kern_core::{
-    decorate, decorate_block, decorate_block_cached, parse_inline_tree, parse_inline_tree_in_block,
-    BlockIndex, InlineCache, InlineParse, Reveal, StyleSet,
+    decorate, decorate_block, decorate_block_cached, decorate_block_with_definitions,
+    decorate_block_with_source, parse_inline_tree, parse_inline_tree_in_block, BlockIndex,
+    InlineCache, InlineParse, Reveal, StyleSet,
 };
 use pulldown_cmark::{Event, Options, Parser};
 
@@ -480,6 +481,91 @@ fn cached_decoration_matches_uncached_on_fixture_and_generated_documents() {
         hits > misses,
         "the cached path barely hit ({hits} hits, {misses} misses); the comparison would be vacuous"
     );
+}
+
+/// The source-slice entry point (used by layout, which has already sliced
+/// the block) must produce exactly the index-based decoration, including the
+/// Mermaid widget pre-check and the code-block cache fast path.
+#[test]
+fn source_entry_point_matches_index_entry_point() {
+    let fixture = std::fs::read_to_string(fixture_path()).expect("read fixture");
+    let mut rng = SplitMix64::new(0x50CE_0DEC);
+    let mut documents = vec![
+        fixture,
+        "π — before\n\n```mermaid\ngraph TD\n  A --> B\n```\n\n```rust\nfn main() {}\n```\n\n    indented code\n\n<div>raw</div>\n\n---\n".to_string(),
+    ];
+    for _ in 0..10 {
+        documents.push(generate_document(&mut rng));
+    }
+
+    let mut compared = 0usize;
+    for document in &documents {
+        let index = BlockIndex::new(document);
+        let definitions = index.definitions().clone();
+        let mut index_cache = InlineCache::with_capacity(index.blocks().len().max(1));
+        let mut source_cache = InlineCache::with_capacity(index.blocks().len().max(1));
+        for block_index in 0..index.blocks().len() {
+            let block_range = block_byte_range(&index, block_index);
+            let source = &document[block_range.clone()];
+            for caret in carets(document, &block_range, &mut rng) {
+                let reveal = caret.map(Reveal::caret).unwrap_or(Reveal::NONE);
+                let expected = decorate_block_with_definitions(
+                    &mut index_cache,
+                    &index,
+                    block_index,
+                    reveal,
+                    &definitions,
+                    definitions.spans(),
+                );
+                let actual = decorate_block_with_source(
+                    &mut source_cache,
+                    &index,
+                    block_index,
+                    block_range.clone(),
+                    source,
+                    reveal,
+                    &definitions,
+                    definitions.spans(),
+                );
+                assert_eq!(
+                    actual, expected,
+                    "block {block_index} of {document:?} at caret {caret:?}"
+                );
+                compared += 1;
+            }
+        }
+    }
+    assert!(compared > 200, "too few comparisons ({compared})");
+}
+
+/// Block kinds that take the cache's empty-parse fast path (fences, indented
+/// code, thematic breaks) and raw HTML blocks must decorate exactly like the
+/// uncached parse, even when the block's text looks like inline syntax; a
+/// bare `<user@example.com>` line is classified as HTML by the scanner but
+/// still carries an email autolink.
+#[test]
+fn code_html_and_rule_blocks_decorate_identically_cached_and_uncached() {
+    let document = "```rust\n*not em* [not link](u)\n```\n\n<div>\n*em* [x](u)\n</div>\n\n<user@example.com>\n\n---\n\n    indented *em*\n";
+    let index = BlockIndex::new(document);
+    let mut cache = InlineCache::with_capacity(8);
+    for block_index in 0..index.blocks().len() {
+        let range = block_byte_range(&index, block_index);
+        let mut carets = vec![None, Some(range.start), Some(range.end.saturating_sub(1))];
+        if range.start + 1 < range.end {
+            carets.push(Some(range.start + 1));
+        }
+        for caret in carets {
+            let reveal = caret.map(Reveal::caret).unwrap_or(Reveal::NONE);
+            let cached = decorate_block_cached(&mut cache, &index, block_index, reveal);
+            let uncached = decorate_block(&index, block_index, reveal);
+            assert_eq!(
+                cached,
+                uncached,
+                "block {block_index} caret {caret:?} source {:?}",
+                &document[range.clone()]
+            );
+        }
+    }
 }
 
 /// Golden constructs where the semantic oracle must hold exactly: the

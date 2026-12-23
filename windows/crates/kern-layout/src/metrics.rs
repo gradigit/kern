@@ -239,6 +239,18 @@ pub trait TextMetrics {
         whitespace_breaks(text)
     }
 
+    /// [`break_opportunities`](Self::break_opportunities) into a reusable
+    /// buffer.
+    ///
+    /// The default delegates to the allocating hook and replaces `out` with
+    /// its result, so existing backends keep working. A backend that fills
+    /// `out` directly lets a wrapping pass reuse one buffer across every run
+    /// instead of allocating a `Vec` per run.
+    fn break_opportunities_into(&self, text: &str, out: &mut Vec<usize>) {
+        out.clear();
+        out.extend(self.break_opportunities(text));
+    }
+
     /// Exact advance of `text` drawn as one run.
     ///
     /// The default sums per-char advances left to right - the pre-shaping
@@ -327,6 +339,21 @@ pub trait TextMetrics {
         self.shape(text)
     }
 
+    /// [`shape_styled`](Self::shape_styled) into a reusable cluster buffer,
+    /// returning the run total.
+    ///
+    /// The default delegates to the allocating hook and replaces `out` with
+    /// its clusters, so existing backends keep working unchanged. A backend
+    /// that fills `out` directly avoids a `Vec<Cluster>` allocation per shaped
+    /// run (layout reuses one scratch buffer across a whole document).
+    fn shape_styled_into(&self, text: &str, style: ShapeStyle, out: &mut Vec<Cluster>) -> f32 {
+        out.clear();
+        let shaped = self.shape_styled(text, style);
+        let advance = shaped.advance;
+        out.extend(shaped.clusters);
+        advance
+    }
+
     /// A value that is equal exactly when two metrics measure identically.
     ///
     /// [`LayoutEngine::set_metrics`](crate::LayoutEngine::set_metrics) skips
@@ -378,6 +405,49 @@ pub struct ShapedRun {
     pub advance: f32,
 }
 
+/// Whether `clusters` and `advance` satisfy the [`TextMetrics::shape`]
+/// contract for `text` (see [`ShapedRun::is_valid_for`]).
+pub(crate) fn shaped_is_valid(text: &str, clusters: &[Cluster], advance: f32) -> bool {
+    let finite = |value: f32| value.is_finite() && value >= 0.0;
+    if !finite(advance) {
+        return false;
+    }
+    let mut offset = 0;
+    for cluster in clusters {
+        if cluster.range.start != offset
+            || cluster.range.end <= cluster.range.start
+            || cluster.range.end > text.len()
+            || !text.is_char_boundary(cluster.range.start)
+            || !text.is_char_boundary(cluster.range.end)
+            || !finite(cluster.advance)
+        {
+            return false;
+        }
+        offset = cluster.range.end;
+    }
+    if offset != text.len() {
+        return false;
+    }
+    // Layout adds the cluster advances left to right in f32: a sum that
+    // overflows f32 would make its line width infinite even though the f64
+    // residual check below is exact.
+    let running = clusters
+        .iter()
+        .fold(0.0f32, |x, cluster| x + cluster.advance);
+    if !running.is_finite() {
+        return false;
+    }
+    if let Some(last) = clusters.last() {
+        // f64: the cluster sum may overflow f32 while the difference that
+        // matters is still exact.
+        let sum: f64 = clusters.iter().map(|c| f64::from(c.advance)).sum();
+        if f64::from(advance) < sum - f64::from(last.advance) {
+            return false;
+        }
+    }
+    true
+}
+
 impl ShapedRun {
     /// One cluster covering `text_len` bytes at `advance`.
     pub fn single(text_len: usize, advance: f32) -> Self {
@@ -414,45 +484,7 @@ impl ShapedRun {
     /// kerning residual on the last atom, so a smaller total would give it a
     /// negative advance (non-monotone caret stops and a negative line width).
     pub fn is_valid_for(&self, text: &str) -> bool {
-        let finite = |value: f32| value.is_finite() && value >= 0.0;
-        if !finite(self.advance) {
-            return false;
-        }
-        let mut offset = 0;
-        for cluster in &self.clusters {
-            if cluster.range.start != offset
-                || cluster.range.end <= cluster.range.start
-                || cluster.range.end > text.len()
-                || !text.is_char_boundary(cluster.range.start)
-                || !text.is_char_boundary(cluster.range.end)
-                || !finite(cluster.advance)
-            {
-                return false;
-            }
-            offset = cluster.range.end;
-        }
-        if offset != text.len() {
-            return false;
-        }
-        // Layout adds the cluster advances left to right in f32: a sum that
-        // overflows f32 would make its line width infinite even though the
-        // f64 residual check below is exact.
-        let running = self
-            .clusters
-            .iter()
-            .fold(0.0f32, |x, cluster| x + cluster.advance);
-        if !running.is_finite() {
-            return false;
-        }
-        if let Some(last) = self.clusters.last() {
-            // f64: the cluster sum may overflow f32 while the difference that
-            // matters is still exact.
-            let sum: f64 = self.clusters.iter().map(|c| f64::from(c.advance)).sum();
-            if f64::from(self.advance) < sum - f64::from(last.advance) {
-                return false;
-            }
-        }
-        true
+        shaped_is_valid(text, &self.clusters, self.advance)
     }
 
     /// Pen x at `offset` from cluster prefixes: advances of the clusters that
@@ -570,6 +602,30 @@ impl TextMetrics for MockMetrics {
 
     fn ascent(&self) -> f32 {
         self.ascent
+    }
+
+    fn break_opportunities_into(&self, text: &str, out: &mut Vec<usize>) {
+        out.clear();
+        for (offset, ch) in text.char_indices() {
+            if ch.is_whitespace() {
+                out.push(offset + ch.len_utf8());
+            }
+        }
+    }
+
+    fn shape_styled_into(&self, text: &str, _style: ShapeStyle, out: &mut Vec<Cluster>) -> f32 {
+        out.clear();
+        out.reserve(text.len());
+        let mut advance = 0.0f32;
+        for (offset, ch) in text.char_indices() {
+            let char_advance = self.advance(ch);
+            advance += char_advance;
+            out.push(Cluster {
+                range: offset..offset + ch.len_utf8(),
+                advance: char_advance,
+            });
+        }
+        advance
     }
 
     fn fingerprint(&self) -> Option<u64> {
@@ -741,6 +797,10 @@ impl<M: TextMetrics> TextMetrics for CountingMetrics<M> {
         self.inner.break_opportunities(text)
     }
 
+    fn break_opportunities_into(&self, text: &str, out: &mut Vec<usize>) {
+        self.inner.break_opportunities_into(text, out);
+    }
+
     fn run_advance(&self, text: &str) -> f32 {
         // A run measures its chars; count them as measured so the per-char
         // work accounting is unchanged from the pre-shaping path.
@@ -765,6 +825,12 @@ impl<M: TextMetrics> TextMetrics for CountingMetrics<M> {
         let chars = text.chars().count() as u64;
         self.record(|counts| counts.chars += chars);
         self.inner.shape_styled(text, style)
+    }
+
+    fn shape_styled_into(&self, text: &str, style: ShapeStyle, out: &mut Vec<Cluster>) -> f32 {
+        let chars = text.chars().count() as u64;
+        self.record(|counts| counts.chars += chars);
+        self.inner.shape_styled_into(text, style, out)
     }
 
     fn fingerprint(&self) -> Option<u64> {
@@ -975,6 +1041,10 @@ impl<M: TextMetrics> TextMetrics for CachingMetrics<M> {
         self.inner.break_opportunities(text)
     }
 
+    fn break_opportunities_into(&self, text: &str, out: &mut Vec<usize>) {
+        self.inner.break_opportunities_into(text, out);
+    }
+
     fn run_advance(&self, text: &str) -> f32 {
         self.inner.run_advance(text)
     }
@@ -1020,6 +1090,45 @@ impl<M: TextMetrics> TextMetrics for CachingMetrics<M> {
             order.push_back((style, key));
         }
         run
+    }
+
+    fn shape_styled_into(&self, text: &str, style: ShapeStyle, out: &mut Vec<Cluster>) -> f32 {
+        if let Some(run) = self
+            .cache
+            .shapes
+            .borrow()
+            .get(&style)
+            .and_then(|runs| runs.get(text))
+        {
+            self.record(|counts| counts.shape_hits += 1);
+            out.clear();
+            out.extend_from_slice(&run.clusters);
+            return run.advance;
+        }
+        self.record(|counts| counts.shape_misses += 1);
+        let advance = self.inner.shape_styled_into(text, style, out);
+        if self.cache.capacity > 0 {
+            let run = ShapedRun {
+                clusters: out.clone(),
+                advance,
+            };
+            let mut shapes = self.cache.shapes.borrow_mut();
+            let mut order = self.cache.order.borrow_mut();
+            if order.len() >= self.cache.capacity {
+                if let Some((oldest_style, oldest_text)) = order.pop_front() {
+                    if let Some(runs) = shapes.get_mut(&oldest_style) {
+                        runs.remove(&*oldest_text);
+                    }
+                }
+            }
+            let key: std::rc::Rc<str> = std::rc::Rc::from(text);
+            shapes
+                .entry(style)
+                .or_default()
+                .insert(std::rc::Rc::clone(&key), run);
+            order.push_back((style, key));
+        }
+        advance
     }
 
     fn fingerprint(&self) -> Option<u64> {
@@ -1599,6 +1708,32 @@ mod tests {
             }
         );
         assert_eq!(all.union(ShapeStyle::REGULAR), all);
+    }
+
+    fn assert_into_hooks_match<M: TextMetrics>(metrics: &M) {
+        let style = ShapeStyle::BOLD.union(ShapeStyle::MONOSPACE);
+        let mut clusters = Vec::new();
+        let mut breaks = Vec::new();
+        for text in ["", "abc", "é中🙂 a\tb", "x\u{0301}y"] {
+            clusters.clear();
+            let total = metrics.shape_styled_into(text, style, &mut clusters);
+            let allocating = metrics.shape_styled(text, style);
+            assert_eq!(clusters, allocating.clusters, "{text:?}");
+            assert_eq!(total.to_bits(), allocating.advance.to_bits(), "{text:?}");
+            assert!(allocating.is_valid_for(text));
+
+            // A stale buffer is cleared, not appended to.
+            breaks.push(99);
+            metrics.break_opportunities_into(text, &mut breaks);
+            assert_eq!(breaks, metrics.break_opportunities(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn into_hooks_match_the_allocating_hooks() {
+        assert_into_hooks_match(&MockMetrics::monospace());
+        assert_into_hooks_match(&MockMetrics::proportional());
+        assert_into_hooks_match(&CachingMetrics::new(MockMetrics::monospace()));
     }
 
     #[test]

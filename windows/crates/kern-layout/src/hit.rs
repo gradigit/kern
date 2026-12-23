@@ -50,7 +50,7 @@ impl<M: TextMetrics> Layout<M> {
         let stops = cached_stops(
             &data.atoms,
             &data.map,
-            &data.source,
+            data.map.source(),
             line.source.start,
             line_index,
             line,
@@ -102,7 +102,7 @@ impl<M: TextMetrics> Layout<M> {
         let stops = cached_stops(
             &data.atoms,
             &data.map,
-            &data.source,
+            data.map.source(),
             line.source.start,
             line_index,
             line,

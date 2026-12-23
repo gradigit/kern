@@ -79,7 +79,8 @@ use std::ops::Range;
 use crate::block_index::BlockIndex;
 use crate::cache::InlineCache;
 use crate::decoration::{
-    decorate_block, decorate_block_cached, DecorationPiece, PieceKind, Reveal, StyleSet, WidgetKind,
+    decorate_block, decorate_block_with_source, DecorationPiece, PieceKind, Reveal, StyleSet,
+    WidgetKind,
 };
 use crate::math::normalize_latex;
 
@@ -240,14 +241,15 @@ impl DisplayMap {
             .expect("a block that exists has a byte range");
         let source = index.text_buffer().slice(block.range.clone());
         let pieces = decorate_block(index, block_index, reveal);
-        Self::from_pieces(&source, block_range, &pieces, display_base)
+        Self::from_pieces_owned(source, block_range, &pieces, display_base)
     }
 
     /// [`build_at`](Self::build_at) reusing an [`InlineCache`] for the block's
     /// inline parse.
     ///
-    /// Identical to the uncached path by construction ([`decorate_block_cached`]
-    /// equals [`decorate_block`]), but a warmed cache turns a per-frame
+    /// Identical to the uncached path by construction
+    /// ([`decorate_block_cached`](crate::decorate_block_cached) equals
+    /// [`decorate_block`]), but a warmed cache turns a per-frame
     /// rebuild into a cache hit plus the display walk. The cache is keyed by
     /// block identity, content, start byte, definitions identity and parser
     /// version (see [`InlineCache`]); the display map itself is not cached.
@@ -271,8 +273,18 @@ impl DisplayMap {
             .block_byte_range(block_index)
             .expect("a block that exists has a byte range");
         let source = index.text_buffer().slice(block.range.clone());
-        let pieces = decorate_block_cached(cache, index, block_index, reveal);
-        Self::from_pieces(&source, block_range, &pieces, display_base)
+        let definitions = index.definitions();
+        let pieces = decorate_block_with_source(
+            cache,
+            index,
+            block_index,
+            block_range.clone(),
+            &source,
+            reveal,
+            definitions,
+            definitions.spans(),
+        );
+        Self::from_pieces_owned(source, block_range, &pieces, display_base)
     }
 
     /// Build the map from an exactly-tiling decoration piece list.
@@ -298,8 +310,22 @@ impl DisplayMap {
         pieces: &[DecorationPiece],
         display_base: usize,
     ) -> Self {
+        Self::from_pieces_owned(source.to_string(), block_range, pieces, display_base)
+    }
+
+    /// [`from_pieces`](Self::from_pieces) taking ownership of the block source.
+    ///
+    /// A caller that already holds the block's source `String` (layout slices
+    /// it once per block) hands it over instead of copying it again.
+    pub fn from_pieces_owned(
+        source: String,
+        block_range: Range<usize>,
+        pieces: &[DecorationPiece],
+        display_base: usize,
+    ) -> Self {
+        let text = source.as_str();
         assert_eq!(
-            source.len(),
+            text.len(),
             block_range.len(),
             "source must be the block slice for {block_range:?}"
         );
@@ -325,7 +351,7 @@ impl DisplayMap {
             let local =
                 (piece.range.start - block_range.start)..(piece.range.end - block_range.start);
             assert!(
-                source.is_char_boundary(local.start) && source.is_char_boundary(local.end),
+                text.is_char_boundary(local.start) && text.is_char_boundary(local.end),
                 "decoration piece {:?} splits a char",
                 piece.range
             );
@@ -333,7 +359,7 @@ impl DisplayMap {
                 PieceKind::Text { styles } if styles.contains(StyleSet::MATH) => push_split(
                     &mut entries,
                     &mut display,
-                    source,
+                    text,
                     block_range.start,
                     local,
                     SplitKind::Math(*styles),
@@ -341,7 +367,7 @@ impl DisplayMap {
                 PieceKind::Text { styles } => push_split(
                     &mut entries,
                     &mut display,
-                    source,
+                    text,
                     block_range.start,
                     local,
                     SplitKind::Text(*styles),
@@ -349,7 +375,7 @@ impl DisplayMap {
                 PieceKind::Hidden { .. } | PieceKind::HiddenBlock { .. } => push_split(
                     &mut entries,
                     &mut display,
-                    source,
+                    text,
                     block_range.start,
                     local,
                     SplitKind::Hidden,
@@ -373,14 +399,19 @@ impl DisplayMap {
             cursor, block_range.end,
             "decoration pieces must tile the block: stop at {cursor}"
         );
-        let lines = build_lines(source, &block_range, display_base, &entries);
+        let lines = build_lines(text, &block_range, display_base, &entries);
         Self {
-            source: source.to_string(),
+            source,
             block: block_range,
             display: display_base..display,
             entries,
             lines,
         }
+    }
+
+    /// The block's source text.
+    pub fn source(&self) -> &str {
+        &self.source
     }
 
     /// The block's source byte range.
@@ -797,10 +828,10 @@ fn push_split(
     kind: SplitKind,
 ) {
     let mut run_start = local.start;
-    for (offset, ch) in source[local.clone()].char_indices() {
-        if ch != '\n' {
-            continue;
-        }
+    let slice = &source[local.clone()];
+    let mut search = 0usize;
+    while let Some(found) = slice[search..].find('\n') {
+        let offset = search + found;
         let at = local.start + offset;
         let mut break_start = at;
         if break_start > run_start && source.as_bytes()[at - 1] == b'\r' {
@@ -829,6 +860,7 @@ fn push_split(
         });
         *display = end;
         run_start = break_end;
+        search = offset + 1;
     }
     if run_start < local.end {
         push_run(
@@ -890,6 +922,9 @@ fn checked_end(start: usize, width: usize) -> usize {
 
 /// Number of UTF-16 code units in `text`.
 fn utf16_len(text: &str) -> usize {
+    if text.is_ascii() {
+        return text.len();
+    }
     text.chars().map(char::len_utf16).sum()
 }
 

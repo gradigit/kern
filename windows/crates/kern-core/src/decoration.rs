@@ -444,6 +444,56 @@ pub fn decorate_block_with_definitions(
     )
 }
 
+/// [`decorate_block_with_definitions`] over an already extracted block source.
+///
+/// `block_range` is the block's absolute byte range and `source` its text
+/// (`source.len() == block_range.len()`); the caller has both at hand (a
+/// layout pass slices the block once) so this avoids re-slicing the rope and
+/// the `char_to_byte` lookup that the index-based entry points pay per block.
+#[allow(clippy::too_many_arguments)]
+pub fn decorate_block_with_source(
+    cache: &mut InlineCache,
+    index: &BlockIndex,
+    block_index: usize,
+    block_range: Range<usize>,
+    source: &str,
+    reveal: Reveal,
+    definitions: &crate::DefinitionMap,
+    definition_spans: &[Range<usize>],
+) -> Vec<DecorationPiece> {
+    if block_range.is_empty() {
+        return Vec::new();
+    }
+    debug_assert_eq!(
+        definition_spans,
+        definitions.spans(),
+        "definition_spans must be the definition map's own span list"
+    );
+    // A valid Mermaid fence is one atomic block widget regardless of its
+    // inline parse (there is none inside a code block), so check it before
+    // paying for the cache lookup and parse.
+    let buffer = index.text_buffer();
+    let caret_line = reveal
+        .caret
+        .map(|caret| buffer.char_to_line(buffer.byte_to_char(caret)));
+    if let Some(widget) = mermaid_block_widget(index, block_index, &block_range, source, caret_line)
+    {
+        return vec![widget];
+    }
+    let parse =
+        cache.parse_tree_with_source(index, block_index, definitions, source, block_range.start);
+    decorate_block_with_parse_source_checked(
+        index,
+        block_index,
+        &parse,
+        block_range,
+        source,
+        reveal,
+        definition_spans,
+        caret_line,
+    )
+}
+
 /// Shared body of the block decoration entry points: overlay block syntax on
 /// the inline decoration of `parse`.
 ///
@@ -457,10 +507,69 @@ fn decorate_block_with_parse(
     reveal: Reveal,
     definition_spans: &[Range<usize>],
 ) -> Vec<DecorationPiece> {
+    let source = index
+        .blocks()
+        .get(block_index)
+        .map(|block| index.text_buffer().slice(block.range.clone()))
+        .unwrap_or_default();
+    decorate_block_with_parse_source(
+        index,
+        block_index,
+        parse,
+        block_range,
+        &source,
+        reveal,
+        definition_spans,
+    )
+}
+
+/// [`decorate_block_with_parse`] over an already extracted block source.
+fn decorate_block_with_parse_source(
+    index: &BlockIndex,
+    block_index: usize,
+    parse: &InlineParse,
+    block_range: Range<usize>,
+    source: &str,
+    reveal: Reveal,
+    definition_spans: &[Range<usize>],
+) -> Vec<DecorationPiece> {
     let buffer = index.text_buffer();
     let caret_line = reveal
         .caret
         .map(|caret| buffer.char_to_line(buffer.byte_to_char(caret)));
+    // A valid Mermaid fence is one atomic block widget: the whole block
+    // becomes a single display unit the layout sizes from the diagram. The
+    // caret's line reveals the source instead (the code block as before), so
+    // the diagram collapses again when the caret leaves.
+    if let Some(widget) = mermaid_block_widget(index, block_index, &block_range, source, caret_line)
+    {
+        return vec![widget];
+    }
+    decorate_block_with_parse_source_checked(
+        index,
+        block_index,
+        parse,
+        block_range,
+        source,
+        reveal,
+        definition_spans,
+        caret_line,
+    )
+}
+
+/// Decoration body once the Mermaid widget check has been done by the caller.
+#[allow(clippy::too_many_arguments)]
+fn decorate_block_with_parse_source_checked(
+    index: &BlockIndex,
+    block_index: usize,
+    parse: &InlineParse,
+    block_range: Range<usize>,
+    source: &str,
+    reveal: Reveal,
+    definition_spans: &[Range<usize>],
+    caret_line: Option<usize>,
+) -> Vec<DecorationPiece> {
+    let buffer = index.text_buffer();
     // Math reveals by line, not by node: the raw `$...$` / `$$...$$` source
     // is shown while the caret is anywhere on one of its lines, so a formula
     // is editable as soon as the caret reaches it.
@@ -469,15 +578,15 @@ fn decorate_block_with_parse(
         caret_line,
         line_of: &line_of,
     });
-    // A valid Mermaid fence is one atomic block widget: the whole block
-    // becomes a single display unit the layout sizes from the diagram. The
-    // caret's line reveals the source instead (the code block as before), so
-    // the diagram collapses again when the caret leaves.
-    if let Some(widget) = mermaid_block_widget(index, block_index, &block_range, caret_line) {
-        return vec![widget];
-    }
     let inline = decorate_with_line_reveal(parse, block_range.clone(), reveal.caret, line_reveal);
-    let claims = block_claims(index, block_index, &block_range, definition_spans);
+    let claims = block_claims(
+        index,
+        block_index,
+        &block_range,
+        source,
+        definition_spans,
+        caret_line,
+    );
     let claims = subtract_widgets(claims, &inline);
     let mut pieces = Vec::with_capacity(inline.len() + claims.len());
     overlay(&mut pieces, inline, &claims, caret_line);
@@ -557,11 +666,12 @@ fn block_claims(
     index: &BlockIndex,
     block_index: usize,
     block_range: &Range<usize>,
+    source: &str,
     definition_spans: &[Range<usize>],
+    caret_line: Option<usize>,
 ) -> Vec<Claim> {
     let buffer = index.text_buffer();
     let block = &index.blocks()[block_index];
-    let source = buffer.slice(block.range.clone());
     let containers = block.container_path();
     let mut claims: Vec<Claim> = Vec::new();
 
@@ -604,7 +714,13 @@ fn block_claims(
             start,
             end: start + line_len,
             content,
-            number: buffer.char_to_line(buffer.byte_to_char(start)),
+            // Line numbers only feed the caret-line reveal test; without a
+            // caret line no claim is ever revealed, so skip the rope lookup.
+            number: if caret_line.is_some() {
+                buffer.char_to_line(buffer.byte_to_char(start))
+            } else {
+                0
+            },
         });
         local += line_len;
     }
@@ -899,18 +1015,56 @@ fn mermaid_block_widget(
     index: &BlockIndex,
     block_index: usize,
     block_range: &Range<usize>,
+    source: &str,
     caret_line: Option<usize>,
 ) -> Option<DecorationPiece> {
     let block = index.blocks().get(block_index)?;
     if block.leaf != BlockKind::FencedCode {
         return None;
     }
-    let buffer = index.text_buffer();
-    let source = buffer.slice(block_range.clone());
     if source.is_empty() {
         return None;
     }
-    // Split the block into lines, like `block_claims` does.
+    let containers = block.container_path();
+    // Check the opening fence and info word first: the overwhelming majority
+    // of code fences are not Mermaid, so skip the line table and line-number
+    // lookups for them.
+    let first_len = source.find('\n').map_or(source.len(), |pos| pos + 1);
+    let first_raw = &source[..first_len];
+    let first_content_raw = first_raw.strip_suffix('\n').unwrap_or(first_raw);
+    let first_content = first_content_raw
+        .strip_suffix('\r')
+        .unwrap_or(first_content_raw);
+    let mut discard_claims = Vec::new();
+    let first_content_start = container_prefix_claims(
+        first_content,
+        block_range.start,
+        containers,
+        0,
+        &mut discard_claims,
+    );
+    let first_line = LineInfo {
+        start: block_range.start,
+        end: block_range.start + first_len,
+        content: first_content,
+        number: 0,
+    };
+    let (body, body_start) = leaf_body(&first_line, first_content_start)?;
+    let (fence, fence_len) = fence_open(body)?;
+    // Indentation the fence itself carries: content lines strip up to it.
+    let indent = body_start.saturating_sub(first_line.start + first_content_start);
+    let info_raw = &body[fence_len..];
+    let info = info_raw.trim_start();
+    let info_word = info.split_whitespace().next().unwrap_or("");
+    if !info_word.eq_ignore_ascii_case("mermaid") {
+        return None;
+    }
+    // The rest of the opening line after the info word (usually empty).
+    let first_line_content = &info[info_word.len()..];
+
+    // Split the block into lines, like `block_claims` does. Line numbers only
+    // feed the caret-line reveal test, so skip the rope lookups without one.
+    let buffer = index.text_buffer();
     let mut lines: Vec<LineInfo<'_>> = Vec::new();
     let mut local = 0usize;
     while local < source.len() {
@@ -924,42 +1078,34 @@ fn mermaid_block_widget(
             start,
             end: start + line_len,
             content,
-            number: buffer.char_to_line(buffer.byte_to_char(start)),
+            number: if caret_line.is_some() {
+                buffer.char_to_line(buffer.byte_to_char(start))
+            } else {
+                0
+            },
         });
         local += line_len;
     }
-    let first_number = lines.first()?.number;
-    let last_number = lines.last()?.number;
-    if caret_line.is_some_and(|caret| caret >= first_number && caret <= last_number) {
-        return None;
+    if let Some(caret) = caret_line {
+        let first_number = lines.first()?.number;
+        let last_number = lines.last()?.number;
+        if caret >= first_number && caret <= last_number {
+            return None;
+        }
     }
     // Where each line's content starts after the container prefix.
-    let containers = block.container_path();
     let mut content_starts: Vec<usize> = Vec::with_capacity(lines.len());
+    let mut scratch_claims = Vec::new();
     for line in &lines {
-        let mut scratch = Vec::new();
+        scratch_claims.clear();
         content_starts.push(container_prefix_claims(
             line.content,
             line.start,
             containers,
             line.number,
-            &mut scratch,
+            &mut scratch_claims,
         ));
     }
-    let first = lines.first()?;
-    let first_content = *content_starts.first()?;
-    let (body, body_start) = leaf_body(first, first_content)?;
-    let (fence, fence_len) = fence_open(body)?;
-    // Indentation the fence itself carries: content lines strip up to it.
-    let indent = body_start.saturating_sub(first.start + first_content);
-    let info_raw = &body[fence_len..];
-    let info = info_raw.trim_start();
-    let info_word = info.split_whitespace().next().unwrap_or("");
-    if !info_word.eq_ignore_ascii_case("mermaid") {
-        return None;
-    }
-    // The rest of the opening line after the info word (usually empty).
-    let first_line_content = &info[info_word.len()..];
     // The closing fence is not content.
     let mut content_end = lines.len();
     if lines.len() > 1 {
@@ -1056,7 +1202,16 @@ fn table_claims(lines: &[LineInfo<'_>], content_starts: &[usize], claims: &mut V
 /// emitted whenever the winning claim changes. O(k log k) for k claims, not
 /// the O(k²) of clipping every claim against every earlier one.
 fn make_disjoint(claims: Vec<Claim>) -> Vec<Claim> {
-    if claims.is_empty() {
+    if claims.len() <= 1 {
+        return claims;
+    }
+    // Most blocks produce claims that are already sorted and disjoint
+    // (markers on different lines, a prefix before a leaf marker): keep them
+    // without allocating the event sweep.
+    if claims
+        .windows(2)
+        .all(|pair| pair[0].range.end <= pair[1].range.start)
+    {
         return claims;
     }
     // (position, is_end, claim index). Ends sort before starts at the same

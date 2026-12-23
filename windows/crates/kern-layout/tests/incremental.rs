@@ -1162,8 +1162,7 @@ fn memory_stats_account_for_the_retained_slots() {
     // One prefix entry per block plus the sentinel, in both arrays.
     assert!(large_memory.line_starts >= (large_engine.block_count() + 1) * 8);
     assert!(large_memory.display_starts >= (large_engine.block_count() + 1) * 8);
-    // Every slot retains its source text and display map.
-    assert!(large_memory.slot_text > 0);
+    // Every slot retains its source once, inside its display map.
     assert!(large_memory.slot_map_source > 0);
     assert!(large_memory.slot_map_entries > 0);
     assert!(large_memory.slot_lines > 0);

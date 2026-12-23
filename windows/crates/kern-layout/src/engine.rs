@@ -83,14 +83,14 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use kern_core::{
-    decorate, decorate_block_with_definitions, Affinity, BlockIndex, BlockKind, Container,
-    DecorationPiece, DefinitionMap, DisplayEntry, DisplayLine, DisplayMap, InlineCache, Reveal,
+    decorate, decorate_block_with_source, Affinity, BlockIndex, BlockKind, Container,
+    DefinitionMap, DisplayEntry, DisplayLine, DisplayMap, InlineCache, Reveal,
 };
 
 use crate::geometry::{Point, Rect};
 use crate::layout::{
-    content_width, sanitized_inset, wrap_display_line, AtomCache, BlockLayout, LineBox, Viewport,
-    CARET_WIDTH,
+    content_width, sanitized_inset, wrap_display_line_into, AtomCache, BlockLayout, LineBox,
+    Viewport, WrapScratch, CARET_WIDTH,
 };
 use crate::metrics::{MockMetrics, ShapeStyle, TextMetrics};
 
@@ -156,36 +156,12 @@ pub fn definitions_map_stamp(definitions: &DefinitionMap) -> u64 {
 fn definition_context_stamp(index: &BlockIndex) -> u64 {
     let mut hash = FNV_OFFSET;
     for block in index.blocks() {
-        let text = index.text_buffer().slice(block.range.clone());
-        if may_affect_definitions(&text) {
+        if block.may_affect_definitions() {
             hash = fold_u64(hash, block.id);
             hash = fold_u64(hash, block.content_hash);
         }
     }
     hash
-}
-
-/// Whether `text` may take part in a reference definition: it contains the
-/// `]:` marker every definition has, or it has an unmatched `[` label opener
-/// (more `[` than `]`) that can pair with a closer in a later block.
-///
-/// A multi-line label opens in one block and closes in another, so a
-/// balanced `[x]` in this block (an inline link or a reference use) is not
-/// enough to make the block definition-relevant - folding every `[` block
-/// would rebuild the map on every keystroke inside ordinary links.
-fn may_affect_definitions(text: &str) -> bool {
-    if text.contains("]:") {
-        return true;
-    }
-    let mut depth: usize = 0;
-    for byte in text.bytes() {
-        match byte {
-            b'[' => depth += 1,
-            b']' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-    depth > 0
 }
 
 /// Hash of the definition spans intersecting `block`, relative to the block
@@ -288,10 +264,9 @@ struct BlockSlot {
     /// Absolute char range of the block (the index's addressing), kept so a
     /// sync can derive byte ranges from edit deltas instead of rope lookups.
     char_range: Range<usize>,
-    /// The block's source text.
-    text: String,
     /// Display map built block-relative: source offsets from 0, display
-    /// offsets from 0.
+    /// offsets from 0. It owns the block's only retained source copy
+    /// (`map.source()`).
     map: DisplayMap,
     /// Cached atoms of the map's display lines for hit testing; cleared when
     /// the slot is re-wrapped.
@@ -300,7 +275,8 @@ struct BlockSlot {
     /// Exact `f64` sum of the original line heights.
     height: f64,
     /// The block's text may take part in a reference definition (it contains
-    /// `]:` or `[`, see [`may_affect_definitions`]); cached so a sync only
+    /// `]:` or an unmatched `[`, see [`Block::may_affect_definitions`]); cached so
+    /// a sync only
     /// rescans changed blocks.
     affects_definitions: bool,
     /// Rebuild generation: bumped whenever the slot is re-laid out, stable
@@ -391,11 +367,9 @@ impl SyncStats {
 pub struct EngineMemory {
     /// The slot vector (`BlockSlot` structs).
     pub slots: usize,
-    /// Per-slot source text strings.
-    pub slot_text: usize,
     /// Per-slot container stacks.
     pub slot_containers: usize,
-    /// Per-slot display map source text (the block text again).
+    /// Per-slot display map source text (the block's only retained copy).
     pub slot_map_source: usize,
     /// Display map entries.
     pub slot_map_entries: usize,
@@ -436,7 +410,6 @@ impl EngineMemory {
     /// cannot be attributed to the engine alone.
     pub fn total(&self) -> usize {
         self.slots
-            + self.slot_text
             + self.slot_containers
             + self.slot_map_source
             + self.slot_map_entries
@@ -1035,7 +1008,6 @@ impl<M: TextMetrics> LayoutEngine<M> {
             ..EngineMemory::default()
         };
         for slot in &self.slots {
-            stats.slot_text += slot.text.capacity();
             stats.slot_containers += slot.containers.capacity() * std::mem::size_of::<Container>();
             let map = slot.map.memory_stats();
             stats.slot_map_source += map.source;
@@ -1169,6 +1141,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
     /// metrics or inset change, several edits since the last sync, or an index
     /// that does not line up with the retained slots - so the caller runs the
     /// general path.
+    #[allow(clippy::too_many_arguments)]
     fn bounded_sync(
         &mut self,
         index: &BlockIndex,
@@ -1177,6 +1150,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
         stats: &mut SyncStats,
         wrap_width: f32,
         external_definitions: Option<&DefinitionMap>,
+        scratch: &mut WrapScratch,
     ) -> Option<()> {
         if stats.width_changed || stats.inset_changed || stats.metrics_changed {
             return None;
@@ -1188,6 +1162,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
         let blocks = index.blocks();
         let new_len = blocks.len();
         let old_len = self.slots.len();
+        let text_buffer = index.text_buffer();
         let text_chars = index.text_buffer().len_chars();
         let text_bytes = index.text_buffer().len_bytes();
         let byte_delta = text_bytes as isize - self.text_bytes as isize;
@@ -1228,10 +1203,9 @@ impl<M: TextMetrics> LayoutEngine<M> {
         // slots correspond to the new blocks one-to-one (prefix) or by the net
         // shift (suffix), so the fold reads their cached flags instead of
         // rescanning text.
-        let text_buffer = index.text_buffer();
         let mut relevant = false;
         for block in &blocks[window_start..window_end] {
-            if may_affect_definitions(&text_buffer.slice(block.range.clone())) {
+            if block.may_affect_definitions() {
                 relevant = true;
                 break;
             }
@@ -1252,7 +1226,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                 } else if position >= window_end {
                     self.slots[(position as isize - shift) as usize].affects_definitions
                 } else {
-                    may_affect_definitions(&text_buffer.slice(block.range.clone()))
+                    block.may_affect_definitions()
                 };
                 if flag {
                     stamp = fold_u64(stamp, block.id);
@@ -1474,7 +1448,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                 let affects = if same_content {
                     self.slots[position].affects_definitions
                 } else {
-                    may_affect_definitions(&text_buffer.slice(block.range.clone()))
+                    block.may_affect_definitions()
                 };
                 stats.blocks_rebuilt += 1;
                 stats.lines_removed += old_lines;
@@ -1493,6 +1467,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                     wrap_width,
                     &mut next_generation,
                     stats,
+                    scratch,
                 );
                 let line_delta = new_slot.lines.len() as isize - old_lines as isize;
                 let display_delta = new_slot.map.display_len() as isize - old_display as isize;
@@ -1536,13 +1511,14 @@ impl<M: TextMetrics> LayoutEngine<M> {
                 if key.is_some() { reveal } else { Reveal::NONE },
                 key,
                 definitions_stamp,
-                may_affect_definitions(&text_buffer.slice(block.range.clone())),
+                block.may_affect_definitions(),
                 overlap,
                 &self.definitions,
                 &self.metrics,
                 wrap_width,
                 &mut next_generation,
                 stats,
+                scratch,
             );
             if key.is_some() {
                 revealed.push(position);
@@ -1620,6 +1596,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                     wrap_width,
                     &mut next_generation,
                     stats,
+                    scratch,
                 );
                 if key.is_some() {
                     revealed.push(position);
@@ -1688,6 +1665,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                 wrap_width,
                 &mut next_generation,
                 stats,
+                scratch,
             );
             new_slot.source = source;
             new_slot.char_range = block.range.clone();
@@ -1800,6 +1778,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
         old_reveal: Reveal,
         stats: &mut SyncStats,
         wrap_width: f32,
+        scratch: &mut WrapScratch,
     ) -> Option<()> {
         let blocks = index.blocks();
         let new_len = blocks.len();
@@ -1877,6 +1856,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                 wrap_width,
                 &mut next_generation,
                 stats,
+                scratch,
             );
             let line_delta = new_slot.lines.len() as isize - old_lines as isize;
             let display_delta = new_slot.map.display_len() as isize - old_display as isize;
@@ -2007,6 +1987,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
         self.last_reveal = reveal;
         stats.blocks_total = new_len;
         stats.lines_before = self.line_count();
+        let mut scratch = WrapScratch::default();
 
         // Reveal-only sync: no edit happened (the lineage contract), so every
         // slot still matches its block and only the blocks the caret or a
@@ -2014,7 +1995,14 @@ impl<M: TextMetrics> LayoutEngine<M> {
         // move, and it stays O(window), not O(n).
         if blocks_unchanged
             && self
-                .reveal_only_sync(index, reveal, old_reveal, &mut stats, wrap_width)
+                .reveal_only_sync(
+                    index,
+                    reveal,
+                    old_reveal,
+                    &mut stats,
+                    wrap_width,
+                    &mut scratch,
+                )
                 .is_some()
         {
             return stats;
@@ -2031,6 +2019,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                 &mut stats,
                 wrap_width,
                 external_definitions,
+                &mut scratch,
             )
             .is_some()
         {
@@ -2147,10 +2136,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
             {
                 let slot = &self.slots[position];
                 let same = slot.id == block.id && slot.content_hash == block.content_hash;
-                if slot.affects_definitions
-                    || (!same
-                        && may_affect_definitions(&index.text_buffer().slice(block.range.clone())))
-                {
+                if slot.affects_definitions || (!same && block.may_affect_definitions()) {
                     relevant = true;
                     break;
                 }
@@ -2162,7 +2148,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                     let flag = if slot.id == block.id && slot.content_hash == block.content_hash {
                         slot.affects_definitions
                     } else {
-                        may_affect_definitions(&index.text_buffer().slice(block.range.clone()))
+                        block.may_affect_definitions()
                     };
                     if flag {
                         stamp = fold_u64(stamp, block.id);
@@ -2333,12 +2319,13 @@ impl<M: TextMetrics> LayoutEngine<M> {
                         let slot = &self.slots[position];
                         slot_lines(
                             &slot.map,
-                            &slot.text,
+                            slot.map.source(),
                             &self.metrics,
                             wrap_width,
                             self.metrics.line_height(),
                             self.metrics.ascent(),
                             ShapeStyle::from_block(slot.leaf),
+                            &mut scratch,
                         )
                     };
                     let slot = &mut self.slots[position];
@@ -2375,7 +2362,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                         if same_content {
                             self.slots[position].affects_definitions
                         } else {
-                            may_affect_definitions(&index.text_buffer().slice(block.range.clone()))
+                            block.may_affect_definitions()
                         },
                         overlap,
                         &self.definitions,
@@ -2383,6 +2370,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                         wrap_width,
                         &mut next_generation,
                         &mut stats,
+                        &mut scratch,
                     );
                     let line_delta = new_slot.lines.len() as isize - old_lines as isize;
                     let display_delta = new_slot.map.display_len() as isize - old_display as isize;
@@ -2472,7 +2460,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                 Some(slot) if slot.id == block.id && slot.content_hash == block.content_hash => {
                     slot.affects_definitions
                 }
-                _ => may_affect_definitions(&index.text_buffer().slice(block.range.clone())),
+                _ => block.may_affect_definitions(),
             };
             if flag {
                 context_stamp = fold_u64(context_stamp, block.id);
@@ -2574,12 +2562,13 @@ impl<M: TextMetrics> LayoutEngine<M> {
                         old_slot.atoms.clear();
                         old_slot.lines = slot_lines(
                             &old_slot.map,
-                            &old_slot.text,
+                            old_slot.map.source(),
                             &self.metrics,
                             wrap_width,
                             self.metrics.line_height(),
                             self.metrics.ascent(),
                             ShapeStyle::from_block(old_slot.leaf),
+                            &mut scratch,
                         );
                         stats.lines_inserted += old_slot.lines.len();
                         old_slot.height = slot_height(&old_slot.lines);
@@ -2604,6 +2593,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                             wrap_width,
                             &mut next_generation,
                             &mut stats,
+                            &mut scratch,
                         )
                     }
                 }
@@ -2624,6 +2614,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                         wrap_width,
                         &mut next_generation,
                         &mut stats,
+                        &mut scratch,
                     )
                 }
             };
@@ -2754,6 +2745,7 @@ fn slot_height(lines: &[SlotLine]) -> f64 {
 }
 
 /// Lay out one block's lines block-relative, with exact local prefix tops.
+#[allow(clippy::too_many_arguments)]
 fn slot_lines<M: TextMetrics>(
     map: &DisplayMap,
     source: &str,
@@ -2762,6 +2754,7 @@ fn slot_lines<M: TextMetrics>(
     line_height: f32,
     ascent: f32,
     base: ShapeStyle,
+    scratch: &mut WrapScratch,
 ) -> Vec<SlotLine> {
     let block_start = map.block().start;
     let mut lines = Vec::new();
@@ -2783,14 +2776,15 @@ fn slot_lines<M: TextMetrics>(
         return lines;
     }
     for display_line in map.lines() {
-        for wrapped in wrap_display_line(map, source, display_line, metrics, width, base) {
+        wrap_display_line_into(map, source, display_line, metrics, width, base, scratch);
+        for wrapped in &scratch.wrapped {
             let height = wrapped.height;
             lines.push(SlotLine {
                 source: wrapped.source.start - block_start..wrapped.source.end - block_start,
-                display: wrapped.display,
+                display: wrapped.display.clone(),
                 content_source: wrapped.content_source.start - block_start
                     ..wrapped.content_source.end - block_start,
-                content_display: wrapped.content_display,
+                content_display: wrapped.content_display.clone(),
                 width: wrapped.width,
                 height,
                 baseline: ascent,
@@ -2817,9 +2811,12 @@ fn has_no_block_claims(
     definition_spans: &[Range<usize>],
 ) -> bool {
     let block = &index.blocks()[block_index];
+    // Spans are sorted and disjoint: skip everything ending at or before the
+    // block, then only the first candidate can overlap its start.
+    let first = definition_spans.partition_point(|span| span.end <= block_range.start);
     let intersects_definition = definition_spans
-        .iter()
-        .any(|span| span.start < block_range.end && span.end > block_range.start);
+        .get(first)
+        .is_some_and(|span| span.start < block_range.end);
     block.container_path().is_empty()
         && !matches!(
             block.leaf,
@@ -2849,18 +2846,20 @@ fn build_slot<M: TextMetrics>(
     width: f32,
     next_generation: &mut u64,
     stats: &mut SyncStats,
+    scratch: &mut WrapScratch,
 ) -> BlockSlot {
     let block = &index.blocks()[position];
     let text = index.text_buffer().slice(block.range.clone());
-    let map = block_map(cache, index, position, &text, definitions, reveal);
+    let map = block_map(cache, index, position, text, source, definitions, reveal);
     let lines = slot_lines(
         &map,
-        &text,
+        map.source(),
         metrics,
         width,
         metrics.line_height(),
         metrics.ascent(),
         ShapeStyle::from_block(block.leaf),
+        scratch,
     );
     stats.lines_inserted += lines.len();
     let generation = *next_generation;
@@ -2875,7 +2874,6 @@ fn build_slot<M: TextMetrics>(
         definition_overlap,
         source: source.clone(),
         char_range: block.range.clone(),
-        text,
         map,
         atoms: AtomCache::default(),
         height: slot_height(&lines),
@@ -2896,41 +2894,39 @@ fn block_map(
     cache: &mut InlineCache,
     index: &BlockIndex,
     position: usize,
-    text: &str,
+    text: String,
+    block_range: &Range<usize>,
     definitions: &DefinitionMap,
     reveal: Reveal,
 ) -> DisplayMap {
-    let block_range = index
-        .block_byte_range(position)
-        .expect("an indexed block has a byte range");
-    let pieces = if has_no_block_claims(index, position, &block_range, definitions.spans()) {
+    let block_start = block_range.start;
+    let mut pieces = if has_no_block_claims(index, position, block_range, definitions.spans()) {
         // The decoration of a block with no block-level claims is exactly its
         // inline decoration, so the retained definitions map can be used
         // without forcing `BlockIndex::definitions` to rebuild after an edit.
-        let parse = cache.parse_tree_with(index, position, definitions);
+        let parse = cache.parse_tree_with_source(index, position, definitions, &text, block_start);
         decorate(&parse, block_range.clone(), reveal.caret)
     } else {
         // Block-level claims (container prefixes, leaf markers, definition
         // spans) with the retained map: no `BlockIndex::definitions` rebuild
         // on the edit path.
-        decorate_block_with_definitions(
+        decorate_block_with_source(
             cache,
             index,
             position,
+            block_range.clone(),
+            &text,
             reveal,
             definitions,
             definitions.spans(),
         )
     };
-    let block_start = block_range.start;
-    let shifted: Vec<DecorationPiece> = pieces
-        .into_iter()
-        .map(|piece| DecorationPiece {
-            range: piece.range.start - block_start..piece.range.end - block_start,
-            kind: piece.kind,
-        })
-        .collect();
-    DisplayMap::from_pieces(text, 0..text.len(), &shifted, 0)
+    for piece in &mut pieces {
+        piece.range.start -= block_start;
+        piece.range.end -= block_start;
+    }
+    let len = text.len();
+    DisplayMap::from_pieces_owned(text, 0..len, &pieces, 0)
 }
 
 /// A read-only, lazily materialized view of a [`LayoutEngine`].
@@ -3168,7 +3164,7 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         let atoms = match slot.map.line_of_source(local_line.source.start) {
             Some(display_line) => slot.atoms.atoms(
                 &slot.map,
-                &slot.text,
+                slot.map.source(),
                 display_line,
                 &self.engine.metrics,
                 ShapeStyle::from_block(slot.leaf),
@@ -3277,7 +3273,7 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         let stops = crate::hit::cached_stops(
             &slot.atoms,
             &slot.map,
-            &slot.text,
+            slot.map.source(),
             line.source.start,
             key,
             &line,
@@ -3316,7 +3312,7 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         let stops = crate::hit::cached_stops(
             &slot.atoms,
             &slot.map,
-            &slot.text,
+            slot.map.source(),
             line.source.start,
             key,
             &line,

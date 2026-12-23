@@ -24,7 +24,8 @@ pub use buffer::TextBuffer;
 pub use cache::{InlineCache, INLINE_PARSER_VERSION};
 pub use decoration::{
     decorate, decorate_block, decorate_block_cached, decorate_block_with_definitions,
-    BlockMarkerRole, DecorationPiece, PieceKind, Reveal, StyleSet, WidgetKind,
+    decorate_block_with_source, BlockMarkerRole, DecorationPiece, PieceKind, Reveal, StyleSet,
+    WidgetKind,
 };
 pub use definitions::{normalize_label, Definition, DefinitionMap};
 pub use display::{Affinity, DisplayEntry, DisplayKind, DisplayLine, DisplayMap, LineBreak};

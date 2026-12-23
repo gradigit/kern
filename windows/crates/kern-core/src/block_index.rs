@@ -118,6 +118,13 @@ pub struct Block {
     /// can prove there is nothing to parse in one cheap pass: every
     /// definition contains `]:` in a single line, hence inside one block.
     has_definition_marker: bool,
+    /// The block may take part in a reference definition: it contains `]:`,
+    /// or an unmatched `[` that can pair with a closer in a later block.
+    ///
+    /// Cached at block construction (the scanner already has the content
+    /// slice for the hash) so layout's definition-context fold never has to
+    /// re-slice and rescan every block of the document.
+    definition_relevant: bool,
 }
 
 impl Block {
@@ -132,6 +139,12 @@ impl Block {
     /// Whether the block's source contains `]:` (see the field docs).
     pub(crate) fn has_definition_marker(&self) -> bool {
         self.has_definition_marker
+    }
+
+    /// Whether the block may take part in a reference definition (see the
+    /// field docs): it contains `]:`, or has more `[` than `]`.
+    pub fn may_affect_definitions(&self) -> bool {
+        self.definition_relevant
     }
 }
 
@@ -859,6 +872,7 @@ impl<'a> Scanner<'a> {
         }
         if let Some(current) = self.current.take() {
             let content = self.buffer.slice(current.start..current.end);
+            let has_definition_marker = content.contains("]:");
             self.blocks.push(Block {
                 id: current.id,
                 kind: current.kind,
@@ -866,7 +880,8 @@ impl<'a> Scanner<'a> {
                 content_hash: fnv1a64(content.as_bytes()),
                 range: current.start..current.end,
                 containers: current.containers,
-                has_definition_marker: content.contains("]:"),
+                has_definition_marker,
+                definition_relevant: has_definition_marker || unmatched_bracket_depth(&content) > 0,
             });
             self.convergeable.push(current.convergeable);
             self.checkpoints.push(current.resume);
@@ -1378,6 +1393,20 @@ fn full_scan(buffer: &TextBuffer) -> (Vec<Block>, Vec<bool>, Vec<Option<Box<Resu
     (scanner.blocks, scanner.convergeable, scanner.checkpoints)
 }
 
+/// More `[` than `]` in `text`: an unmatched label opener that can pair with
+/// a closer in a later block.
+fn unmatched_bracket_depth(text: &str) -> usize {
+    let mut depth: usize = 0;
+    for byte in text.bytes() {
+        match byte {
+            b'[' => depth += 1,
+            b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    depth
+}
+
 /// FNV-1a 64 over `bytes`.
 ///
 /// Chosen for the per-block content hash: one multiply and xor per byte, no
@@ -1851,6 +1880,9 @@ fn html_start(text: &str) -> Option<HtmlStart> {
 
 /// Tag name and the byte offset just past it, for text starting with `<`.
 fn html_tag_name(text: &str) -> Option<(&str, usize)> {
+    if !text.starts_with('<') {
+        return None;
+    }
     let mut i = 1; // skip '<'
     if text.as_bytes().get(i) == Some(&b'/') {
         i += 1;
@@ -2398,6 +2430,38 @@ mod tests {
         );
         assert_eq!(sources(&index)[0], "<div>\ncontent\n</div>\n");
         assert_eq!(sources(&index)[1], "<!-- comment -->\n");
+    }
+
+    #[test]
+    fn bracketed_labels_named_like_html_tags_are_not_html_blocks() {
+        // `[Table ...]` is a link label, not a `<table>` tag: the tag-name
+        // scanner must require the leading `<` or `table`/`blockquote` in a
+        // label would misclassify the block as raw HTML.
+        let parsed =
+            index("- [Table Matrix](#table-matrix)\n- [Blockquote Matrix](#blockquote-matrix)\n");
+        assert_eq!(
+            kinds(&parsed),
+            vec![BlockKind::UnorderedList, BlockKind::UnorderedList]
+        );
+        assert!(parsed
+            .blocks()
+            .iter()
+            .all(|block| block.leaf == BlockKind::Paragraph));
+        // A real tag still opens an HTML block.
+        let html = index("<table>\n");
+        assert_eq!(html.blocks()[0].leaf, BlockKind::HtmlBlock);
+    }
+
+    #[test]
+    fn definition_relevance_flag_covers_definitions_and_open_labels() {
+        let parsed =
+            index("[ref]: /url\n\nplain text\n\n[balanced] link\n\n[open label\n\nclosing\n");
+        let flags: Vec<bool> = parsed
+            .blocks()
+            .iter()
+            .map(|block| block.may_affect_definitions())
+            .collect();
+        assert_eq!(flags, vec![true, false, false, true, false]);
     }
 
     #[test]

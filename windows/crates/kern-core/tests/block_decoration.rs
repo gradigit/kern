@@ -22,7 +22,9 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use kern_core::decoration::{decorate_block, BlockMarkerRole, DecorationPiece, PieceKind, Reveal};
+use kern_core::decoration::{
+    decorate_block, BlockMarkerRole, DecorationPiece, PieceKind, Reveal, WidgetKind,
+};
 use kern_core::rng::SplitMix64;
 use kern_core::{BlockIndex, BlockKind, ContainerKind, DefinitionMap};
 use pulldown_cmark::{Event, Options, Parser};
@@ -1270,5 +1272,29 @@ fn definition_scan_does_not_scale_quadratically() {
         elapsed.as_millis() < 2_000,
         "2000 definitions / {} blocks took {elapsed:?} (quadratic scan)",
         index.blocks().len()
+    );
+}
+
+/// A Mermaid fence after non-ASCII text still renders as one atomic diagram
+/// widget: the widget is derived from the block's own source slice, never
+/// from a byte range fed into the char-indexed buffer API.
+#[test]
+fn mermaid_block_after_multibyte_text_is_a_widget() {
+    let doc = "π — non-ASCII paragraph with café\n\n```mermaid\ngraph TD\n  A --> B\n```\n";
+    let index = BlockIndex::new(doc);
+    assert_eq!(index.blocks().len(), 2);
+    let pieces = decorate_block(&index, 1, Reveal::NONE);
+    assert!(
+        matches!(
+            pieces.as_slice(),
+            [DecorationPiece {
+                kind: PieceKind::Widget {
+                    widget: WidgetKind::Mermaid { .. },
+                    ..
+                },
+                ..
+            }]
+        ),
+        "expected one Mermaid widget piece, got {pieces:?}"
     );
 }

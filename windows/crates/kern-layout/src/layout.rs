@@ -77,7 +77,6 @@ pub struct Viewport {
 
 /// Per-block inputs retained for hit testing.
 pub(crate) struct BlockData {
-    pub(crate) source: String,
     pub(crate) map: DisplayMap,
     /// Base style of the block (headings bold, code monospace), applied under
     /// the inline styles of every text entry.
@@ -239,14 +238,11 @@ impl<M: TextMetrics> Layout<M> {
         let mut lines: Vec<LineBox> = Vec::new();
         let mut data = Vec::with_capacity(block_count);
         let mut display_base = 0usize;
+        let mut wrap_scratch = WrapScratch::default();
 
         for block_index in 0..block_count {
             let map =
                 DisplayMap::build_cached(&mut cache, index, block_index, reveal, display_base);
-            let source = index
-                .text_buffer()
-                .slice(index.blocks()[block_index].range.clone());
-            debug_assert_eq!(source.len(), map.block().len());
             let block_range = map.block();
             let block_display = map.display();
             // The block base style has no display-map carrier: headings and
@@ -273,7 +269,7 @@ impl<M: TextMetrics> Layout<M> {
             } else {
                 let mut builder = LineBuilder {
                     map: &map,
-                    source: &source,
+                    source: map.source(),
                     metrics: &metrics,
                     width: wrap_width,
                     inset,
@@ -281,6 +277,7 @@ impl<M: TextMetrics> Layout<M> {
                     base,
                     ascent,
                     out: &mut lines,
+                    scratch: &mut wrap_scratch,
                 };
                 for display_line in map.lines() {
                     builder.push_display_line(display_line);
@@ -300,7 +297,6 @@ impl<M: TextMetrics> Layout<M> {
             });
             display_base = block_display.end;
             data.push(BlockData {
-                source,
                 map,
                 base,
                 atoms: AtomCache::default(),
@@ -429,7 +425,7 @@ impl<M: TextMetrics> Layout<M> {
         let atoms = match data.map.line_of_source(line_box.source.start) {
             Some(display_line) => data.atoms.atoms(
                 &data.map,
-                &data.source,
+                data.map.source(),
                 display_line,
                 &self.metrics,
                 data.base,
@@ -445,7 +441,7 @@ impl<M: TextMetrics> Layout<M> {
 
     /// The source text of one block.
     pub fn block_source(&self, block: usize) -> Option<&str> {
-        self.data.get(block).map(|data| data.source.as_str())
+        self.data.get(block).map(|data| data.map.source())
     }
 
     /// The block's base shaping style: the style of its block kind, which the
@@ -615,26 +611,29 @@ struct LineBuilder<'a, M: TextMetrics> {
     base: ShapeStyle,
     ascent: f32,
     out: &'a mut Vec<LineBox>,
+    scratch: &'a mut WrapScratch,
 }
 
 impl<M: TextMetrics> LineBuilder<'_, M> {
     /// Wrap one display line and push its visual lines.
     fn push_display_line(&mut self, display_line: &DisplayLine) {
-        for wrapped in wrap_display_line(
+        wrap_display_line_into(
             self.map,
             self.source,
             display_line,
             self.metrics,
             self.width,
             self.base,
-        ) {
+            self.scratch,
+        );
+        for wrapped in &self.scratch.wrapped {
             self.out.push(LineBox {
                 block: self.block,
                 line: 0,
-                source: wrapped.source,
-                display: wrapped.display,
-                content_source: wrapped.content_source,
-                content_display: wrapped.content_display,
+                source: wrapped.source.clone(),
+                display: wrapped.display.clone(),
+                content_source: wrapped.content_source.clone(),
+                content_display: wrapped.content_display.clone(),
                 x: self.inset,
                 y: 0.0,
                 width: wrapped.width,
@@ -659,30 +658,64 @@ pub(crate) struct WrappedLine {
     pub(crate) height: f32,
 }
 
-/// Wrap one display line of `map` into visual lines at `width`.
+/// Reusable buffers for wrapping display lines.
+///
+/// One instance lives for a whole layout or sync pass: every display line
+/// reuses the same cluster, break-opportunity, atom, wrap-range and
+/// wrapped-line vectors, so wrapping a document performs no per-line
+/// allocation after the buffers reach their high-water mark.
+#[derive(Default)]
+pub(crate) struct WrapScratch {
+    clusters: Vec<Cluster>,
+    breaks: Vec<usize>,
+    atoms: Vec<Atom>,
+    ranges: Vec<Range<usize>>,
+    pub(crate) wrapped: Vec<WrappedLine>,
+}
+
+/// Wrap one display line of `map` into `scratch.wrapped` at `width`.
 ///
 /// This is the single wrapping implementation shared by [`Layout`] and the
 /// incremental engine: the returned ranges are relative to whatever display
 /// base the map was built at, so a map at base 0 yields block-relative
-/// display ranges.
-pub(crate) fn wrap_display_line<M: TextMetrics>(
+/// display ranges. The caller reads the visual lines from `scratch.wrapped`
+/// until the next call.
+pub(crate) fn wrap_display_line_into<M: TextMetrics>(
     map: &DisplayMap,
     source: &str,
     display_line: &DisplayLine,
     metrics: &M,
     width: f32,
     base: ShapeStyle,
-) -> Vec<WrappedLine> {
-    let atoms = display_line_atoms(map, source, display_line, metrics, base);
-    let ranges = wrap_atoms(&atoms, width, metrics);
+    scratch: &mut WrapScratch,
+) {
+    let WrapScratch {
+        clusters,
+        breaks,
+        atoms,
+        ranges,
+        wrapped,
+    } = scratch;
+    display_line_atoms_into(
+        map,
+        source,
+        display_line,
+        metrics,
+        base,
+        atoms,
+        clusters,
+        breaks,
+    );
+    wrap_atoms_into(atoms, width, metrics, ranges);
+    wrapped.clear();
     let last_range = ranges.len() - 1;
-    let mut out = Vec::with_capacity(ranges.len());
+    wrapped.reserve(ranges.len());
     for (range_index, range) in ranges.iter().enumerate() {
         let mut line_width = 0.0;
         for atom in &atoms[range.clone()] {
             line_width += atom_advance(atom, line_width, metrics);
         }
-        let height = range_height(&atoms, range.clone(), metrics);
+        let height = range_height(atoms, range.clone(), metrics);
         let (source_range, display_range) = if range.is_empty() {
             let start = display_line.content_source.start;
             let display_start = display_line.content_display.start;
@@ -704,7 +737,7 @@ pub(crate) fn wrap_display_line<M: TextMetrics>(
         } else {
             (source_range, display_range)
         };
-        out.push(WrappedLine {
+        wrapped.push(WrappedLine {
             source: source_range,
             display: display_range,
             content_source,
@@ -713,7 +746,6 @@ pub(crate) fn wrap_display_line<M: TextMetrics>(
             height,
         });
     }
-    out
 }
 
 /// One unbreakable piece of display content: a shaped cluster (one or more
@@ -886,7 +918,16 @@ fn range_height<M: TextMetrics>(atoms: &[Atom], range: Range<usize>, metrics: &M
 /// style: an overlay carries no Markdown style.
 pub fn text_advance<M: TextMetrics>(metrics: &M, text: &str, start_x: f32) -> f32 {
     let mut atoms = Vec::new();
-    push_text_atoms(&mut atoms, text, 0, 0, metrics, ShapeStyle::REGULAR);
+    let mut clusters = Vec::new();
+    push_text_atoms(
+        &mut atoms,
+        text,
+        0,
+        0,
+        metrics,
+        ShapeStyle::REGULAR,
+        &mut clusters,
+    );
     let mut pen = start_x;
     for atom in &atoms {
         pen += atom_advance(atom, pen, metrics);
@@ -916,18 +957,42 @@ pub(crate) fn display_line_atoms<M: TextMetrics>(
     metrics: &M,
     base: ShapeStyle,
 ) -> Vec<Atom> {
-    let content_source = &display_line.content_source;
     let mut atoms = Vec::new();
+    let mut clusters = Vec::new();
+    let mut breaks = Vec::new();
+    display_line_atoms_into(
+        map,
+        source,
+        display_line,
+        metrics,
+        base,
+        &mut atoms,
+        &mut clusters,
+        &mut breaks,
+    );
+    atoms
+}
+
+#[allow(clippy::too_many_arguments)]
+fn display_line_atoms_into<M: TextMetrics>(
+    map: &DisplayMap,
+    source: &str,
+    display_line: &DisplayLine,
+    metrics: &M,
+    base: ShapeStyle,
+    atoms: &mut Vec<Atom>,
+    clusters: &mut Vec<Cluster>,
+    breaks: &mut Vec<usize>,
+) {
+    atoms.clear();
+    let content_source = &display_line.content_source;
     if content_source.is_empty() {
-        return atoms;
+        return;
     }
     let block_start = map.block().start;
     let Some(first) = map.entry_at_source(content_source.start) else {
-        return atoms;
+        return;
     };
-    // Text runs of this line, kept so break opportunities can be applied once
-    // every atom (later widgets and hidden runs included) is known.
-    let mut runs = Vec::new();
     for entry in &map.entries()[first..] {
         if entry.source.start >= content_source.end {
             break;
@@ -944,14 +1009,24 @@ pub(crate) fn display_line_atoms<M: TextMetrics>(
                 let text = &source[start - block_start..end - block_start];
                 let style = base.union(ShapeStyle::from_set(*styles));
                 let atom_start = atoms.len();
-                push_text_atoms(&mut atoms, text, start, display, metrics, style);
-                runs.push(TextRunAtoms {
-                    source_start: start,
-                    atom_start,
-                    atom_end: atoms.len(),
-                    text_len: text.len(),
-                    breaks: metrics.break_opportunities(text),
-                });
+                push_text_atoms(atoms, text, start, display, metrics, style, clusters);
+                let atom_end = atoms.len();
+                // Apply this run's break opportunities now: its atoms are
+                // contiguous and later entries only append past `atom_end`.
+                // An opportunity at a cluster boundary marks the atom ending
+                // there; one inside a cluster snaps to the cluster's end (a
+                // line never breaks inside a cluster).
+                metrics.break_opportunities_into(text, breaks);
+                for &offset in breaks.iter() {
+                    if offset == 0 || offset > text.len() {
+                        continue;
+                    }
+                    let position = atoms[atom_start..atom_end]
+                        .partition_point(|atom| atom.source.end - start < offset);
+                    if let Some(atom) = atoms[atom_start..atom_end].get_mut(position) {
+                        atom.break_after = true;
+                    }
+                }
             }
             DisplayKind::Widget { widget, .. } => {
                 let size = widget_size(metrics, widget);
@@ -969,9 +1044,9 @@ pub(crate) fn display_line_atoms<M: TextMetrics>(
                 // view (v1). It is measured as a whole so the painted advance
                 // and the caret stops agree exactly.
                 let style = base.union(ShapeStyle::from_set(*styles));
-                let shaped = metrics.shape_styled(text, style);
-                let advance = if shaped.is_valid_for(text) {
-                    shaped.advance
+                let shaped = metrics.shape_styled_into(text, style, clusters);
+                let advance = if crate::metrics::shaped_is_valid(text, clusters, shaped) {
+                    shaped
                 } else {
                     text.chars()
                         .fold(0.0f32, |x, ch| x + metrics.advance_styled(ch, style))
@@ -998,35 +1073,6 @@ pub(crate) fn display_line_atoms<M: TextMetrics>(
             DisplayKind::LineBreak => {}
         }
     }
-    // Apply break opportunities. An opportunity at a cluster boundary marks
-    // the atom ending there; one inside a cluster snaps to the cluster's end
-    // (a line never breaks inside a cluster).
-    for run in runs {
-        for offset in run.breaks {
-            if offset == 0 || offset > run.text_len {
-                continue;
-            }
-            let position = atoms[run.atom_start..run.atom_end]
-                .partition_point(|atom| atom.source.end - run.source_start < offset);
-            if let Some(atom) = atoms[run.atom_start..run.atom_end].get_mut(position) {
-                atom.break_after = true;
-            }
-        }
-    }
-    atoms
-}
-
-/// One text run of a display line, as atom indices plus its break
-/// opportunities, so they can be applied after the whole line is atomized.
-struct TextRunAtoms {
-    /// Absolute source offset of the run's first byte.
-    source_start: usize,
-    atom_start: usize,
-    atom_end: usize,
-    /// Byte length of the run.
-    text_len: usize,
-    /// Byte offsets after which a break is allowed.
-    breaks: Vec<usize>,
 }
 
 /// Push one atom per shaped cluster of `text` in `style`.
@@ -1046,45 +1092,40 @@ fn push_text_atoms<M: TextMetrics>(
     display_start: usize,
     metrics: &M,
     style: ShapeStyle,
+    clusters: &mut Vec<Cluster>,
 ) {
-    let shaped = metrics.shape_styled(text, style);
-    let (mut clusters, total) = if shaped.is_valid_for(text) {
-        (shaped.clusters, shaped.advance)
-    } else {
-        debug_assert!(false, "malformed shape for {text:?}: {shaped:?}");
-        (
-            text.char_indices()
-                .map(|(offset, ch)| Cluster {
-                    range: offset..offset + ch.len_utf8(),
-                    advance: metrics.advance_styled(ch, style),
-                })
-                .collect(),
-            text.chars()
-                .fold(0.0f32, |x, ch| x + metrics.advance_styled(ch, style)),
-        )
-    };
-    let mut has_tab = false;
-    if clusters
-        .iter()
-        .any(|cluster| text[cluster.range.clone()].contains('\t'))
-    {
-        has_tab = true;
-        clusters = clusters
-            .into_iter()
-            .flat_map(|cluster| {
-                if !text[cluster.range.clone()].contains('\t') {
-                    return vec![cluster];
-                }
-                text[cluster.range.clone()]
-                    .char_indices()
-                    .map(|(offset, ch)| Cluster {
+    let mut total = metrics.shape_styled_into(text, style, clusters);
+    if !crate::metrics::shaped_is_valid(text, clusters, total) {
+        debug_assert!(false, "malformed shape for {text:?}: total {total:?}");
+        clusters.clear();
+        total = 0.0;
+        for (offset, ch) in text.char_indices() {
+            let advance = metrics.advance_styled(ch, style);
+            total += advance;
+            clusters.push(Cluster {
+                range: offset..offset + ch.len_utf8(),
+                advance,
+            });
+        }
+    }
+    let has_tab = text.contains('\t');
+    if has_tab {
+        let mut split = Vec::new();
+        for cluster in clusters.drain(..) {
+            let piece = &text[cluster.range.clone()];
+            if piece.contains('\t') {
+                for (offset, ch) in piece.char_indices() {
+                    split.push(Cluster {
                         range: cluster.range.start + offset
                             ..cluster.range.start + offset + ch.len_utf8(),
                         advance: metrics.advance_styled(ch, style),
-                    })
-                    .collect()
-            })
-            .collect();
+                    });
+                }
+            } else {
+                split.push(cluster);
+            }
+        }
+        *clusters = split;
     }
     let sum = clusters
         .iter()
@@ -1094,7 +1135,11 @@ fn push_text_atoms<M: TextMetrics>(
     let mut display = display_start;
     for (position, cluster) in clusters.iter().enumerate() {
         let piece = &text[cluster.range.clone()];
-        let units: usize = piece.chars().map(char::len_utf16).sum();
+        let units = if piece.is_ascii() {
+            piece.len()
+        } else {
+            piece.chars().map(char::len_utf16).sum()
+        };
         let tab = piece == "\t";
         let advance = if tab {
             0.0
@@ -1124,8 +1169,13 @@ fn push_text_atoms<M: TextMetrics>(
 /// cluster or a widget - is never split). An atom with a break opportunity
 /// never triggers the overflow check, so a trailing breakable run may hang
 /// past the width.
-fn wrap_atoms<M: TextMetrics>(atoms: &[Atom], width: f32, metrics: &M) -> Vec<Range<usize>> {
-    let mut ranges = Vec::new();
+fn wrap_atoms_into<M: TextMetrics>(
+    atoms: &[Atom],
+    width: f32,
+    metrics: &M,
+    ranges: &mut Vec<Range<usize>>,
+) {
+    ranges.clear();
     let mut start = 0usize;
     let mut x = 0.0f32;
     let mut last_break: Option<usize> = None;
@@ -1160,10 +1210,71 @@ fn wrap_atoms<M: TextMetrics>(atoms: &[Atom], width: f32, metrics: &M) -> Vec<Ra
         i += 1;
     }
     ranges.push(start..atoms.len());
-    ranges
 }
 
 /// UTF-16 length of `text`.
 fn utf16_len(text: &str) -> usize {
+    if text.is_ascii() {
+        return text.len();
+    }
     text.chars().map(char::len_utf16).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metrics::MockMetrics;
+    use kern_core::{BlockIndex, Reveal};
+
+    /// One `WrapScratch` reused across every display line of several
+    /// documents must yield exactly the wrapped lines of a fresh scratch per
+    /// line: the reusable cluster/break/atom/range buffers carry no state
+    /// between calls.
+    #[test]
+    fn reused_wrap_scratch_matches_a_fresh_scratch_per_line() {
+        let documents = [
+            "plain text that wraps across several lines with spaces and a\ttab\n",
+            "styled **bold** and *em* and `code` and π中🙂 with long words abcdefghijklmnopqrstuvwxyz\n",
+            "tabs\tbetween\twords and trailing spaces   \n",
+        ];
+        let metrics = MockMetrics::proportional();
+        let mut shared = WrapScratch::default();
+        let mut compared = 0usize;
+        for document in documents {
+            let index = BlockIndex::new(document);
+            for block_index in 0..index.blocks().len() {
+                let map = DisplayMap::build(&index, block_index, Reveal::NONE);
+                let source = index
+                    .text_buffer()
+                    .slice(index.blocks()[block_index].range.clone());
+                for width in [20.0, 60.0, 200.0] {
+                    for display_line in map.lines() {
+                        wrap_display_line_into(
+                            &map,
+                            &source,
+                            display_line,
+                            &metrics,
+                            width,
+                            ShapeStyle::default(),
+                            &mut shared,
+                        );
+                        let shared_lines = shared.wrapped.clone();
+                        let mut fresh = WrapScratch::default();
+                        wrap_display_line_into(
+                            &map,
+                            &source,
+                            display_line,
+                            &metrics,
+                            width,
+                            ShapeStyle::default(),
+                            &mut fresh,
+                        );
+                        assert_eq!(shared_lines, fresh.wrapped, "width {width}");
+                        compared += 1;
+                    }
+                }
+            }
+        }
+        assert!(compared >= 9, "too few lines compared ({compared})");
+    }
 }
