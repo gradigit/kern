@@ -841,6 +841,7 @@ impl<'a> Scanner<'a> {
     ) -> usize {
         let total = self.buffer.len_lines();
         let mut line = from_line;
+        let mut line_buf = String::new();
         while line < total {
             if line > from_line {
                 let offset = self
@@ -851,7 +852,7 @@ impl<'a> Scanner<'a> {
                     return line;
                 }
             }
-            self.process(line);
+            self.process(line, &mut line_buf);
             line += 1;
         }
         self.finish();
@@ -871,17 +872,40 @@ impl<'a> Scanner<'a> {
             }
         }
         if let Some(current) = self.current.take() {
-            let content = self.buffer.slice(current.start..current.end);
-            let has_definition_marker = content.contains("]:");
+            // Hash and scan the block's bytes straight from the rope chunks:
+            // no per-block slice allocation. `]:` can straddle a chunk
+            // boundary, so `prev` persists across chunks.
+            let mut hash = FNV_OFFSET_BASIS;
+            let mut has_definition_marker = false;
+            let mut bracket_depth: usize = 0;
+            let mut prev = 0u8;
+            let mut seen_any = false;
+            self.buffer
+                .for_each_char_range_chunk(current.start..current.end, |chunk| {
+                    let bytes = chunk.as_bytes();
+                    hash = fnv1a64_update(hash, bytes);
+                    for &byte in bytes {
+                        if seen_any && prev == b']' && byte == b':' {
+                            has_definition_marker = true;
+                        }
+                        match byte {
+                            b'[' => bracket_depth += 1,
+                            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                            _ => {}
+                        }
+                        prev = byte;
+                        seen_any = true;
+                    }
+                });
             self.blocks.push(Block {
                 id: current.id,
                 kind: current.kind,
                 leaf: current.leaf,
-                content_hash: fnv1a64(content.as_bytes()),
+                content_hash: hash,
                 range: current.start..current.end,
                 containers: current.containers,
                 has_definition_marker,
-                definition_relevant: has_definition_marker || unmatched_bracket_depth(&content) > 0,
+                definition_relevant: has_definition_marker || bracket_depth > 0,
             });
             self.convergeable.push(current.convergeable);
             self.checkpoints.push(current.resume);
@@ -936,8 +960,9 @@ impl<'a> Scanner<'a> {
             && !starts_new_block(rest, true)
     }
 
-    fn process(&mut self, line: usize) {
-        let text = self.buffer.line(line).expect("line in range");
+    fn process(&mut self, line: usize, line_buf: &mut String) {
+        assert!(self.buffer.line_into(line, line_buf), "line in range");
+        let text = line_buf.as_str();
         let start = self.buffer.line_to_char(line).expect("line start");
         let end = self
             .buffer
@@ -986,7 +1011,7 @@ impl<'a> Scanner<'a> {
                         }
                         container.content_indent = pos;
                         matched += 1;
-                    } else if !new_item && self.can_continue_lazily(&text, pos) {
+                    } else if !new_item && self.can_continue_lazily(text, pos) {
                         lazy = true;
                         break;
                     } else {
@@ -1014,7 +1039,7 @@ impl<'a> Scanner<'a> {
                         // columns (F-AR-004); erring toward "not a marker"
                         // never hides indented-code text.
                         let marker = if indent <= 3 {
-                            parse_list_marker(&text, pos + indent)
+                            parse_list_marker(text, pos + indent)
                         } else {
                             None
                         };
@@ -1034,7 +1059,7 @@ impl<'a> Scanner<'a> {
                             matched += 1;
                             new_item = true;
                             saw_list_marker = true;
-                        } else if !new_item && self.can_continue_lazily(&text, pos) {
+                        } else if !new_item && self.can_continue_lazily(text, pos) {
                             lazy = true;
                             break;
                         } else {
@@ -1188,11 +1213,10 @@ impl<'a> Scanner<'a> {
             if is_thematic_break(after) {
                 break;
             }
-            if let Some(marker) = parse_list_marker(&text, pos + p) {
+            if let Some(marker) = parse_list_marker(text, pos + p) {
                 // CommonMark: a list interrupts a paragraph only if the item
                 // is non-empty and an ordered list starts at 1.
-                if self.state.leaf == Leaf::Paragraph
-                    && !marker_interrupts_paragraph(&marker, &text)
+                if self.state.leaf == Leaf::Paragraph && !marker_interrupts_paragraph(&marker, text)
                 {
                     break;
                 }
@@ -1386,25 +1410,12 @@ fn checkpoint_matches(scanner: &Scanner<'_>, checkpoint: &ResumeState, line_star
 
 fn full_scan(buffer: &TextBuffer) -> (Vec<Block>, Vec<bool>, Vec<Option<Box<ResumeState>>>) {
     let mut scanner = Scanner::resume(buffer, Vec::new(), 0);
+    let mut line_buf = String::new();
     for line in 0..buffer.len_lines() {
-        scanner.process(line);
+        scanner.process(line, &mut line_buf);
     }
     scanner.finish();
     (scanner.blocks, scanner.convergeable, scanner.checkpoints)
-}
-
-/// More `[` than `]` in `text`: an unmatched label opener that can pair with
-/// a closer in a later block.
-fn unmatched_bracket_depth(text: &str) -> usize {
-    let mut depth: usize = 0;
-    for byte in text.bytes() {
-        match byte {
-            b'[' => depth += 1,
-            b']' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-    depth
 }
 
 /// FNV-1a 64 over `bytes`.
@@ -1415,15 +1426,20 @@ fn unmatched_bracket_depth(text: &str) -> usize {
 /// with probability 2^-64 per compared pair. Shared with the definition map's
 /// epochs and fingerprint.
 pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
-    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    fnv1a64_update(FNV_OFFSET_BASIS, bytes)
+}
+
+/// Continue an FNV-1a 64 hash over `bytes`.
+fn fnv1a64_update(mut hash: u64, bytes: &[u8]) -> u64 {
     const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut hash = OFFSET_BASIS;
     for &byte in bytes {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(PRIME);
     }
     hash
 }
+
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 
 fn public_kind(state: &ScanState, leaf: BlockKind) -> BlockKind {
     match state.containers.first().map(|container| container.kind) {
@@ -2465,6 +2481,34 @@ mod tests {
     }
 
     #[test]
+    fn fragmented_rope_chunks_hash_and_scan_like_the_block_slice() {
+        // Build a rope fragmented by many appends so the `]:` marker lands on
+        // a chunk boundary (`]` last byte of one chunk, `:` first of the next).
+        // The scanner must see the marker and hash across the seam exactly as
+        // it would over one contiguous slice.
+        let mut buffer = TextBuffer::from("");
+        buffer.insert(buffer.len_chars(), &"a".repeat(500));
+        buffer.insert(buffer.len_chars(), "]");
+        buffer.insert(buffer.len_chars(), ":");
+        for _ in 0..10 {
+            buffer.insert(buffer.len_chars(), &"b".repeat(50));
+        }
+        assert!(
+            !buffer.chunks().any(|chunk| chunk.contains("]:")),
+            "the marker must straddle a chunk boundary"
+        );
+        let (blocks, _, _) = full_scan(&buffer);
+        assert_eq!(blocks.len(), 1);
+        let block = &blocks[0];
+        let text = buffer.slice(block.range.clone());
+        assert!(text.contains("]:"));
+        assert!(block.has_definition_marker());
+        assert!(block.definition_relevant);
+        assert_eq!(block.content_hash, fnv1a64(text.as_bytes()));
+        assert_eq!(block.range, 0..text.chars().count());
+    }
+
+    #[test]
     fn task_marker_sets_the_task_kind() {
         let index = index("- [ ] todo\n- [x] done\n");
         assert_eq!(kinds(&index), vec![BlockKind::TaskList; 2]);
@@ -2591,8 +2635,9 @@ mod tests {
                 let from_line = index.buffer.char_to_line(line_start);
                 let mut scanner =
                     Scanner::resume_at(&index.buffer, (**checkpoint).clone(), line_start, 0);
+                let mut line_buf = String::new();
                 for line in from_line..index.buffer.len_lines() {
-                    scanner.process(line);
+                    scanner.process(line, &mut line_buf);
                 }
                 scanner.finish();
                 let normalize = |blocks: &[Block]| -> Vec<_> {

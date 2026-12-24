@@ -79,3 +79,4 @@ Goal: a Windows-native WYSIWYG Markdown editor that is the fastest WYSIWYG Markd
 | KU-win-052 | In-place suffix splice in BlockIndex::apply_edit (no per-edit suffix drain) | accepted |
 | KU-win-053 | Single-copy block source + allocation-free open path, Mermaid source-slice fix | accepted |
 | KU-win-054 | Owned decode + `round_trips` flag; chunk-streaming find over rope snapshot + COW replace-one | accepted |
+| KU-win-055 | Cold open/build allocation cut: chunked scanner/hash, definition prefilter, inline/decoration/display/cache pre-sizing | accepted |

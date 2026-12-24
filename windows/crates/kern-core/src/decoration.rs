@@ -317,9 +317,12 @@ fn decorate_with_line_reveal(
     caret: Option<usize>,
     line_reveal: Option<LineReveal<'_>>,
 ) -> Vec<DecorationPiece> {
+    // Typical inline blocks expand to a handful of pieces per node; starting
+    // near that size avoids the 4/8/16 growth reallocations.
+    let capacity = 2 + parse.nodes.len().saturating_mul(4);
     let mut decorator = Decorator {
         parse,
-        pieces: Vec::new(),
+        pieces: Vec::with_capacity(capacity),
         line_reveal,
     };
     decorator.emit_roots(block_range, caret);
@@ -699,6 +702,35 @@ fn block_claims(
     }
     // A block the scanner calls a definition but pulldown does not is ordinary
     // prose: it stays visible (see the `[TODO]` regression test).
+
+    // A paragraph-like leaf has no marker of its own: only container
+    // prefixes and definition spans claim bytes. Stream lines without
+    // building the line table.
+    if matches!(
+        block.leaf,
+        BlockKind::Paragraph
+            | BlockKind::IndentedCode
+            | BlockKind::HtmlBlock
+            | BlockKind::ReferenceDefinition
+    ) {
+        let mut local = 0usize;
+        while local < source.len() {
+            let rest = &source[local..];
+            let line_len = rest.find('\n').map_or(rest.len(), |pos| pos + 1);
+            let raw = &rest[..line_len];
+            let content = raw.strip_suffix('\n').unwrap_or(raw);
+            let content = content.strip_suffix('\r').unwrap_or(content);
+            let start = block_range.start + local;
+            let number = if caret_line.is_some() {
+                buffer.char_to_line(buffer.byte_to_char(start))
+            } else {
+                0
+            };
+            let _ = container_prefix_claims(content, start, containers, number, &mut claims);
+            local += line_len;
+        }
+        return make_disjoint(claims);
+    }
 
     // Split the block into lines; block ranges always end at a line boundary.
     let mut lines: Vec<LineInfo<'_>> = Vec::new();
@@ -1423,35 +1455,33 @@ impl Decorator<'_, '_> {
             }
         }
 
-        for segment in segments(node, &parse.nodes, &clip) {
-            match segment {
-                Segment::Marker(range) => {
-                    if revealed {
-                        self.push_text(range, StyleSet::MARKER);
-                    } else {
-                        self.push_hidden(range, idx);
-                    }
-                }
-                Segment::Content(range) => {
-                    if math && revealed {
-                        // Raw source while editing: no math style, so the
-                        // display map does not normalize it.
-                        self.push_text(range, inherited);
-                    } else {
-                        self.push_text(range, styles);
-                    }
-                }
-                Segment::Child(child) => {
-                    let range = intersect(&parse.nodes[child].range, &clip);
-                    if range.start < range.end {
-                        // Inside a revealed formula a child is plain source
-                        // too, so it never inherits the math style.
-                        let child_styles = if math && revealed { inherited } else { styles };
-                        self.emit_node(child, range, caret, child_styles);
-                    }
+        visit_segments(node, &parse.nodes, &clip, |segment| match segment {
+            Segment::Marker(range) => {
+                if revealed {
+                    self.push_text(range, StyleSet::MARKER);
+                } else {
+                    self.push_hidden(range, idx);
                 }
             }
-        }
+            Segment::Content(range) => {
+                if math && revealed {
+                    // Raw source while editing: no math style, so the
+                    // display map does not normalize it.
+                    self.push_text(range, inherited);
+                } else {
+                    self.push_text(range, styles);
+                }
+            }
+            Segment::Child(child) => {
+                let range = intersect(&parse.nodes[child].range, &clip);
+                if range.start < range.end {
+                    // Inside a revealed formula a child is plain source
+                    // too, so it never inherits the math style.
+                    let child_styles = if math && revealed { inherited } else { styles };
+                    self.emit_node(child, range, caret, child_styles);
+                }
+            }
+        });
     }
 
     /// Whether math node `idx` is revealed.
@@ -1606,49 +1636,100 @@ fn image_widget(parse: &InlineParse, idx: usize) -> Option<WidgetKind> {
     })
 }
 
-/// Split `node`, clipped to `clip`, into ordered markers, content and
+/// Visit `node`'s segments clipped to `clip`: ordered markers, content and
 /// children.
 ///
 /// Children take precedence over content: an escaped character is text of
 /// both its escape node and the enclosing construct, and the escape is the
 /// node that owns it.
-fn segments(node: &InlineNode, nodes: &[InlineNode], clip: &Range<usize>) -> Vec<Segment> {
+///
+/// The leaf case (no active children) streams markers and content without
+/// allocating; only a node with nested constructs builds temporary child and
+/// content lists.
+fn visit_segments(
+    node: &InlineNode,
+    nodes: &[InlineNode],
+    clip: &Range<usize>,
+    mut visit: impl FnMut(Segment),
+) {
     let start = node.range.start.max(clip.start);
     let end = node.range.end.min(clip.end);
     if start >= end {
-        return Vec::new();
+        return;
     }
     let effective = start..end;
 
-    let mut children: Vec<(Range<usize>, usize)> = node
-        .children
-        .iter()
-        .filter_map(|&child| {
-            let child_node = &nodes[child];
-            // An escape with no content of its own is pure syntax of the
-            // enclosing marker (F-TR-001): let the parent own its bytes so it
-            // hides and reveals with the marker around it, never half-hidden.
-            if child_node.kind == InlineKind::Escape && child_node.content.is_empty() {
-                return None;
+    let mut children: Vec<(Range<usize>, usize)> = Vec::new();
+    for &child in &node.children {
+        let child_node = &nodes[child];
+        // An escape with no content of its own is pure syntax of the
+        // enclosing marker (F-TR-001): let the parent own its bytes so it
+        // hides and reveals with the marker around it, never half-hidden.
+        if child_node.kind == InlineKind::Escape && child_node.content.is_empty() {
+            continue;
+        }
+        let range = intersect(&child_node.range, &effective);
+        if range.start < range.end {
+            children.push((range, child));
+        }
+    }
+
+    if children.is_empty() {
+        let mut cursor = start;
+        for content in &node.content {
+            let range = intersect(content, &effective);
+            if range.start < cursor {
+                // Node content is merged on construction; keep the clip
+                // monotone defensively.
+                continue;
             }
-            let range = intersect(&child_node.range, &effective);
-            (range.start < range.end).then_some((range, child))
-        })
-        .collect();
+            if range.start >= range.end {
+                continue;
+            }
+            if range.start > cursor {
+                visit(Segment::Marker(cursor..range.start));
+            }
+            visit(Segment::Content(range.clone()));
+            cursor = range.end;
+        }
+        if cursor < end {
+            visit(Segment::Marker(cursor..end));
+        }
+        return;
+    }
+
     children.sort_by_key(|(range, _)| (range.start, range.end));
-    let child_union: Vec<Range<usize>> =
-        merge_ranges(children.iter().map(|(range, _)| range.clone()));
+    let mut child_union: Vec<Range<usize>> = Vec::with_capacity(children.len());
+    for (range, _) in &children {
+        match child_union.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => child_union.push(range.clone()),
+        }
+    }
 
     let mut content: Vec<Range<usize>> = Vec::new();
     for range in &node.content {
         let range = intersect(range, &effective);
         if range.start < range.end {
-            content.extend(subtract(&range, &child_union));
+            subtract_into(&range, &child_union, &mut content);
         }
     }
-    let content = merge_ranges(content.into_iter());
+    // Merge adjacent/overlapping portions in place (subtraction from sorted
+    // blockers is already ordered).
+    let mut write = 0usize;
+    for read in 0..content.len() {
+        let next = content[read].clone();
+        if write > 0 && next.start <= content[write - 1].end {
+            if next.end > content[write - 1].end {
+                content[write - 1].end = next.end;
+            }
+        } else {
+            content[write] = next;
+            write += 1;
+        }
+    }
+    content.truncate(write);
 
-    let mut segments = Vec::new();
     let mut cursor = start;
     let mut child_idx = 0;
     let mut content_idx = 0;
@@ -1658,25 +1739,47 @@ fn segments(node: &InlineNode, nodes: &[InlineNode], clip: &Range<usize>) -> Vec
         if next_child.is_some() && (next_content.is_none() || next_child <= next_content) {
             let (range, child) = &children[child_idx];
             if range.start > cursor {
-                segments.push(Segment::Marker(cursor..range.start));
+                visit(Segment::Marker(cursor..range.start));
             }
-            segments.push(Segment::Child(*child));
-            cursor = range.end;
+            visit(Segment::Child(*child));
+            cursor = cursor.max(range.end);
             child_idx += 1;
         } else {
             let range = &content[content_idx];
             if range.start > cursor {
-                segments.push(Segment::Marker(cursor..range.start));
+                visit(Segment::Marker(cursor..range.start));
             }
-            segments.push(Segment::Content(range.clone()));
-            cursor = range.end;
+            visit(Segment::Content(range.clone()));
+            cursor = cursor.max(range.end);
             content_idx += 1;
         }
     }
     if cursor < end {
-        segments.push(Segment::Marker(cursor..end));
+        visit(Segment::Marker(cursor..end));
     }
-    segments
+}
+
+/// Append the parts of `range` not covered by sorted `blockers` to `out`.
+fn subtract_into(range: &Range<usize>, blockers: &[Range<usize>], out: &mut Vec<Range<usize>>) {
+    let mut cursor = range.start;
+    for blocker in blockers {
+        if blocker.end <= cursor {
+            continue;
+        }
+        if blocker.start >= range.end {
+            break;
+        }
+        if blocker.start > cursor {
+            out.push(cursor..blocker.start.min(range.end));
+        }
+        cursor = cursor.max(blocker.end);
+        if cursor >= range.end {
+            return;
+        }
+    }
+    if cursor < range.end {
+        out.push(cursor..range.end);
+    }
 }
 
 /// Intersection of two ranges (may be empty or inverted; callers check).
@@ -1707,20 +1810,6 @@ fn subtract(range: &Range<usize>, blockers: &[Range<usize>]) -> Vec<Range<usize>
         parts.push(cursor..range.end);
     }
     parts
-}
-
-/// Sort and merge overlapping or adjacent ranges.
-fn merge_ranges(ranges: impl Iterator<Item = Range<usize>>) -> Vec<Range<usize>> {
-    let mut ranges: Vec<Range<usize>> = ranges.filter(|range| range.start < range.end).collect();
-    ranges.sort_by_key(|range| (range.start, range.end));
-    let mut merged: Vec<Range<usize>> = Vec::new();
-    for range in ranges {
-        match merged.last_mut() {
-            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
-            _ => merged.push(range),
-        }
-    }
-    merged
 }
 
 #[cfg(test)]

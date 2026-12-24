@@ -6,10 +6,11 @@
 //! exactly those inputs and reuses the result otherwise, with hit/miss
 //! accounting for the benchmark and tests.
 //!
-//! Each entry stores the full [`InlineParse`] - tree, links and spans - plus
-//! the span list as a shared slice, so [`InlineCache::parse_tree`] hands out
-//! the tree and [`InlineCache::parse`] keeps serving the pre-tree span API
-//! without re-parsing or re-deriving either view.
+//! Each entry stores the full [`InlineParse`] - tree, links and spans. The
+//! shared span slice is materialized lazily on the first [`InlineCache::parse`]
+//! call, so [`InlineCache::parse_tree`] (the layout path) never pays for a
+//! duplicate slice and [`InlineCache::parse`] keeps serving the pre-tree span
+//! API without re-parsing or re-deriving it.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -91,7 +92,10 @@ pub struct InlineCache {
 #[derive(Debug)]
 struct CacheEntry {
     tree: Arc<InlineParse>,
-    spans: Arc<[InlineSpan]>,
+    /// Shared span view, materialized on the first `parse` call. Tree-only
+    /// callers (layout decoration) never need the duplicate slice, so it is
+    /// not allocated for them.
+    spans: Option<Arc<[InlineSpan]>>,
 }
 
 /// Cache key for block `block` starting at document byte `start_byte`.
@@ -106,6 +110,27 @@ fn cache_key(block: &Block, start_byte: usize, definitions: &crate::DefinitionMa
         definitions: definitions.identity(),
         parser: INLINE_PARSER_VERSION,
     }
+}
+
+/// Parse `block`'s inline tree from its extracted `source` (miss path).
+fn parse_block_tree(
+    block: &Block,
+    source: &str,
+    start_byte: usize,
+    definitions: &crate::DefinitionMap,
+) -> Arc<InlineParse> {
+    // Code blocks and thematic breaks have no inline Markdown: pulldown
+    // only emits their text or rule event, never an inline construct.
+    // (HtmlBlock is deliberately not skipped: the scanner's type-7
+    // "complete tag alone" rule also accepts lines like `<a@b.c>` that
+    // pulldown parses as an email autolink, so its inline parse can
+    // still produce a link.)
+    Arc::new(match block.leaf {
+        BlockKind::FencedCode | BlockKind::IndentedCode | BlockKind::ThematicBreak => {
+            InlineParse::default()
+        }
+        _ => parse_inline_tree_in_block_with(source, start_byte, definitions),
+    })
 }
 
 impl Default for InlineCache {
@@ -132,10 +157,30 @@ impl InlineCache {
     /// backs both, and the result is byte-identical to
     /// [`parse_inlines`](crate::parse_inlines).
     pub fn parse(&mut self, index: &BlockIndex, block_index: usize) -> Arc<[InlineSpan]> {
-        match self.entry(index, block_index) {
-            Some((_, spans)) => spans,
-            None => Arc::from(Vec::new()),
+        let Some(block) = index.blocks().get(block_index) else {
+            return Arc::from(Vec::new());
+        };
+        let start_byte = index.text_buffer().char_to_byte(block.range.start);
+        let key = cache_key(block, start_byte, index.definitions());
+        if let Some(entry) = self.entries.get(&key) {
+            self.hits += 1;
+            if let Some(spans) = &entry.spans {
+                return Arc::clone(spans);
+            }
+            // Materialized once; later hits take the branch above.
+            let spans: Arc<[InlineSpan]> = Arc::from(entry.tree.spans.as_slice());
+            self.entries
+                .get_mut(&key)
+                .expect("entry was just found")
+                .spans = Some(Arc::clone(&spans));
+            return spans;
         }
+        self.misses += 1;
+        let source = index.text_buffer().slice(block.range.clone());
+        let tree = parse_block_tree(block, &source, start_byte, index.definitions());
+        let spans: Arc<[InlineSpan]> = Arc::from(tree.spans.as_slice());
+        self.insert_entry(key, tree, Some(Arc::clone(&spans)));
+        spans
     }
 
     /// Full inline parse of block `block_index`, from the cache when possible.
@@ -162,8 +207,8 @@ impl InlineCache {
         block_index: usize,
         definitions: &crate::DefinitionMap,
     ) -> Arc<InlineParse> {
-        match self.entry_with(index, block_index, definitions) {
-            Some((tree, _)) => tree,
+        match self.entry_tree(index, block_index, definitions, None, None) {
+            Some(tree) => tree,
             None => Arc::new(InlineParse::default()),
         }
     }
@@ -184,91 +229,63 @@ impl InlineCache {
         source: &str,
         start_byte: usize,
     ) -> Arc<InlineParse> {
-        match self.entry_with_source(index, block_index, definitions, source, start_byte) {
-            Some((tree, _)) => tree,
+        match self.entry_tree(
+            index,
+            block_index,
+            definitions,
+            Some(source),
+            Some(start_byte),
+        ) {
+            Some(tree) => tree,
             None => Arc::new(InlineParse::default()),
         }
     }
 
-    /// Look up block `block_index`'s entry, parsing and inserting it on a miss.
-    fn entry(
-        &mut self,
-        index: &BlockIndex,
-        block_index: usize,
-    ) -> Option<(Arc<InlineParse>, Arc<[InlineSpan]>)> {
-        self.entry_with(index, block_index, index.definitions())
-    }
-
-    /// [`entry`](Self::entry) with an explicit definitions map.
-    fn entry_with(
+    /// Look up block `block_index`'s tree, parsing and inserting it on a miss.
+    fn entry_tree(
         &mut self,
         index: &BlockIndex,
         block_index: usize,
         definitions: &crate::DefinitionMap,
-    ) -> Option<(Arc<InlineParse>, Arc<[InlineSpan]>)> {
+        source: Option<&str>,
+        start_byte: Option<usize>,
+    ) -> Option<Arc<InlineParse>> {
         let block = index.blocks().get(block_index)?;
-        let start_byte = index.text_buffer().char_to_byte(block.range.start);
+        let start_byte = match start_byte {
+            Some(start_byte) => start_byte,
+            None => index.text_buffer().char_to_byte(block.range.start),
+        };
         let key = cache_key(block, start_byte, definitions);
         if let Some(entry) = self.entries.get(&key) {
             self.hits += 1;
-            return Some((Arc::clone(&entry.tree), Arc::clone(&entry.spans)));
+            return Some(Arc::clone(&entry.tree));
         }
-        let source = index.text_buffer().slice(block.range.clone());
-        Some(self.insert(key, block, &source, start_byte, definitions))
+        self.misses += 1;
+        let owned;
+        let source = match source {
+            Some(source) => source,
+            None => {
+                owned = index.text_buffer().slice(block.range.clone());
+                &owned
+            }
+        };
+        let tree = parse_block_tree(block, source, start_byte, definitions);
+        self.insert_entry(key, Arc::clone(&tree), None);
+        Some(tree)
     }
 
-    /// [`entry_with`](Self::entry_with) over an extracted block source slice.
-    fn entry_with_source(
-        &mut self,
-        index: &BlockIndex,
-        block_index: usize,
-        definitions: &crate::DefinitionMap,
-        source: &str,
-        start_byte: usize,
-    ) -> Option<(Arc<InlineParse>, Arc<[InlineSpan]>)> {
-        let block = index.blocks().get(block_index)?;
-        let key = cache_key(block, start_byte, definitions);
-        if let Some(entry) = self.entries.get(&key) {
-            self.hits += 1;
-            return Some((Arc::clone(&entry.tree), Arc::clone(&entry.spans)));
-        }
-        Some(self.insert(key, block, source, start_byte, definitions))
-    }
-
-    /// Parse block `block` on a miss and insert it under `key`.
-    fn insert(
+    /// Insert a parsed entry under `key`, clearing the cache when full (the
+    /// existing historical policy: simple and predictable).
+    fn insert_entry(
         &mut self,
         key: CacheKey,
-        block: &Block,
-        source: &str,
-        start_byte: usize,
-        definitions: &crate::DefinitionMap,
-    ) -> (Arc<InlineParse>, Arc<[InlineSpan]>) {
-        self.misses += 1;
-        // Code blocks and thematic breaks have no inline Markdown: pulldown
-        // only emits their text or rule event, never an inline construct.
-        // (HtmlBlock is deliberately not skipped: the scanner's type-7
-        // "complete tag alone" rule also accepts lines like `<a@b.c>` that
-        // pulldown parses as an email autolink, so its inline parse can
-        // still produce a link.)
-        let tree = Arc::new(match block.leaf {
-            BlockKind::FencedCode | BlockKind::IndentedCode | BlockKind::ThematicBreak => {
-                InlineParse::default()
-            }
-            _ => parse_inline_tree_in_block_with(source, start_byte, definitions),
-        });
-        let spans: Arc<[InlineSpan]> = tree.spans.clone().into();
+        tree: Arc<InlineParse>,
+        spans: Option<Arc<[InlineSpan]>>,
+    ) {
         if self.entries.len() >= self.max_entries {
             self.entries.clear();
         }
-        self.entries.insert(
-            key,
-            CacheEntry {
-                tree: Arc::clone(&tree),
-                spans: Arc::clone(&spans),
-            },
-        );
-        (tree, spans)
+        self.entries.insert(key, CacheEntry { tree, spans });
     }
 
     /// Cached block parses currently held.

@@ -943,7 +943,16 @@ fn build_lines(
     entries: &[DisplayEntry],
 ) -> Vec<DisplayLine> {
     let block_start = block_range.start;
-    let mut lines = Vec::new();
+    let line_count = entries
+        .iter()
+        .filter(|entry| matches!(entry.kind, DisplayKind::LineBreak))
+        .count()
+        + usize::from(
+            entries
+                .last()
+                .is_some_and(|entry| !matches!(entry.kind, DisplayKind::LineBreak)),
+        );
+    let mut lines = Vec::with_capacity(line_count);
     let mut line_source = block_start;
     let mut line_display = display_base;
     // Last source byte appended to the current line: (position, display

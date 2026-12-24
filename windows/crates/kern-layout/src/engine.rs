@@ -2757,7 +2757,7 @@ fn slot_lines<M: TextMetrics>(
     scratch: &mut WrapScratch,
 ) -> Vec<SlotLine> {
     let block_start = map.block().start;
-    let mut lines = Vec::new();
+    let mut lines = Vec::with_capacity(map.lines().len().max(1));
     let mut y = 0.0f64;
     if map.lines().is_empty() {
         // Same synthetic line `Layout` pushes for a map with no lines: the

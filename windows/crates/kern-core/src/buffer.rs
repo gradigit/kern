@@ -255,6 +255,47 @@ impl TextBuffer {
         Some(self.slice(range))
     }
 
+    /// Write the content of `line` (same bytes as [`line`](Self::line)) into
+    /// `out`, reusing its capacity, and return whether `line` is in range.
+    ///
+    /// The repeated-line-scan hot path (the block scanner) calls this with
+    /// one scratch `String` so scanning a document allocates no per-line
+    /// text.
+    pub fn line_into(&self, line: usize, out: &mut String) -> bool {
+        let Some(range) = self.line_range(line) else {
+            return false;
+        };
+        out.clear();
+        if range.start >= range.end {
+            return true;
+        }
+        for chunk in self.rope.slice(range).chunks() {
+            out.push_str(chunk);
+        }
+        true
+    }
+
+    /// Visit the text of a char range as borrowed rope chunks, without
+    /// flattening it into a new `String`.
+    ///
+    /// The range is clamped like [`slice`](Self::slice). Used by the block
+    /// scanner to hash and scan a block's bytes straight from the rope.
+    pub(crate) fn for_each_char_range_chunk(
+        &self,
+        range: Range<usize>,
+        mut visit: impl FnMut(&str),
+    ) {
+        let len = self.rope.len_chars();
+        let start = range.start.min(len);
+        let end = range.end.min(len).max(start);
+        if start >= end {
+            return;
+        }
+        for chunk in self.rope.slice(start..end).chunks() {
+            visit(chunk);
+        }
+    }
+
     /// Line containing `char_idx` (clamped to the last line).
     pub fn char_to_line(&self, char_idx: usize) -> usize {
         self.rope.char_to_line(char_idx.min(self.len_chars()))

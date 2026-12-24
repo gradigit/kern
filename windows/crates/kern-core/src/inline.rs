@@ -362,9 +362,10 @@ fn fold_frames<'a, F: BrokenLinkCallback<'a>>(
     collect: bool,
 ) -> Vec<Frame> {
     let mut frames: Vec<Frame> = Vec::new();
-    let mut roots: Vec<usize> = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
-    // Regions where CommonMark does not process backslash escapes.
+    // Regions where CommonMark does not process backslash escapes are only
+    // needed when the source actually contains a backslash.
+    let has_backslash = source.as_bytes().contains(&b'\\');
     let mut raw: Vec<Range<usize>> = Vec::new();
     // Start offsets of the open code/HTML blocks, closed by their `End`.
     let mut raw_blocks: Vec<usize> = Vec::new();
@@ -372,7 +373,11 @@ fn fold_frames<'a, F: BrokenLinkCallback<'a>>(
     for (event, range) in parser.into_offset_iter() {
         match event {
             Event::Start(tag) => match tag {
-                Tag::CodeBlock(_) | Tag::HtmlBlock => raw_blocks.push(range.start),
+                Tag::CodeBlock(_) | Tag::HtmlBlock => {
+                    if has_backslash {
+                        raw_blocks.push(range.start);
+                    }
+                }
                 Tag::Link {
                     link_type,
                     dest_url,
@@ -381,13 +386,14 @@ fn fold_frames<'a, F: BrokenLinkCallback<'a>>(
                 } => {
                     let kind = if matches!(link_type, LinkType::Autolink | LinkType::Email) {
                         // `<...>` is raw: escapes inside it are not escapes.
-                        raw.push(range.clone());
+                        if has_backslash {
+                            raw.push(range.clone());
+                        }
                         InlineKind::Autolink
                     } else {
                         InlineKind::Link
                     };
-                    if let Some(idx) = push_frame(&mut frames, &mut roots, &mut stack, kind, range)
-                    {
+                    if let Some(idx) = push_frame(&mut frames, &mut stack, kind, range) {
                         if collect {
                             frames[idx].link =
                                 Some(link_target(link_type, dest_url, title, id, definitions));
@@ -400,13 +406,8 @@ fn fold_frames<'a, F: BrokenLinkCallback<'a>>(
                     title,
                     id,
                 } => {
-                    if let Some(idx) = push_frame(
-                        &mut frames,
-                        &mut roots,
-                        &mut stack,
-                        InlineKind::Image,
-                        range,
-                    ) {
+                    if let Some(idx) = push_frame(&mut frames, &mut stack, InlineKind::Image, range)
+                    {
                         if collect {
                             frames[idx].link =
                                 Some(link_target(link_type, dest_url, title, id, definitions));
@@ -415,25 +416,29 @@ fn fold_frames<'a, F: BrokenLinkCallback<'a>>(
                 }
                 _ => {
                     if let Some(kind) = start_kind(&tag) {
-                        push_frame(&mut frames, &mut roots, &mut stack, kind, range);
+                        push_frame(&mut frames, &mut stack, kind, range);
                     }
                 }
             },
             Event::End(tag) => {
                 if matches!(tag, TagEnd::CodeBlock | TagEnd::HtmlBlock) {
-                    if let Some(start) = raw_blocks.pop() {
-                        raw.push(start..range.end);
+                    if has_backslash {
+                        if let Some(start) = raw_blocks.pop() {
+                            raw.push(start..range.end);
+                        }
                     }
                 } else if let Some(kind) = end_kind(&tag) {
                     pop_frame(&frames, &mut stack, kind);
                 }
             }
             Event::Code(_) => {
-                raw.push(range.clone());
+                if has_backslash {
+                    raw.push(range.clone());
+                }
                 if let Some(idx) = push_leaf(&mut frames, &stack, InlineKind::Code, range) {
                     if collect {
                         let full = frames[idx].full.clone();
-                        frames[idx].content = code_content(source, &full);
+                        frames[idx].content = Ranges::one(code_content(source, &full));
                     }
                 }
             }
@@ -443,7 +448,9 @@ fn fold_frames<'a, F: BrokenLinkCallback<'a>>(
                 }
             }
             Event::InlineHtml(_) => {
-                raw.push(range.clone());
+                if has_backslash {
+                    raw.push(range.clone());
+                }
                 if collect {
                     push_content(&mut frames, &stack, range);
                 }
@@ -452,7 +459,7 @@ fn fold_frames<'a, F: BrokenLinkCallback<'a>>(
                 if let Some(idx) = push_leaf(&mut frames, &stack, InlineKind::Math, range) {
                     if collect {
                         let full = frames[idx].full.clone();
-                        frames[idx].content = math_content(source, &full);
+                        frames[idx].content = Ranges::one(math_content(source, &full));
                     }
                 }
             }
@@ -460,7 +467,7 @@ fn fold_frames<'a, F: BrokenLinkCallback<'a>>(
                 if let Some(idx) = push_leaf(&mut frames, &stack, InlineKind::MathBlock, range) {
                     if collect {
                         let full = frames[idx].full.clone();
-                        frames[idx].content = math_content(source, &full);
+                        frames[idx].content = Ranges::one(math_content(source, &full));
                     }
                 }
             }
@@ -473,30 +480,32 @@ fn fold_frames<'a, F: BrokenLinkCallback<'a>>(
     // code/HTML regions where a backslash is literal. Each escape becomes a
     // leaf in its innermost enclosing construct (or a root) and splits that
     // construct's span.
-    for escape in escape_ranges(source, raw) {
-        let parent = innermost_frame(&frames, &roots, &escape);
-        // The escaped character is renderable text only when it is real text
-        // of an enclosing construct. In a hidden marker (link/image
-        // destination, title, reference label) pulldown emits no text event,
-        // so the escape is syntax like the bytes around it and stays a
-        // marker: keeping its content would leak destination characters into
-        // the display and into link/alt text.
-        let content = if collect && escape_is_text(&frames, parent, &escape) {
-            range_list((escape.start + 1)..escape.end)
-        } else {
-            Vec::new()
-        };
-        let idx = frames.len();
-        frames.push(Frame {
-            kind: InlineKind::Escape,
-            full: escape,
-            parent,
-            children: Vec::new(),
-            content,
-            link: None,
-        });
-        if let Some(parent) = parent {
-            frames[parent].children.push(idx);
+    if has_backslash {
+        for escape in escape_ranges(source, raw) {
+            let parent = innermost_frame(&frames, &escape);
+            // The escaped character is renderable text only when it is real
+            // text of an enclosing construct. In a hidden marker (link/image
+            // destination, title, reference label) pulldown emits no text
+            // event, so the escape is syntax like the bytes around it and
+            // stays a marker: keeping its content would leak destination
+            // characters into the display and into link/alt text.
+            let content = if collect && escape_is_text(&frames, parent, &escape) {
+                Ranges::one((escape.start + 1)..escape.end)
+            } else {
+                Ranges::new()
+            };
+            let idx = frames.len();
+            frames.push(Frame {
+                kind: InlineKind::Escape,
+                full: escape,
+                parent,
+                children: Children::new(),
+                content,
+                link: None,
+            });
+            if let Some(parent) = parent {
+                frames[parent].children.push(idx);
+            }
         }
     }
 
@@ -549,22 +558,95 @@ fn fold_parse<'a, F: BrokenLinkCallback<'a>>(
 
 /// The flat span view of a frame tree: each frame's range minus its children.
 fn spans_from_frames(frames: &[Frame], start_byte: usize) -> Vec<InlineSpan> {
-    let mut spans = Vec::new();
+    let mut spans = Vec::with_capacity(frames.len());
+    let mut children: Vec<Range<usize>> = Vec::new();
+    let mut regions: Vec<Range<usize>> = Vec::new();
     for frame in frames {
-        let children: Vec<Range<usize>> = frame
-            .children
-            .iter()
-            .map(|&child| frames[child].full.clone())
-            .collect();
-        for range in own_regions(&frame.full, &children) {
+        children.clear();
+        frame.children.for_each(|child| {
+            children.push(frames[child].full.clone());
+        });
+        own_regions_into(&frame.full, &mut children, &mut regions);
+        for range in &regions {
             spans.push(InlineSpan {
                 kind: frame.kind,
-                range: shift(&range, start_byte),
+                range: shift(range, start_byte),
             });
         }
     }
     spans.sort_by_key(|span| (span.range.start, span.range.end));
     spans
+}
+
+/// Zero-or-more children, stored inline for the common single-child case.
+struct Children {
+    first: Option<usize>,
+    rest: Vec<usize>,
+}
+
+impl Children {
+    fn new() -> Self {
+        Self {
+            first: None,
+            rest: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, child: usize) {
+        if self.first.is_none() {
+            self.first = Some(child);
+        } else {
+            self.rest.push(child);
+        }
+    }
+
+    fn for_each(&self, mut visit: impl FnMut(usize)) {
+        if let Some(first) = self.first {
+            visit(first);
+        }
+        for &child in &self.rest {
+            visit(child);
+        }
+    }
+}
+
+/// Zero-or-more content ranges, stored inline for the common single-range
+/// case.
+struct Ranges {
+    first: Option<Range<usize>>,
+    rest: Vec<Range<usize>>,
+}
+
+impl Ranges {
+    fn new() -> Self {
+        Self {
+            first: None,
+            rest: Vec::new(),
+        }
+    }
+
+    fn one(range: Range<usize>) -> Self {
+        Self {
+            first: Some(range),
+            rest: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, range: Range<usize>) {
+        if self.first.is_none() {
+            self.first = Some(range);
+        } else {
+            self.rest.push(range);
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Range<usize>> {
+        self.first.iter().chain(self.rest.iter())
+    }
+
+    fn into_ranges(self) -> impl Iterator<Item = Range<usize>> {
+        self.first.into_iter().chain(self.rest)
+    }
 }
 
 /// One inline construct: its full source range, its parent and the constructs
@@ -573,9 +655,9 @@ struct Frame {
     kind: InlineKind,
     full: Range<usize>,
     parent: Option<usize>,
-    children: Vec<usize>,
+    children: Children,
     /// Ranges inside this construct that render as text.
-    content: Vec<Range<usize>>,
+    content: Ranges,
     /// Resolved target for link/image/autolink frames.
     link: Option<LinkTarget>,
 }
@@ -603,7 +685,6 @@ fn end_kind(tag: &TagEnd) -> Option<InlineKind> {
 /// Push a frame with a matching `End` event, returning its index.
 fn push_frame(
     frames: &mut Vec<Frame>,
-    roots: &mut Vec<usize>,
     stack: &mut Vec<usize>,
     kind: InlineKind,
     full: Range<usize>,
@@ -617,13 +698,12 @@ fn push_frame(
         kind,
         full: full.clone(),
         parent,
-        children: Vec::new(),
-        content: Vec::new(),
+        children: Children::new(),
+        content: Ranges::new(),
         link: None,
     });
-    match parent {
-        Some(parent) => frames[parent].children.push(idx),
-        None => roots.push(idx),
+    if let Some(parent) = parent {
+        frames[parent].children.push(idx);
     }
     stack.push(idx);
     Some(idx)
@@ -645,8 +725,8 @@ fn push_leaf(
         kind,
         full: full.clone(),
         parent,
-        children: Vec::new(),
-        content: Vec::new(),
+        children: Children::new(),
+        content: Ranges::new(),
         link: None,
     });
     if let Some(parent) = parent {
@@ -685,33 +765,36 @@ fn pop_frame(frames: &[Frame], stack: &mut Vec<usize>, end: InlineKind) {
 }
 
 /// The innermost frame whose full range contains `range`.
-fn innermost_frame(frames: &[Frame], roots: &[usize], range: &Range<usize>) -> Option<usize> {
+///
+/// Event frames are pushed in opening order (a parent before its children),
+/// so the last non-escape frame containing `range` is the innermost one.
+fn innermost_frame(frames: &[Frame], range: &Range<usize>) -> Option<usize> {
     let mut best = None;
-    let mut to_visit: Vec<usize> = roots.to_vec();
-    while let Some(idx) = to_visit.pop() {
-        let frame = &frames[idx];
-        if frame.full.start <= range.start && range.end <= frame.full.end {
+    for (idx, frame) in frames.iter().enumerate() {
+        if frame.kind != InlineKind::Escape
+            && frame.full.start <= range.start
+            && range.end <= frame.full.end
+        {
             best = Some(idx);
-            to_visit.extend(frame.children.iter().copied());
         }
     }
     best
 }
 
-/// The parts of `full` not covered by any child range.
-fn own_regions(full: &Range<usize>, children: &[Range<usize>]) -> Vec<Range<usize>> {
-    let mut children: Vec<Range<usize>> = children
-        .iter()
-        .filter(|child| {
-            child.start < child.end && full.start <= child.start && child.end <= full.end
-        })
-        .cloned()
-        .collect();
+/// Write the parts of `full` not covered by any child range into `regions`.
+fn own_regions_into(
+    full: &Range<usize>,
+    children: &mut Vec<Range<usize>>,
+    regions: &mut Vec<Range<usize>>,
+) {
+    regions.clear();
+    children.retain(|child| {
+        child.start < child.end && full.start <= child.start && child.end <= full.end
+    });
     children.sort_by_key(|child| (child.start, child.end));
 
-    let mut regions = Vec::new();
     let mut cursor = full.start;
-    for child in children {
+    for child in children.iter() {
         if child.start > cursor {
             regions.push(cursor..child.start);
         }
@@ -720,7 +803,6 @@ fn own_regions(full: &Range<usize>, children: &[Range<usize>]) -> Vec<Range<usiz
     if cursor < full.end {
         regions.push(cursor..full.end);
     }
-    regions
 }
 
 /// Backslash-escape ranges in `source`, skipping the `raw` regions.
@@ -772,7 +854,7 @@ fn is_escapable(byte: u8) -> bool {
 /// not a delimiter). When the range is not dollar-delimited (a different
 /// pulldown behavior), the whole range is content - nothing is hidden rather
 /// than hiding everything.
-fn math_content(source: &str, range: &Range<usize>) -> Vec<Range<usize>> {
+fn math_content(source: &str, range: &Range<usize>) -> Range<usize> {
     let text = &source[range.clone()];
     let open = text.bytes().take_while(|&byte| byte == b'$').count().min(2);
     let mut close = 0usize;
@@ -798,10 +880,10 @@ fn math_content(source: &str, range: &Range<usize>) -> Vec<Range<usize>> {
     if open > 0 && close > 0 && open + close <= text.len() {
         let content = (range.start + open)..(range.end - close);
         if content.start < content.end {
-            return range_list(content);
+            return content;
         }
     }
-    range_list(range.clone())
+    range.clone()
 }
 
 /// The text range of a code span: everything between the backtick runs.
@@ -810,17 +892,17 @@ fn math_content(source: &str, range: &Range<usize>) -> Vec<Range<usize>> {
 /// event range, so the content is derived from the source. When the range is
 /// not backtick-delimited (a different pulldown behavior), the whole range is
 /// content - nothing is hidden rather than hiding everything.
-fn code_content(source: &str, range: &Range<usize>) -> Vec<Range<usize>> {
+fn code_content(source: &str, range: &Range<usize>) -> Range<usize> {
     let text = &source[range.clone()];
     let open = text.bytes().take_while(|&byte| byte == b'`').count();
     let close = text.bytes().rev().take_while(|&byte| byte == b'`').count();
     if open > 0 && close >= open && open + close <= text.len() {
         let content = (range.start + open)..(range.end - close);
         if content.start < content.end {
-            return vec![content];
+            return content;
         }
     }
-    vec![range.clone()]
+    range.clone()
 }
 
 /// Resolved [`LinkTarget`] of a link/image start event.
@@ -858,6 +940,11 @@ fn link_target(
     }
 }
 
+/// Document-order comparison of two frames: by start, longer first.
+fn frame_precedes(a: &Frame, b: &Frame) -> bool {
+    (a.full.start, std::cmp::Reverse(a.full.end)) <= (b.full.start, std::cmp::Reverse(b.full.end))
+}
+
 /// Sort the folded frames into the arena and attach link info.
 ///
 /// `spans` is the already-derived flat view of the same frames (see
@@ -868,50 +955,86 @@ fn build_parse(
     source: &str,
     start_byte: usize,
 ) -> InlineParse {
-    // Document order: by start, longer first (a parent before its children),
-    // then by construction order for determinism.
-    let mut order: Vec<usize> = (0..frames.len()).collect();
-    order.sort_by_key(|&idx| {
-        (
-            frames[idx].full.start,
-            std::cmp::Reverse(frames[idx].full.end),
-            idx,
-        )
-    });
-    let mut new_of_old = vec![0usize; frames.len()];
-    for (new, &old) in order.iter().enumerate() {
-        new_of_old[old] = new;
-    }
+    let len = frames.len();
+    let mut pending_links: Vec<(usize, LinkTarget)> = Vec::new();
+    let mut nodes: Vec<InlineNode> = Vec::with_capacity(len);
 
-    // Move frames into arena order (never clone their content or targets).
-    let mut slots: Vec<Option<Frame>> = frames.into_iter().map(Some).collect();
-    let mut nodes: Vec<InlineNode> = Vec::with_capacity(slots.len());
-    let mut targets: Vec<Option<LinkTarget>> = Vec::with_capacity(slots.len());
-    for &old in &order {
-        let frame = slots[old].take().expect("each frame taken exactly once");
-        nodes.push(InlineNode {
-            kind: frame.kind,
-            range: shift(&frame.full, start_byte),
-            parent: frame.parent.map(|parent| new_of_old[parent]),
-            children: Vec::new(),
-            content: merge_ranges(
-                frame
-                    .content
-                    .into_iter()
-                    .map(|range| shift(&range, start_byte)),
-            ),
+    if frames
+        .windows(2)
+        .all(|pair| frame_precedes(&pair[0], &pair[1]))
+    {
+        // The common case: frames were pushed in opening order, which is
+        // document order, so no permutation or remap allocation is needed.
+        for frame in frames {
+            let Frame {
+                kind,
+                full,
+                parent,
+                content,
+                link,
+                ..
+            } = frame;
+            let idx = nodes.len();
+            nodes.push(InlineNode {
+                kind,
+                range: shift(&full, start_byte),
+                parent,
+                children: Vec::new(),
+                content: merged_content(content.into_ranges().map(|r| shift(&r, start_byte))),
+            });
+            if let Some(parent) = parent {
+                nodes[parent].children.push(idx);
+            }
+            if let Some(target) = link {
+                pending_links.push((idx, target));
+            }
+        }
+    } else {
+        // Document order: by start, longer first (a parent before its
+        // children), then by construction order for determinism.
+        let mut order: Vec<usize> = (0..len).collect();
+        order.sort_by_key(|&idx| {
+            (
+                frames[idx].full.start,
+                std::cmp::Reverse(frames[idx].full.end),
+                idx,
+            )
         });
-        targets.push(frame.link);
-    }
-    for idx in 0..nodes.len() {
-        if let Some(parent) = nodes[idx].parent {
-            nodes[parent].children.push(idx);
+        let mut new_of_old = vec![0usize; len];
+        for (new, &old) in order.iter().enumerate() {
+            new_of_old[old] = new;
+        }
+        let mut slots: Vec<Option<Frame>> = frames.into_iter().map(Some).collect();
+        for &old in &order {
+            let frame = slots[old].take().expect("each frame taken exactly once");
+            let Frame {
+                kind,
+                full,
+                parent,
+                content,
+                link,
+                ..
+            } = frame;
+            let idx = nodes.len();
+            let parent = parent.map(|parent| new_of_old[parent]);
+            nodes.push(InlineNode {
+                kind,
+                range: shift(&full, start_byte),
+                parent,
+                children: Vec::new(),
+                content: merged_content(content.into_ranges().map(|r| shift(&r, start_byte))),
+            });
+            if let Some(parent) = parent {
+                nodes[parent].children.push(idx);
+            }
+            if let Some(target) = link {
+                pending_links.push((idx, target));
+            }
         }
     }
 
-    let mut links = Vec::new();
-    for (idx, target) in targets.into_iter().enumerate() {
-        let Some(target) = target else { continue };
+    let mut links = Vec::with_capacity(pending_links.len());
+    for (idx, target) in pending_links {
         links.push(LinkInfo {
             range: nodes[idx].range.clone(),
             target,
@@ -931,27 +1054,50 @@ fn shift(range: &Range<usize>, start_byte: usize) -> Range<usize> {
     (range.start + start_byte)..(range.end + start_byte)
 }
 
-/// A one-element range list.
-///
-/// Written as a function because `vec![a..b]` (and `[a..b].to_vec()`) trip
-/// clippy's `single_range_in_vec_init`, which cannot tell an intentional
-/// one-range list from a mistaken range-to-vec conversion.
+/// Sort and merge overlapping or adjacent ranges, in one allocation for the
+/// common zero- or one-range case.
+fn merged_content(ranges: impl Iterator<Item = Range<usize>>) -> Vec<Range<usize>> {
+    let mut ranges = ranges.filter(|range| range.start < range.end);
+    let Some(first) = ranges.next() else {
+        return Vec::new();
+    };
+    let Some(second) = ranges.next() else {
+        return vec![first];
+    };
+    let mut all = Vec::with_capacity(4);
+    all.push(first);
+    all.push(second);
+    all.extend(ranges);
+    all.sort_by_key(|range| (range.start, range.end));
+    let mut write = 0usize;
+    for read in 0..all.len() {
+        let next = all[read].clone();
+        if write > 0 && next.start <= all[write - 1].end {
+            if next.end > all[write - 1].end {
+                all[write - 1].end = next.end;
+            }
+        } else {
+            all[write] = next;
+            write += 1;
+        }
+    }
+    all.truncate(write);
+    all
+}
+
+/// A one-element range list (test helper for node content assertions).
+#[cfg(test)]
 fn range_list(range: Range<usize>) -> Vec<Range<usize>> {
     vec![range]
 }
 
-/// Sort and merge overlapping or adjacent ranges.
-fn merge_ranges(ranges: impl Iterator<Item = Range<usize>>) -> Vec<Range<usize>> {
-    let mut ranges: Vec<Range<usize>> = ranges.filter(|range| range.start < range.end).collect();
-    ranges.sort_by_key(|range| (range.start, range.end));
-    let mut merged: Vec<Range<usize>> = Vec::new();
-    for range in ranges {
-        match merged.last_mut() {
-            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
-            _ => merged.push(range),
-        }
-    }
-    merged
+/// The parts of `full` not covered by any child range (test helper).
+#[cfg(test)]
+fn own_regions(full: &Range<usize>, children: &[Range<usize>]) -> Vec<Range<usize>> {
+    let mut children = children.to_vec();
+    let mut regions = Vec::new();
+    own_regions_into(full, &mut children, &mut regions);
+    regions
 }
 
 /// Concatenated content text of `node` and its descendants.
@@ -966,7 +1112,7 @@ fn subtree_text(node: usize, nodes: &[InlineNode], source: &str, start_byte: usi
         stack.extend(nodes[idx].children.iter().copied());
     }
     let mut text = String::new();
-    for range in merge_ranges(content.into_iter()) {
+    for range in merged_content(content.into_iter()) {
         debug_assert!(start_byte <= range.start && range.end <= start_byte + source.len());
         text.push_str(&source[(range.start - start_byte)..(range.end - start_byte)]);
     }

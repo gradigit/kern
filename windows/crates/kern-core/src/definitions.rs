@@ -144,13 +144,22 @@ impl DefinitionMap {
     ///
     /// Every definition contains the `]:` marker of its label line, inside one
     /// block, so a document where no block carries it has no definitions and
-    /// skips the whole-document parse.
+    /// skips the whole-document parse. The marker must also sit in a block
+    /// whose leaf can hold paragraph content: pulldown only recognizes a
+    /// definition at a paragraph start, never inside code, HTML, a heading,
+    /// a table or a thematic break. A code fence that merely mentions `]:`
+    /// (a Python type annotation, a slice expression) therefore does not
+    /// trigger a whole-document parse.
     pub fn from_index(index: &BlockIndex) -> Self {
-        if !index
-            .blocks()
-            .iter()
-            .any(|block| block.has_definition_marker())
-        {
+        let has_candidate = index.blocks().iter().any(|block| {
+            block.has_definition_marker()
+                && matches!(
+                    block.leaf,
+                    crate::block_index::BlockKind::Paragraph
+                        | crate::block_index::BlockKind::ReferenceDefinition
+                )
+        });
+        if !has_candidate {
             return Self::new();
         }
         let text = index.text_buffer().to_string();
@@ -539,6 +548,63 @@ mod tests {
         let definition = definitions.get("a").unwrap();
         assert_eq!(definition.block_index, Some(0));
         assert_eq!(definition.block_id, Some(index.blocks()[0].id));
+    }
+
+    #[test]
+    fn index_prefilter_matches_whole_document_parse_for_definition_candidates() {
+        // Every way pulldown recognizes a definition must survive the
+        // scanner-flag prefilter: top-level, in a container, multi-line,
+        // followed by setext/table/heading constructs, and alongside markers
+        // that only look like definitions.
+        let cases = [
+            "[a]: /plain\n",
+            "> [a]: /quote\n",
+            "- [a]: /item\n",
+            "[a]:\n  /next-line\n",
+            "[a]: /title\n  \"title\"\n\nuse [a]\n",
+            "[a]: /before-setext\n---\n",
+            "```py\nx: List[int] = y[a:b]\n```\n\n[a]: /real\n",
+            "| h |\n| --- |\n| [a]: /cell |\n\n[a]: /real\n",
+            "# [a]: /heading\n\n[a]: /real\n",
+            "```\n[a]: /fenced\n```\n",
+            "[a]: /url\n\n[a]: /second\n",
+        ];
+        let resolved = |map: DefinitionMap| {
+            map.iter()
+                .map(|(label, def)| {
+                    (
+                        label.to_string(),
+                        def.destination.clone(),
+                        def.title.clone(),
+                        def.span.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        for text in cases {
+            assert_eq!(
+                resolved(DefinitionMap::from_index(&BlockIndex::new(text))),
+                resolved(DefinitionMap::from_text(text)),
+                "index and whole-document maps disagree for {text:?}"
+            );
+        }
+        // The prefilter must not drop the real definitions in the cells,
+        // fences and headings above.
+        assert_eq!(
+            DefinitionMap::from_index(&BlockIndex::new("[a]: /one\n"))
+                .get("a")
+                .map(|d| d.destination.as_str()),
+            Some("/one")
+        );
+        assert!(
+            DefinitionMap::from_index(&BlockIndex::new("```py\nx: List[int] = y[a:b]\n```\n"))
+                .is_empty()
+        );
+        assert!(DefinitionMap::from_index(&BlockIndex::new("# [a]: /heading\n")).is_empty());
+        assert!(
+            DefinitionMap::from_index(&BlockIndex::new("| h |\n| --- |\n| [a]: /cell |\n"))
+                .is_empty()
+        );
     }
 
     #[test]
