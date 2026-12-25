@@ -111,6 +111,214 @@ impl InlineSpan {
     }
 }
 
+const NO_CHILD: usize = usize::MAX;
+
+/// Child node indices of one [`InlineNode`], stored inline for the common
+/// single-child case.
+///
+/// Iterate with [`iter`](Self::iter) (or `for &child in &node.children`);
+/// children are in document order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineChildren {
+    /// `NO_CHILD` when empty, otherwise the first child index.
+    first: usize,
+    rest: Vec<usize>,
+}
+
+impl Default for InlineChildren {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InlineChildren {
+    pub(crate) fn new() -> Self {
+        Self {
+            first: NO_CHILD,
+            rest: Vec::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, child: usize) {
+        debug_assert!(child != NO_CHILD);
+        if self.first == NO_CHILD {
+            self.first = child;
+        } else {
+            self.rest.push(child);
+        }
+    }
+
+    /// Number of children.
+    pub fn len(&self) -> usize {
+        self.rest.len() + usize::from(self.first != NO_CHILD)
+    }
+
+    /// Whether the node has no children.
+    pub fn is_empty(&self) -> bool {
+        self.first == NO_CHILD
+    }
+
+    /// Whether `child` is one of the children.
+    pub fn contains(&self, child: &usize) -> bool {
+        self.first == *child || self.rest.contains(child)
+    }
+
+    /// Children in document order.
+    pub fn iter(&self) -> impl Iterator<Item = &usize> {
+        let first = (self.first != NO_CHILD).then_some(&self.first);
+        first.into_iter().chain(self.rest.iter())
+    }
+}
+
+impl<'a> IntoIterator for &'a InlineChildren {
+    type Item = &'a usize;
+    type IntoIter = std::iter::Chain<std::option::IntoIter<&'a usize>, std::slice::Iter<'a, usize>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        let first = (self.first != NO_CHILD).then_some(&self.first);
+        first.into_iter().chain(self.rest.iter())
+    }
+}
+
+impl PartialEq<Vec<usize>> for InlineChildren {
+    fn eq(&self, other: &Vec<usize>) -> bool {
+        self.len() == other.len() && self.iter().eq(other.iter())
+    }
+}
+
+/// Content byte ranges of one [`InlineNode`], stored inline for the common
+/// single-range case.
+///
+/// Every stored range is non-empty; ranges are in document byte offsets.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InlineRanges {
+    /// Empty `0..0` when there is no content range yet.
+    first: Range<usize>,
+    rest: Vec<Range<usize>>,
+}
+
+impl InlineRanges {
+    pub(crate) fn new() -> Self {
+        Self {
+            first: 0..0,
+            rest: Vec::new(),
+        }
+    }
+
+    pub(crate) fn one(range: Range<usize>) -> Self {
+        debug_assert!(range.start < range.end);
+        Self {
+            first: range,
+            rest: Vec::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, range: Range<usize>) {
+        if range.start >= range.end {
+            return;
+        }
+        if self.first.start >= self.first.end {
+            self.first = range;
+        } else {
+            self.rest.push(range);
+        }
+    }
+
+    /// Number of content ranges.
+    pub fn len(&self) -> usize {
+        self.rest.len() + usize::from(self.first.start < self.first.end)
+    }
+
+    /// Whether there is no content range.
+    pub fn is_empty(&self) -> bool {
+        self.first.start >= self.first.end
+    }
+
+    /// Content ranges in insertion order.
+    pub fn iter(&self) -> impl Iterator<Item = &Range<usize>> {
+        let first = (self.first.start < self.first.end).then_some(&self.first);
+        first.into_iter().chain(self.rest.iter())
+    }
+
+    /// Shift every range by `offset` and merge overlapping/adjacent ranges in
+    /// place (ordered event content stays allocation-free).
+    pub(crate) fn shift_and_merge(&mut self, offset: usize) {
+        if self.is_empty() {
+            return;
+        }
+        self.first = (self.first.start + offset)..(self.first.end + offset);
+        for range in &mut self.rest {
+            *range = (range.start + offset)..(range.end + offset);
+        }
+        if self.rest.is_empty() {
+            return;
+        }
+        // Event content arrives in document order; keep the merge correct for
+        // any other order with one rare sorting fallback.
+        let sorted = self
+            .rest
+            .windows(2)
+            .all(|pair| pair[0].start <= pair[1].start)
+            && self.first.start <= self.rest[0].start;
+        if !sorted {
+            let mut all = Vec::with_capacity(self.rest.len() + 1);
+            all.push(self.first.clone());
+            all.append(&mut self.rest);
+            all.sort_by_key(|range| range.start);
+            self.first = all.remove(0);
+            self.rest = all;
+        }
+        let len = self.rest.len();
+        let mut current = self.first.clone();
+        let mut emitted_first = false;
+        let mut out = 0usize;
+        for read in 0..len {
+            let range = self.rest[read].clone();
+            if range.start <= current.end {
+                if range.end > current.end {
+                    current.end = range.end;
+                }
+            } else {
+                if emitted_first {
+                    self.rest[out] = current;
+                    out += 1;
+                } else {
+                    self.first = current.clone();
+                    emitted_first = true;
+                }
+                current = range;
+            }
+        }
+        if emitted_first {
+            self.rest[out] = current;
+            out += 1;
+            self.rest.truncate(out);
+        } else {
+            self.first = current;
+            self.rest.clear();
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a InlineRanges {
+    type Item = &'a Range<usize>;
+    type IntoIter = std::iter::Chain<
+        std::option::IntoIter<&'a Range<usize>>,
+        std::slice::Iter<'a, Range<usize>>,
+    >;
+
+    fn into_iter(self) -> Self::IntoIter {
+        let first = (self.first.start < self.first.end).then_some(&self.first);
+        first.into_iter().chain(self.rest.iter())
+    }
+}
+
+impl PartialEq<Vec<Range<usize>>> for InlineRanges {
+    fn eq(&self, other: &Vec<Range<usize>>) -> bool {
+        self.len() == other.len() && self.iter().eq(other.iter())
+    }
+}
+
 /// One construct of the inline tree.
 ///
 /// Nodes form an arena: `children` index other nodes and `parent` points back
@@ -134,8 +342,8 @@ pub struct InlineNode {
     pub kind: InlineKind,
     pub range: Range<usize>,
     pub parent: Option<usize>,
-    pub children: Vec<usize>,
-    pub content: Vec<Range<usize>>,
+    pub children: InlineChildren,
+    pub content: InlineRanges,
 }
 
 /// Where a link or image points, with the definition epoch for references.
@@ -262,19 +470,33 @@ pub fn parse_inline_tree_in_block_with(
     start_byte: usize,
     definitions: &DefinitionMap,
 ) -> InlineParse {
+    let mut frames = Vec::new();
+    parse_inline_tree_in_block_with_scratch(source, start_byte, definitions, &mut frames)
+}
+
+/// [`parse_inline_tree_in_block_with`] reusing `frames` as the temporary
+/// fold buffer.
+///
+/// The cache keeps one buffer for the whole document, so the frame vector
+/// (and its transient growth reallocations) is allocated once instead of
+/// once per block. The buffer is left empty (capacity retained) on return.
+pub(crate) fn parse_inline_tree_in_block_with_scratch(
+    source: &str,
+    start_byte: usize,
+    definitions: &DefinitionMap,
+    frames: &mut Vec<Frame>,
+) -> InlineParse {
     let callback = |link: BrokenLink<'_>| -> Option<(CowStr<'_>, CowStr<'_>)> {
-        definitions.get(link.reference.as_ref()).map(|definition| {
-            (
-                CowStr::from(definition.destination.clone()),
-                CowStr::from(definition.title.clone().unwrap_or_default()),
-            )
-        })
+        definitions
+            .get(link.reference.as_ref())
+            .map(|_| (CowStr::from(""), CowStr::from("")))
     };
-    fold_parse(
+    fold_parse_into(
         source,
         Parser::new_with_broken_link_callback(source, GFM_OPTIONS, Some(callback)),
         start_byte,
         Some(definitions),
+        frames,
     )
 }
 
@@ -334,18 +556,65 @@ pub fn parse_inlines_in_block_with(
     definitions: &DefinitionMap,
 ) -> Vec<InlineSpan> {
     let callback = |link: BrokenLink<'_>| -> Option<(CowStr<'_>, CowStr<'_>)> {
-        definitions.get(link.reference.as_ref()).map(|definition| {
-            (
-                CowStr::from(definition.destination.clone()),
-                CowStr::from(definition.title.clone().unwrap_or_default()),
-            )
-        })
+        // Resolution is handled from the definition map in `link_target` and
+        // span derivation only needs to know whether the label resolves, so
+        // the callback returns empty borrowed destinations/titles instead of
+        // cloning the definition strings into the parser event.
+        definitions
+            .get(link.reference.as_ref())
+            .map(|_| (CowStr::from(""), CowStr::from("")))
     };
     fold_spans(
         source,
         Parser::new_with_broken_link_callback(source, GFM_OPTIONS, Some(callback)),
         start_byte,
     )
+}
+
+/// Small stack of node indices: inline for the common shallow nesting and
+/// spilled to the heap only for deeply nested input.
+struct IndexStack {
+    len: usize,
+    inline: [usize; 8],
+    spill: Vec<usize>,
+}
+
+impl IndexStack {
+    fn new() -> Self {
+        Self {
+            len: 0,
+            inline: [0; 8],
+            spill: Vec::new(),
+        }
+    }
+
+    fn last(&self) -> Option<usize> {
+        if let Some(&top) = self.spill.last() {
+            Some(top)
+        } else if self.len > 0 {
+            Some(self.inline[self.len - 1])
+        } else {
+            None
+        }
+    }
+
+    fn push(&mut self, value: usize) {
+        if self.len < self.inline.len() {
+            self.inline[self.len] = value;
+            self.len += 1;
+        } else {
+            self.spill.push(value);
+        }
+    }
+
+    fn pop(&mut self) -> Option<usize> {
+        if let Some(top) = self.spill.pop() {
+            Some(top)
+        } else {
+            self.len = self.len.checked_sub(1)?;
+            Some(self.inline[self.len])
+        }
+    }
 }
 
 /// Fold the events of `parser` into the inline frame tree.
@@ -361,14 +630,25 @@ fn fold_frames<'a, F: BrokenLinkCallback<'a>>(
     definitions: Option<&DefinitionMap>,
     collect: bool,
 ) -> Vec<Frame> {
-    let mut frames: Vec<Frame> = Vec::new();
-    let mut stack: Vec<usize> = Vec::new();
+    let mut frames = Vec::new();
+    fold_frames_into(source, parser, definitions, collect, &mut frames);
+    frames
+}
+
+fn fold_frames_into<'a, F: BrokenLinkCallback<'a>>(
+    source: &str,
+    parser: Parser<'a, F>,
+    definitions: Option<&DefinitionMap>,
+    collect: bool,
+    frames: &mut Vec<Frame>,
+) {
+    let mut stack = IndexStack::new();
     // Regions where CommonMark does not process backslash escapes are only
     // needed when the source actually contains a backslash.
     let has_backslash = source.as_bytes().contains(&b'\\');
     let mut raw: Vec<Range<usize>> = Vec::new();
     // Start offsets of the open code/HTML blocks, closed by their `End`.
-    let mut raw_blocks: Vec<usize> = Vec::new();
+    let mut raw_blocks = IndexStack::new();
 
     for (event, range) in parser.into_offset_iter() {
         match event {
@@ -393,7 +673,7 @@ fn fold_frames<'a, F: BrokenLinkCallback<'a>>(
                     } else {
                         InlineKind::Link
                     };
-                    if let Some(idx) = push_frame(&mut frames, &mut stack, kind, range) {
+                    if let Some(idx) = push_frame(frames, &mut stack, kind, range) {
                         if collect {
                             frames[idx].link =
                                 Some(link_target(link_type, dest_url, title, id, definitions));
@@ -406,8 +686,7 @@ fn fold_frames<'a, F: BrokenLinkCallback<'a>>(
                     title,
                     id,
                 } => {
-                    if let Some(idx) = push_frame(&mut frames, &mut stack, InlineKind::Image, range)
-                    {
+                    if let Some(idx) = push_frame(frames, &mut stack, InlineKind::Image, range) {
                         if collect {
                             frames[idx].link =
                                 Some(link_target(link_type, dest_url, title, id, definitions));
@@ -416,7 +695,7 @@ fn fold_frames<'a, F: BrokenLinkCallback<'a>>(
                 }
                 _ => {
                     if let Some(kind) = start_kind(&tag) {
-                        push_frame(&mut frames, &mut stack, kind, range);
+                        push_frame(frames, &mut stack, kind, range);
                     }
                 }
             },
@@ -428,23 +707,23 @@ fn fold_frames<'a, F: BrokenLinkCallback<'a>>(
                         }
                     }
                 } else if let Some(kind) = end_kind(&tag) {
-                    pop_frame(&frames, &mut stack, kind);
+                    pop_frame(frames, &mut stack, kind);
                 }
             }
             Event::Code(_) => {
                 if has_backslash {
                     raw.push(range.clone());
                 }
-                if let Some(idx) = push_leaf(&mut frames, &stack, InlineKind::Code, range) {
+                if let Some(idx) = push_leaf(frames, &stack, InlineKind::Code, range) {
                     if collect {
                         let full = frames[idx].full.clone();
-                        frames[idx].content = Ranges::one(code_content(source, &full));
+                        frames[idx].content = InlineRanges::one(code_content(source, &full));
                     }
                 }
             }
             Event::Text(_) | Event::SoftBreak | Event::HardBreak => {
                 if collect {
-                    push_content(&mut frames, &stack, range);
+                    push_content(frames, &stack, range);
                 }
             }
             Event::InlineHtml(_) => {
@@ -452,22 +731,22 @@ fn fold_frames<'a, F: BrokenLinkCallback<'a>>(
                     raw.push(range.clone());
                 }
                 if collect {
-                    push_content(&mut frames, &stack, range);
+                    push_content(frames, &stack, range);
                 }
             }
             Event::InlineMath(_) => {
-                if let Some(idx) = push_leaf(&mut frames, &stack, InlineKind::Math, range) {
+                if let Some(idx) = push_leaf(frames, &stack, InlineKind::Math, range) {
                     if collect {
                         let full = frames[idx].full.clone();
-                        frames[idx].content = Ranges::one(math_content(source, &full));
+                        frames[idx].content = InlineRanges::one(math_content(source, &full));
                     }
                 }
             }
             Event::DisplayMath(_) => {
-                if let Some(idx) = push_leaf(&mut frames, &stack, InlineKind::MathBlock, range) {
+                if let Some(idx) = push_leaf(frames, &stack, InlineKind::MathBlock, range) {
                     if collect {
                         let full = frames[idx].full.clone();
-                        frames[idx].content = Ranges::one(math_content(source, &full));
+                        frames[idx].content = InlineRanges::one(math_content(source, &full));
                     }
                 }
             }
@@ -481,35 +760,66 @@ fn fold_frames<'a, F: BrokenLinkCallback<'a>>(
     // leaf in its innermost enclosing construct (or a root) and splits that
     // construct's span.
     if has_backslash {
-        for escape in escape_ranges(source, raw) {
-            let parent = innermost_frame(&frames, &escape);
-            // The escaped character is renderable text only when it is real
-            // text of an enclosing construct. In a hidden marker (link/image
-            // destination, title, reference label) pulldown emits no text
-            // event, so the escape is syntax like the bytes around it and
-            // stays a marker: keeping its content would leak destination
-            // characters into the display and into link/alt text.
-            let content = if collect && escape_is_text(&frames, parent, &escape) {
-                Ranges::one((escape.start + 1)..escape.end)
+        // Sort and coalesce the raw regions in place, then scan the source.
+        raw.sort_by_key(|range| (range.start, range.end));
+        let mut write = 0usize;
+        for read in 0..raw.len() {
+            let next = raw[read].clone();
+            if write > 0 && next.start <= raw[write - 1].end {
+                if next.end > raw[write - 1].end {
+                    raw[write - 1].end = next.end;
+                }
             } else {
-                Ranges::new()
-            };
-            let idx = frames.len();
-            frames.push(Frame {
-                kind: InlineKind::Escape,
-                full: escape,
-                parent,
-                children: Children::new(),
-                content,
-                link: None,
-            });
-            if let Some(parent) = parent {
-                frames[parent].children.push(idx);
+                raw[write] = next;
+                write += 1;
+            }
+        }
+        raw.truncate(write);
+
+        let bytes = source.as_bytes();
+        let mut raw_idx = 0usize;
+        let mut pos = 0usize;
+        while pos + 1 < bytes.len() {
+            while raw_idx < raw.len() && raw[raw_idx].end <= pos {
+                raw_idx += 1;
+            }
+            if raw_idx < raw.len() && raw[raw_idx].start <= pos && pos < raw[raw_idx].end {
+                pos = raw[raw_idx].end;
+                continue;
+            }
+            if bytes[pos] == b'\\' && is_escapable(bytes[pos + 1]) {
+                let escape = pos..pos + 2;
+                let parent = innermost_frame(frames, &escape);
+                // The escaped character is renderable text only when it is
+                // real text of an enclosing construct. In a hidden marker
+                // (link/image destination, title, reference label) pulldown
+                // emits no text event, so the escape is syntax like the bytes
+                // around it and stays a marker: keeping its content would leak
+                // destination characters into the display and into link/alt
+                // text.
+                let content = if collect && escape_is_text(frames, parent, &escape) {
+                    InlineRanges::one((escape.start + 1)..escape.end)
+                } else {
+                    InlineRanges::new()
+                };
+                let idx = frames.len();
+                frames.push(Frame {
+                    kind: InlineKind::Escape,
+                    full: escape,
+                    parent,
+                    children: InlineChildren::new(),
+                    content,
+                    link: None,
+                });
+                if let Some(parent) = parent {
+                    frames[parent].children.push(idx);
+                }
+                pos += 2;
+            } else {
+                pos += 1;
             }
         }
     }
-
-    frames
 }
 
 /// Whether an escape's escaped character is text of an enclosing construct.
@@ -551,21 +861,84 @@ fn fold_parse<'a, F: BrokenLinkCallback<'a>>(
     start_byte: usize,
     definitions: Option<&DefinitionMap>,
 ) -> InlineParse {
-    let frames = fold_frames(source, parser, definitions, true);
-    let spans = spans_from_frames(&frames, start_byte);
-    build_parse(frames, spans, source, start_byte)
+    let mut frames = Vec::new();
+    fold_parse_into(source, parser, start_byte, definitions, &mut frames)
+}
+
+fn fold_parse_into<'a, F: BrokenLinkCallback<'a>>(
+    source: &str,
+    parser: Parser<'a, F>,
+    start_byte: usize,
+    definitions: Option<&DefinitionMap>,
+    frames: &mut Vec<Frame>,
+) -> InlineParse {
+    frames.clear();
+    fold_frames_into(source, parser, definitions, true, frames);
+    let spans = spans_from_frames(frames, start_byte);
+    let parse = build_parse(frames, spans, source, start_byte);
+    // Drop the consumed frame shells now so the next block starts clean while
+    // the vector's allocation is retained for reuse.
+    frames.clear();
+    parse
 }
 
 /// The flat span view of a frame tree: each frame's range minus its children.
 fn spans_from_frames(frames: &[Frame], start_byte: usize) -> Vec<InlineSpan> {
     let mut spans = Vec::with_capacity(frames.len());
+    // Scratch for the rare construct with two or more nested children.
     let mut children: Vec<Range<usize>> = Vec::new();
     let mut regions: Vec<Range<usize>> = Vec::new();
     for frame in frames {
+        let mut child_count = 0usize;
+        let mut only_child = 0usize;
+        for &child in &frame.children {
+            if child_count == 0 {
+                only_child = child;
+            }
+            child_count += 1;
+            if child_count == 2 {
+                break;
+            }
+        }
+        if child_count == 0 {
+            if frame.full.start < frame.full.end {
+                spans.push(InlineSpan {
+                    kind: frame.kind,
+                    range: shift(&frame.full, start_byte),
+                });
+            }
+            continue;
+        }
+        if child_count == 1 {
+            let child = &frames[only_child].full;
+            if child.start < child.end
+                && frame.full.start <= child.start
+                && child.end <= frame.full.end
+            {
+                if frame.full.start < child.start {
+                    spans.push(InlineSpan {
+                        kind: frame.kind,
+                        range: shift(&(frame.full.start..child.start), start_byte),
+                    });
+                }
+                if child.end < frame.full.end {
+                    spans.push(InlineSpan {
+                        kind: frame.kind,
+                        range: shift(&(child.end..frame.full.end), start_byte),
+                    });
+                }
+            } else if frame.full.start < frame.full.end {
+                spans.push(InlineSpan {
+                    kind: frame.kind,
+                    range: shift(&frame.full, start_byte),
+                });
+            }
+            continue;
+        }
         children.clear();
-        frame.children.for_each(|child| {
+        for &child in &frame.children {
             children.push(frames[child].full.clone());
-        });
+        }
         own_regions_into(&frame.full, &mut children, &mut regions);
         for range in &regions {
             spans.push(InlineSpan {
@@ -578,86 +951,16 @@ fn spans_from_frames(frames: &[Frame], start_byte: usize) -> Vec<InlineSpan> {
     spans
 }
 
-/// Zero-or-more children, stored inline for the common single-child case.
-struct Children {
-    first: Option<usize>,
-    rest: Vec<usize>,
-}
-
-impl Children {
-    fn new() -> Self {
-        Self {
-            first: None,
-            rest: Vec::new(),
-        }
-    }
-
-    fn push(&mut self, child: usize) {
-        if self.first.is_none() {
-            self.first = Some(child);
-        } else {
-            self.rest.push(child);
-        }
-    }
-
-    fn for_each(&self, mut visit: impl FnMut(usize)) {
-        if let Some(first) = self.first {
-            visit(first);
-        }
-        for &child in &self.rest {
-            visit(child);
-        }
-    }
-}
-
-/// Zero-or-more content ranges, stored inline for the common single-range
-/// case.
-struct Ranges {
-    first: Option<Range<usize>>,
-    rest: Vec<Range<usize>>,
-}
-
-impl Ranges {
-    fn new() -> Self {
-        Self {
-            first: None,
-            rest: Vec::new(),
-        }
-    }
-
-    fn one(range: Range<usize>) -> Self {
-        Self {
-            first: Some(range),
-            rest: Vec::new(),
-        }
-    }
-
-    fn push(&mut self, range: Range<usize>) {
-        if self.first.is_none() {
-            self.first = Some(range);
-        } else {
-            self.rest.push(range);
-        }
-    }
-
-    fn iter(&self) -> impl Iterator<Item = &Range<usize>> {
-        self.first.iter().chain(self.rest.iter())
-    }
-
-    fn into_ranges(self) -> impl Iterator<Item = Range<usize>> {
-        self.first.into_iter().chain(self.rest)
-    }
-}
-
 /// One inline construct: its full source range, its parent and the constructs
 /// nested in it.
-struct Frame {
+#[derive(Debug)]
+pub(crate) struct Frame {
     kind: InlineKind,
     full: Range<usize>,
     parent: Option<usize>,
-    children: Children,
+    children: InlineChildren,
     /// Ranges inside this construct that render as text.
-    content: Ranges,
+    content: InlineRanges,
     /// Resolved target for link/image/autolink frames.
     link: Option<LinkTarget>,
 }
@@ -685,7 +988,7 @@ fn end_kind(tag: &TagEnd) -> Option<InlineKind> {
 /// Push a frame with a matching `End` event, returning its index.
 fn push_frame(
     frames: &mut Vec<Frame>,
-    stack: &mut Vec<usize>,
+    stack: &mut IndexStack,
     kind: InlineKind,
     full: Range<usize>,
 ) -> Option<usize> {
@@ -693,13 +996,13 @@ fn push_frame(
         return None;
     }
     let idx = frames.len();
-    let parent = stack.last().copied();
+    let parent = stack.last();
     frames.push(Frame {
         kind,
         full: full.clone(),
         parent,
-        children: Children::new(),
-        content: Ranges::new(),
+        children: InlineChildren::new(),
+        content: InlineRanges::new(),
         link: None,
     });
     if let Some(parent) = parent {
@@ -712,7 +1015,7 @@ fn push_frame(
 /// Push an atomic frame (a code span) that has no `End` event.
 fn push_leaf(
     frames: &mut Vec<Frame>,
-    stack: &[usize],
+    stack: &IndexStack,
     kind: InlineKind,
     full: Range<usize>,
 ) -> Option<usize> {
@@ -720,13 +1023,13 @@ fn push_leaf(
         return None;
     }
     let idx = frames.len();
-    let parent = stack.last().copied();
+    let parent = stack.last();
     frames.push(Frame {
         kind,
         full: full.clone(),
         parent,
-        children: Children::new(),
-        content: Ranges::new(),
+        children: InlineChildren::new(),
+        content: InlineRanges::new(),
         link: None,
     });
     if let Some(parent) = parent {
@@ -736,11 +1039,11 @@ fn push_leaf(
 }
 
 /// Assign a text-bearing event's range to the innermost open construct.
-fn push_content(frames: &mut [Frame], stack: &[usize], range: Range<usize>) {
+fn push_content(frames: &mut [Frame], stack: &IndexStack, range: Range<usize>) {
     if range.start >= range.end {
         return;
     }
-    if let Some(&frame) = stack.last() {
+    if let Some(frame) = stack.last() {
         frames[frame].content.push(range);
     }
 }
@@ -752,7 +1055,7 @@ fn push_content(frames: &mut [Frame], stack: &[usize], range: Range<usize>) {
 /// autolink, whose frame kind is [`InlineKind::Autolink`] even though its end
 /// event is `TagEnd::Link`. Popping by position (not by searching for a kind)
 /// is what keeps autolinks from leaving stale frames behind.
-fn pop_frame(frames: &[Frame], stack: &mut Vec<usize>, end: InlineKind) {
+fn pop_frame(frames: &[Frame], stack: &mut IndexStack, end: InlineKind) {
     let Some(idx) = stack.pop() else {
         return;
     };
@@ -803,39 +1106,6 @@ fn own_regions_into(
     if cursor < full.end {
         regions.push(cursor..full.end);
     }
-}
-
-/// Backslash-escape ranges in `source`, skipping the `raw` regions.
-fn escape_ranges(source: &str, mut raw: Vec<Range<usize>>) -> Vec<Range<usize>> {
-    raw.sort_by_key(|range| (range.start, range.end));
-    let mut merged: Vec<Range<usize>> = Vec::new();
-    for range in raw {
-        match merged.last_mut() {
-            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
-            _ => merged.push(range),
-        }
-    }
-
-    let bytes = source.as_bytes();
-    let mut escapes = Vec::new();
-    let mut raw_idx = 0;
-    let mut i = 0;
-    while i + 1 < bytes.len() {
-        while raw_idx < merged.len() && merged[raw_idx].end <= i {
-            raw_idx += 1;
-        }
-        if raw_idx < merged.len() && merged[raw_idx].start <= i && i < merged[raw_idx].end {
-            i = merged[raw_idx].end;
-            continue;
-        }
-        if bytes[i] == b'\\' && is_escapable(bytes[i + 1]) {
-            escapes.push(i..i + 2);
-            i += 2;
-        } else {
-            i += 1;
-        }
-    }
-    escapes
 }
 
 /// CommonMark ASCII punctuation that a backslash can escape.
@@ -913,26 +1183,34 @@ fn link_target(
     id: CowStr<'_>,
     definitions: Option<&DefinitionMap>,
 ) -> LinkTarget {
-    let optional_title = || (!title.is_empty()).then(|| title.to_string());
+    // For an owned/inlined CowStr (the broken-link callback can produce
+    // one) `into_string` moves it out with no second copy.
+    let destination = destination.into_string();
+    let event_title = (!title.is_empty()).then(|| title.into_string());
     match link_type {
         LinkType::Inline => LinkTarget::Inline {
-            destination: destination.to_string(),
-            title: optional_title(),
+            destination,
+            title: event_title,
         },
         LinkType::Autolink | LinkType::Email => LinkTarget::Inline {
-            destination: destination.to_string(),
+            destination,
             title: None,
         },
         _ => {
             let label = normalize_label(id.as_ref());
             let definition = definitions.and_then(|map| map.get(&label));
             LinkTarget::Reference {
-                destination: destination.to_string(),
+                // The callback resolves against this same map, so the
+                // definition is authoritative when present; fall back to the
+                // event strings for callers without a definition map.
+                destination: definition
+                    .map(|definition| definition.destination.clone())
+                    .unwrap_or(destination),
                 // The map keeps absent and empty titles distinct; the event
                 // cannot, so prefer the definition's exact title.
                 title: definition
                     .and_then(|definition| definition.title.clone())
-                    .or_else(optional_title),
+                    .or(event_title),
                 label,
                 def_epoch: definition.map(|definition| definition.epoch),
             }
@@ -950,96 +1228,96 @@ fn frame_precedes(a: &Frame, b: &Frame) -> bool {
 /// `spans` is the already-derived flat view of the same frames (see
 /// [`spans_from_frames`]), so the tree and span views share one derivation.
 fn build_parse(
-    frames: Vec<Frame>,
+    frames: &mut [Frame],
     spans: Vec<InlineSpan>,
     source: &str,
     start_byte: usize,
 ) -> InlineParse {
     let len = frames.len();
-    let mut pending_links: Vec<(usize, LinkTarget)> = Vec::new();
     let mut nodes: Vec<InlineNode> = Vec::with_capacity(len);
-
-    if frames
+    let ordered = frames
         .windows(2)
-        .all(|pair| frame_precedes(&pair[0], &pair[1]))
-    {
+        .all(|pair| frame_precedes(&pair[0], &pair[1]));
+    let mut order: Option<Vec<usize>> = None;
+    let mut new_of_old: Option<Vec<usize>> = None;
+
+    if ordered {
         // The common case: frames were pushed in opening order, which is
         // document order, so no permutation or remap allocation is needed.
-        for frame in frames {
-            let Frame {
-                kind,
-                full,
-                parent,
-                content,
-                link,
-                ..
-            } = frame;
-            let idx = nodes.len();
+        for (idx, frame) in frames.iter_mut().enumerate() {
+            let mut content = std::mem::replace(&mut frame.content, InlineRanges::new());
+            content.shift_and_merge(start_byte);
+            let parent = frame.parent;
             nodes.push(InlineNode {
-                kind,
-                range: shift(&full, start_byte),
+                kind: frame.kind,
+                range: shift(&frame.full, start_byte),
                 parent,
-                children: Vec::new(),
-                content: merged_content(content.into_ranges().map(|r| shift(&r, start_byte))),
+                children: InlineChildren::new(),
+                content,
             });
             if let Some(parent) = parent {
                 nodes[parent].children.push(idx);
-            }
-            if let Some(target) = link {
-                pending_links.push((idx, target));
             }
         }
     } else {
         // Document order: by start, longer first (a parent before its
         // children), then by construction order for determinism.
-        let mut order: Vec<usize> = (0..len).collect();
-        order.sort_by_key(|&idx| {
+        let mut ord: Vec<usize> = (0..len).collect();
+        ord.sort_by_key(|&idx| {
             (
                 frames[idx].full.start,
                 std::cmp::Reverse(frames[idx].full.end),
                 idx,
             )
         });
-        let mut new_of_old = vec![0usize; len];
-        for (new, &old) in order.iter().enumerate() {
-            new_of_old[old] = new;
+        let mut map = vec![0usize; len];
+        for (new, &old) in ord.iter().enumerate() {
+            map[old] = new;
         }
-        let mut slots: Vec<Option<Frame>> = frames.into_iter().map(Some).collect();
-        for &old in &order {
-            let frame = slots[old].take().expect("each frame taken exactly once");
-            let Frame {
-                kind,
-                full,
-                parent,
-                content,
-                link,
-                ..
-            } = frame;
+        for &old in &ord {
+            let frame = &mut frames[old];
+            let mut content = std::mem::replace(&mut frame.content, InlineRanges::new());
+            content.shift_and_merge(start_byte);
+            let parent = frame.parent.map(|parent| map[parent]);
             let idx = nodes.len();
-            let parent = parent.map(|parent| new_of_old[parent]);
             nodes.push(InlineNode {
-                kind,
-                range: shift(&full, start_byte),
+                kind: frame.kind,
+                range: shift(&frame.full, start_byte),
                 parent,
-                children: Vec::new(),
-                content: merged_content(content.into_ranges().map(|r| shift(&r, start_byte))),
+                children: InlineChildren::new(),
+                content,
             });
             if let Some(parent) = parent {
                 nodes[parent].children.push(idx);
             }
-            if let Some(target) = link {
-                pending_links.push((idx, target));
-            }
         }
+        order = Some(ord);
+        new_of_old = Some(map);
     }
 
-    let mut links = Vec::with_capacity(pending_links.len());
-    for (idx, target) in pending_links {
-        links.push(LinkInfo {
-            range: nodes[idx].range.clone(),
-            target,
-            text: subtree_text(idx, &nodes, source, start_byte),
-        });
+    let link_count = frames.iter().filter(|frame| frame.link.is_some()).count();
+    let mut links = Vec::with_capacity(link_count);
+    if let (Some(ord), Some(map)) = (&order, &new_of_old) {
+        for &old in ord {
+            if let Some(target) = frames[old].link.take() {
+                let idx = map[old];
+                links.push(LinkInfo {
+                    range: nodes[idx].range.clone(),
+                    target,
+                    text: subtree_text(idx, &nodes, source, start_byte),
+                });
+            }
+        }
+    } else {
+        for (idx, frame) in frames.iter_mut().enumerate() {
+            if let Some(target) = frame.link.take() {
+                links.push(LinkInfo {
+                    range: nodes[idx].range.clone(),
+                    target,
+                    text: subtree_text(idx, &nodes, source, start_byte),
+                });
+            }
+        }
     }
 
     InlineParse {
@@ -1052,37 +1330,6 @@ fn build_parse(
 /// Shift a local range by the block's document byte offset.
 fn shift(range: &Range<usize>, start_byte: usize) -> Range<usize> {
     (range.start + start_byte)..(range.end + start_byte)
-}
-
-/// Sort and merge overlapping or adjacent ranges, in one allocation for the
-/// common zero- or one-range case.
-fn merged_content(ranges: impl Iterator<Item = Range<usize>>) -> Vec<Range<usize>> {
-    let mut ranges = ranges.filter(|range| range.start < range.end);
-    let Some(first) = ranges.next() else {
-        return Vec::new();
-    };
-    let Some(second) = ranges.next() else {
-        return vec![first];
-    };
-    let mut all = Vec::with_capacity(4);
-    all.push(first);
-    all.push(second);
-    all.extend(ranges);
-    all.sort_by_key(|range| (range.start, range.end));
-    let mut write = 0usize;
-    for read in 0..all.len() {
-        let next = all[read].clone();
-        if write > 0 && next.start <= all[write - 1].end {
-            if next.end > all[write - 1].end {
-                all[write - 1].end = next.end;
-            }
-        } else {
-            all[write] = next;
-            write += 1;
-        }
-    }
-    all.truncate(write);
-    all
 }
 
 /// A one-element range list (test helper for node content assertions).
@@ -1100,19 +1347,109 @@ fn own_regions(full: &Range<usize>, children: &[Range<usize>]) -> Vec<Range<usiz
     regions
 }
 
+/// Inline range buffer: four slots on the stack, spilling to the heap only
+/// when a subtree has more content ranges than that.
+struct RangeBuf {
+    inline: [Range<usize>; 4],
+    len: usize,
+    spill: Vec<Range<usize>>,
+}
+
+impl RangeBuf {
+    fn new() -> Self {
+        Self {
+            inline: [0..0, 0..0, 0..0, 0..0],
+            len: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, range: Range<usize>) {
+        if self.spill.is_empty() && self.len < self.inline.len() {
+            self.inline[self.len] = range;
+            self.len += 1;
+        } else {
+            if self.spill.is_empty() {
+                self.spill.extend(self.inline[..self.len].iter().cloned());
+                self.len = 0;
+            }
+            self.spill.push(range);
+        }
+    }
+
+    fn ranges(&mut self) -> &mut [Range<usize>] {
+        if self.spill.is_empty() {
+            &mut self.inline[..self.len]
+        } else {
+            &mut self.spill
+        }
+    }
+
+    fn truncate(&mut self, len: usize) {
+        if self.spill.is_empty() {
+            self.len = len;
+        } else {
+            self.spill.truncate(len);
+        }
+    }
+}
+
 /// Concatenated content text of `node` and its descendants.
 ///
 /// Content ranges can overlap across a node and an escape child (the escaped
 /// character is text of both), so ranges are merged before slicing.
 fn subtree_text(node: usize, nodes: &[InlineNode], source: &str, start_byte: usize) -> String {
-    let mut content: Vec<Range<usize>> = Vec::new();
-    let mut stack = vec![node];
-    while let Some(idx) = stack.pop() {
-        content.extend(nodes[idx].content.iter().cloned());
-        stack.extend(nodes[idx].children.iter().copied());
+    let root = &nodes[node];
+    if root.children.is_empty() {
+        let mut content = root.content.iter();
+        let Some(first) = content.next() else {
+            return String::new();
+        };
+        if content.next().is_none() {
+            debug_assert!(start_byte <= first.start && first.end <= start_byte + source.len());
+            return source[(first.start - start_byte)..(first.end - start_byte)].to_string();
+        }
     }
-    let mut text = String::new();
-    for range in merged_content(content.into_iter()) {
+
+    let mut buf = RangeBuf::new();
+    let mut stack = IndexStack::new();
+    stack.push(node);
+    while let Some(idx) = stack.pop() {
+        let node = &nodes[idx];
+        for range in &node.content {
+            buf.push(range.clone());
+        }
+        for &child in &node.children {
+            stack.push(child);
+        }
+    }
+
+    let write = {
+        let ranges = buf.ranges();
+        ranges.sort_by_key(|range| (range.start, range.end));
+        let mut write = 0usize;
+        for read in 0..ranges.len() {
+            let next = ranges[read].clone();
+            if write > 0 && next.start <= ranges[write - 1].end {
+                if next.end > ranges[write - 1].end {
+                    ranges[write - 1].end = next.end;
+                }
+            } else {
+                ranges[write] = next;
+                write += 1;
+            }
+        }
+        write
+    };
+    buf.truncate(write);
+
+    let ranges = buf.ranges();
+    let total: usize = ranges.iter().map(|range| range.end - range.start).sum();
+    if total == 0 {
+        return String::new();
+    }
+    let mut text = String::with_capacity(total);
+    for range in ranges.iter() {
         debug_assert!(start_byte <= range.start && range.end <= start_byte + source.len());
         text.push_str(&source[(range.start - start_byte)..(range.end - start_byte)]);
     }
@@ -1768,5 +2105,119 @@ mod tests {
                 "block {block} with definitions"
             );
         }
+    }
+
+    #[test]
+    fn single_slot_storage_supports_iteration_and_membership() {
+        let parse = tree("a *b* c");
+        assert_eq!(parse.nodes.len(), 1);
+        let node = &parse.nodes[0];
+        assert!(node.children.is_empty());
+        assert_eq!(node.children.len(), 0);
+        assert!(!node.children.contains(&0));
+        assert_eq!(node.children.iter().count(), 0);
+        assert_eq!(node.content.len(), 1);
+        assert!(!node.content.is_empty());
+        assert_eq!(node.content.iter().cloned().collect::<Vec<_>>(), vec![3..4]);
+        assert_eq!(
+            (&node.content).into_iter().cloned().collect::<Vec<_>>(),
+            vec![3..4]
+        );
+
+        let parse = tree("**a *b* c**");
+        let strong = parse
+            .nodes
+            .iter()
+            .position(|node| node.kind == InlineKind::Strong)
+            .expect("strong");
+        let emphasis = parse
+            .nodes
+            .iter()
+            .position(|node| node.kind == InlineKind::Emphasis)
+            .expect("emphasis");
+        let node = &parse.nodes[strong];
+        assert_eq!(node.children.len(), 1);
+        assert!(node.children.contains(&emphasis));
+        assert_eq!(
+            node.children.iter().copied().collect::<Vec<_>>(),
+            vec![emphasis]
+        );
+        assert_eq!(
+            (&node.children).into_iter().copied().collect::<Vec<_>>(),
+            vec![emphasis]
+        );
+        assert_eq!(node.content.len(), 2);
+        assert_eq!(node.content.iter().count(), 2);
+        assert!(parse.nodes[emphasis].children.is_empty());
+    }
+
+    #[test]
+    fn shift_and_merge_merges_sorted_and_unsorted_ranges() {
+        let mut sorted = InlineRanges::new();
+        sorted.push(1..2);
+        sorted.push(3..4);
+        sorted.push(4..6);
+        sorted.push(8..9);
+        sorted.shift_and_merge(10);
+        assert_eq!(sorted.len(), 3);
+        assert_eq!(
+            sorted.iter().cloned().collect::<Vec<_>>(),
+            vec![11..12, 13..16, 18..19]
+        );
+
+        // Unsorted input exercises the rare sort fallback, and adjacent
+        // ranges still coalesce after reordering.
+        let mut unsorted = InlineRanges::new();
+        unsorted.push(5..6);
+        unsorted.push(1..2);
+        unsorted.push(4..5);
+        unsorted.shift_and_merge(10);
+        assert_eq!(unsorted.len(), 2);
+        assert_eq!(
+            unsorted.iter().cloned().collect::<Vec<_>>(),
+            vec![11..12, 14..16]
+        );
+
+        let mut single = InlineRanges::one(2..5);
+        single.shift_and_merge(7);
+        assert_eq!(single.iter().cloned().collect::<Vec<_>>(), vec![9..12]);
+        assert_eq!(single.len(), 1);
+
+        let mut empty = InlineRanges::new();
+        empty.shift_and_merge(7);
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+        assert_eq!(empty.iter().count(), 0);
+    }
+
+    #[test]
+    fn scratch_frame_buffer_reuse_matches_fresh_parses() {
+        let definitions = DefinitionMap::from_text("[ref]: /url \"t\"\n");
+        let sources = [
+            "plain text",
+            "**a *b* c** and [x](u)",
+            "[x][ref] ![alt](i)",
+            "`code` ~~gone~~ <https://x>",
+            "***deep*** a \\* escape",
+            "",
+        ];
+        let expected: Vec<InlineParse> = sources
+            .iter()
+            .map(|source| parse_inline_tree_in_block_with(source, 5, &definitions))
+            .collect();
+        let mut frames = Vec::new();
+        for (source, want) in sources.iter().zip(&expected) {
+            let got = parse_inline_tree_in_block_with_scratch(source, 5, &definitions, &mut frames);
+            assert_eq!(&got, want, "{source:?}");
+            assert!(frames.is_empty(), "scratch must be left empty");
+        }
+        // A previously allocated buffer is reused for the next parse.
+        assert!(frames.capacity() > 0);
+        let capacity = frames.capacity();
+        let big = "**a *b* c** `code` [x](u) ~~s~~";
+        let got = parse_inline_tree_in_block_with_scratch(big, 0, &definitions, &mut frames);
+        assert_eq!(got, parse_inline_tree_in_block_with(big, 0, &definitions));
+        assert!(frames.is_empty());
+        assert!(frames.capacity() >= capacity);
     }
 }

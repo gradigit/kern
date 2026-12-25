@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::block_index::{Block, BlockIndex, BlockKind};
-use crate::inline::{parse_inline_tree_in_block_with, InlineParse, InlineSpan};
+use crate::inline::{parse_inline_tree_in_block_with_scratch, Frame, InlineParse, InlineSpan};
 
 /// Version of the inline parse algorithm.
 ///
@@ -82,6 +82,9 @@ pub struct InlineCache {
     max_entries: usize,
     hits: u64,
     misses: u64,
+    /// Reusable fold buffer: parsing one block at a time, so the frame arena
+    /// is cleared between blocks and its allocation kept for the next block.
+    frames: Vec<Frame>,
 }
 
 /// One cached block parse: the full tree and its span view.
@@ -118,6 +121,7 @@ fn parse_block_tree(
     source: &str,
     start_byte: usize,
     definitions: &crate::DefinitionMap,
+    frames: &mut Vec<Frame>,
 ) -> Arc<InlineParse> {
     // Code blocks and thematic breaks have no inline Markdown: pulldown
     // only emits their text or rule event, never an inline construct.
@@ -129,7 +133,7 @@ fn parse_block_tree(
         BlockKind::FencedCode | BlockKind::IndentedCode | BlockKind::ThematicBreak => {
             InlineParse::default()
         }
-        _ => parse_inline_tree_in_block_with(source, start_byte, definitions),
+        _ => parse_inline_tree_in_block_with_scratch(source, start_byte, definitions, frames),
     })
 }
 
@@ -147,6 +151,7 @@ impl InlineCache {
             max_entries: max_entries.max(1),
             hits: 0,
             misses: 0,
+            frames: Vec::new(),
         }
     }
 
@@ -177,7 +182,13 @@ impl InlineCache {
         }
         self.misses += 1;
         let source = index.text_buffer().slice(block.range.clone());
-        let tree = parse_block_tree(block, &source, start_byte, index.definitions());
+        let tree = parse_block_tree(
+            block,
+            &source,
+            start_byte,
+            index.definitions(),
+            &mut self.frames,
+        );
         let spans: Arc<[InlineSpan]> = Arc::from(tree.spans.as_slice());
         self.insert_entry(key, tree, Some(Arc::clone(&spans)));
         spans
@@ -269,7 +280,7 @@ impl InlineCache {
                 &owned
             }
         };
-        let tree = parse_block_tree(block, source, start_byte, definitions);
+        let tree = parse_block_tree(block, source, start_byte, definitions, &mut self.frames);
         self.insert_entry(key, Arc::clone(&tree), None);
         Some(tree)
     }
