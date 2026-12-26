@@ -27,6 +27,52 @@ The current third-party dependency surface is test and tooling oriented.
 | Project generation | XcodeGen | Minimum version enforced by `project.yml`; CI installs from Homebrew when missing. | `project.yml`, `.github/workflows/ci.yml` |
 | Release upload/verification | GitHub CLI | Maintainer-only release tool. Not required for normal contributors. | `docs/release/github-release-checklist.md`, `scripts/verify-github-release-asset.sh` |
 
+## Windows / Rust workspace policy
+
+The native Windows app is the `windows/` Cargo workspace: pure-Rust headless
+crates (`kern-core`, `kern-layout`, `kern-view`) plus the Win32/DirectWrite
+host (`kern-shell`) and `kern-bench`. It links no C/C++ runtime, WebView,
+Electron, or Tauri layer. `windows/Cargo.lock` is tracked and is the resolved
+dependency source of truth; update it with Cargo, not by hand.
+
+| Area | Dependency | Policy | Where it is declared |
+|---|---|---|---|
+| Text buffer | `ropey` 1.6.1 | Workspace pin with `default-features = false` so its line tree stays `\n`-only and matches Markdown line semantics. | `windows/Cargo.toml` |
+| Markdown parser | `pulldown-cmark` 0.13.6 | Vendored under `windows/vendor/pulldown-cmark` and redirected with `[patch.crates-io]`; only documented allocation-capacity tuning is patched. Workspace dependency disables the unused default `html` and `getopts` features. | `windows/Cargo.toml`, `windows/vendor/pulldown-cmark/PATCHES.md` |
+| Inline label folding | `unicase` 2.10 | Direct pin for case-insensitive reference-label matching. | `windows/crates/kern-core/Cargo.toml` |
+| Local PNG images | `png` 0.17 | Pure-Rust decode; no native image library. | `windows/crates/kern-shell/Cargo.toml` |
+| Settings and benchmark JSON | `serde` 1 (derive), `serde_json` 1 | Workspace lock pins; JSON schemas derive from Rust types. | `windows/crates/kern-shell/Cargo.toml`, `windows/crates/kern-bench/Cargo.toml` |
+| Fixture identity | `sha2` 0.10 | Direct pin shared by shell benchmark metadata and `kern-bench`. | `windows/crates/kern-shell/Cargo.toml`, `windows/crates/kern-bench/Cargo.toml` |
+| Windows APIs | `windows` 0.61, `windows-core` 0.61, `windows-sys` 0.101 | `cfg(windows)` dependencies for Win32, DirectWrite, and UI Automation. `windows-sys` sets the workspace MSRV to Rust 1.85. | `windows/crates/kern-shell/Cargo.toml` |
+| Test-only helpers | `miniz_oxide`, `roxmltree`, `serde_json`, `serde` (replay testkit) | Dev-dependencies only; not linked into the shipped shell binary. | `windows/crates/kern-shell/Cargo.toml`, `windows/crates/kern-core/Cargo.toml`, `windows/crates/kern-layout/Cargo.toml` |
+
+Windows contributors need Rust 1.85+ and the MSVC toolchain (PowerShell is
+used by the per-user install scripts); the optional `x86_64-pc-windows-gnu`
+check/clippy lane is used on Linux. The release app is built from the
+`windows/` workspace and reinstalled after code changes.
+
+### Vendored `pulldown-cmark` policy
+
+`windows/vendor/pulldown-cmark` keeps only the library `src/`, `build.rs`,
+`LICENSE`, a stripped `Cargo.toml`, and `PATCHES.md` from the crates.io
+0.13.6 source (MIT). Local patches are restricted to the
+allocation-capacity tuning documented in `PATCHES.md`; no parsing rules,
+event order, spans, or token semantics may diverge from the upstream
+version. Application-specific Markdown behavior belongs in `kern-core`, not
+the vendor tree.
+
+When updating or re-vendoring the parser:
+
+1. update the workspace dependency and lock file together;
+2. re-copy the upstream library files for the exact new version and reapply
+   the documented capacity patch in `PATCHES.md`;
+3. run the Windows workspace test suite (which includes
+   `kern-core/tests/spec_conformance.rs` over the pinned CommonMark/GFM
+   corpus), the strict `./scripts/test-markdown-spec-conformance.sh` lane,
+   host + GNU clippy/check and formatting checks;
+4. record the measured parse allocation/output evidence if capacity tuning
+   changed, and keep the dependency table above accurate.
+
 ## Swift package policy
 
 `project.yml` is the source of truth for XcodeGen-generated project structure.

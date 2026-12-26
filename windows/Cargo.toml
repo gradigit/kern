@@ -19,7 +19,14 @@ license = "Apache-2.0"
 # features so its line tree is `\n`-only, matching Markdown line semantics.
 # `\r` is stripped from line content by `TextBuffer::line`.
 ropey = { version = "1.6.1", default-features = false }
-pulldown-cmark = "0.13.6"
+# Parser events only: the HTML renderer and CLI `getopts` feature are not
+# used by Kern, so default features stay off.
+pulldown-cmark = { version = "0.13.6", default-features = false }
 kern-core = { path = "crates/kern-core" }
 kern-layout = { path = "crates/kern-layout" }
 kern-view = { path = "crates/kern-view" }
+
+# Vendored parser with allocation-capacity tuning kept in
+# `windows/vendor/pulldown-cmark` (see `docs/dependencies.md`).
+[patch.crates-io]
+pulldown-cmark = { path = "vendor/pulldown-cmark" }
