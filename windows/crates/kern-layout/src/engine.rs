@@ -83,8 +83,8 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use kern_core::{
-    decorate, decorate_block_with_source, Affinity, BlockIndex, BlockKind, Container,
-    DefinitionMap, DisplayEntry, DisplayLine, DisplayMap, InlineCache, Reveal,
+    decorate_block_with_source_into, decorate_into, Affinity, BlockIndex, BlockKind, Container,
+    DecorationPiece, DefinitionMap, DisplayEntry, DisplayLine, DisplayMap, InlineCache, Reveal,
 };
 
 use crate::geometry::{Point, Rect};
@@ -2850,7 +2850,16 @@ fn build_slot<M: TextMetrics>(
 ) -> BlockSlot {
     let block = &index.blocks()[position];
     let text = index.text_buffer().slice(block.range.clone());
-    let map = block_map(cache, index, position, text, source, definitions, reveal);
+    let map = block_map(
+        cache,
+        index,
+        position,
+        text,
+        source,
+        definitions,
+        reveal,
+        &mut scratch.pieces,
+    );
     let lines = slot_lines(
         &map,
         map.source(),
@@ -2890,6 +2899,7 @@ fn build_slot<M: TextMetrics>(
 /// consumer converts a source offset by adding the block's source start. The
 /// decoration itself runs at absolute document ranges and the resulting
 /// pieces are shifted into the block.
+#[allow(clippy::too_many_arguments)]
 fn block_map(
     cache: &mut InlineCache,
     index: &BlockIndex,
@@ -2898,19 +2908,20 @@ fn block_map(
     block_range: &Range<usize>,
     definitions: &DefinitionMap,
     reveal: Reveal,
+    pieces: &mut Vec<DecorationPiece>,
 ) -> DisplayMap {
     let block_start = block_range.start;
-    let mut pieces = if has_no_block_claims(index, position, block_range, definitions.spans()) {
+    if has_no_block_claims(index, position, block_range, definitions.spans()) {
         // The decoration of a block with no block-level claims is exactly its
         // inline decoration, so the retained definitions map can be used
         // without forcing `BlockIndex::definitions` to rebuild after an edit.
         let parse = cache.parse_tree_with_source(index, position, definitions, &text, block_start);
-        decorate(&parse, block_range.clone(), reveal.caret)
+        decorate_into(&parse, block_range.clone(), reveal.caret, pieces);
     } else {
         // Block-level claims (container prefixes, leaf markers, definition
         // spans) with the retained map: no `BlockIndex::definitions` rebuild
         // on the edit path.
-        decorate_block_with_source(
+        decorate_block_with_source_into(
             cache,
             index,
             position,
@@ -2919,14 +2930,15 @@ fn block_map(
             reveal,
             definitions,
             definitions.spans(),
-        )
-    };
-    for piece in &mut pieces {
+            pieces,
+        );
+    }
+    for piece in pieces.iter_mut() {
         piece.range.start -= block_start;
         piece.range.end -= block_start;
     }
     let len = text.len();
-    DisplayMap::from_pieces_owned(text, 0..len, &pieces, 0)
+    DisplayMap::from_pieces_owned(text, 0..len, pieces, 0)
 }
 
 /// A read-only, lazily materialized view of a [`LayoutEngine`].

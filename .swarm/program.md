@@ -81,3 +81,4 @@ Goal: a Windows-native WYSIWYG Markdown editor that is the fastest WYSIWYG Markd
 | KU-win-054 | Owned decode + `round_trips` flag; chunk-streaming find over rope snapshot + COW replace-one | accepted |
 | KU-win-055 | Cold open/build allocation cut: chunked scanner/hash, definition prefilter, inline/decoration/display/cache pre-sizing | accepted |
 | KU-win-056 | Inline parse allocation cut: public single-slot storage, in-place merge, scratch frame reuse, ordered tree build | accepted |
+| KU-win-057 | Decoration/display allocation cut: compact pieces, scratch/output reuse, in-place claim ops, stack segment visit, display/math fast paths | accepted |

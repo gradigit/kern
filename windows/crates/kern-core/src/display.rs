@@ -329,7 +329,13 @@ impl DisplayMap {
             block_range.len(),
             "source must be the block slice for {block_range:?}"
         );
-        let mut entries: Vec<DisplayEntry> = Vec::with_capacity(pieces.len());
+        // Every `\n` in a text/hidden/math piece can split it into one extra
+        // entry; pre-sizing to the source's newline count avoids the growth
+        // reallocation on ordinary inline-heavy paragraphs (widget source
+        // newlines merely over-reserve by a slot).
+        let newlines = text.bytes().filter(|&byte| byte == b'\n').count();
+        let mut entries: Vec<DisplayEntry> =
+            Vec::with_capacity(pieces.len().saturating_add(newlines));
         let mut display = display_base;
         let mut cursor = block_range.start;
         for piece in pieces {
@@ -387,7 +393,7 @@ impl DisplayMap {
                         display: display..end,
                         kind: DisplayKind::Widget {
                             node: *node,
-                            widget: Box::new(widget.clone()),
+                            widget: widget.clone(),
                         },
                     });
                     display = end;
@@ -1654,11 +1660,11 @@ mod tests {
                 range: 1..2,
                 kind: PieceKind::Widget {
                     node: 0,
-                    widget: WidgetKind::Image {
+                    widget: Box::new(WidgetKind::Image {
                         destination: "i".into(),
                         title: None,
                         alt: "a".into(),
-                    },
+                    }),
                 },
             },
             DecorationPiece {
@@ -2025,5 +2031,157 @@ mod tests {
         assert!(maps > 200, "too few maps checked ({maps})");
         assert!(widgets > 0, "no widgets exercised");
         assert!(astral > 0, "no non-ASCII text exercised");
+    }
+
+    #[test]
+    fn multi_newline_pieces_split_into_exact_entries_and_lines() {
+        let source = "a\nb\nc\n";
+        let map = map(source);
+        let entries: Vec<_> = map
+            .entries()
+            .iter()
+            .map(|entry| {
+                (
+                    entry.source.clone(),
+                    entry.display.clone(),
+                    entry.kind.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(entries.len(), 6);
+        assert_eq!(
+            entries[0],
+            (
+                0..1,
+                0..1,
+                DisplayKind::Text {
+                    styles: StyleSet::EMPTY
+                }
+            )
+        );
+        assert_eq!(entries[1], (1..2, 1..2, DisplayKind::LineBreak));
+        assert_eq!(
+            entries[2],
+            (
+                2..3,
+                2..3,
+                DisplayKind::Text {
+                    styles: StyleSet::EMPTY
+                }
+            )
+        );
+        assert_eq!(entries[3], (3..4, 3..4, DisplayKind::LineBreak));
+        assert_eq!(
+            entries[4],
+            (
+                4..5,
+                4..5,
+                DisplayKind::Text {
+                    styles: StyleSet::EMPTY
+                }
+            )
+        );
+        assert_eq!(entries[5], (5..6, 5..6, DisplayKind::LineBreak));
+        assert_eq!(map.display_len(), 6);
+        let lines: Vec<_> = map
+            .lines()
+            .iter()
+            .map(|line| {
+                (
+                    line.source.clone(),
+                    line.display.clone(),
+                    line.content_source.clone(),
+                    line.content_display.clone(),
+                    line.break_kind,
+                )
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                (0..2, 0..2, 0..1, 0..1, LineBreak::Lf),
+                (2..4, 2..4, 2..3, 2..3, LineBreak::Lf),
+                (4..6, 4..6, 4..5, 4..5, LineBreak::Lf),
+            ]
+        );
+    }
+
+    #[test]
+    fn crlf_splits_as_one_break_with_content_without_cr() {
+        let source = "a\r\nb";
+        let map = map(source);
+        let entries: Vec<_> = map
+            .entries()
+            .iter()
+            .map(|entry| {
+                (
+                    entry.source.clone(),
+                    entry.display.clone(),
+                    entry.kind.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            entries,
+            vec![
+                (
+                    0..1,
+                    0..1,
+                    DisplayKind::Text {
+                        styles: StyleSet::EMPTY
+                    }
+                ),
+                (1..3, 1..3, DisplayKind::LineBreak),
+                (
+                    3..4,
+                    3..4,
+                    DisplayKind::Text {
+                        styles: StyleSet::EMPTY
+                    }
+                ),
+            ]
+        );
+        let lines: Vec<_> = map
+            .lines()
+            .iter()
+            .map(|line| {
+                (
+                    line.source.clone(),
+                    line.display.clone(),
+                    line.content_source.clone(),
+                    line.content_display.clone(),
+                    line.break_kind,
+                )
+            })
+            .collect();
+        assert_eq!(
+            lines,
+            vec![
+                (0..3, 0..3, 0..1, 0..1, LineBreak::CrLf),
+                (3..4, 3..4, 3..4, 3..4, LineBreak::None),
+            ]
+        );
+    }
+
+    #[test]
+    fn widget_newlines_stay_one_atomic_entry() {
+        let source = "a\nb\n";
+        let pieces = vec![DecorationPiece {
+            range: 0..source.len(),
+            kind: PieceKind::Widget {
+                node: 0,
+                widget: Box::new(WidgetKind::Image {
+                    destination: "u".into(),
+                    title: None,
+                    alt: "a".into(),
+                }),
+            },
+        }];
+        let map = DisplayMap::from_pieces(source, 0..source.len(), &pieces, 0);
+        assert_eq!(map.entries().len(), 1);
+        assert!(matches!(map.entries()[0].kind, DisplayKind::Widget { .. }));
+        assert_eq!(map.entries()[0].display, 0..1);
+        assert_eq!(map.lines().len(), 1);
+        assert_eq!(map.lines()[0].source, 0..source.len());
     }
 }

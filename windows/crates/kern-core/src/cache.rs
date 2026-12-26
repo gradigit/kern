@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::block_index::{Block, BlockIndex, BlockKind};
+use crate::decoration::DecorationScratch;
 use crate::inline::{parse_inline_tree_in_block_with_scratch, Frame, InlineParse, InlineSpan};
 
 /// Version of the inline parse algorithm.
@@ -85,6 +86,9 @@ pub struct InlineCache {
     /// Reusable fold buffer: parsing one block at a time, so the frame arena
     /// is cleared between blocks and its allocation kept for the next block.
     frames: Vec<Frame>,
+    /// Reusable decoration buffers (line table, claims, inline pieces,
+    /// disjoint-sweep scratch), cleared at the start of every block.
+    decoration: DecorationScratch,
 }
 
 /// One cached block parse: the full tree and its span view.
@@ -152,7 +156,13 @@ impl InlineCache {
             hits: 0,
             misses: 0,
             frames: Vec::new(),
+            decoration: DecorationScratch::default(),
         }
+    }
+
+    /// Reusable per-block decoration buffers (see [`DecorationScratch`]).
+    pub(crate) fn decoration_scratch(&mut self) -> &mut DecorationScratch {
+        &mut self.decoration
     }
 
     /// Inline spans of block `block_index`, from the cache when possible.

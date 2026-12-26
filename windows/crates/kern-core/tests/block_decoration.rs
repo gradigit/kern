@@ -1284,17 +1284,14 @@ fn mermaid_block_after_multibyte_text_is_a_widget() {
     let index = BlockIndex::new(doc);
     assert_eq!(index.blocks().len(), 2);
     let pieces = decorate_block(&index, 1, Reveal::NONE);
-    assert!(
-        matches!(
-            pieces.as_slice(),
-            [DecorationPiece {
-                kind: PieceKind::Widget {
-                    widget: WidgetKind::Mermaid { .. },
-                    ..
-                },
-                ..
-            }]
-        ),
-        "expected one Mermaid widget piece, got {pieces:?}"
-    );
+    assert_eq!(pieces.len(), 1, "expected one widget piece, got {pieces:?}");
+    match &pieces[0].kind {
+        PieceKind::Widget { widget, .. } => {
+            assert!(
+                matches!(widget.as_ref(), WidgetKind::Mermaid { .. }),
+                "expected a Mermaid widget, got {widget:?}"
+            );
+        }
+        other => panic!("expected a widget piece, got {other:?}"),
+    }
 }

@@ -1525,7 +1525,7 @@ fn encode_piece(piece: &DecorationPiece) -> Value {
         PieceKind::HiddenBlock { role } => {
             json!({"kind": "hidden_block", "range": range, "role": role_name(*role)})
         }
-        PieceKind::Widget { node, widget } => match widget {
+        PieceKind::Widget { node, widget } => match widget.as_ref() {
             WidgetKind::Image {
                 destination,
                 title,

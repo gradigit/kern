@@ -3,7 +3,8 @@
 use std::ops::Range;
 
 use kern_core::{
-    Affinity, BlockIndex, DisplayKind, DisplayLine, DisplayMap, InlineCache, Reveal, WidgetKind,
+    Affinity, BlockIndex, DecorationPiece, DisplayKind, DisplayLine, DisplayMap, InlineCache,
+    Reveal, WidgetKind,
 };
 
 use crate::metrics::{Cluster, MockMetrics, ShapeStyle, TextMetrics, WidgetSize};
@@ -671,6 +672,9 @@ pub(crate) struct WrapScratch {
     atoms: Vec<Atom>,
     ranges: Vec<Range<usize>>,
     pub(crate) wrapped: Vec<WrappedLine>,
+    /// Reusable decoration output buffer of one block, filled by the engine's
+    /// block map builder and dropped once the display map consumes it.
+    pub(crate) pieces: Vec<DecorationPiece>,
 }
 
 /// Wrap one display line of `map` into `scratch.wrapped` at `width`.
@@ -695,6 +699,7 @@ pub(crate) fn wrap_display_line_into<M: TextMetrics>(
         atoms,
         ranges,
         wrapped,
+        pieces: _,
     } = scratch;
     display_line_atoms_into(
         map,

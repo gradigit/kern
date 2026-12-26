@@ -220,7 +220,15 @@ pub enum PieceKind {
     HiddenBlock { role: BlockMarkerRole },
     /// An atom rendered as a widget instead of its source; `node` indexes
     /// [`InlineParse::nodes`].
-    Widget { node: usize, widget: WidgetKind },
+    ///
+    /// The payload is boxed like [`DisplayKind::Widget`](crate::DisplayKind):
+    /// widgets are rare (images/Mermaid blocks), while every text or hidden
+    /// run would otherwise pay for the 72-byte payload in every piece buffer
+    /// (measured: `DecorationPiece` 96 -> 40 bytes).
+    Widget {
+        node: usize,
+        widget: Box<WidgetKind>,
+    },
 }
 
 /// Role of one block-level Markdown marker.
@@ -298,7 +306,23 @@ pub fn decorate(
     block_range: Range<usize>,
     caret: Option<usize>,
 ) -> Vec<DecorationPiece> {
-    decorate_with_line_reveal(parse, block_range, caret, None)
+    let mut pieces = Vec::new();
+    decorate_into(parse, block_range, caret, &mut pieces);
+    pieces
+}
+
+/// [`decorate`] writing into a caller-owned piece buffer.
+///
+/// The buffer is cleared first and reused across calls (for example by a
+/// layout pass walking blocks), so consecutive blocks do not allocate a fresh
+/// piece vector each. Output is identical to [`decorate`]'s returned vector.
+pub fn decorate_into(
+    parse: &InlineParse,
+    block_range: Range<usize>,
+    caret: Option<usize>,
+    pieces: &mut Vec<DecorationPiece>,
+) {
+    decorate_with_line_reveal_into(parse, block_range, caret, None, pieces);
 }
 
 /// Line context for the line-scoped reveal of math (see [`Reveal`]).
@@ -311,22 +335,26 @@ struct LineReveal<'a> {
 
 /// [`decorate`] with an optional caret line: math is revealed when the caret
 /// is on one of its lines, every other construct keeps the node-scoped rule.
-fn decorate_with_line_reveal(
+fn decorate_with_line_reveal_into(
     parse: &InlineParse,
     block_range: Range<usize>,
     caret: Option<usize>,
     line_reveal: Option<LineReveal<'_>>,
-) -> Vec<DecorationPiece> {
+    pieces: &mut Vec<DecorationPiece>,
+) {
+    pieces.clear();
     // Typical inline blocks expand to a handful of pieces per node; starting
     // near that size avoids the 4/8/16 growth reallocations.
     let capacity = 2 + parse.nodes.len().saturating_mul(4);
+    if pieces.capacity() < capacity {
+        pieces.reserve(capacity);
+    }
     let mut decorator = Decorator {
         parse,
-        pieces: Vec::with_capacity(capacity),
+        pieces,
         line_reveal,
     };
     decorator.emit_roots(block_range, caret);
-    decorator.pieces
 }
 
 /// Decorate block `block_index` of `index`: inline constructs plus the
@@ -355,6 +383,7 @@ pub fn decorate_block(
     }
     let definitions = index.definitions();
     let parse = parse_inline_tree_with(index, block_index, definitions);
+    let mut scratch = DecorationScratch::default();
     decorate_block_with_parse(
         index,
         block_index,
@@ -362,6 +391,7 @@ pub fn decorate_block(
         block_range,
         reveal,
         definitions.spans(),
+        &mut scratch,
     )
 }
 
@@ -444,6 +474,7 @@ pub fn decorate_block_with_definitions(
         block_range,
         reveal,
         definition_spans,
+        cache.decoration_scratch(),
     )
 }
 
@@ -464,8 +495,40 @@ pub fn decorate_block_with_source(
     definitions: &crate::DefinitionMap,
     definition_spans: &[Range<usize>],
 ) -> Vec<DecorationPiece> {
+    let mut pieces = Vec::new();
+    decorate_block_with_source_into(
+        cache,
+        index,
+        block_index,
+        block_range,
+        source,
+        reveal,
+        definitions,
+        definition_spans,
+        &mut pieces,
+    );
+    pieces
+}
+
+/// [`decorate_block_with_source`] writing into a caller-owned piece buffer.
+///
+/// The buffer is cleared first and reused across blocks; output is identical
+/// to [`decorate_block_with_source`]'s returned vector.
+#[allow(clippy::too_many_arguments)]
+pub fn decorate_block_with_source_into(
+    cache: &mut InlineCache,
+    index: &BlockIndex,
+    block_index: usize,
+    block_range: Range<usize>,
+    source: &str,
+    reveal: Reveal,
+    definitions: &crate::DefinitionMap,
+    definition_spans: &[Range<usize>],
+    pieces: &mut Vec<DecorationPiece>,
+) {
+    pieces.clear();
     if block_range.is_empty() {
-        return Vec::new();
+        return;
     }
     debug_assert_eq!(
         definition_spans,
@@ -481,7 +544,8 @@ pub fn decorate_block_with_source(
         .map(|caret| buffer.char_to_line(buffer.byte_to_char(caret)));
     if let Some(widget) = mermaid_block_widget(index, block_index, &block_range, source, caret_line)
     {
-        return vec![widget];
+        pieces.push(widget);
+        return;
     }
     let parse =
         cache.parse_tree_with_source(index, block_index, definitions, source, block_range.start);
@@ -494,7 +558,9 @@ pub fn decorate_block_with_source(
         reveal,
         definition_spans,
         caret_line,
-    )
+        cache.decoration_scratch(),
+        pieces,
+    );
 }
 
 /// Shared body of the block decoration entry points: overlay block syntax on
@@ -509,6 +575,7 @@ fn decorate_block_with_parse(
     block_range: Range<usize>,
     reveal: Reveal,
     definition_spans: &[Range<usize>],
+    scratch: &mut DecorationScratch,
 ) -> Vec<DecorationPiece> {
     let source = index
         .blocks()
@@ -523,10 +590,12 @@ fn decorate_block_with_parse(
         &source,
         reveal,
         definition_spans,
+        scratch,
     )
 }
 
 /// [`decorate_block_with_parse`] over an already extracted block source.
+#[allow(clippy::too_many_arguments)]
 fn decorate_block_with_parse_source(
     index: &BlockIndex,
     block_index: usize,
@@ -535,7 +604,37 @@ fn decorate_block_with_parse_source(
     source: &str,
     reveal: Reveal,
     definition_spans: &[Range<usize>],
+    scratch: &mut DecorationScratch,
 ) -> Vec<DecorationPiece> {
+    let mut pieces = Vec::new();
+    decorate_block_with_parse_source_into(
+        index,
+        block_index,
+        parse,
+        block_range,
+        source,
+        reveal,
+        definition_spans,
+        scratch,
+        &mut pieces,
+    );
+    pieces
+}
+
+/// [`decorate_block_with_parse_source`] writing into a caller-owned buffer.
+#[allow(clippy::too_many_arguments)]
+fn decorate_block_with_parse_source_into(
+    index: &BlockIndex,
+    block_index: usize,
+    parse: &InlineParse,
+    block_range: Range<usize>,
+    source: &str,
+    reveal: Reveal,
+    definition_spans: &[Range<usize>],
+    scratch: &mut DecorationScratch,
+    pieces: &mut Vec<DecorationPiece>,
+) {
+    pieces.clear();
     let buffer = index.text_buffer();
     let caret_line = reveal
         .caret
@@ -546,7 +645,8 @@ fn decorate_block_with_parse_source(
     // the diagram collapses again when the caret leaves.
     if let Some(widget) = mermaid_block_widget(index, block_index, &block_range, source, caret_line)
     {
-        return vec![widget];
+        pieces.push(widget);
+        return;
     }
     decorate_block_with_parse_source_checked(
         index,
@@ -557,7 +657,9 @@ fn decorate_block_with_parse_source(
         reveal,
         definition_spans,
         caret_line,
-    )
+        scratch,
+        pieces,
+    );
 }
 
 /// Decoration body once the Mermaid widget check has been done by the caller.
@@ -571,7 +673,9 @@ fn decorate_block_with_parse_source_checked(
     reveal: Reveal,
     definition_spans: &[Range<usize>],
     caret_line: Option<usize>,
-) -> Vec<DecorationPiece> {
+    scratch: &mut DecorationScratch,
+    pieces: &mut Vec<DecorationPiece>,
+) {
     let buffer = index.text_buffer();
     // Math reveals by line, not by node: the raw `$...$` / `$$...$$` source
     // is shown while the caret is anywhere on one of its lines, so a formula
@@ -581,19 +685,34 @@ fn decorate_block_with_parse_source_checked(
         caret_line,
         line_of: &line_of,
     });
-    let inline = decorate_with_line_reveal(parse, block_range.clone(), reveal.caret, line_reveal);
-    let claims = block_claims(
+    decorate_with_line_reveal_into(
+        parse,
+        block_range.clone(),
+        reveal.caret,
+        line_reveal,
+        &mut scratch.inline,
+    );
+    block_claims(
         index,
         block_index,
         &block_range,
         source,
         definition_spans,
         caret_line,
+        scratch,
     );
-    let claims = subtract_widgets(claims, &inline);
-    let mut pieces = Vec::with_capacity(inline.len() + claims.len());
-    overlay(&mut pieces, inline, &claims, caret_line);
-    pieces
+    subtract_widgets_in_place(
+        &mut scratch.claims,
+        &mut scratch.widgets,
+        &mut scratch.subtracted,
+        &scratch.inline,
+    );
+    pieces.clear();
+    let capacity = scratch.inline.len().saturating_add(scratch.claims.len());
+    if pieces.capacity() < capacity {
+        pieces.reserve(capacity - pieces.len());
+    }
+    overlay(pieces, &scratch.inline, &scratch.claims, caret_line);
 }
 
 /// What a claim marks.
@@ -648,17 +767,57 @@ impl Claim {
     }
 }
 
-/// One line of a block, in absolute document bytes.
-struct LineInfo<'a> {
+/// One line of a block, in absolute document bytes plus source-relative
+/// content offsets.
+///
+/// Kept free of borrows so [`DecorationScratch`] can reuse its buffer across
+/// blocks while slicing each line's text out of the current block source.
+#[derive(Clone, Copy, Debug, Default)]
+struct BlockLine {
     /// Absolute byte offset of the line start.
     start: usize,
     /// Absolute byte offset just past the line's `\n` (or the block end for
     /// the last line).
     end: usize,
-    /// Line content without `\n` or a CRLF `\r`.
-    content: &'a str,
+    /// Line content (without `\n` or a CRLF `\r`), relative to the block
+    /// source slice.
+    content_start: usize,
+    content_end: usize,
     /// Document line number.
     number: usize,
+}
+
+impl BlockLine {
+    fn content<'a>(&self, source: &'a str) -> &'a str {
+        &source[self.content_start..self.content_end]
+    }
+}
+
+/// Reusable per-block buffers for block-level decoration.
+///
+/// Owned by an [`InlineCache`] (and by the layout engine's cache) so the
+/// decoration of consecutive blocks reuses the same line table, content-start
+/// list, claim list, inline piece buffer and disjoint-sweep scratch instead of
+/// allocating them per block. None of these outlive one decoration call;
+/// content is cleared at the start of every use.
+#[derive(Debug, Default)]
+pub(crate) struct DecorationScratch {
+    /// Inline decoration pieces of the block being decorated.
+    pub(crate) inline: Vec<DecorationPiece>,
+    /// Block-level syntax claims (pre-overlay).
+    claims: Vec<Claim>,
+    /// Block lines in document order.
+    lines: Vec<BlockLine>,
+    /// Content start offset of each line after its container prefix.
+    content_starts: Vec<usize>,
+    /// Ranges of widget pieces (used by `subtract_widgets`).
+    widgets: Vec<Range<usize>>,
+    /// Claims after widget subtraction (swapped with `claims`).
+    subtracted: Vec<Claim>,
+    /// Disjoint-sweep events/active set/output (only used when claims overlap).
+    events: Vec<(usize, bool, usize)>,
+    active: Vec<(u8, usize)>,
+    joint: Vec<Claim>,
 }
 
 /// Every block-syntax claim of one block, disjoint and document-ordered.
@@ -672,11 +831,23 @@ fn block_claims(
     source: &str,
     definition_spans: &[Range<usize>],
     caret_line: Option<usize>,
-) -> Vec<Claim> {
+    scratch: &mut DecorationScratch,
+) {
     let buffer = index.text_buffer();
     let block = &index.blocks()[block_index];
     let containers = block.container_path();
-    let mut claims: Vec<Claim> = Vec::new();
+    let DecorationScratch {
+        claims,
+        lines,
+        content_starts,
+        events,
+        active,
+        joint,
+        ..
+    } = scratch;
+    claims.clear();
+    lines.clear();
+    content_starts.clear();
 
     // Reference definitions are document-scoped syntax: hide only the spans
     // pulldown actually recognizes, wherever the definition lives (its own
@@ -726,14 +897,14 @@ fn block_claims(
             } else {
                 0
             };
-            let _ = container_prefix_claims(content, start, containers, number, &mut claims);
+            let _ = container_prefix_claims(content, start, containers, number, claims);
             local += line_len;
         }
-        return make_disjoint(claims);
+        make_disjoint_in_place(claims, events, active, joint);
+        return;
     }
 
     // Split the block into lines; block ranges always end at a line boundary.
-    let mut lines: Vec<LineInfo<'_>> = Vec::new();
     let mut local = 0usize;
     while local < source.len() {
         let rest = &source[local..];
@@ -742,10 +913,11 @@ fn block_claims(
         let content = raw.strip_suffix('\n').unwrap_or(raw);
         let content = content.strip_suffix('\r').unwrap_or(content);
         let start = block_range.start + local;
-        lines.push(LineInfo {
+        lines.push(BlockLine {
             start,
             end: start + line_len,
-            content,
+            content_start: local,
+            content_end: local + content.len(),
             // Line numbers only feed the caret-line reveal test; without a
             // caret line no claim is ever revealed, so skip the rope lookup.
             number: if caret_line.is_some() {
@@ -758,14 +930,14 @@ fn block_claims(
     }
 
     // Container prefixes on every line.
-    let mut content_starts: Vec<usize> = Vec::with_capacity(lines.len());
-    for line in &lines {
+    content_starts.reserve(lines.len());
+    for line in lines.iter() {
         content_starts.push(container_prefix_claims(
-            line.content,
+            line.content(source),
             line.start,
             containers,
             line.number,
-            &mut claims,
+            claims,
         ));
     }
 
@@ -776,14 +948,14 @@ fn block_claims(
     match block.leaf {
         BlockKind::AtxHeading(_) => {
             if let Some(line) = lines.first() {
-                if let Some((body, body_start)) = leaf_body(line, content_starts[0]) {
-                    atx_heading_claims(body, body_start, line.number, &mut claims);
+                if let Some((body, body_start)) = leaf_body(line, source, content_starts[0]) {
+                    atx_heading_claims(body, body_start, line.number, claims);
                 }
             }
         }
         BlockKind::SetextHeading(_) => {
             if let Some((line, content_start)) = lines.last().zip(content_starts.last()) {
-                if let Some((body, body_start)) = leaf_body(line, *content_start) {
+                if let Some((body, body_start)) = leaf_body(line, source, *content_start) {
                     if setext_level(body).is_some() {
                         claims.push(Claim::marker(
                             body_start..line.end,
@@ -794,8 +966,8 @@ fn block_claims(
                 }
             }
         }
-        BlockKind::FencedCode => fence_claims(&lines, &content_starts, &mut claims),
-        BlockKind::Table => table_claims(&lines, &content_starts, &mut claims),
+        BlockKind::FencedCode => fence_claims(lines, source, content_starts, claims),
+        BlockKind::Table => table_claims(lines, source, content_starts, claims),
         BlockKind::ThematicBreak => {
             if let Some(line) = lines.first() {
                 claims.push(Claim::marker(
@@ -808,7 +980,7 @@ fn block_claims(
         _ => {}
     }
 
-    make_disjoint(claims)
+    make_disjoint_in_place(claims, events, active, joint);
 }
 
 /// The leaf content after the scanner's up-to-three-column indent strip, and
@@ -820,8 +992,12 @@ fn block_claims(
 /// stop, so the two models disagree about tab-indented lines (F-AR-004);
 /// claiming no marker there is the safe side, because hiding nothing never
 /// hides indented-code text.
-fn leaf_body<'a>(line: &LineInfo<'a>, content_start: usize) -> Option<(&'a str, usize)> {
-    let rest = line.content.get(content_start..)?;
+fn leaf_body<'a>(
+    line: &BlockLine,
+    source: &'a str,
+    content_start: usize,
+) -> Option<(&'a str, usize)> {
+    let rest = line.content(source).get(content_start..)?;
     let indent = count_spaces(rest.as_bytes(), 0);
     if indent >= 4 || rest.as_bytes()[..indent].contains(&b'\t') {
         return None;
@@ -1000,11 +1176,16 @@ fn atx_heading_claims(body: &str, body_start: usize, line: usize, claims: &mut V
 }
 
 /// Claim a fenced code block's opening and closing fence lines.
-fn fence_claims(lines: &[LineInfo<'_>], content_starts: &[usize], claims: &mut Vec<Claim>) {
+fn fence_claims(
+    lines: &[BlockLine],
+    source: &str,
+    content_starts: &[usize],
+    claims: &mut Vec<Claim>,
+) {
     let (Some(first), Some(first_start)) = (lines.first(), content_starts.first()) else {
         return;
     };
-    let Some((body, body_start)) = leaf_body(first, *first_start) else {
+    let Some((body, body_start)) = leaf_body(first, source, *first_start) else {
         return;
     };
     let Some((ch, len)) = fence_open(body) else {
@@ -1020,7 +1201,7 @@ fn fence_claims(lines: &[LineInfo<'_>], content_starts: &[usize], claims: &mut V
     }
     let last = lines.last().expect("checked len");
     let last_start = content_starts.last().expect("parallel");
-    let body = &last.content[*last_start..];
+    let body = &last.content(source)[*last_start..];
     // The scanner allows up to three spaces (not tabs) before a closing run.
     let p = skip_spaces(body.as_bytes(), 0, 3);
     if fence_close(&body[p..], ch, len) {
@@ -1075,13 +1256,14 @@ fn mermaid_block_widget(
         0,
         &mut discard_claims,
     );
-    let first_line = LineInfo {
+    let first_line = BlockLine {
         start: block_range.start,
         end: block_range.start + first_len,
-        content: first_content,
+        content_start: 0,
+        content_end: first_content.len(),
         number: 0,
     };
-    let (body, body_start) = leaf_body(&first_line, first_content_start)?;
+    let (body, body_start) = leaf_body(&first_line, source, first_content_start)?;
     let (fence, fence_len) = fence_open(body)?;
     // Indentation the fence itself carries: content lines strip up to it.
     let indent = body_start.saturating_sub(first_line.start + first_content_start);
@@ -1097,7 +1279,7 @@ fn mermaid_block_widget(
     // Split the block into lines, like `block_claims` does. Line numbers only
     // feed the caret-line reveal test, so skip the rope lookups without one.
     let buffer = index.text_buffer();
-    let mut lines: Vec<LineInfo<'_>> = Vec::new();
+    let mut lines: Vec<BlockLine> = Vec::new();
     let mut local = 0usize;
     while local < source.len() {
         let rest = &source[local..];
@@ -1106,10 +1288,11 @@ fn mermaid_block_widget(
         let content = raw.strip_suffix('\n').unwrap_or(raw);
         let content = content.strip_suffix('\r').unwrap_or(content);
         let start = block_range.start + local;
-        lines.push(LineInfo {
+        lines.push(BlockLine {
             start,
             end: start + line_len,
-            content,
+            content_start: local,
+            content_end: local + content.len(),
             number: if caret_line.is_some() {
                 buffer.char_to_line(buffer.byte_to_char(start))
             } else {
@@ -1131,7 +1314,7 @@ fn mermaid_block_widget(
     for line in &lines {
         scratch_claims.clear();
         content_starts.push(container_prefix_claims(
-            line.content,
+            line.content(source),
             line.start,
             containers,
             line.number,
@@ -1143,7 +1326,7 @@ fn mermaid_block_widget(
     if lines.len() > 1 {
         let last = lines.last()?;
         let last_content = *content_starts.last()?;
-        let tail = &last.content[last_content..];
+        let tail = &last.content(source)[last_content..];
         let p = skip_spaces(tail.as_bytes(), 0, 3);
         if fence_close(&tail[p..], fence, fence_len) {
             content_end -= 1;
@@ -1154,7 +1337,7 @@ fn mermaid_block_widget(
         let content = if i == 0 {
             first_line_content
         } else {
-            let rest = &line.content[content_starts[i]..];
+            let rest = &line.content(source)[content_starts[i]..];
             let strip = count_spaces(rest.as_bytes(), 0).min(indent);
             &rest[strip..]
         };
@@ -1176,15 +1359,20 @@ fn mermaid_block_widget(
             // A block widget is not owned by an inline node; the field is
             // only meaningful for inline widgets (images).
             node: 0,
-            widget: WidgetKind::Mermaid { diagram },
+            widget: Box::new(WidgetKind::Mermaid { diagram }),
         },
     })
 }
 
 /// Claim a table's delimiter row and style its cell pipes.
-fn table_claims(lines: &[LineInfo<'_>], content_starts: &[usize], claims: &mut Vec<Claim>) {
+fn table_claims(
+    lines: &[BlockLine],
+    source: &str,
+    content_starts: &[usize],
+    claims: &mut Vec<Claim>,
+) {
     for (line_number, (line, content_start)) in lines.iter().zip(content_starts).enumerate() {
-        let body = &line.content[*content_start..];
+        let body = &line.content(source)[*content_start..];
         if line_number == 1 && is_table_delimiter(body) {
             claims.push(Claim::marker(
                 (line.start + content_start)..line.end,
@@ -1233,9 +1421,14 @@ fn table_claims(lines: &[LineInfo<'_>], content_starts: &[usize], claims: &mut V
 /// One sweep over the sorted start/end events with an active set; segments are
 /// emitted whenever the winning claim changes. O(k log k) for k claims, not
 /// the O(k²) of clipping every claim against every earlier one.
-fn make_disjoint(claims: Vec<Claim>) -> Vec<Claim> {
+fn make_disjoint_in_place(
+    claims: &mut Vec<Claim>,
+    events: &mut Vec<(usize, bool, usize)>,
+    active: &mut Vec<(u8, usize)>,
+    out: &mut Vec<Claim>,
+) {
     if claims.len() <= 1 {
-        return claims;
+        return;
     }
     // Most blocks produce claims that are already sorted and disjoint
     // (markers on different lines, a prefix before a leaf marker): keep them
@@ -1244,69 +1437,103 @@ fn make_disjoint(claims: Vec<Claim>) -> Vec<Claim> {
         .windows(2)
         .all(|pair| pair[0].range.end <= pair[1].range.start)
     {
-        return claims;
+        return;
     }
     // (position, is_end, claim index). Ends sort before starts at the same
     // position: half-open ranges do not overlap at a shared boundary.
-    let mut events: Vec<(usize, bool, usize)> = Vec::with_capacity(claims.len() * 2);
+    events.clear();
+    events.reserve(claims.len() * 2);
     for (idx, claim) in claims.iter().enumerate() {
         events.push((claim.range.start, false, idx));
         events.push((claim.range.end, true, idx));
     }
     events.sort_unstable_by_key(|&(pos, end, idx)| (pos, end, idx));
 
-    // (priority, claim index); the first element is the winner.
-    let mut active: std::collections::BTreeSet<(u8, usize)> = std::collections::BTreeSet::new();
-    let mut out: Vec<Claim> = Vec::new();
+    // (priority, claim index), sorted; the first element is the winner.
+    active.clear();
+    out.clear();
+    out.reserve(claims.len());
     let mut last = events[0].0;
     let mut winner: Option<usize> = None;
-    for (pos, is_end, idx) in events {
+    for &(pos, is_end, idx) in events.iter() {
         if pos > last {
             if let Some(owner) = winner {
+                let claim = &claims[owner];
                 out.push(Claim {
                     range: last..pos,
-                    ..claims[owner].clone()
+                    role: claim.role,
+                    line: claim.line,
                 });
             }
             last = pos;
         }
+        let key = (claims[idx].priority(), idx);
         if is_end {
-            active.remove(&(claims[idx].priority(), idx));
-        } else {
-            active.insert((claims[idx].priority(), idx));
+            if let Ok(pos) = active.binary_search(&key) {
+                active.remove(pos);
+            }
+        } else if let Err(pos) = active.binary_search(&key) {
+            active.insert(pos, key);
         }
-        winner = active.iter().next().map(|&(_, idx)| idx);
+        winner = active.first().map(|&(_, idx)| idx);
     }
-    out
+    std::mem::swap(claims, out);
 }
 
 /// Drop the parts of claims that fall inside an atom widget: a widget is
 /// never split by a claim.
-fn subtract_widgets(claims: Vec<Claim>, pieces: &[DecorationPiece]) -> Vec<Claim> {
-    let widgets: Vec<Range<usize>> = pieces
-        .iter()
-        .filter(|piece| matches!(piece.kind, PieceKind::Widget { .. }))
-        .map(|piece| piece.range.clone())
-        .collect();
-    if widgets.is_empty() {
-        return claims;
+fn subtract_widgets_in_place(
+    claims: &mut Vec<Claim>,
+    widgets: &mut Vec<Range<usize>>,
+    subtracted: &mut Vec<Claim>,
+    pieces: &[DecorationPiece],
+) {
+    widgets.clear();
+    for piece in pieces {
+        if matches!(piece.kind, PieceKind::Widget { .. }) {
+            widgets.push(piece.range.clone());
+        }
     }
-    let mut out = Vec::new();
-    for claim in claims {
-        for range in subtract(&claim.range, &widgets) {
-            out.push(Claim {
-                range,
-                ..claim.clone()
+    if widgets.is_empty() {
+        return;
+    }
+    subtracted.clear();
+    for claim in claims.iter() {
+        let mut cursor = claim.range.start;
+        for blocker in widgets.iter() {
+            if blocker.end <= cursor {
+                continue;
+            }
+            if blocker.start >= claim.range.end {
+                break;
+            }
+            if blocker.start > cursor {
+                subtracted.push(Claim {
+                    range: cursor..blocker.start.min(claim.range.end),
+                    role: claim.role,
+                    line: claim.line,
+                });
+            }
+            cursor = cursor.max(blocker.end);
+            if cursor >= claim.range.end {
+                break;
+            }
+        }
+        if cursor < claim.range.end {
+            subtracted.push(Claim {
+                range: cursor..claim.range.end,
+                role: claim.role,
+                line: claim.line,
             });
         }
     }
-    out
+    std::mem::swap(claims, subtracted);
 }
 
 /// Split `inline` at claim boundaries and emit the combined partition.
 fn overlay(
     pieces: &mut Vec<DecorationPiece>,
-    inline: Vec<DecorationPiece>,
+    inline: &[DecorationPiece],
     claims: &[Claim],
     caret_line: Option<usize>,
 ) {
@@ -1344,7 +1571,9 @@ fn emit_original(pieces: &mut Vec<DecorationPiece>, kind: &PieceKind, range: Ran
     match kind {
         PieceKind::Text { styles } => push_text(pieces, range, *styles),
         PieceKind::Hidden { marker_of } => push_hidden(pieces, range, *marker_of),
-        PieceKind::Widget { node, widget } => push_widget(pieces, range, *node, widget.clone()),
+        PieceKind::Widget { node, widget } => {
+            push_widget(pieces, range, *node, widget.clone());
+        }
         PieceKind::HiddenBlock { role } => push_hidden_block(pieces, range, *role),
     }
 }
@@ -1392,15 +1621,15 @@ enum Segment {
     Child(usize),
 }
 
-struct Decorator<'a, 'r> {
+struct Decorator<'a, 'p, 'r> {
     parse: &'a InlineParse,
-    pieces: Vec<DecorationPiece>,
+    pieces: &'p mut Vec<DecorationPiece>,
     /// Caret line for the line-scoped math reveal; `None` falls back to the
     /// node-scoped rule.
     line_reveal: Option<LineReveal<'r>>,
 }
 
-impl Decorator<'_, '_> {
+impl Decorator<'_, '_, '_> {
     /// Emit every root node, filling the gaps with plain text.
     fn emit_roots(&mut self, block_range: Range<usize>, caret: Option<usize>) {
         if block_range.start >= block_range.end {
@@ -1504,15 +1733,15 @@ impl Decorator<'_, '_> {
     }
 
     fn push_text(&mut self, range: Range<usize>, styles: StyleSet) {
-        push_text(&mut self.pieces, range, styles);
+        push_text(self.pieces, range, styles);
     }
 
     fn push_hidden(&mut self, range: Range<usize>, marker_of: usize) {
-        push_hidden(&mut self.pieces, range, marker_of);
+        push_hidden(self.pieces, range, marker_of);
     }
 
-    fn push_widget(&mut self, range: Range<usize>, node: usize, widget: WidgetKind) {
-        push_widget(&mut self.pieces, range, node, widget);
+    fn push_widget(&mut self, range: Range<usize>, node: usize, widget: Box<WidgetKind>) {
+        push_widget(self.pieces, range, node, widget);
     }
 }
 
@@ -1606,7 +1835,7 @@ fn push_widget(
     pieces: &mut Vec<DecorationPiece>,
     range: Range<usize>,
     node: usize,
-    widget: WidgetKind,
+    widget: Box<WidgetKind>,
 ) {
     if range.start >= range.end {
         return;
@@ -1618,7 +1847,7 @@ fn push_widget(
 }
 
 /// Widget payload for image node `idx`, from its [`LinkInfo`].
-fn image_widget(parse: &InlineParse, idx: usize) -> Option<WidgetKind> {
+fn image_widget(parse: &InlineParse, idx: usize) -> Option<Box<WidgetKind>> {
     let info = parse
         .links
         .iter()
@@ -1629,11 +1858,11 @@ fn image_widget(parse: &InlineParse, idx: usize) -> Option<WidgetKind> {
             destination, title, ..
         } => (destination, title),
     };
-    Some(WidgetKind::Image {
+    Some(Box::new(WidgetKind::Image {
         destination: destination.clone(),
         title: title.clone(),
         alt: info.text.clone(),
-    })
+    }))
 }
 
 /// Visit `node`'s segments clipped to `clip`: ordered markers, content and
@@ -1644,14 +1873,16 @@ fn image_widget(parse: &InlineParse, idx: usize) -> Option<WidgetKind> {
 /// node that owns it.
 ///
 /// The leaf case (no active children) streams markers and content without
-/// allocating; only a node with nested constructs builds temporary child and
-/// content lists.
+/// allocating; a node with nested constructs keeps its child/content lists in
+/// small stack arrays and only falls back to heap vectors for unusually wide
+/// nodes.
 fn visit_segments(
     node: &InlineNode,
     nodes: &[InlineNode],
     clip: &Range<usize>,
     mut visit: impl FnMut(Segment),
 ) {
+    const STACK: usize = 8;
     let start = node.range.start.max(clip.start);
     let end = node.range.end.min(clip.end);
     if start >= end {
@@ -1659,7 +1890,13 @@ fn visit_segments(
     }
     let effective = start..end;
 
-    let mut children: Vec<(Range<usize>, usize)> = Vec::new();
+    let mut child_stack = [(0usize, 0usize, 0usize); STACK];
+    let mut child_vec: Vec<(usize, usize, usize)> = Vec::new();
+    let children_on_heap = node.children.len() > STACK;
+    if children_on_heap {
+        child_vec.reserve(node.children.len());
+    }
+    let mut child_len = 0usize;
     for &child in &node.children {
         let child_node = &nodes[child];
         // An escape with no content of its own is pure syntax of the
@@ -1670,11 +1907,20 @@ fn visit_segments(
         }
         let range = intersect(&child_node.range, &effective);
         if range.start < range.end {
-            children.push((range, child));
+            let item = (range.start, range.end, child);
+            if children_on_heap {
+                child_vec.push(item);
+            } else {
+                child_stack[child_len] = item;
+                child_len += 1;
+            }
         }
     }
 
-    if children.is_empty() {
+    if children_on_heap {
+        child_len = child_vec.len();
+    }
+    if child_len == 0 {
         let mut cursor = start;
         for content in &node.content {
             let range = intersect(content, &effective);
@@ -1698,59 +1944,142 @@ fn visit_segments(
         return;
     }
 
-    children.sort_by_key(|(range, _)| (range.start, range.end));
-    let mut child_union: Vec<Range<usize>> = Vec::with_capacity(children.len());
-    for (range, _) in &children {
-        match child_union.last_mut() {
-            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
-            _ => child_union.push(range.clone()),
-        }
-    }
-
-    let mut content: Vec<Range<usize>> = Vec::new();
-    for range in &node.content {
-        let range = intersect(range, &effective);
-        if range.start < range.end {
-            subtract_into(&range, &child_union, &mut content);
-        }
-    }
-    // Merge adjacent/overlapping portions in place (subtraction from sorted
-    // blockers is already ordered).
-    let mut write = 0usize;
-    for read in 0..content.len() {
-        let next = content[read].clone();
-        if write > 0 && next.start <= content[write - 1].end {
-            if next.end > content[write - 1].end {
-                content[write - 1].end = next.end;
-            }
+    {
+        let children: &mut [(usize, usize, usize)] = if children_on_heap {
+            &mut child_vec
         } else {
-            content[write] = next;
-            write += 1;
+            &mut child_stack[..child_len]
+        };
+        if !children
+            .windows(2)
+            .all(|pair| (pair[0].0, pair[0].1) <= (pair[1].0, pair[1].1))
+        {
+            // Stable so equal-range children keep document/arena order,
+            // matching the pre-optimization `sort_by_key` exactly.
+            children.sort_by_key(|&(start, end, _)| (start, end));
         }
     }
-    content.truncate(write);
+    let children: &[(usize, usize, usize)] = if children_on_heap {
+        &child_vec
+    } else {
+        &child_stack[..child_len]
+    };
+
+    let mut union_stack = [(0usize, 0usize); STACK];
+    let mut union_vec: Vec<(usize, usize)> = Vec::new();
+    let union_on_heap = children.len() > STACK;
+    let mut union_len = 0usize;
+    if union_on_heap {
+        union_vec.reserve(children.len());
+        for &(child_start, child_end, _) in children {
+            match union_vec.last_mut() {
+                Some(last) if child_start <= last.1 => last.1 = last.1.max(child_end),
+                _ => union_vec.push((child_start, child_end)),
+            }
+        }
+    } else {
+        for &(child_start, child_end, _) in children {
+            if union_len > 0 && child_start <= union_stack[union_len - 1].1 {
+                union_stack[union_len - 1].1 = union_stack[union_len - 1].1.max(child_end);
+            } else {
+                union_stack[union_len] = (child_start, child_end);
+                union_len += 1;
+            }
+        }
+    }
+    let union: &[(usize, usize)] = if union_on_heap {
+        &union_vec
+    } else {
+        &union_stack[..union_len]
+    };
+
+    // Each own content range split by the `union.len() + 1` gaps yields at
+    // most that many pieces; below the stack bound nothing touches the heap.
+    let content_bound = node.content.len().saturating_mul(union.len() + 1);
+    let content_on_heap = content_bound > STACK;
+    let mut content_stack = [(0usize, 0usize); STACK];
+    let mut content_vec: Vec<(usize, usize)> = Vec::new();
+    if content_on_heap {
+        content_vec.reserve(content_bound.max(1));
+    }
+    let mut content_len = 0usize;
+    {
+        let mut push_piece = |piece_start: usize, piece_end: usize| {
+            if piece_start >= piece_end {
+                return;
+            }
+            if content_on_heap {
+                if let Some(last) = content_vec.last_mut() {
+                    if piece_start <= last.1 {
+                        last.1 = last.1.max(piece_end);
+                        return;
+                    }
+                }
+                content_vec.push((piece_start, piece_end));
+            } else if content_len > 0 && piece_start <= content_stack[content_len - 1].1 {
+                content_stack[content_len - 1].1 = content_stack[content_len - 1].1.max(piece_end);
+            } else {
+                debug_assert!(content_len < STACK);
+                content_stack[content_len] = (piece_start, piece_end);
+                content_len += 1;
+            }
+        };
+        for content in node.content.iter() {
+            let range = intersect(content, &effective);
+            if range.start >= range.end {
+                continue;
+            }
+            let mut cursor = range.start;
+            for &(blocker_start, blocker_end) in union {
+                if blocker_end <= cursor {
+                    continue;
+                }
+                if blocker_start >= range.end {
+                    break;
+                }
+                if blocker_start > cursor {
+                    push_piece(cursor, blocker_start.min(range.end));
+                }
+                cursor = cursor.max(blocker_end);
+                if cursor >= range.end {
+                    break;
+                }
+            }
+            if cursor < range.end {
+                push_piece(cursor, range.end);
+            }
+        }
+    }
+    if content_on_heap {
+        content_len = content_vec.len();
+    }
+    let content: &[(usize, usize)] = if content_on_heap {
+        &content_vec
+    } else {
+        &content_stack[..content_len]
+    };
 
     let mut cursor = start;
     let mut child_idx = 0;
     let mut content_idx = 0;
     while child_idx < children.len() || content_idx < content.len() {
-        let next_child = children.get(child_idx).map(|(range, _)| range.start);
-        let next_content = content.get(content_idx).map(|range| range.start);
+        let next_child = children.get(child_idx).map(|&(s, _, _)| s);
+        let next_content = content.get(content_idx).map(|&(s, _)| s);
         if next_child.is_some() && (next_content.is_none() || next_child <= next_content) {
-            let (range, child) = &children[child_idx];
-            if range.start > cursor {
-                visit(Segment::Marker(cursor..range.start));
+            let (child_start, child_end, child) = children[child_idx];
+            if child_start > cursor {
+                visit(Segment::Marker(cursor..child_start));
             }
-            visit(Segment::Child(*child));
-            cursor = cursor.max(range.end);
+            visit(Segment::Child(child));
+            cursor = cursor.max(child_end);
             child_idx += 1;
         } else {
-            let range = &content[content_idx];
-            if range.start > cursor {
-                visit(Segment::Marker(cursor..range.start));
+            let (piece_start, piece_end) = content[content_idx];
+            if piece_start > cursor {
+                visit(Segment::Marker(cursor..piece_start));
             }
-            visit(Segment::Content(range.clone()));
-            cursor = cursor.max(range.end);
+            visit(Segment::Content(piece_start..piece_end));
+            cursor = cursor.max(piece_end);
             content_idx += 1;
         }
     }
@@ -1759,57 +2088,9 @@ fn visit_segments(
     }
 }
 
-/// Append the parts of `range` not covered by sorted `blockers` to `out`.
-fn subtract_into(range: &Range<usize>, blockers: &[Range<usize>], out: &mut Vec<Range<usize>>) {
-    let mut cursor = range.start;
-    for blocker in blockers {
-        if blocker.end <= cursor {
-            continue;
-        }
-        if blocker.start >= range.end {
-            break;
-        }
-        if blocker.start > cursor {
-            out.push(cursor..blocker.start.min(range.end));
-        }
-        cursor = cursor.max(blocker.end);
-        if cursor >= range.end {
-            return;
-        }
-    }
-    if cursor < range.end {
-        out.push(cursor..range.end);
-    }
-}
-
 /// Intersection of two ranges (may be empty or inverted; callers check).
 fn intersect(range: &Range<usize>, other: &Range<usize>) -> Range<usize> {
     range.start.max(other.start)..range.end.min(other.end)
-}
-
-/// `range` minus every `blocker`, in order.
-fn subtract(range: &Range<usize>, blockers: &[Range<usize>]) -> Vec<Range<usize>> {
-    let mut parts = Vec::new();
-    let mut cursor = range.start;
-    for blocker in blockers {
-        if blocker.end <= cursor {
-            continue;
-        }
-        if blocker.start >= range.end {
-            break;
-        }
-        if blocker.start > cursor {
-            parts.push(cursor..blocker.start.min(range.end));
-        }
-        cursor = cursor.max(blocker.end);
-        if cursor >= range.end {
-            break;
-        }
-    }
-    if cursor < range.end {
-        parts.push(cursor..range.end);
-    }
-    parts
 }
 
 #[cfg(test)]
@@ -1885,15 +2166,23 @@ mod tests {
             range: 3..7,
             kind: PieceKind::Widget {
                 node: 0,
-                widget: WidgetKind::Image {
+                widget: Box::new(WidgetKind::Image {
                     destination: "x.png".into(),
                     title: None,
                     alt: "a".into(),
-                },
+                }),
             },
         };
-        let pieces = subtract_widgets(vec![claim], std::slice::from_ref(&widget));
-        let ranges: Vec<Range<usize>> = pieces.iter().map(|claim| claim.range.clone()).collect();
+        let mut claims = vec![claim];
+        let mut widgets = Vec::new();
+        let mut subtracted = Vec::new();
+        subtract_widgets_in_place(
+            &mut claims,
+            &mut widgets,
+            &mut subtracted,
+            std::slice::from_ref(&widget),
+        );
+        let ranges: Vec<Range<usize>> = claims.iter().map(|claim| claim.range.clone()).collect();
         assert_eq!(ranges, vec![0..3, 7..10], "a claim never covers a widget");
     }
 
@@ -2050,11 +2339,11 @@ mod tests {
             pieces[0].kind,
             PieceKind::Widget {
                 node: 0,
-                widget: WidgetKind::Image {
+                widget: Box::new(WidgetKind::Image {
                     destination: "src".to_string(),
                     title: Some("t".to_string()),
                     alt: "alt em".to_string(),
-                },
+                }),
             }
         );
         assert_tiling(source, 0..source.len(), &pieces);
@@ -2291,10 +2580,10 @@ mod tests {
     /// The parsed diagram of a Mermaid widget piece.
     fn mermaid_diagram(piece: &DecorationPiece) -> &crate::mermaid::Diagram {
         match &piece.kind {
-            PieceKind::Widget {
-                widget: WidgetKind::Mermaid { diagram },
-                ..
-            } => diagram,
+            PieceKind::Widget { widget, .. } => match widget.as_ref() {
+                WidgetKind::Mermaid { diagram } => diagram,
+                other => panic!("not a mermaid widget: {other:?}"),
+            },
             other => panic!("not a mermaid widget: {other:?}"),
         }
     }
@@ -2573,11 +2862,11 @@ mod tests {
                 range: 0..source.len(),
                 kind: PieceKind::Widget {
                     node: 0,
-                    widget: WidgetKind::Image {
+                    widget: Box::new(WidgetKind::Image {
                         destination: "a*b".to_string(),
                         title: None,
                         alt: "alt".to_string(),
-                    },
+                    }),
                 },
             }]
         );
@@ -2706,6 +2995,352 @@ mod tests {
                 let uncached = decorate_block(&index, block, reveal);
                 assert_eq!(with, cached, "block {block} caret {caret:?}");
                 assert_eq!(with, uncached, "block {block} caret {caret:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn decoration_piece_stays_compact_with_boxed_widgets() {
+        // Widget payloads are rare but carry owned strings; boxing them keeps
+        // every plain text or hidden piece small.
+        assert!(
+            std::mem::size_of::<DecorationPiece>() <= 48,
+            "DecorationPiece grew to {} bytes",
+            std::mem::size_of::<DecorationPiece>()
+        );
+        let widget_piece = DecorationPiece {
+            range: 0..1,
+            kind: PieceKind::Widget {
+                node: 3,
+                widget: Box::new(WidgetKind::Image {
+                    destination: "u".into(),
+                    title: None,
+                    alt: "a".into(),
+                }),
+            },
+        };
+        let cloned = widget_piece.clone();
+        assert_eq!(widget_piece, cloned);
+        match &cloned.kind {
+            PieceKind::Widget { node, widget } => {
+                assert_eq!(*node, 3);
+                assert!(matches!(
+                    widget.as_ref(),
+                    WidgetKind::Image { destination, .. } if destination.as_str() == "u"
+                ));
+            }
+            other => panic!("not a widget: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn visit_segments_wide_node_matches_explicit_segmentation() {
+        use crate::inline::{InlineChildren, InlineNode, InlineRanges};
+
+        let mut nodes = Vec::new();
+        nodes.push(InlineNode {
+            kind: InlineKind::Strong,
+            range: 0..100,
+            parent: None,
+            children: InlineChildren::new(),
+            content: InlineRanges::new(),
+        });
+        for i in 0..14usize {
+            let start = i * 6;
+            nodes.push(InlineNode {
+                kind: InlineKind::Emphasis,
+                range: start..start + 2,
+                parent: Some(0),
+                children: InlineChildren::new(),
+                content: InlineRanges::new(),
+            });
+        }
+        // Store children in reverse order (forces sorting) and two content
+        // ranges that span the whole node (forces the heap fallback).
+        let mut children = InlineChildren::new();
+        for child in (1..=14usize).rev() {
+            children.push(child);
+        }
+        let mut content = InlineRanges::new();
+        content.push(0..50);
+        content.push(50..100);
+        nodes[0].children = children;
+        nodes[0].content = content;
+
+        let mut segments = Vec::new();
+        visit_segments(&nodes[0], &nodes, &(0..100), |segment| {
+            segments.push(match segment {
+                Segment::Marker(range) => (0u8, range.start, range.end),
+                Segment::Content(range) => (1u8, range.start, range.end),
+                Segment::Child(child) => (2u8, child, child),
+            });
+        });
+        let mut expected = Vec::new();
+        for i in 0..14usize {
+            expected.push((2u8, i + 1, i + 1));
+            let end = if i < 13 { (i + 1) * 6 } else { 100 };
+            expected.push((1u8, i * 6 + 2, end));
+        }
+        assert_eq!(segments, expected);
+
+        // Clipped wide traversal: only children 12..14, 18..20 and 24..26
+        // intersect 12..30, and content is clipped/split around them.
+        let mut clipped = Vec::new();
+        visit_segments(&nodes[0], &nodes, &(12..30), |segment| {
+            clipped.push(match segment {
+                Segment::Marker(range) => (0u8, range.start, range.end),
+                Segment::Content(range) => (1u8, range.start, range.end),
+                Segment::Child(child) => (2u8, child, child),
+            });
+        });
+        assert_eq!(
+            clipped,
+            vec![
+                (2, 3, 3),
+                (1, 14, 18),
+                (2, 4, 4),
+                (1, 20, 24),
+                (2, 5, 5),
+                (1, 26, 30),
+            ]
+        );
+    }
+
+    #[test]
+    fn visit_segments_keeps_equal_range_child_order_stable() {
+        use crate::inline::{InlineChildren, InlineNode, InlineRanges};
+
+        let empty = || InlineRanges::new();
+        let leaf = |kind, range| InlineNode {
+            kind,
+            range,
+            parent: Some(0),
+            children: InlineChildren::new(),
+            content: empty(),
+        };
+        let mut children = InlineChildren::new();
+        // Stored order [2, 1]; both cover 10..12, so stable sorting must keep
+        // that order instead of swapping equal-key children.
+        children.push(2);
+        children.push(1);
+        let nodes = vec![
+            InlineNode {
+                kind: InlineKind::Strong,
+                range: 0..20,
+                parent: None,
+                children,
+                content: empty(),
+            },
+            leaf(InlineKind::Emphasis, 10..12),
+            leaf(InlineKind::Strikethrough, 10..12),
+        ];
+        let mut segments = Vec::new();
+        visit_segments(&nodes[0], &nodes, &(0..20), |segment| {
+            segments.push(match segment {
+                Segment::Marker(range) => (0u8, range.start, range.end),
+                Segment::Content(range) => (1u8, range.start, range.end),
+                Segment::Child(child) => (2u8, child, child),
+            });
+        });
+        assert_eq!(
+            segments,
+            vec![(0, 0, 10), (2, 2, 2), (2, 1, 1), (0, 12, 20),]
+        );
+    }
+
+    #[test]
+    fn make_disjoint_in_place_matches_priority_sweep() {
+        use crate::rng::SplitMix64;
+
+        let mut rng = SplitMix64::new(0x5EED_D151);
+        for _ in 0..200 {
+            let count = 1 + rng.below(9);
+            let mut original = Vec::new();
+            for idx in 0..count {
+                let start = rng.below(40);
+                let len = 1 + rng.below(12);
+                let role = match rng.below(5) {
+                    0 => ClaimRole::Marker(BlockMarkerRole::QuoteMarker),
+                    1 => ClaimRole::Marker(BlockMarkerRole::ListMarker),
+                    2 => ClaimRole::Marker(BlockMarkerRole::TaskBox {
+                        checked: idx % 2 == 0,
+                    }),
+                    3 => ClaimRole::TablePipe,
+                    _ => ClaimRole::Marker(BlockMarkerRole::Definition),
+                };
+                original.push(Claim {
+                    range: start..start + len,
+                    role,
+                    line: Some(idx),
+                });
+            }
+            let mut claims = original.clone();
+            // Pre-populate every scratch with stale data: the sweep must
+            // clear before use.
+            let mut events = vec![(0usize, false, 99usize)];
+            let mut active = vec![(0u8, 99usize)];
+            let mut out = vec![Claim::marker(0..1, BlockMarkerRole::QuoteMarker, None)];
+            make_disjoint_in_place(&mut claims, &mut events, &mut active, &mut out);
+            assert!(claims
+                .windows(2)
+                .all(|w| w[0].range.end <= w[1].range.start));
+            assert!(claims.iter().all(|c| c.range.start < c.range.end));
+            let max_end = original
+                .iter()
+                .map(|c| c.range.end)
+                .max()
+                .expect("non-empty");
+            for byte in 0..max_end {
+                let expected = original
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.range.start <= byte && byte < c.range.end)
+                    .min_by_key(|(idx, c)| (c.priority(), *idx))
+                    .map(|(_, c)| c);
+                let actual = claims
+                    .iter()
+                    .find(|c| c.range.start <= byte && byte < c.range.end);
+                match (expected, actual) {
+                    (Some(expected), Some(actual)) => {
+                        assert_eq!(actual.role, expected.role, "byte {byte}");
+                        assert_eq!(actual.line, expected.line, "byte {byte}");
+                    }
+                    (None, None) => {}
+                    (expected, actual) => {
+                        panic!("byte {byte}: expected {expected:?}, got {actual:?}")
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn subtract_widgets_in_place_carves_out_every_widget() {
+        use crate::rng::SplitMix64;
+
+        let widget = |range: Range<usize>| DecorationPiece {
+            range,
+            kind: PieceKind::Widget {
+                node: 0,
+                widget: Box::new(WidgetKind::Image {
+                    destination: "u".into(),
+                    title: None,
+                    alt: "a".into(),
+                }),
+            },
+        };
+        let mut rng = SplitMix64::new(0xA110_CA7E);
+        for _ in 0..200 {
+            let mut pieces = Vec::new();
+            let mut widgets = Vec::new();
+            let mut cursor = 0usize;
+            for _ in 0..1 + rng.below(4) {
+                let gap = rng.below(8);
+                cursor += gap;
+                let len = 1 + rng.below(5);
+                let range = cursor..cursor + len;
+                pieces.push(widget(range.clone()));
+                widgets.push(range);
+                cursor += len;
+            }
+            let mut claims = Vec::new();
+            let mut claim_cursor = 0usize;
+            for idx in 0..1 + rng.below(4) {
+                claim_cursor += rng.below(5);
+                let end = claim_cursor + 1 + rng.below(6);
+                claims.push(Claim::marker(
+                    claim_cursor..end,
+                    BlockMarkerRole::TableDelimiter,
+                    Some(idx),
+                ));
+                claim_cursor = end;
+            }
+            let original = claims.clone();
+            let mut widgets_scratch: Vec<std::ops::Range<usize>> = Vec::new();
+            widgets_scratch.push(7..9);
+            let mut subtracted = vec![Claim::marker(0..1, BlockMarkerRole::QuoteMarker, None)];
+            subtract_widgets_in_place(&mut claims, &mut widgets_scratch, &mut subtracted, &pieces);
+            assert!(claims
+                .windows(2)
+                .all(|w| w[0].range.end <= w[1].range.start));
+            for claim in &original {
+                for byte in claim.range.clone() {
+                    let blocked = widgets.iter().any(|w| w.start <= byte && byte < w.end);
+                    let actual = claims
+                        .iter()
+                        .find(|c| c.range.start <= byte && byte < c.range.end);
+                    assert_eq!(actual.is_some(), !blocked, "byte {byte}");
+                    if let Some(actual) = actual {
+                        assert_eq!(actual.role, claim.role);
+                        assert_eq!(actual.line, claim.line);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn into_entry_points_reuse_buffers_identically() {
+        let text = "# heading\n\npara *em* `code` [a] ![i](u)\n\n[a]: /url\n\n\
+                    ```mermaid\ngraph TD\nA-->B\n```\n\n\
+                    | a | b |\n|---|---|\n| 1 | 2 |\n\n```\nplain code\n```\n";
+        let index = crate::BlockIndex::new(text);
+        let definitions = index.definitions();
+        let spans = definitions.spans();
+        let mut cache = InlineCache::with_capacity(32);
+        let mut buffer: Vec<DecorationPiece> = Vec::new();
+        for block in 0..index.blocks().len() {
+            let range = index.block_byte_range(block).expect("block range");
+            let source = index
+                .text_buffer()
+                .slice(index.blocks()[block].range.clone());
+            for caret in [None, Some(range.start), Some(range.end)] {
+                let reveal = Reveal { caret };
+                let owned = decorate_block_with_source(
+                    &mut InlineCache::with_capacity(32),
+                    &index,
+                    block,
+                    range.clone(),
+                    &source,
+                    reveal,
+                    definitions,
+                    spans,
+                );
+                // Leave stale data in the buffer: the `_into` entry point
+                // must clear it before writing.
+                buffer.clear();
+                buffer.push(DecorationPiece {
+                    range: 0..1,
+                    kind: PieceKind::Text {
+                        styles: StyleSet::MARKER,
+                    },
+                });
+                decorate_block_with_source_into(
+                    &mut cache,
+                    &index,
+                    block,
+                    range.clone(),
+                    &source,
+                    reveal,
+                    definitions,
+                    spans,
+                    &mut buffer,
+                );
+                assert_eq!(buffer, owned, "block {block} caret {caret:?}");
+                let cached = decorate_block_cached(&mut cache, &index, block, reveal);
+                assert_eq!(buffer, cached, "block {block} caret {caret:?}");
+
+                let parse = parse_inline_tree_in_block(&source, range.start);
+                let mut inline_buffer = vec![DecorationPiece {
+                    range: 0..1,
+                    kind: PieceKind::Hidden { marker_of: 9 },
+                }];
+                decorate_into(&parse, range.clone(), caret, &mut inline_buffer);
+                assert_eq!(
+                    inline_buffer,
+                    decorate(&parse, range.clone(), caret),
+                    "inline block {block} caret {caret:?}"
+                );
             }
         }
     }

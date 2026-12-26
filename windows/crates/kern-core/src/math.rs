@@ -113,9 +113,8 @@ pub fn normalize_latex(source: &str) -> String {
         return trimmed.to_string();
     }
     let mut budget = Budget::new();
-    let mut out = String::with_capacity(trimmed.len());
-    out.push_str(&render(trimmed, 0, &mut budget));
-    collapse_whitespace(&out)
+    let rendered = render(trimmed, 0, &mut budget);
+    collapse_whitespace(rendered)
 }
 
 /// Whether every unescaped `{` has a matching `}` (and none closes early).
@@ -140,8 +139,46 @@ fn balanced_braces(source: &str) -> bool {
 }
 
 /// Collapse whitespace runs to one space and trim.
-fn collapse_whitespace(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+///
+/// Takes ownership of the rendered text: render output is usually already
+/// collapsed (single spaces between tokens, no leading/trailing whitespace),
+/// so the fast path returns the same allocation untouched; only input that
+/// actually needs collapsing allocates the single output buffer.
+fn collapse_whitespace(text: String) -> String {
+    if is_collapsed_whitespace(&text) {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    for (i, word) in text.split_whitespace().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+/// Whether `text` has no leading/trailing whitespace and no run of
+/// whitespace longer than one ASCII space.
+fn is_collapsed_whitespace(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.first().is_some_and(|&b| b.is_ascii_whitespace())
+        || bytes.last().is_some_and(|&b| b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    let mut prev_space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if ch != ' ' || prev_space {
+                return false;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+    }
+    true
 }
 
 /// The char at byte `pos`, if any.
@@ -1387,5 +1424,45 @@ mod tests {
             // Deterministic: the same input gives the same output.
             assert_eq!(output, normalize_latex(&source));
         }
+    }
+
+    #[test]
+    fn collapse_whitespace_fast_path_and_fallback_agree() {
+        let cases = [
+            ("", ""),
+            (" ", ""),
+            ("  a  ", "a"),
+            ("a b", "a b"),
+            ("a  b", "a b"),
+            ("a\tb", "a b"),
+            ("a\nb", "a b"),
+            ("a\r\n\t b", "a b"),
+            ("a\u{a0}b", "a b"),
+            ("\u{3000}a\u{3000}b\u{3000}", "a b"),
+            ("a b c", "a b c"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                is_collapsed_whitespace(input),
+                input == expected,
+                "{input:?}"
+            );
+            let output = collapse_whitespace(input.to_string());
+            assert_eq!(output, expected, "{input:?}");
+            let again = collapse_whitespace(output.clone());
+            assert_eq!(again, output, "{input:?}");
+        }
+        // Already-collapsed text keeps its original allocation on the fast
+        // path instead of reallocating.
+        let text = String::from("alpha beta");
+        let pointer = text.as_ptr();
+        let collapsed = collapse_whitespace(text);
+        assert_eq!(collapsed, "alpha beta");
+        assert_eq!(collapsed.as_ptr(), pointer);
+
+        // Unicode whitespace reaching the normalizer is collapsed too.
+        assert_eq!(normalize_latex("a\u{a0}b"), "a b");
+        assert_eq!(normalize_latex("a\t\u{3000}b"), "a b");
+        assert_eq!(normalize_latex(r"\text{a  b}"), "a b");
     }
 }
