@@ -1,3 +1,8 @@
+---
+okf_version: "0.3"
+title: "Kern Knowledge Base"
+---
+
 # Kern Knowledge Base
 
 Agent-facing knowledge base for the Kern repository and the Windows rewrite program. Start here, follow the links, and grep the tree for distinctive terms.

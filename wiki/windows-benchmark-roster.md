@@ -1,10 +1,10 @@
 ---
 type: method
 title: Windows Benchmark Roster
-description: Windows benchmark brackets and rivals: Zed as the headline rival, Sublime as the speed check, VS Code as the mass baseline, and Typora plus Obsidian as WYSIWYG peers.
+description: "Windows benchmark brackets and rivals: Zed as the headline rival, Sublime as the speed check, VS Code as the mass baseline, and Typora plus Obsidian as WYSIWYG peers."
 tags: [benchmarks, windows, rivals, zed, sublime, methodology]
 timestamp: 2026-12-07
-status: verified
+status: stable
 ---
 # Windows Benchmark Roster
 

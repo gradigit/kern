@@ -4,7 +4,7 @@ title: Kern Architecture
 description: Swift/AppKit/TextKit module map for Kern, centered on a monolithic markdown codec and an 8K-line editor controller with no platform seam.
 tags: [architecture, swift, appkit, textkit]
 timestamp: 2026-12-07
-status: verified
+status: stable
 ---
 # Kern Architecture
 

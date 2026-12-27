@@ -4,7 +4,7 @@ title: Kern Product Intent
 description: Kern is a local-file, true-WYSIWYG Markdown editor that stays native and WebView-free, with deterministic round-trip and honest releases.
 tags: [product, intent, wysiwyg, markdown]
 timestamp: 2026-12-27
-status: verified
+status: stable
 ---
 # Kern Product Intent
 

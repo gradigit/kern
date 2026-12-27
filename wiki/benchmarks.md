@@ -4,7 +4,7 @@ title: Kern Benchmark Pipeline
 description: Benchmark suites, fixtures, claim-safety rules, and the supported and unsupported Kern-vs-Zed claims.
 tags: [benchmarks, performance, zed, claim-safety]
 timestamp: 2026-12-07
-status: verified
+status: stable
 ---
 # Kern Benchmark Pipeline
 

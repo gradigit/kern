@@ -4,7 +4,7 @@ title: Windows Benchmark Harness
 description: Windows application startup, typing, scroll and view change measurements alongside the kern-bench library protocol.
 tags: [benchmarks, windows, rust, harness]
 timestamp: 2026-12-27
-status: verified
+status: stable
 ---
 # Windows Benchmark Harness
 

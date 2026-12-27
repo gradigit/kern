@@ -4,7 +4,7 @@ title: Windows Rewrite Stack Decision
 description: The shipped Rust, Win32, DirectWrite, GDI and pulldown-cmark stack and the original Windows design proposal.
 tags: [windows, rust, directwrite, architecture, decision]
 timestamp: 2026-12-27
-status: verified
+status: stable
 ---
 # Windows Rewrite Stack Decision
 

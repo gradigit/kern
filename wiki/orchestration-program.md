@@ -4,7 +4,7 @@ title: Swarm Orchestration Program
 description: Per-work-unit swarm protocol with parallel research, single-writer builds, independent adversarial, technical, and regression reviews, and evidence-gated completion.
 tags: [orchestration, agents, swarm, reviews, process]
 timestamp: 2026-12-07
-status: verified
+status: stable
 ---
 # Swarm Orchestration Program
 

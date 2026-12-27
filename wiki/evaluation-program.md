@@ -4,7 +4,7 @@ title: Evaluation Program
 description: Pre-registered A/B designs for measuring whether the OKF knowledge base and agent skills actually help, with canaries, blinded judging, and kill criteria.
 tags: [evaluation, okf, skills, statistics, process]
 timestamp: 2026-12-07
-status: verified
+status: stable
 ---
 # Evaluation Program
 
