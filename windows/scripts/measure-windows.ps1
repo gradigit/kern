@@ -1,0 +1,78 @@
+# Exercise the shipping binary on a local volume. Only send messages to
+# the new process. No real keyboard, clipboard, profile or document access.
+[CmdletBinding()]
+param(
+    [string]$Executable,
+    [string]$Control,
+    [ValidateRange(1,1000)][int]$Rounds = 3,
+    [ValidateRange(1,1000)][int]$Steps = 32,
+    [ValidateRange(1,20)][int]$Repeat = 1,
+    [string]$Fixture,
+    [ValidateSet('directwrite','gdi')][string]$Backend = 'directwrite'
+)
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+if (!$Executable) { $Executable = Join-Path $root 'target\release\kern-shell.exe' }
+if (!$Fixture) { $Fixture = Join-Path (Split-Path -Parent $root) 'test-fixtures\native-editor-benchmark.md' }
+$id = [guid]::NewGuid().ToString()
+$output = Join-Path $root "target\perf\$id"
+$scratch = Join-Path ([IO.Path]::GetTempPath()) "KernBench-$id"
+[IO.Directory]::CreateDirectory($output) | Out-Null
+Write-Host "Report $output"
+if (!('KernHostBench' -as [type])) {
+    Add-Type -Path (Join-Path $PSScriptRoot 'measure-windows.cs')
+}
+$inputs = [ordered]@{ current = $Executable }
+if ($Control) { $inputs['control'] = $Control }
+$hashes = [ordered]@{}
+try {
+    [IO.Directory]::CreateDirectory($scratch) | Out-Null
+    foreach ($key in $inputs.Keys) {
+        $binary = Join-Path $scratch "$key.exe"
+        Copy-Item -LiteralPath $inputs[$key] -Destination $binary
+        $hashes[$key] = (Get-FileHash -LiteralPath $binary).Hash
+    }
+    $doc = Join-Path $scratch 'fixture.md'
+    $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $Fixture).ProviderPath)
+    $stream = [IO.File]::Create($doc)
+    try {
+        for ($i = 0; $i -lt $Repeat; ++$i) {
+            if ($i) { $stream.WriteByte(10) }
+            $stream.Write($bytes, 0, $bytes.Length)
+        }
+    } finally { $stream.Dispose() }
+    $before = (Get-FileHash -LiteralPath $doc).Hash
+    $metadata = [ordered]@{
+        utc = [datetime]::UtcNow.ToString('o')
+        os = (Get-CimInstance Win32_OperatingSystem).Version
+        cpu = (Get-CimInstance Win32_Processor).Name
+        ram = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory
+        gpu = (Get-CimInstance Win32_VideoController).Name
+        ac = [KernHostBench]::Power()
+        backendRequested = $Backend
+        fixture = [IO.Path]::GetFileName($Fixture)
+        repeat = $Repeat
+        bytes = (Get-Item -LiteralPath $doc).Length
+        sha256 = $before
+        binaries = $hashes
+        steps = $Steps
+        rounds = $Rounds
+    }
+    $metadata | ConvertTo-Json | Set-Content -Encoding UTF8 -LiteralPath (Join-Path $output 'environment.json')
+    $results = Join-Path $output 'runs.csv'
+    for ($round = 0; $round -lt $Rounds; ++$round) {
+        $order = @($inputs.Keys)
+        if ($round % 2 -eq 0) { [array]::Reverse($order) }
+        foreach ($key in $order) {
+            $row = [KernHostBench]::Measure($scratch, $key, $Backend, $Steps, $round)
+            $row | Export-Csv -NoTypeInformation -Encoding UTF8 -Append -LiteralPath $results
+            Write-Host $row
+        }
+    }
+    if ((Get-FileHash -LiteralPath $doc).Hash -ne $before) { throw 'Benchmark modified the fixture' }
+} finally {
+    if (Test-Path -LiteralPath (Join-Path $scratch 'panic.log')) {
+        Copy-Item -LiteralPath (Join-Path $scratch 'panic.log') -Destination $output
+    }
+    if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
+}

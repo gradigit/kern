@@ -8,7 +8,7 @@ Agent-facing knowledge base for the Kern repository and the Windows rewrite prog
 - [Kern Benchmark Pipeline](benchmarks.md) — Benchmark suites, fixtures, claim-safety rules, and the supported and unsupported Kern-vs-Zed claims.
 - [Windows Rewrite Stack Decision](windows-rewrite.md) — The shipped Rust, Win32, DirectWrite, GDI and pulldown-cmark stack and the original Windows design proposal.
 - [Windows Benchmark Roster](windows-benchmark-roster.md) — Windows benchmark brackets and rivals: Zed as the headline rival, Sublime as the speed check, VS Code as the mass baseline, and Typora plus Obsidian as WYSIWYG peers.
-- [Windows Benchmark Harness](windows-benchmark-harness.md) — kern-bench v2 claim-safe harness with fixture hashing, environment capture, R-7 percentiles, a variance gate, noise-aware baseline regression, and a versioned JSON schema.
+- [Windows Benchmark Harness](windows-benchmark-harness.md) — Windows application startup, typing, scroll and view change measurements alongside the kern-bench library protocol.
 - [Windows Bring-Up Evidence](windows-bring-up.md) — Native Windows observations, repeatable editor and packaging checks, and the limits of historical benchmark runs.
 - [Windows v1 Scope](v1-scope.md) — Windows v1 acceptance criteria, tested capabilities, declared limits and release checks.
 - [Swarm Orchestration Program](orchestration-program.md) — Per-work-unit swarm protocol with parallel research, single-writer builds, independent adversarial, technical, and regression reviews, and evidence-gated completion.

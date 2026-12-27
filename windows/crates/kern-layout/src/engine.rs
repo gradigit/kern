@@ -94,6 +94,9 @@ use crate::layout::{
 };
 use crate::metrics::{MockMetrics, ShapeStyle, TextMetrics};
 
+mod viewport;
+pub use viewport::EditorLayout;
+
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
@@ -478,9 +481,14 @@ impl BlockHeights {
     }
 
     fn rebuild(&mut self, values: &[f64]) {
+        self.rebuild_owned(values.to_vec());
+    }
+
+    fn rebuild_owned(&mut self, values: Vec<f64>) {
         self.len = values.len();
-        self.values = values.to_vec();
-        self.tree = vec![0.0; self.len + 1];
+        self.values = values;
+        self.tree.clear();
+        self.tree.resize(self.len + 1, 0.0);
         for i in 1..=self.len {
             self.tree[i] += self.values[i - 1];
             let parent = i + (i & i.wrapping_neg());
@@ -818,6 +826,12 @@ impl<M: TextMetrics> LayoutEngine<M> {
     /// one layout of the column instead of a full-width layout followed by a
     /// re-wrap.
     pub fn new_with_inset(index: &BlockIndex, width: f32, metrics: M, inset: f32) -> Self {
+        let mut engine = Self::empty(index, metrics, inset);
+        engine.sync(index, width, Reveal::NONE);
+        engine
+    }
+
+    fn empty(index: &BlockIndex, metrics: M, inset: f32) -> Self {
         let inset = sanitized_inset(inset);
         let definitions_context = definition_context_stamp(index);
         // No `]:` marker anywhere proves there is no definition: skip the
@@ -828,7 +842,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
             index.definitions().clone()
         };
         let definitions_stamp = definitions_map_stamp(&definitions);
-        let mut engine = Self {
+        Self {
             metrics,
             metrics_dirty: false,
             presentation_dirty: false,
@@ -859,9 +873,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
             scratch_candidates: Vec::new(),
             scratch_flags: Vec::new(),
             scratch_shifts: Vec::new(),
-        };
-        engine.sync(index, width, Reveal::NONE);
-        engine
+        }
     }
 
     /// The metrics the engine measures with.
@@ -1040,7 +1052,10 @@ impl<M: TextMetrics> LayoutEngine<M> {
 
     /// The current layout, materialized lazily.
     pub fn layout(&self) -> LayoutView<'_, M> {
-        LayoutView { engine: self }
+        LayoutView {
+            engine: self,
+            resident: None,
+        }
     }
 
     /// Capture a content-stable anchor at absolute `line` and `offset`.
@@ -2987,6 +3002,7 @@ fn block_map(
 /// block prefix plus its local top. Nothing absolute is stored twice.
 pub struct LayoutView<'a, M: TextMetrics> {
     engine: &'a LayoutEngine<M>,
+    resident: Option<(&'a BlockIndex, &'a HashMap<usize, BlockSlot>)>,
 }
 
 impl<M: TextMetrics> std::fmt::Debug for LayoutView<'_, M> {
@@ -3002,7 +3018,24 @@ impl<M: TextMetrics> std::fmt::Debug for LayoutView<'_, M> {
 impl<'a, M: TextMetrics> LayoutView<'a, M> {
     /// Number of blocks.
     pub fn block_count(&self) -> usize {
-        self.engine.slots.len()
+        self.engine.heights.len()
+    }
+
+    fn slot(&self, block: usize) -> Option<&'a BlockSlot> {
+        match self.resident {
+            Some((_, slots)) => slots.get(&block),
+            None => self.engine.slots.get(block),
+        }
+    }
+
+    fn source_range(&self, block: usize) -> Range<usize> {
+        match self.resident {
+            Some((index, slots)) => slots.get(&block).map_or_else(
+                || index.block_byte_range(block).expect("block in range"),
+                |slot| slot.source.clone(),
+            ),
+            None => self.engine.source_range(block),
+        }
     }
 
     /// Number of visual lines.
@@ -3039,9 +3072,9 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
     /// One visual line by flat index, in absolute document geometry.
     pub fn line(&self, line: usize) -> Option<LineBox> {
         let (block, local) = self.locate(line)?;
-        let slot = &self.engine.slots[block];
+        let slot = self.slot(block)?;
         let slot_line = &slot.lines[local];
-        let source_base = self.engine.source_range(block).start;
+        let source_base = self.source_range(block).start;
         let display_base = self.engine.display_counts.prefix(block);
         let top = self.line_top(block, local);
         let end = self.line_end(block, local);
@@ -3071,9 +3104,23 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         (0..self.line_count()).filter_map(|line| self.line(line))
     }
 
-    /// One block's absolute geometry.
+    /// One block's absolute geometry. For an offscreen block in a windowed
+    /// editor this uses its current estimates until first measurement.
     pub fn block(&self, block: usize) -> Option<BlockLayout> {
-        let slot = self.engine.slots.get(block)?;
+        let Some(slot) = self.slot(block) else {
+            if block >= self.block_count() {
+                return None;
+            }
+            return Some(BlockLayout {
+                block,
+                source: self.source_range(block),
+                display: self.engine.display_counts.prefix(block)
+                    ..self.engine.display_counts.prefix(block + 1),
+                lines: self.engine.line_counts.prefix(block)
+                    ..self.engine.line_counts.prefix(block + 1),
+                height: self.engine.heights.value(block) as f32,
+            });
+        };
         let base = self.engine.heights.prefix(block);
         let mut height = 0.0f32;
         for local in 0..slot.lines.len() {
@@ -3085,7 +3132,7 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         let display_base = self.engine.display_counts.prefix(block);
         Some(BlockLayout {
             block,
-            source: self.engine.source_range(block),
+            source: self.source_range(block),
             display: display_base..display_base + slot.map.display_len(),
             lines: line_base..line_base + slot.lines.len(),
             height,
@@ -3172,7 +3219,7 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
 
     /// Byte range of block `block` in the document.
     pub fn block_source_range(&self, block: usize) -> Option<Range<usize>> {
-        (block < self.engine.slots.len()).then(|| self.engine.source_range(block))
+        (block < self.block_count()).then(|| self.source_range(block))
     }
 
     /// The block's base shaping style: the style of its block kind, which the
@@ -3182,16 +3229,14 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
     /// A paint consumer unions this with an entry's inline style to get the
     /// exact style the run was measured with.
     pub fn block_base_style(&self, block: usize) -> Option<ShapeStyle> {
-        self.engine
-            .slots
-            .get(block)
+        self.slot(block)
             .map(|slot| self.engine.metrics.block_style(slot.leaf))
     }
 
     /// Width shared by a fitted table's header and delimiter. Wrapped
     /// or irregular tables have ordinary Markdown rows and no shared width.
     pub fn table_width(&self, block: usize) -> Option<f32> {
-        self.engine.slots.get(block)?.atoms.table_width()
+        self.slot(block)?.atoms.table_width()
     }
 
     /// Block containing `source`, with the offset clamped into that block.
@@ -3208,11 +3253,11 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
     /// attaches the block's current absolute source and display ranges, and
     /// its offset conversions take and return absolute offsets.
     pub fn block_display_map(&self, block: usize) -> Option<BlockMap<'_>> {
-        let slot = self.engine.slots.get(block)?;
+        let slot = self.slot(block)?;
         let display_base = self.engine.display_counts.prefix(block);
         Some(BlockMap {
             map: &slot.map,
-            source: self.engine.source_range(block),
+            source: self.source_range(block),
             display: display_base..display_base + slot.map.display_len(),
         })
     }
@@ -3229,7 +3274,7 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
     /// it between the find spans and the text runs.
     pub fn line_stops(&self, line: usize) -> Option<crate::LineStops> {
         let (block, _) = self.locate(line)?;
-        let slot = &self.engine.slots[block];
+        let slot = self.slot(block)?;
         let local_line = self.local_line(line)?;
         // A block whose map has no lines still has one synthetic line box.
         let atoms = match slot.map.line_of_source(local_line.source.start) {
@@ -3246,7 +3291,7 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
             &atoms,
             &local_line,
             &self.engine.metrics,
-            self.engine.source_range(block).start,
+            self.source_range(block).start,
             self.engine.display_counts.prefix(block),
         ))
     }
@@ -3261,8 +3306,8 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
             return None;
         }
         let (block, source) = self.block_for_source(source)?;
-        let slot = &self.engine.slots[block];
-        let local = source - self.engine.source_range(block).start;
+        let slot = self.slot(block)?;
+        let local = source - self.source_range(block).start;
         let position = slot
             .lines
             .iter()
@@ -3293,7 +3338,7 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
             .prefix_le(display)
             .min(self.block_count() - 1);
         let base = self.engine.display_counts.prefix(block);
-        let slot = &self.engine.slots[block];
+        let slot = self.slot(block)?;
         let local = slot
             .lines
             .partition_point(|line| base + line.display.start <= display)
@@ -3310,13 +3355,12 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
     /// Display offset (UTF-16 units) of source `source`, Before affinity.
     pub fn display_at_source(&self, source: usize) -> Option<usize> {
         let (block, source) = self.block_for_source(source)?;
-        let slot = &self.engine.slots[block];
+        let slot = self.slot(block)?;
         Some(
             self.engine.display_counts.prefix(block)
-                + slot.map.source_to_display(
-                    source - self.engine.source_range(block).start,
-                    Affinity::Before,
-                ),
+                + slot
+                    .map
+                    .source_to_display(source - self.source_range(block).start, Affinity::Before),
         )
     }
 
@@ -3332,8 +3376,8 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
             return None;
         }
         let (block, source) = self.block_for_source(source)?;
-        let slot = &self.engine.slots[block];
-        let local_source = source - self.engine.source_range(block).start;
+        let slot = self.slot(block)?;
+        let local_source = source - self.source_range(block).start;
         let display = slot.map.source_to_display(local_source, affinity);
         let display = slot.map.normalize_caret_position(display);
         let line_index = self.caret_line(block, local_source, affinity)?;
@@ -3370,7 +3414,7 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
     pub fn offset_at_point_with(&self, point: Point, affinity: Affinity) -> Option<usize> {
         let line_index = self.line_at_y(point.y)?;
         let line = self.local_line(line_index)?;
-        let slot = &self.engine.slots[line.block];
+        let slot = self.slot(line.block)?;
         // Sanitized so a malformed metrics cannot make the clamp panic.
         let max_x = if line.width.is_nan() {
             0.0
@@ -3397,23 +3441,29 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         )?;
         let display = stops.nearest_display(x, affinity)?;
         let source = slot.map.display_to_source_with(display, affinity);
-        Some(
-            source.clamp(line.source.start, line.source.end)
-                + self.engine.source_range(line.block).start,
-        )
+        Some(source.clamp(line.source.start, line.source.end) + self.source_range(line.block).start)
     }
 
     /// Rebuild generation of block `block` (see
     /// [`LayoutEngine::block_generation`]).
     pub fn block_generation(&self, block: usize) -> Option<u64> {
-        self.engine.block_generation(block)
+        self.slot(block).map(|slot| slot.generation)
     }
 
     /// Block containing `source`, with the offset clamped into it.
     fn block_for_source(&self, source: usize) -> Option<(usize, usize)> {
-        let len = self.engine.slots.len();
+        let len = self.block_count();
         if len == 0 {
             return None;
+        }
+        if let Some((index, _)) = self.resident {
+            let pos = index.text_buffer().byte_to_char(source);
+            let block = index
+                .blocks()
+                .partition_point(|b| b.range.start <= pos)
+                .saturating_sub(1);
+            let range = self.source_range(block);
+            return Some((block, source.clamp(range.start, range.end)));
         }
         // The lazy suffix shifts make the stored base starts non-monotonic;
         // query the effective starts (O(log^2 n), still tiny next to a walk).
@@ -3421,28 +3471,27 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         let mut high = len;
         while low < high {
             let mid = low + (high - low) / 2;
-            if self.engine.source_range(mid).start <= source {
+            if self.source_range(mid).start <= source {
                 low = mid + 1;
             } else {
                 high = mid;
             }
         }
         let index = low.saturating_sub(1).min(len - 1);
-        let range = self.engine.source_range(index);
+        let range = self.source_range(index);
         Some((index, source.clamp(range.start, range.end)))
     }
 
     /// Visual line owning `source` (block-relative) inside `block`.
     fn caret_line(&self, block: usize, source: usize, affinity: Affinity) -> Option<usize> {
-        let position =
-            crate::hit::caret_line_among(&self.engine.slots[block].lines, source, affinity)?;
+        let position = crate::hit::caret_line_among(&self.slot(block)?.lines, source, affinity)?;
         Some(self.engine.line_counts.prefix(block) + position)
     }
 
     /// One line with source and display ranges rebased to the block.
     fn local_line(&self, line: usize) -> Option<LineBox> {
         let (block, local) = self.locate(line)?;
-        let source_base = self.engine.source_range(block).start;
+        let source_base = self.source_range(block).start;
         let display_base = self.engine.display_counts.prefix(block);
         let absolute = self.line(line)?;
         Some(LineBox {
@@ -3476,18 +3525,21 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
     }
 
     fn line_top(&self, block: usize, local: usize) -> f32 {
-        (self.block_prefix(block) + self.engine.slots[block].lines[local].y) as f32
+        let y = self.slot(block).map_or(0.0, |slot| slot.lines[local].y);
+        (self.block_prefix(block) + y) as f32
     }
 
     fn line_end(&self, block: usize, local: usize) -> f32 {
-        let slot = &self.engine.slots[block];
+        let Some(slot) = self.slot(block) else {
+            return self.block_prefix(block + 1) as f32;
+        };
         let next = slot.lines.get(local + 1).map_or(slot.height, |line| line.y);
         (self.block_prefix(block) + next) as f32
     }
 
     /// Number of lines `k` with `f32(top(k)) <= y`: the largest such `k`.
     fn count_le(&self, y: f32) -> usize {
-        let blocks = self.engine.slots.len();
+        let blocks = self.block_count();
         if blocks == 0 {
             return 0;
         }
@@ -3497,7 +3549,10 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         }
         let base = self.block_prefix(block);
         let mut last = 0;
-        for (line, slot_line) in self.engine.slots[block].lines.iter().enumerate() {
+        let Some(slot) = self.slot(block) else {
+            return self.engine.line_counts.prefix(block);
+        };
+        for (line, slot_line) in slot.lines.iter().enumerate() {
             if ((base + slot_line.y) as f32) <= y {
                 last = line;
             } else {
@@ -3509,7 +3564,7 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
 
     /// Number of lines `k` with `f32(top(k)) < y`: the largest such `k`.
     fn count_lt(&self, y: f32) -> usize {
-        let blocks = self.engine.slots.len();
+        let blocks = self.block_count();
         if blocks == 0 {
             return 0;
         }
@@ -3519,7 +3574,10 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         }
         let base = self.block_prefix(block);
         let mut last = 0;
-        for (line, slot_line) in self.engine.slots[block].lines.iter().enumerate() {
+        let Some(slot) = self.slot(block) else {
+            return self.engine.line_counts.prefix(block);
+        };
+        for (line, slot_line) in slot.lines.iter().enumerate() {
             if ((base + slot_line.y) as f32) < y {
                 last = line;
             } else {

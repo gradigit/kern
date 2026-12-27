@@ -127,6 +127,7 @@ pub struct Block {
     /// slice for the hash) so layout's definition-context fold never has to
     /// re-slice and rescan every block of the document.
     definition_relevant: bool,
+    physical_lines: u32,
 }
 
 impl Block {
@@ -139,8 +140,18 @@ impl Block {
     }
 
     /// Whether the block's source contains `]:` (see the field docs).
-    pub(crate) fn has_definition_marker(&self) -> bool {
+    fn definition_candidate(&self) -> bool {
         self.has_definition_marker
+            && matches!(
+                self.leaf,
+                BlockKind::Paragraph | BlockKind::ReferenceDefinition
+            )
+    }
+
+    /// Number of source lines occupied by the block. A trailing LF ends
+    /// the last line and does not add an empty line to the block.
+    pub fn physical_lines(&self) -> usize {
+        self.physical_lines as usize
     }
 
     /// Whether the block may take part in a reference definition (see the
@@ -216,6 +227,8 @@ pub struct BlockIndex {
     /// The block range the most recent edit re-parsed, in post-edit block
     /// indices. `None` before the first edit.
     last_reparse: Option<Range<usize>>,
+    definition_candidates: usize,
+    definition_context_changed: bool,
 }
 
 /// Blocks between two resume checkpoints.
@@ -254,6 +267,8 @@ impl BlockIndex {
         Self {
             buffer,
             source_mode,
+            definition_candidates: blocks.iter().filter(|b| b.definition_candidate()).count(),
+            definition_context_changed: false,
             blocks,
             convergeable,
             checkpoints,
@@ -263,6 +278,19 @@ impl BlockIndex {
             last_edit: None,
             last_reparse: None,
         }
+    }
+
+    /// A necessary (but insufficient) condition for a reference definition.
+    /// Cached so typing a bracket or colon in a large document does not
+    /// require inspecting all blocks again.
+    pub fn has_definition_candidates(&self) -> bool {
+        self.definition_candidates != 0
+    }
+
+    /// Did the last reparse change the ordered sequence of (id, hash)
+    /// pairs for blocks that could affect reference label resolution?
+    pub fn last_definition_context_changed(&self) -> bool {
+        self.definition_context_changed
     }
 
     /// The indexed blocks, in document order.
@@ -580,6 +608,20 @@ impl BlockIndex {
                 new.id = old.id;
             }
         }
+        let old_blocks = &self.blocks[from_idx..suffix_start];
+        self.definition_candidates -= old_blocks
+            .iter()
+            .filter(|b| b.definition_candidate())
+            .count();
+        self.definition_candidates += new_blocks
+            .iter()
+            .filter(|b| b.definition_candidate())
+            .count();
+        let context = |b: &Block| b.may_affect_definitions().then_some((b.id, b.content_hash));
+        self.definition_context_changed = old_blocks
+            .iter()
+            .filter_map(context)
+            .ne(new_blocks.iter().filter_map(context));
         self.next_id = self.next_id.max(next_id);
         self.blocks.splice(from_idx..suffix_start, new_blocks);
         self.convergeable
@@ -587,9 +629,11 @@ impl BlockIndex {
         self.checkpoints
             .splice(from_idx..suffix_start, scanner.checkpoints);
         let suffix_new_start = from_idx + reparse_len;
-        for block in &mut self.blocks[suffix_new_start..] {
-            block.range.start = (block.range.start as isize + delta) as usize;
-            block.range.end = (block.range.end as isize + delta) as usize;
+        if delta != 0 {
+            for block in &mut self.blocks[suffix_new_start..] {
+                block.range.start = (block.range.start as isize + delta) as usize;
+                block.range.end = (block.range.end as isize + delta) as usize;
+            }
         }
         // The document changed: any cached definition map is stale.
         self.definitions.take();
@@ -713,7 +757,50 @@ struct Builder {
     resume: Option<Box<ResumeState>>,
 }
 
+/// Blocks close in source order, including after a table split or trimming
+/// blank lines from indented code. One independent forward cursor therefore
+/// suffices for all hashes, even if the scanner has read ahead. Seek only
+/// once, at the first block of the reparse.
+struct BlockReader<'a> {
+    chunks: ropey::iter::Chunks<'a>,
+    tail: &'a str,
+    position: usize,
+}
+
+impl<'a> BlockReader<'a> {
+    fn new(buffer: &'a TextBuffer, start: usize) -> Self {
+        let (mut chunks, offset) = buffer.chunks_at(start);
+        let chunk = chunks.next().unwrap_or_default();
+        let byte = ropey::str_utils::char_to_byte_idx(chunk, offset);
+        Self {
+            chunks,
+            tail: &chunk[byte..],
+            position: start,
+        }
+    }
+
+    fn until(&mut self, end: usize, mut visit: impl FnMut(&str)) {
+        debug_assert!(self.position <= end);
+        while self.position < end {
+            if self.tail.is_empty() {
+                self.tail = self.chunks.next().expect("block ends within the buffer");
+            }
+            let remaining = end - self.position;
+            let bytes = ropey::str_utils::char_to_byte_idx(self.tail, remaining);
+            let (part, rest) = self.tail.split_at(bytes);
+            visit(part);
+            self.position += if rest.is_empty() {
+                part.chars().count()
+            } else {
+                remaining
+            };
+            self.tail = rest;
+        }
+    }
+}
+
 struct Scanner<'a> {
+    reader: Option<BlockReader<'a>>,
     buffer: &'a TextBuffer,
     state: ScanState,
     blocks: Vec<Block>,
@@ -752,6 +839,7 @@ impl<'a> Scanner<'a> {
     fn resume(buffer: &'a TextBuffer, containers: Vec<Container>, next_id: u64) -> Self {
         Self {
             buffer,
+            reader: None,
             state: ScanState {
                 containers,
                 leaf: Leaf::None,
@@ -794,6 +882,7 @@ impl<'a> Scanner<'a> {
         });
         Self {
             buffer,
+            reader: None,
             state: checkpoint.state,
             blocks: Vec::new(),
             convergeable: Vec::new(),
@@ -904,24 +993,25 @@ impl<'a> Scanner<'a> {
             let mut has_definition_marker = false;
             let mut bracket_depth: usize = 0;
             let mut prev = 0u8;
-            let mut seen_any = false;
-            self.buffer
-                .for_each_char_range_chunk(current.start..current.end, |chunk| {
-                    let bytes = chunk.as_bytes();
-                    hash = fnv1a64_update(hash, bytes);
-                    for &byte in bytes {
-                        if seen_any && prev == b']' && byte == b':' {
-                            has_definition_marker = true;
-                        }
-                        match byte {
-                            b'[' => bracket_depth += 1,
-                            b']' => bracket_depth = bracket_depth.saturating_sub(1),
-                            _ => {}
-                        }
-                        prev = byte;
-                        seen_any = true;
+            let mut breaks = 0usize;
+            let reader = self
+                .reader
+                .get_or_insert_with(|| BlockReader::new(self.buffer, current.start));
+            reader.until(current.start, |_| {});
+            reader.until(current.end, |chunk| {
+                for &byte in chunk.as_bytes() {
+                    hash = (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
+                    match byte {
+                        b'\n' => breaks += 1,
+                        b'[' => bracket_depth += 1,
+                        b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                        b':' if prev == b']' => has_definition_marker = true,
+                        _ => {}
                     }
-                });
+                    prev = byte;
+                }
+            });
+            let lines = breaks + usize::from(prev != b'\n');
             self.blocks.push(Block {
                 id: current.id,
                 kind: current.kind,
@@ -931,6 +1021,7 @@ impl<'a> Scanner<'a> {
                 containers: current.containers,
                 has_definition_marker,
                 definition_relevant: has_definition_marker || bracket_depth > 0,
+                physical_lines: lines.min(u32::MAX as usize) as u32,
             });
             self.convergeable.push(current.convergeable);
             self.checkpoints.push(current.resume);
@@ -991,6 +1082,13 @@ impl<'a> Scanner<'a> {
             .buffer
             .line_to_char(line + 1)
             .unwrap_or_else(|| self.buffer.len_chars());
+        if !source_mode {
+            assert!(self.buffer.line_into(line, line_buf), "line in range");
+        }
+        self.process_line(start, end, line_buf, source_mode);
+    }
+
+    fn process_line(&mut self, start: usize, end: usize, text: &str, source_mode: bool) {
         // Capture the scanner state where a resume checkpoint is due: every
         // CHECKPOINT_INTERVAL blocks, once per interval even while a block
         // stays open. All positions are stored as distances back from this
@@ -1018,8 +1116,7 @@ impl<'a> Scanner<'a> {
             }
             return;
         }
-        assert!(self.buffer.line_into(line, line_buf), "line in range");
-        let text = line_buf.as_str();
+
         let bytes = text.as_bytes();
         self.line_start_leaf = self.state.leaf;
         self.containers_changed = false;
@@ -1447,10 +1544,40 @@ fn full_scan(
     source_mode: bool,
 ) -> (Vec<Block>, Vec<bool>, Vec<Option<Box<ResumeState>>>) {
     let mut scanner = Scanner::resume(buffer, Vec::new(), 0);
-    let mut line_buf = String::new();
-    for line in 0..buffer.len_lines() {
-        scanner.process(line, &mut line_buf, source_mode);
+    let reserve = if source_mode {
+        buffer.len_lines()
+    } else {
+        (buffer.len_lines() / 2).min(65_536)
+    };
+    scanner.blocks.reserve(reserve);
+    scanner.convergeable.reserve(reserve);
+    scanner.checkpoints.reserve(reserve);
+    // Borrow most lines directly. Copy only lines that straddle a rope
+    // boundary. Keep CRLF bytes in the range and out of the content,
+    // matching the incremental scan at both EOF and interior boundaries.
+    let mut start = 0;
+    let mut partial = String::new();
+    let mut process = |raw: &str| {
+        let end = start + raw.chars().count();
+        let body = raw.strip_suffix('\n').unwrap_or(raw);
+        let body = body.strip_suffix('\r').unwrap_or(body);
+        scanner.process_line(start, end, body, source_mode);
+        start = end;
+    };
+    for chunk in buffer.chunks() {
+        for part in chunk.split_inclusive('\n') {
+            if !part.ends_with('\n') {
+                partial.push_str(part);
+            } else if partial.is_empty() {
+                process(part);
+            } else {
+                partial.push_str(part);
+                process(&partial);
+                partial.clear();
+            }
+        }
     }
+    process(&partial);
     scanner.finish();
     (scanner.blocks, scanner.convergeable, scanner.checkpoints)
 }
@@ -1468,14 +1595,14 @@ pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
 
 /// Continue an FNV-1a 64 hash over `bytes`.
 fn fnv1a64_update(mut hash: u64, bytes: &[u8]) -> u64 {
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
     for &byte in bytes {
         hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(PRIME);
+        hash = hash.wrapping_mul(FNV_PRIME);
     }
     hash
 }
 
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 
 fn public_kind(state: &ScanState, leaf: BlockKind) -> BlockKind {
@@ -2555,7 +2682,7 @@ mod tests {
         let block = &blocks[0];
         let text = buffer.slice(block.range.clone());
         assert!(text.contains("]:"));
-        assert!(block.has_definition_marker());
+        assert!(block.has_definition_marker);
         assert!(block.definition_relevant);
         assert_eq!(block.content_hash, fnv1a64(text.as_bytes()));
         assert_eq!(block.range, 0..text.chars().count());
@@ -2660,6 +2787,34 @@ mod tests {
         // but the function itself is the documented one.
         assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
         assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
+    }
+
+    #[test]
+    fn streaming_full_scan_matches_line_scanner_and_raw_slices() {
+        let long = " 한글🙂[label]:tail ".repeat(180);
+        for ending in ["", "\r", "\n", "\r\n"] {
+            let text = format!(
+                "# Heading\r\n\r\n{long}\r\n\r\n    code\n\n  \n\
+                                para\n| a | b |\n|---|---|\n| x | y |\n{long}{ending}"
+            );
+            let mut buffer = TextBuffer::from_text(&text);
+            buffer.insert(1, "🌐");
+            for source in [false, true] {
+                let (blocks, flags, _) = full_scan(&buffer, source);
+                let mut line_scanner = Scanner::resume(&buffer, Vec::new(), 0);
+                line_scanner.scan_until(0, source, |_, _| false);
+                assert_eq!(blocks, line_scanner.blocks);
+                assert_eq!(flags, line_scanner.convergeable);
+                for block in blocks {
+                    let raw = buffer.slice(block.range);
+                    assert_eq!(block.content_hash, fnv1a64(raw.as_bytes()));
+                    assert_eq!(
+                        block.physical_lines as usize,
+                        raw.split_inclusive('\n').count()
+                    );
+                }
+            }
+        }
     }
 
     /// Every captured resume checkpoint must reproduce the rest of the parse

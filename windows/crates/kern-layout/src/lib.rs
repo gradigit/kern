@@ -65,8 +65,8 @@ mod summary;
 mod utf16;
 
 pub use engine::{
-    definitions_map_stamp, definitions_stamp, AnchorPosition, BlockMap, LayoutAnchor, LayoutEngine,
-    LayoutView, SyncStats,
+    definitions_map_stamp, definitions_stamp, AnchorPosition, BlockMap, EditorLayout, LayoutAnchor,
+    LayoutEngine, LayoutView, SyncStats,
 };
 pub use fallback::{FallbackMetrics, Family, FamilyTable};
 pub use geometry::{Point, Rect};

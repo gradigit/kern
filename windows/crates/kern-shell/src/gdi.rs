@@ -24,13 +24,13 @@ use kern_view::{CachingMetrics, TextMetrics};
 
 use windows_sys::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, FillRect,
-    GetDC, GetTextExtentPoint32W, GetTextMetricsW, IntersectClipRect, LineTo, MoveToEx, Polygon,
-    Rectangle, ReleaseDC, RestoreDC, RoundRect, SaveDC, SelectObject, SetBkMode, SetBrushOrgEx,
-    SetStretchBltMode, SetTextColor, StretchDIBits, TextOutW, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    CLEARTYPE_QUALITY, DEFAULT_CHARSET, DIB_RGB_COLORS, FF_MODERN, FF_ROMAN, FW_BOLD, FW_NORMAL,
-    HALFTONE, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, PS_DOT, PS_SOLID, SRCCOPY, TEXTMETRICW,
-    TMPF_FIXED_PITCH, TRANSPARENT,
+    CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject,
+    ExcludeClipRect, FillRect, GetDC, GetTextExtentPoint32W, GetTextMetricsW, IntersectClipRect,
+    LineTo, MoveToEx, Polygon, Rectangle, ReleaseDC, RestoreDC, RoundRect, SaveDC, SelectObject,
+    SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchDIBits, TextOutW, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DIB_RGB_COLORS, FF_MODERN,
+    FF_ROMAN, FW_BOLD, FW_NORMAL, HALFTONE, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, PS_DOT, PS_SOLID,
+    SRCCOPY, TEXTMETRICW, TMPF_FIXED_PITCH, TRANSPARENT,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 
@@ -722,6 +722,7 @@ pub struct GdiPainter<'a> {
     /// An optional shaping backend for the editor text; chrome stays GDI.
     text_sink: Option<&'a mut dyn LineTextSink>,
     native_find: Option<i32>,
+    damage: Option<(i32, i32)>,
 }
 
 impl<'a> GdiPainter<'a> {
@@ -734,12 +735,19 @@ impl<'a> GdiPainter<'a> {
             brushes,
             text_sink: None,
             native_find: None,
+            damage: None,
         }
     }
 
     /// Leave field contents to the EDIT child windows if the host has them.
     pub(crate) fn with_native_find(mut self, native: Option<i32>) -> Self {
         self.native_find = native;
+        self
+    }
+
+    /// Keep the rest of a previously painted back buffer untouched.
+    pub(crate) fn with_damage(mut self, damage: Option<(i32, i32)>) -> Self {
+        self.damage = damage;
         self
     }
 
@@ -790,8 +798,20 @@ impl Painter for GdiPainter<'_> {
                 0
             };
             let saved = SaveDC(self.dc);
+            let mut damage = None;
             if saved != 0 {
                 IntersectClipRect(self.dc, 0, 0, width, height);
+                if let Some((top, bottom)) = self.damage {
+                    let status = plan
+                        .status
+                        .as_ref()
+                        .map_or(height, |s| s.rect.y.round() as i32);
+                    ExcludeClipRect(self.dc, 0, 0, width, top);
+                    if bottom < status {
+                        ExcludeClipRect(self.dc, 0, bottom, width, status);
+                    }
+                    damage = self.damage;
+                }
             }
             let full = RECT {
                 left: 0,
@@ -805,6 +825,11 @@ impl Painter for GdiPainter<'_> {
             let mut selected = self.font.handle();
             SetBkMode(self.dc, TRANSPARENT as i32);
             for line in &plan.lines {
+                if damage.is_some_and(|(top, bottom)| {
+                    line.y.floor() as i32 >= bottom || (line.y + line.height).ceil() as i32 <= top
+                }) {
+                    continue;
+                }
                 let y = line.y.round() as i32;
                 for marker in &line.markers {
                     match marker {

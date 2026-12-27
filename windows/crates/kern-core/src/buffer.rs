@@ -258,9 +258,8 @@ impl TextBuffer {
     /// Write the content of `line` (same bytes as [`line`](Self::line)) into
     /// `out`, reusing its capacity, and return whether `line` is in range.
     ///
-    /// The repeated-line-scan hot path (the block scanner) calls this with
-    /// one scratch `String` so scanning a document allocates no per-line
-    /// text.
+    /// The incremental scanner uses this for short reparses. A full scan
+    /// streams chunks instead of repeatedly looking up individual lines.
     pub fn line_into(&self, line: usize, out: &mut String) -> bool {
         // Read the rope's line directly. Computing a character range first
         // would traverse the tree again for the trailing CR and the slice.
@@ -281,25 +280,10 @@ impl TextBuffer {
         true
     }
 
-    /// Visit the text of a char range as borrowed rope chunks, without
-    /// flattening it into a new `String`.
-    ///
-    /// The range is clamped like [`slice`](Self::slice). Used by the block
-    /// scanner to hash and scan a block's bytes straight from the rope.
-    pub(crate) fn for_each_char_range_chunk(
-        &self,
-        range: Range<usize>,
-        mut visit: impl FnMut(&str),
-    ) {
-        let len = self.rope.len_chars();
-        let start = range.start.min(len);
-        let end = range.end.min(len).max(start);
-        if start >= end {
-            return;
-        }
-        for chunk in self.rope.slice(start..end).chunks() {
-            visit(chunk);
-        }
+    /// Start reading at a character, returning its offset in the first chunk.
+    pub(crate) fn chunks_at(&self, start: usize) -> (ropey::iter::Chunks<'_>, usize) {
+        let (chunks, _, first, _) = self.rope.chunks_at_char(start);
+        (chunks, start - first)
     }
 
     /// Line containing `char_idx` (clamped to the last line).

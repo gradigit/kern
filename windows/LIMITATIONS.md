@@ -55,10 +55,11 @@ source, including syntax that is hidden when the caret moves away. See the
   to UTF-8. A clean save preserves the original bytes.
 - **Accessibility.** The default UI Automation provider exposes the
   document through read-only Text and Value patterns, including a caret
-  or selection range. UI Automation clients cannot edit or scroll the
-  document, query range rectangles, or inspect the app-drawn pickers and
-  settings as separate controls. The provider can materialize the whole
-  document when text changes. Narrator and NVDA sessions still need testing.
+  or selection range. Text ranges support visible bounds and hit testing.
+  UI Automation clients cannot edit or scroll the document or inspect
+  the app-drawn pickers and settings as separate controls. Reading or
+  subscribing to the complete Value can materialize the whole document.
+  Narrator and NVDA sessions still need testing.
 - **Input and DPI.** A Windows test composed and committed Korean text
   using a private input context. The native font and selection tests send
   DPI changes at 100%, 150% and 200%. The two physical displays tested
@@ -75,5 +76,7 @@ Results from the layout and parser harnesses describe those layers.
 They do not measure the Windows app's input-to-paint latency. Earlier
 benchmark packets in the repository have different gate outcomes and
 incomplete source provenance. This build makes no comparative speed claim.
-Large edits, reference-definition changes, long unbroken lines and
+For large documents, Kern lays out nearby pages as you scroll. Scrollbar
+size and position can adjust as estimates become exact. Large edits,
+reference-definition changes, long unbroken lines and
 accessibility text snapshots can require work across the whole document.

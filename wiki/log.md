@@ -1,5 +1,9 @@
 # Event log
 
+## [2026-12-27] windows | Large documents and application timing
+
+- [Layout policy](windows-rewrite.md) records when the interactive editor uses estimates, which positions need preparation and how to verify visible geometry. The [Windows benchmark guide](windows-benchmark-harness.md) distinguishes the process test from library timing.
+
 ## [2026-12-27] windows | Native editing, file protection and packaging
 
 - Distinguished [Windows implementation and original proposal](windows-rewrite.md) and [platform editing modes](product-intent.md). [Source view](../windows/crates/kern-view/src/state.rs) shares the rope and undo history and anchors the visible page to a source location across a switch.

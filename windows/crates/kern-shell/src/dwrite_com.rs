@@ -26,8 +26,8 @@
 //! (render target or layout creation) degrades that line to GDI text; the
 //! target is then released so the next attempt rebuilds it.
 
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{OnceCell, RefCell};
+use std::collections::{HashMap, VecDeque};
 use std::io::Write as _;
 use std::rc::Rc;
 
@@ -76,6 +76,67 @@ pub const TEXT_BACKEND_ENV: &str = "KERN_TEXT_BACKEND";
 /// decides wrapping), so the only limit is avoiding `f32::MAX` arithmetic.
 const LAYOUT_LIMIT: f32 = 1.0e6;
 
+// A layout owns its UTF-16 source and glyph data. Bound both the count
+// (short runs) and the input volume (CJK, pasted text, long paragraphs).
+// Lifetime is tied to a single font / DPI instance. Nothing crosses threads.
+const MAX_LAYOUTS: usize = 768;
+const MAX_LAYOUT_BYTES: usize = 96 * 1024;
+const MAX_CACHED_RUN: usize = 2048;
+
+struct TextLayout {
+    raw: IDWriteTextLayout,
+    paint_metrics: OnceCell<(f32, f32)>,
+}
+
+impl TextLayout {
+    fn baseline_and_advance(&self) -> Option<(f32, f32)> {
+        if let Some(metrics) = self.paint_metrics.get() {
+            return Some(*metrics);
+        }
+        let baseline = layout_baseline(&self.raw)?;
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        // SAFETY: the out pointer is valid and the cached layout is live.
+        unsafe { self.raw.GetMetrics(&mut metrics) }.ok()?;
+        let measured = (baseline, metrics.widthIncludingTrailingWhitespace);
+        let _ = self.paint_metrics.set(measured);
+        Some(measured)
+    }
+}
+
+#[derive(Default)]
+struct LayoutCache {
+    entries: HashMap<ShapeStyle, HashMap<Rc<str>, Rc<TextLayout>>>,
+    order: VecDeque<(ShapeStyle, Rc<str>)>,
+    bytes: usize,
+}
+
+impl LayoutCache {
+    fn get(&self, style: ShapeStyle, text: &str) -> Option<Rc<TextLayout>> {
+        self.entries.get(&style)?.get(text).cloned()
+    }
+
+    fn insert(&mut self, style: ShapeStyle, text: &str, layout: Rc<TextLayout>) {
+        if text.len() > MAX_CACHED_RUN || self.get(style, text).is_some() {
+            return;
+        }
+        while self.order.len() >= MAX_LAYOUTS || self.bytes + text.len() > MAX_LAYOUT_BYTES {
+            let (old_style, old) = self.order.pop_front().expect("cache is nonempty");
+            self.entries
+                .get_mut(&old_style)
+                .expect("cached style")
+                .remove(&old);
+            self.bytes -= old.len();
+        }
+        let key: Rc<str> = text.into();
+        self.entries
+            .entry(style)
+            .or_default()
+            .insert(key.clone(), layout);
+        self.order.push_back((style, key));
+        self.bytes += text.len();
+    }
+}
+
 /// The DirectWrite factory and the per-style formats/caches built on it.
 ///
 /// Shared through `Rc` by every metrics and painter copy: the formats are
@@ -90,6 +151,7 @@ struct DwriteText {
     /// Rendering parameters for `DrawGlyphRun`. Required for the same reason.
     rendering_params: IDWriteRenderingParams,
     formats: RefCell<HashMap<ShapeStyle, IDWriteTextFormat>>,
+    layouts: RefCell<LayoutCache>,
     line_height: f32,
     ascent: f32,
     dpi: u32,
@@ -128,6 +190,7 @@ impl DwriteText {
                 gdi_interop,
                 rendering_params,
                 formats: RefCell::new(formats),
+                layouts: RefCell::default(),
                 line_height,
                 ascent,
                 dpi,
@@ -151,16 +214,29 @@ impl DwriteText {
 
     /// One text layout of `text` at `style`, or `None` when the format or the
     /// layout cannot be created.
-    fn layout(&self, text: &str, style: ShapeStyle) -> Option<IDWriteTextLayout> {
+    fn layout(&self, text: &str, style: ShapeStyle) -> Option<Rc<TextLayout>> {
+        if text.len() <= MAX_CACHED_RUN {
+            if let Some(layout) = self.layouts.borrow().get(style, text) {
+                return Some(layout);
+            }
+        }
         let format = self.format(style)?;
         let units: Vec<u16> = text.encode_utf16().collect();
         // SAFETY: the units and format are live for the call; the layout owns
         // its own copy of the text.
-        unsafe {
+        let raw = unsafe {
             self.factory
                 .CreateTextLayout(&units, &format, LAYOUT_LIMIT, LAYOUT_LIMIT)
         }
-        .ok()
+        .ok()?;
+        let layout = Rc::new(TextLayout {
+            raw,
+            paint_metrics: OnceCell::new(),
+        });
+        self.layouts
+            .borrow_mut()
+            .insert(style, text, layout.clone());
+        Some(layout)
     }
 
     /// The layout's cluster metrics as the shared conversion's input.
@@ -192,7 +268,7 @@ impl DwriteText {
     /// not convertible (a corrupt map, RTL visual order without a bidi level).
     fn try_shape(&self, text: &str, style: ShapeStyle) -> Option<ShapedRun> {
         let layout = self.layout(text, style)?;
-        let clusters = Self::clusters(&layout)?;
+        let clusters = Self::clusters(&layout.raw)?;
         let run = shaped_run_from_clusters(&clusters, text).ok()?;
         run.is_valid_for(text).then_some(run)
     }
@@ -741,22 +817,13 @@ enum RunPiece<'a> {
 /// default tab stop inside a layout. Drawing the text pieces separately and
 /// advancing the pen with the same tab rule keeps glyphs after a tab where the
 /// layout measured them.
-fn split_tabs(text: &str) -> Vec<RunPiece<'_>> {
-    let mut pieces = Vec::new();
-    let mut start = 0;
-    for (offset, ch) in text.char_indices() {
-        if ch == '\t' {
-            if start < offset {
-                pieces.push(RunPiece::Text(&text[start..offset]));
-            }
-            pieces.push(RunPiece::Tab);
-            start = offset + 1;
-        }
-    }
-    if start < text.len() {
-        pieces.push(RunPiece::Text(&text[start..]));
-    }
-    pieces
+fn split_tabs(text: &str) -> impl Iterator<Item = RunPiece<'_>> {
+    text.split_inclusive('\t').flat_map(|part| {
+        let value = part.strip_suffix('\t').unwrap_or(part);
+        let text = (!value.is_empty()).then_some(RunPiece::Text(value));
+        let tab = (value.len() < part.len()).then_some(RunPiece::Tab);
+        text.into_iter().chain(tab)
+    })
 }
 
 /// One piece of text to draw: what, where and how.
@@ -793,14 +860,8 @@ fn draw_piece(
     // The layout's own baseline, not the format's: font fallback (CJK, emoji)
     // can give the run a taller first line, and the glyphs must still land on
     // the line's baseline.
-    let baseline = layout_baseline(&layout)?;
+    let (baseline, advance) = layout.baseline_and_advance()?;
     let origin_y = crate::paint::baseline_top(draw.cell_top, draw.line_baseline, baseline);
-    let mut text_metrics = DWRITE_TEXT_METRICS::default();
-    // SAFETY: the out pointer is valid and the layout is live.
-    let advance = unsafe {
-        layout.GetMetrics(&mut text_metrics).ok()?;
-        text_metrics.widthIncludingTrailingWhitespace
-    };
     let color: Color = palette.style_color(draw.style);
     let renderer: IDWriteTextRenderer = BitmapRenderer {
         target: target.target.clone(),
@@ -811,7 +872,7 @@ fn draw_piece(
     .into();
     // SAFETY: the renderer owns its target and parameters for the call; the
     // layout and renderer are live.
-    unsafe { layout.Draw(None, &renderer, draw.x, origin_y) }.ok()?;
+    unsafe { layout.raw.Draw(None, &renderer, draw.x, origin_y) }.ok()?;
     Some(advance)
 }
 
@@ -1113,6 +1174,41 @@ mod tests {
     }
 
     #[test]
+    fn layouts_are_reused_by_style_and_bounded() {
+        com();
+        let Some(text) = DwriteText::new(96, DEFAULT_FONT_SIZE) else {
+            return;
+        };
+        let run = text.layout("한글🙂 ", ShapeStyle::REGULAR).unwrap();
+        let again = text.layout("한글🙂 ", ShapeStyle::REGULAR).unwrap();
+        assert!(Rc::ptr_eq(&run, &again));
+        assert_eq!(run.baseline_and_advance(), again.baseline_and_advance());
+        let mono = text.layout("한글🙂 ", ShapeStyle::MONOSPACE).unwrap();
+        assert!(!Rc::ptr_eq(&run, &mono));
+        for i in 0..MAX_LAYOUTS + 10 {
+            text.layout(&i.to_string(), ShapeStyle::REGULAR).unwrap();
+        }
+        assert_eq!(text.layouts.borrow().order.len(), MAX_LAYOUTS);
+        assert!(text
+            .layouts
+            .borrow()
+            .get(ShapeStyle::REGULAR, "한글🙂 ")
+            .is_none());
+        for i in 0..100 {
+            text.layout(&format!("{i}{}", "x".repeat(2000)), ShapeStyle::REGULAR)
+                .unwrap();
+        }
+        let cache = text.layouts.borrow();
+        assert!(cache.bytes <= MAX_LAYOUT_BYTES);
+        assert_eq!(
+            cache.order.len(),
+            cache.entries.values().map(|e| e.len()).sum::<usize>()
+        );
+        // A paint already holding a layout can finish even after eviction.
+        assert!(run.baseline_and_advance().unwrap().1 > 0.);
+    }
+
+    #[test]
     fn the_gdi_backend_line_names_the_path() {
         let line = backend_line(TextPath::Gdi, None, false);
         assert!(line.contains("text-backend=gdi paint=gdi"), "{line}");
@@ -1204,7 +1300,7 @@ mod tests {
     /// Split runs at tabs: a tab is never drawn as part of a text piece.
     #[test]
     fn runs_split_at_tabs() {
-        let pieces: Vec<RunPiece<'_>> = split_tabs("abc\tdef\t\t");
+        let pieces: Vec<RunPiece<'_>> = split_tabs("abc\tdef\t\t").collect();
         assert_eq!(pieces.len(), 5, "abc, tab, def, tab, tab: {}", pieces.len());
         match &pieces[0] {
             RunPiece::Text(text) => assert_eq!(*text, "abc"),
@@ -1215,8 +1311,8 @@ mod tests {
         assert!(matches!(pieces[3], RunPiece::Tab));
         assert!(matches!(pieces[4], RunPiece::Tab));
         // Plain text is one piece; the empty run is no piece.
-        assert_eq!(split_tabs("abc").len(), 1);
-        assert!(split_tabs("").is_empty());
+        assert_eq!(split_tabs("abc").count(), 1);
+        assert!(split_tabs("").next().is_none());
     }
 
     /// Record cluster maps for the pure conversion fixtures in
@@ -1245,13 +1341,13 @@ mod tests {
             let Some(layout) = text.layout(sample, style) else {
                 panic!("layout failed for {sample:?}");
             };
-            let Some(clusters) = DwriteText::clusters(&layout) else {
+            let Some(clusters) = DwriteText::clusters(&layout.raw) else {
                 panic!("cluster metrics for {sample:?}");
             };
             let mut text_metrics =
                 windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_METRICS::default();
             // SAFETY: the out pointer is valid.
-            unsafe { layout.GetMetrics(&mut text_metrics) }.expect("text metrics");
+            unsafe { layout.raw.GetMetrics(&mut text_metrics) }.expect("text metrics");
             let mut sum = 0.0f32;
             let entries: Vec<String> = clusters
                 .iter()

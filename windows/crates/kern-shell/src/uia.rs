@@ -16,9 +16,9 @@
 //! - [`TextRange`] is the minimal `ITextRangeProvider`/`ITextRangeProvider2`
 //!   the text pattern creates (text, endpoints, expansion, movement, search).
 //!
-//! Every object reads the shared [`A11ySnapshot`] the host keeps current after
+//! Every object reads the shared [`Published`] the host keeps current after
 //! each event; the range arithmetic lives in [`crate::a11y`]. Focus, selection
-//! and text changes are raised as UIA events by [`A11yHost::after_event`].
+//! and text changes are raised as UIA events by [`A11yHost::publish`].
 //!
 //! Failure policy: a COM method that cannot produce its object returns
 //! [`Error::empty`], which is `S_OK` with a null out pointer - the UIA
@@ -37,12 +37,21 @@ use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::a11y::visible::{AccessibleText, VisibleText};
 use windows::core::{implement, Error, IUnknown, Interface, Ref, Result, BOOL, BSTR, HRESULT};
 use windows::Win32::Foundation::{E_OUTOFMEMORY, VARIANT_FALSE, VARIANT_TRUE};
 use windows::Win32::System::Com::SAFEARRAY;
 use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement};
+use windows::Win32::System::Ole::{
+    SafeArrayGetDim, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound,
+    SafeArrayGetVartype,
+};
 use windows::Win32::System::Variant::{
     VariantClear, VARIANT, VARIANT_0, VARIANT_0_0, VT_BOOL, VT_BSTR, VT_I4, VT_R8, VT_UNKNOWN,
+};
+use windows::Win32::UI::Accessibility::{
+    IRawElementProviderAdviseEvents, IRawElementProviderAdviseEvents_Impl,
+    UIA_AutomationPropertyChangedEventId, UiaClientsAreListening, UIA_EVENT_ID,
 };
 use windows::Win32::UI::Accessibility::{
     IRawElementProviderSimple, IRawElementProviderSimple_Impl, ITextProvider, ITextProvider2,
@@ -64,21 +73,37 @@ use windows::Win32::UI::Accessibility::{
 use windows_core::IUnknownImpl;
 
 use crate::a11y::{
-    byte_to_utf16, find_text, A11yChanges, A11ySnapshot, A11yTracker, DocumentElement,
-    RangeEndpoint, TextSpan, TextUnitKind,
+    find_text, A11yChanges, A11yTracker, DocumentElement, RangeEndpoint, TextSpan, TextUnitKind,
 };
 use crate::app::App;
 use kern_view::TextMetrics;
 
 /// The editor element's provider: one per window, created on first request.
-type Shared = Arc<Mutex<A11ySnapshot>>;
+type Shared = Arc<Mutex<Published>>;
+
+#[derive(Default)]
+struct Published {
+    text: Arc<AccessibleText>,
+    anchor: usize,
+    active: usize,
+    focused: bool,
+    viewport: VisibleText,
+    origin: (i32, i32),
+    value_listeners: usize,
+}
+
+impl Published {
+    fn range(&self) -> std::ops::Range<usize> {
+        self.anchor.min(self.active)..self.anchor.max(self.active)
+    }
+}
 
 /// Lock the shared snapshot, recovering from a poisoned lock.
 ///
 /// A provider call that panicked while holding the lock must not disable
 /// accessibility for the rest of the session: the snapshot is a plain value,
 /// so the poison is discarded and the data used as it is.
-fn lock(shared: &Shared) -> MutexGuard<'_, A11ySnapshot> {
+fn lock(shared: &Shared) -> MutexGuard<'_, Published> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -118,11 +143,12 @@ pub unsafe fn return_root(
 /// Before a UIA client asks for the provider this is empty and costs nothing.
 /// [`root_provider`](Self::root_provider) creates the provider (and the
 /// snapshot it reads) on the first `WM_GETOBJECT`;
-/// [`after_event`](Self::after_event) then keeps the snapshot current and
+/// [`publish`](Self::publish) then keeps the snapshot current and
 /// raises the change events.
 #[derive(Default)]
 pub struct A11yHost {
     bridge: Option<A11yBridge>,
+    origin: (i32, i32),
 }
 
 struct A11yBridge {
@@ -139,6 +165,13 @@ struct A11yBridge {
 }
 
 impl A11yHost {
+    pub(crate) fn set_origin(&mut self, x: i32, y: i32) {
+        self.origin = (x, y);
+        if let Some(bridge) = &self.bridge {
+            lock(&bridge.shared).origin = self.origin;
+        }
+    }
+
     /// The fragment-root provider, created on first use.
     ///
     /// `None` never happens today (the COM allocation cannot fail), but the
@@ -148,8 +181,18 @@ impl A11yHost {
         app: &App<M>,
     ) -> Option<IRawElementProviderSimple> {
         let bridge = self.bridge.get_or_insert_with(|| {
-            let snapshot = app.a11y_snapshot();
-            let tracker = A11yTracker::from_snapshot(&snapshot);
+            let state = app.state();
+            let snapshot = Published {
+                text: Arc::new(AccessibleText::new(state.index().text_buffer())),
+                anchor: state.selection().anchor.offset,
+                active: state.selection().head.offset,
+                focused: app.is_focused(),
+                viewport: VisibleText::capture(state),
+                origin: self.origin,
+                value_listeners: 0,
+            };
+            let mut tracker = A11yTracker::default();
+            tracker.update(false, snapshot.anchor, snapshot.active, snapshot.focused);
             let shared: Shared = Arc::new(Mutex::new(snapshot));
             let element: IRawElementProviderSimple = DocumentProvider {
                 shared: shared.clone(),
@@ -169,8 +212,8 @@ impl A11yHost {
     /// Publish the app state after one event and return what to announce.
     ///
     /// A no-op until a client has asked for the provider (`None`). The
-    /// document text is materialized only when the revision changed; the
-    /// selection and focus fields are read from the live editor state.
+    /// document uses a copy-on-write snapshot. A selection or scroll change
+    /// updates just the visible rows and the caret metadata.
     ///
     /// This performs no COM or UIA call: the caller runs
     /// [`A11yNotification::raise`] **after** it has dropped its borrow of the
@@ -190,27 +233,28 @@ impl A11yHost {
             selection.head.offset,
             focused,
         );
-        if changes.is_empty() {
-            return None;
-        }
-        // Materialize the text once; the variants are built before the
-        // snapshot is replaced (the value event needs the old text too).
-        let text = if text_changed { Some(app.text()) } else { None };
-        let value = text.as_ref().map(|new| {
-            let old = lock(&bridge.shared).text.clone();
-            (variant_bstr(&old), variant_bstr(new))
-        });
-        {
+        // Scrolling and reflow can change visible ranges even if the
+        // document, selection and focus did not change.
+        let viewport = VisibleText::capture(app.state());
+        let value = {
             let mut snapshot = lock(&bridge.shared);
-            if let Some(text) = text {
-                snapshot.text = text;
-                bridge.revision = revision;
-                bridge.generation = generation;
+            snapshot.viewport = viewport;
+            if changes.is_empty() {
+                return None;
             }
             snapshot.anchor = selection.anchor.offset;
             snapshot.active = selection.head.offset;
             snapshot.focused = focused;
-        }
+            if text_changed {
+                bridge.revision = revision;
+                bridge.generation = generation;
+                let next = Arc::new(AccessibleText::new(app.state().index().text_buffer()));
+                let old = std::mem::replace(&mut snapshot.text, next.clone());
+                (snapshot.value_listeners > 0).then_some((old, next))
+            } else {
+                None
+            }
+        };
         Some(A11yNotification {
             element: bridge.element.clone(),
             changes,
@@ -231,7 +275,7 @@ pub struct A11yNotification {
     /// The new keyboard-focus state when it changed.
     focused: bool,
     /// The Value property's text before and after when the document changed.
-    value: Option<(VARIANT, VARIANT)>,
+    value: Option<(Arc<AccessibleText>, Arc<AccessibleText>)>,
 }
 
 impl A11yNotification {
@@ -243,6 +287,9 @@ impl A11yNotification {
         // SAFETY: the element is a live COM object owned by the bridge; the
         // calls only enqueue notifications.
         unsafe {
+            if !UiaClientsAreListening().as_bool() {
+                return;
+            }
             if self.changes.focus {
                 if self.focused {
                     let _ =
@@ -265,11 +312,15 @@ impl A11yNotification {
                 let _ =
                     UiaRaiseAutomationEvent(&self.element, UIA_Text_TextSelectionChangedEventId);
             }
-            if let Some((old, new)) = self.value {
+            if self.changes.text {
                 let _ = UiaRaiseAutomationEvent(&self.element, UIA_Text_TextChangedEventId);
-                // Both the Text and the Value pattern are exposed: the
-                // TextChanged event and the Value property-changed event are
-                // equivalent and both required.
+            }
+            if let Some((old, new)) = self.value {
+                // A full before/after Value pair is needed only for a
+                // client subscribed to that property. TextPattern clients
+                // can read a single range without flattening either rope.
+                let mut old = variant_bstr(old.as_str());
+                let mut new = variant_bstr(new.as_str());
                 let _ = UiaRaiseAutomationPropertyChangedEvent(
                     &self.element,
                     UIA_ValueValuePropertyId,
@@ -278,8 +329,6 @@ impl A11yNotification {
                 );
                 // The variants own BSTRs that Rust never drops: free them now
                 // that UIA has copied them.
-                let mut old = old;
-                let mut new = new;
                 let _ = VariantClear(&mut old);
                 let _ = VariantClear(&mut new);
             }
@@ -297,6 +346,7 @@ impl A11yNotification {
 /// object.
 #[implement(
     IRawElementProviderSimple,
+    IRawElementProviderAdviseEvents,
     IValueProvider,
     ITextProvider,
     ITextProvider2
@@ -317,6 +367,53 @@ fn range(
         element,
     }
     .into()
+}
+
+// UIA supplies a vector of property IDs or an unfiltered request.
+// On an unfamiliar filter conservatively retain Value notifications.
+fn wants_value(event: UIA_EVENT_ID, ids: *const SAFEARRAY) -> bool {
+    if event != UIA_AutomationPropertyChangedEventId {
+        return false;
+    }
+    // SAFETY: UIA owns the array for this call. Only read 1D VT_I4
+    // elements, each into a properly sized i32.
+    unsafe {
+        if ids.is_null()
+            || SafeArrayGetDim(ids) != 1
+            || SafeArrayGetVartype(ids).ok() != Some(VT_I4)
+        {
+            return true;
+        }
+        let (Ok(first), Ok(last)) = (SafeArrayGetLBound(ids, 1), SafeArrayGetUBound(ids, 1)) else {
+            return true;
+        };
+        if last < first {
+            return true;
+        }
+        (first..=last).any(|i| {
+            let mut id = 0i32;
+            SafeArrayGetElement(ids, &i, (&mut id as *mut i32).cast()).is_err()
+                || id == UIA_ValueValuePropertyId.0
+        })
+    }
+}
+
+impl IRawElementProviderAdviseEvents_Impl for DocumentProvider_Impl {
+    fn AdviseEventAdded(&self, event: UIA_EVENT_ID, ids: *const SAFEARRAY) -> Result<()> {
+        if wants_value(event, ids) {
+            let mut data = lock(&self.get_impl().shared);
+            data.value_listeners = data.value_listeners.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    fn AdviseEventRemoved(&self, event: UIA_EVENT_ID, ids: *const SAFEARRAY) -> Result<()> {
+        if wants_value(event, ids) {
+            let mut data = lock(&self.get_impl().shared);
+            data.value_listeners = data.value_listeners.saturating_sub(1);
+        }
+        Ok(())
+    }
 }
 
 impl IRawElementProviderSimple_Impl for DocumentProvider_Impl {
@@ -381,8 +478,8 @@ impl ITextProvider_Impl for DocumentProvider_Impl {
             // caret is separately available from GetCaretRange).
             let selected = snapshot.range();
             TextSpan::new(
-                byte_to_utf16(&snapshot.text, selected.start),
-                byte_to_utf16(&snapshot.text, selected.end),
+                snapshot.text.utf16(selected.start),
+                snapshot.text.utf16(selected.end),
             )
         };
         let element = self.to_interface::<IRawElementProviderSimple>();
@@ -393,7 +490,11 @@ impl ITextProvider_Impl for DocumentProvider_Impl {
         let shared = &self.get_impl().shared;
         let span = {
             let snapshot = lock(shared);
-            TextSpan::document(&snapshot.text)
+            let bytes = snapshot.viewport.visible();
+            TextSpan::new(
+                snapshot.text.utf16(bytes.start),
+                snapshot.text.utf16(bytes.end),
+            )
         };
         let element = self.to_interface::<IRawElementProviderSimple>();
         range_array(vec![range(shared, element, span)])
@@ -407,16 +508,26 @@ impl ITextProvider_Impl for DocumentProvider_Impl {
         Err(Error::empty())
     }
 
-    fn RangeFromPoint(&self, _point: &UiaPoint) -> Result<ITextRangeProvider> {
-        // No point-to-offset mapping is published yet: null with S_OK.
-        Err(Error::empty())
+    fn RangeFromPoint(&self, point: &UiaPoint) -> Result<ITextRangeProvider> {
+        let shared = &self.get_impl().shared;
+        let at = {
+            let snapshot = lock(shared);
+            let (x, y) = snapshot.origin;
+            let byte = snapshot.viewport.hit(
+                (point.x - f64::from(x)) as f32,
+                (point.y - f64::from(y)) as f32,
+            );
+            snapshot.text.utf16(byte)
+        };
+        let element = self.to_interface::<IRawElementProviderSimple>();
+        Ok(range(shared, element, TextSpan::new(at, at)))
     }
 
     fn DocumentRange(&self) -> Result<ITextRangeProvider> {
         let shared = &self.get_impl().shared;
         let span = {
             let snapshot = lock(shared);
-            TextSpan::document(&snapshot.text)
+            snapshot.text.document()
         };
         let element = self.to_interface::<IRawElementProviderSimple>();
         Ok(range(shared, element, span))
@@ -440,7 +551,7 @@ impl ITextProvider2_Impl for DocumentProvider_Impl {
         let shared = &self.get_impl().shared;
         let (span, focused) = {
             let snapshot = lock(shared);
-            let caret = byte_to_utf16(&snapshot.text, snapshot.active);
+            let caret = snapshot.text.utf16(snapshot.active);
             (TextSpan::new(caret, caret), snapshot.focused)
         };
         if !isactive.is_null() {
@@ -462,8 +573,8 @@ impl IValueProvider_Impl for DocumentProvider_Impl {
     }
 
     fn Value(&self) -> Result<BSTR> {
-        let snapshot = lock(&self.get_impl().shared);
-        Ok(BSTR::from(snapshot.text.as_str()))
+        let text = lock(&self.get_impl().shared).text.clone();
+        Ok(BSTR::from(text.as_str()))
     }
 
     fn IsReadOnly(&self) -> Result<BOOL> {
@@ -540,9 +651,9 @@ impl ITextRangeProvider_Impl for TextRange_Impl {
 
     fn ExpandToEnclosingUnit(&self, unit: TextUnit) -> Result<()> {
         let range = self.get_impl();
-        let snapshot = lock(&range.shared);
+        let text = lock(&range.shared).text.clone();
         let mut span = range.span();
-        span.expand_to_unit(&snapshot.text, unit_kind(unit));
+        span.expand_to_unit(text.as_str(), unit_kind(unit));
         range.set_span(span);
         Ok(())
     }
@@ -566,9 +677,9 @@ impl ITextRangeProvider_Impl for TextRange_Impl {
         let range = self.get_impl();
         let needle = text.to_string();
         let found = {
-            let snapshot = lock(&range.shared);
+            let text = lock(&range.shared).text.clone();
             find_text(
-                &snapshot.text,
+                text.as_str(),
                 range.span(),
                 &needle,
                 backward.as_bool(),
@@ -606,8 +717,36 @@ impl ITextRangeProvider_Impl for TextRange_Impl {
     }
 
     fn GetBoundingRectangles(&self) -> Result<*mut SAFEARRAY> {
-        // Screen rectangles are not published yet: a valid empty array.
-        empty_array(VT_R8)
+        let range = self.get_impl();
+        let (rectangles, (x, y)) = {
+            let snapshot = lock(&range.shared);
+            let bytes = snapshot.text.bytes(range.span());
+            (snapshot.viewport.rectangles(bytes), snapshot.origin)
+        };
+        // SAFETY: each VT_R8 element is initialized from a live f64 and the
+        // newly allocated array is destroyed on every failed insertion.
+        unsafe {
+            let array = SafeArrayCreateVector(VT_R8, 0, (rectangles.len() * 4) as u32);
+            if array.is_null() {
+                return Err(Error::from_hresult(E_OUTOFMEMORY));
+            }
+            for (i, r) in rectangles.iter().enumerate() {
+                let values = [
+                    f64::from(r.x) + f64::from(x),
+                    f64::from(r.y) + f64::from(y),
+                    f64::from(r.width),
+                    f64::from(r.height),
+                ];
+                for (j, value) in values.iter().enumerate() {
+                    let pos = (4 * i + j) as i32;
+                    if let Err(e) = SafeArrayPutElement(array, &pos, (value as *const f64).cast()) {
+                        let _ = SafeArrayDestroy(array);
+                        return Err(e);
+                    }
+                }
+            }
+            Ok(array)
+        }
     }
 
     fn GetEnclosingElement(&self) -> Result<IRawElementProviderSimple> {
@@ -616,15 +755,15 @@ impl ITextRangeProvider_Impl for TextRange_Impl {
 
     fn GetText(&self, maxlength: i32) -> Result<BSTR> {
         let range = self.get_impl();
-        let snapshot = lock(&range.shared);
-        Ok(BSTR::from(range.span().text(&snapshot.text, maxlength)))
+        let text = lock(&range.shared).text.clone();
+        Ok(BSTR::from(text.read(range.span(), maxlength).as_str()))
     }
 
     fn Move(&self, unit: TextUnit, count: i32) -> Result<i32> {
         let range = self.get_impl();
-        let snapshot = lock(&range.shared);
+        let text = lock(&range.shared).text.clone();
         let mut span = range.span();
-        let moved = span.move_by_unit(&snapshot.text, unit_kind(unit), count);
+        let moved = span.move_by_unit(text.as_str(), unit_kind(unit), count);
         range.set_span(span);
         Ok(moved)
     }
@@ -636,10 +775,10 @@ impl ITextRangeProvider_Impl for TextRange_Impl {
         count: i32,
     ) -> Result<i32> {
         let range = self.get_impl();
-        let snapshot = lock(&range.shared);
+        let text = lock(&range.shared).text.clone();
         let mut span = range.span();
         let moved = span.move_endpoint_by_unit(
-            &snapshot.text,
+            text.as_str(),
             endpoint_kind(endpoint),
             unit_kind(unit),
             count,
@@ -858,11 +997,12 @@ mod tests {
 
     /// A provider over `text` with the selection `anchor..active`.
     fn provider(text: &str, anchor: usize, active: usize) -> IRawElementProviderSimple {
-        let shared = Arc::new(Mutex::new(A11ySnapshot {
-            text: text.into(),
+        let shared = Arc::new(Mutex::new(Published {
+            text: Arc::new(AccessibleText::new(&text.into())),
             anchor,
             active,
             focused: true,
+            ..Published::default()
         }));
         DocumentProvider { shared }.into()
     }
@@ -936,11 +1076,12 @@ mod tests {
     #[test]
     fn ranges_read_compare_and_move() {
         let _com = Com::new();
-        let shared = Arc::new(Mutex::new(A11ySnapshot {
-            text: "hello world".into(),
+        let shared = Arc::new(Mutex::new(Published {
+            text: Arc::new(AccessibleText::new(&"hello world".into())),
             anchor: 0,
             active: 0,
             focused: true,
+            ..Published::default()
         }));
         let element = provider("hello world", 0, 0);
         let range = super::range(&shared, element.clone(), TextSpan::new(6, 11));
@@ -998,8 +1139,8 @@ mod tests {
     #[test]
     fn ranges_from_different_providers_compare_by_offsets() {
         let _com = Com::new();
-        let shared_a = Arc::new(Mutex::new(A11ySnapshot::default()));
-        let shared_b = Arc::new(Mutex::new(A11ySnapshot::default()));
+        let shared_a = Arc::new(Mutex::new(Published::default()));
+        let shared_b = Arc::new(Mutex::new(Published::default()));
         let a = super::range(&shared_a, provider("", 0, 0), TextSpan::new(2, 4));
         let b = super::range(&shared_b, provider("", 0, 0), TextSpan::new(6, 8));
         // SAFETY: both ranges are live COM objects (COM initialized above).
@@ -1071,6 +1212,71 @@ mod tests {
     }
 
     #[test]
+    fn screen_geometry_and_value_subscriptions_follow_the_live_document() {
+        let _com = Com::new();
+        let mut app = App::from_text(
+            MockMetrics::monospace(),
+            &"한🙂A\n\n".repeat(250),
+            400.,
+            128.,
+        );
+        let mut host = A11yHost::default();
+        host.set_origin(100, 200);
+        let element = host.root_provider(&app).unwrap();
+        let provider: ITextProvider = element.cast().unwrap();
+        let events: IRawElementProviderAdviseEvents = element.cast().unwrap();
+        let shared = host.bridge.as_ref().unwrap().shared.clone();
+        // SAFETY: COM is initialized on this thread, the providers and
+        // returned arrays remain live until their last read.
+        unsafe {
+            let doc = provider.DocumentRange().unwrap();
+            let bounds = doc.GetBoundingRectangles().unwrap();
+            let count = SafeArrayGetUBound(bounds, 1).unwrap() + 1;
+            assert!(count > 0 && count % 4 == 0 && count < 250 * 4);
+            let mut xy = [0f64; 2];
+            for (i, value) in xy.iter_mut().enumerate() {
+                SafeArrayGetElement(bounds, &(i as i32), (value as *mut f64).cast()).unwrap();
+            }
+            SafeArrayDestroy(bounds).unwrap();
+            assert!(xy[0] >= 100. && xy[1] >= 200.);
+            let at = provider
+                .RangeFromPoint(UiaPoint {
+                    x: xy[0],
+                    y: xy[1] + 1.,
+                })
+                .unwrap();
+            assert_eq!(
+                at.CompareEndpoints(
+                    TextPatternRangeEndpoint_Start,
+                    &doc,
+                    TextPatternRangeEndpoint_Start
+                )
+                .unwrap(),
+                0
+            );
+            assert_eq!(doc.GetText(2).unwrap().to_string(), "한🙂");
+            assert!(!lock(&shared).text.is_materialized());
+            events
+                .AdviseEventAdded(UIA_AutomationPropertyChangedEventId, std::ptr::null())
+                .unwrap();
+            app.handle(Event::Text("!".into()));
+            let notification = host.publish(&app).unwrap();
+            let (old, new) = notification.value.unwrap();
+            assert_eq!(old.read(TextSpan::new(0, 1), -1), "한");
+            assert_eq!(new.read(TextSpan::new(0, 1), -1), "!");
+            events
+                .AdviseEventRemoved(UIA_AutomationPropertyChangedEventId, std::ptr::null())
+                .unwrap();
+            app.handle(Event::Text("?".into()));
+            assert!(host.publish(&app).unwrap().value.is_none());
+            app.state_mut().scroll_to(f32::INFINITY);
+            assert!(host.publish(&app).is_none());
+            assert!(lock(&shared).viewport.visible().start > 0);
+            assert!(!lock(&shared).text.is_materialized());
+        }
+    }
+
+    #[test]
     fn publishing_reports_changes_without_delivering_them() {
         let _com = Com::new();
         let mut app = App::from_text(MockMetrics::monospace(), "hello", 400.0, 240.0);
@@ -1091,7 +1297,9 @@ mod tests {
         let notification = host.publish(&app).expect("the edit is published");
         assert!(notification.changes.text);
         let shared = &host.bridge.as_ref().unwrap().shared;
-        assert_eq!(lock(shared).text, "hello!");
+        assert!(notification.value.is_none());
+        assert!(!lock(shared).text.is_materialized());
+        assert_eq!(lock(shared).text.as_str(), "hello!");
         // Delivering it is a separate step (A11yNotification::raise), never
         // part of publish - the test cannot raise here: the provider is not
         // connected to the UIA core in a unit test.

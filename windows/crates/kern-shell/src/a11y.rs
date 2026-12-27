@@ -15,6 +15,9 @@
 //! Everything here is pure and tested on every host; the COM provider
 //! ([`crate::uia`], Windows only) is a thin layer over it.
 
+#[cfg(any(windows, test))]
+pub(crate) mod visible;
+
 use std::ops::Range;
 
 use kern_view::TextMetrics;

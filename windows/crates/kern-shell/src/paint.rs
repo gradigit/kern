@@ -613,6 +613,56 @@ pub struct PaintPlan {
     pub sheet: Option<SheetPaint>,
 }
 
+/// How much of the retained back buffer to redraw. A changed line includes
+/// its neighbors at pixel boundaries, and the status bar is always refreshed
+/// on a partial redraw. A resize, an overlay or a geometry change invalidates
+/// the whole buffer.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Redraw {
+    Full,
+    Band(i32, i32),
+    Reuse,
+}
+
+#[cfg(any(windows, test))]
+impl PaintPlan {
+    pub(crate) fn redraw_from(&self, old: &Self) -> Redraw {
+        if self.width != old.width
+            || self.height != old.height
+            || self.palette != old.palette
+            || self.find.is_some()
+            || old.find.is_some()
+            || self.overlay.is_some()
+            || old.overlay.is_some()
+            || self.sheet.is_some()
+            || old.sheet.is_some()
+            || self.status.as_ref().map(|s| s.rect) != old.status.as_ref().map(|s| s.rect)
+            || self.lines.len() != old.lines.len()
+        {
+            return Redraw::Full;
+        }
+        let mut first = i32::MAX;
+        let mut last = i32::MIN;
+        for (line, previous) in self.lines.iter().zip(&old.lines) {
+            if line.y != previous.y || line.height != previous.height {
+                return Redraw::Full;
+            }
+            if line != previous {
+                first = first.min(line.y.floor() as i32);
+                last = last.max((line.y + line.height).ceil() as i32);
+            }
+        }
+        if first < last {
+            Redraw::Band(first.max(0), last)
+        } else if self.status != old.status {
+            Redraw::Band(0, 0)
+        } else {
+            Redraw::Reuse
+        }
+    }
+}
+
 impl PaintPlan {
     /// The caret rectangle of the frame, if it is visible.
     pub fn caret(&self) -> Option<Rect> {
@@ -682,6 +732,33 @@ pub fn guarded_height(height: i32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn damage_covers_old_and_new_caret_and_rejects_stale_frames() {
+        use kern_view::MockMetrics;
+        let mut app = crate::App::from_text(
+            MockMetrics::monospace(),
+            "one\n\ntwo\n\nthree\n\nfour",
+            520.,
+            400.,
+        );
+        app.handle(crate::Event::Focus(true));
+        let before = app.paint_plan();
+        assert_eq!(before.redraw_from(&before), Redraw::Reuse);
+        let mut next = before.clone();
+        next.lines[2].caret = next.lines[0].caret.take();
+        assert_eq!(
+            next.redraw_from(&before),
+            Redraw::Band(0, (next.lines[2].y + next.lines[2].height).ceil() as i32)
+        );
+        next.lines[0].y -= 1.;
+        assert_eq!(next.redraw_from(&before), Redraw::Full);
+        let mut status = before.clone();
+        status.status.as_mut().unwrap().items.clear();
+        assert_eq!(status.redraw_from(&before), Redraw::Band(0, 0));
+        app.handle(crate::Event::FindOpen);
+        assert_eq!(app.paint_plan().redraw_from(&before), Redraw::Full);
+    }
 
     #[test]
     fn from_set_maps_every_style_bit() {

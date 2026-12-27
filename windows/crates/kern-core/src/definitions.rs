@@ -151,15 +151,7 @@ impl DefinitionMap {
     /// (a Python type annotation, a slice expression) therefore does not
     /// trigger a whole-document parse.
     pub fn from_index(index: &BlockIndex) -> Self {
-        let has_candidate = index.blocks().iter().any(|block| {
-            block.has_definition_marker()
-                && matches!(
-                    block.leaf,
-                    crate::block_index::BlockKind::Paragraph
-                        | crate::block_index::BlockKind::ReferenceDefinition
-                )
-        });
-        if !has_candidate {
+        if !index.has_definition_candidates() {
             return Self::new();
         }
         let text = index.text_buffer().to_string();

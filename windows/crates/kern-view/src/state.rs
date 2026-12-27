@@ -9,7 +9,7 @@ use kern_core::{
     LinkTarget, Reveal,
 };
 use kern_layout::{
-    text_advance, LayoutEngine, LayoutView, LineStops, MockMetrics, Point, Rect, TextMetrics,
+    text_advance, EditorLayout, LayoutView, LineStops, MockMetrics, Point, Rect, TextMetrics,
     Viewport,
 };
 
@@ -30,15 +30,15 @@ use crate::paragraphs::EmptyRows;
 ///
 /// # Layout synchronization
 ///
-/// The layout is reveal-aware: the incremental [`LayoutEngine`] is synced with
+/// The layout is reveal-aware: the incremental [`EditorLayout`] is synced with
 /// [`Reveal::caret`] at the caret, so the markers on the caret's line are
 /// visible and its height accounts for them. After every command the engine is
 /// synced when the document changed or the caret offset changed - inline
 /// markers reveal per node range, so even two offsets on one line can
 /// decorate differently - and only the affected blocks are measured again. A
-/// command that does not move the caret (scrolling, viewport resize) does no
-/// layout work; a width or readable-width change rewraps every block but
-/// reuses their display maps.
+/// small document keeps every display map. Large rich documents measure
+/// the viewport and its neighbors on demand and retain compact prefix sums
+/// when a map is evicted. Scroll anchoring keeps the same text in view.
 ///
 /// The engine decorates with a [`DefinitionMap`] retained across edits: after
 /// every primitive edit the map is rebased by the edit envelope
@@ -81,7 +81,7 @@ use crate::paragraphs::EmptyRows;
 #[derive(Debug)]
 pub struct EditorState<M: TextMetrics = MockMetrics> {
     index: BlockIndex,
-    engine: LayoutEngine<M>,
+    engine: EditorLayout<M>,
     width: f32,
     /// The readable column width, if one is set: the layout centers a column
     /// of this width inside [`width`](Self::width).
@@ -218,12 +218,12 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let caret = Caret::before(index.blocks().first().map_or(0, |block| {
             index.text_buffer().char_to_byte(block.range.start)
         }));
-        let mut engine = LayoutEngine::new_with_inset(&index, width, metrics, inset);
+        let mut engine = EditorLayout::new_with_inset(&index, width, metrics, inset);
         // The engine builds the definition map only when the document can hold
         // one (a `]:` marker exists); an empty map is provably correct
         // otherwise, so the view never forces the parse the engine skipped.
         let definitions = index.cached_definitions().cloned().unwrap_or_default();
-        // `LayoutEngine::new` lays out unrevealed; reveal the initial caret.
+        // `EditorLayout::new` lays out unrevealed; reveal the initial caret.
         engine.sync_with_definitions(&index, width, Reveal::caret(caret.offset), &definitions);
         let revealed_caret = caret.offset;
         let mut state = Self {
@@ -248,7 +248,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             composition: None,
             link_cache: RefCell::new(None),
         };
+        state.prepare_selection();
         state.sync_empty_rows();
+        state.prepare_viewport();
         state
     }
 
@@ -261,7 +263,13 @@ impl<M: TextMetrics + Clone> EditorState<M> {
 
     /// The current layout (revealed at the caret).
     pub fn layout(&self) -> LayoutView<'_, M> {
-        self.engine.layout()
+        self.engine.layout(&self.index)
+    }
+
+    /// Blocks with live display maps and wrapped geometry. A large document
+    /// also has a compact prefix summary for every offscreen block.
+    pub fn resident_blocks(&self) -> usize {
+        self.engine.resident_blocks()
     }
 
     /// The metrics the layout was measured with.
@@ -362,7 +370,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             return String::new();
         }
         let mut out = String::new();
-        let layout = self.engine.layout();
+        let layout = self.layout();
         let first = layout.block_at_source(range.start).unwrap_or(0);
         let mut cursor = range.start;
         let preserve_gap = |out: &mut String, cursor: usize, end: usize| {
@@ -449,7 +457,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             return None;
         }
         let anchor = composition.range.start.min(self.doc_end());
-        let layout = self.engine.layout();
+        let layout = self.layout();
         let (line, x) = if self.blank.is_some() && anchor == self.caret.offset {
             (layout.line_count(), self.inset)
         } else if layout.line_count() == 0 {
@@ -540,6 +548,53 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         self.rect_of(self.caret)
     }
 
+    fn prepare_selection(&mut self) {
+        self.engine.prepare_position(&self.index, self.caret.offset);
+        if self.selection.anchor.offset != self.caret.offset {
+            self.engine
+                .prepare_position(&self.index, self.selection.anchor.offset);
+        }
+    }
+
+    /// Refine estimates before publishing any geometry to the shell. Preserve
+    /// the reading position even when measuring a page above it. A jump to
+    /// the end keeps the bottom edge pinned across the change in total height.
+    fn prepare_viewport(&mut self) {
+        if !self.engine.is_windowed() {
+            return;
+        }
+        let pinned = self.scroll > 0.0 && self.scroll >= self.max_scroll();
+        let top = self.project_y(self.scroll).0;
+        self.scroll += self.engine.prepare_viewport(
+            &self.index,
+            top,
+            self.viewport_height,
+            self.caret.offset,
+            self.selection.anchor.offset,
+        );
+        if pinned {
+            self.scroll = self.max_scroll();
+        }
+        self.clamp_scroll();
+        // A very tall image near EOF can move the bottom by many pages.
+        // Prepare at the final clamped offset as well in that case.
+        let top_after = self.project_y(self.scroll).0;
+        if (top_after - top).abs() > self.viewport_height {
+            self.scroll += self.engine.prepare_viewport(
+                &self.index,
+                top_after,
+                self.viewport_height,
+                self.caret.offset,
+                self.selection.anchor.offset,
+            );
+            if pinned {
+                self.scroll = self.max_scroll();
+            }
+            self.clamp_scroll();
+        }
+        self.blank = self.blank_paragraph();
+    }
+
     fn sync_empty_rows(&mut self) {
         self.empty_rows
             .sync(&self.index, self.engine.metrics().document_layout());
@@ -559,7 +614,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     fn blank_paragraph(&self) -> Option<BlankParagraph> {
         let (row, block) = self.empty_rows.at_source(&self.index, self.caret.offset)?;
         let (step, baseline) = self.paragraph_geometry();
-        let (origin, next) = self.engine.layout().block_origin(block);
+        let (origin, next) = self.layout().block_origin(block);
         let top = origin + step * row as f32;
         let y = top + baseline - self.metrics().ascent();
         Some(BlankParagraph {
@@ -576,17 +631,13 @@ impl<M: TextMetrics + Clone> EditorState<M> {
 
     /// Document origin of a real layout line, including empty paragraphs.
     pub fn line_y(&self, y: f32) -> f32 {
-        let rows = self.empty_rows.before_y(&self.engine.layout(), y);
+        let rows = self.empty_rows.before_y(&self.layout(), y);
         y + rows as f32 * self.paragraph_geometry().0
     }
 
     fn project_y(&self, y: f32) -> (f32, Option<usize>) {
-        self.empty_rows.at_y(
-            &self.index,
-            &self.engine.layout(),
-            self.paragraph_geometry().0,
-            y,
-        )
+        self.empty_rows
+            .at_y(&self.index, &self.layout(), self.paragraph_geometry().0, y)
     }
 
     /// Document y to layout y, or None inside an empty paragraph.
@@ -607,7 +658,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
 
     /// The visible viewport at the current scroll offset.
     pub fn viewport(&self) -> Viewport {
-        let layout = self.engine.layout();
+        let layout = self.layout();
         if self.empty_rows.count() == 0 {
             return layout.viewport(self.scroll, self.viewport_height);
         }
@@ -626,7 +677,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// text-run widths, find spans and composition geometry from the layout's
     /// own shaped clusters instead of re-measuring per char.
     pub fn line_stops(&self, line: usize) -> Option<LineStops> {
-        self.engine.layout().line_stops(line)
+        self.layout().line_stops(line)
     }
 
     /// The block containing `source`, clamped like the layout: offsets in a
@@ -688,6 +739,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// Place the caret (collapsing the selection), normalized to a legal
     /// caret position.
     pub fn set_caret(&mut self, caret: Caret) {
+        self.engine.prepare_position(&self.index, caret.offset);
         let caret = self.normalize_caret(caret);
         self.caret = caret;
         self.selection = Selection::caret(caret);
@@ -703,6 +755,10 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// layout: moving the caret can turn a revealed widget back into an atomic
     /// one, which can leave the other end inside it (F-AR-005).
     pub fn set_selection(&mut self, selection: Selection) {
+        self.engine
+            .prepare_position(&self.index, selection.head.offset);
+        self.engine
+            .prepare_position(&self.index, selection.anchor.offset);
         self.caret = self.normalize_caret(selection.head);
         self.selection = Selection::new(selection.anchor, self.caret);
         self.desired_x = None;
@@ -742,7 +798,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             Some((line.source.start, top - line.y))
         });
         self.index = self.index.reindexed(source);
-        self.engine = LayoutEngine::new_with_inset(
+        self.engine = EditorLayout::new_with_inset(
             &self.index,
             self.width,
             self.metrics().clone(),
@@ -759,6 +815,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         self.rebuild_layout(&mut EditOutcome::default());
         self.set_selection(self.selection_with_atomic_anchor(selection));
         if let Some((offset, dy)) = anchor {
+            self.engine.prepare_position(&self.index, offset);
             let layout = self.layout();
             if let Some(line) = layout.line_at_source(offset).and_then(|i| layout.line(i)) {
                 self.scroll = self.line_y(line.y) + dy.min(line.height);
@@ -768,6 +825,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 }
             }
         }
+        self.prepare_viewport();
         EditOutcome {
             layout_rebuilt: true,
             viewport_changed: scroll != self.scroll,
@@ -876,6 +934,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         }
         let scroll_before = self.scroll;
         self.follow_caret();
+        self.prepare_viewport();
         if self.scroll != scroll_before {
             outcome.viewport_changed = true;
         }
@@ -945,6 +1004,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 outcome.selection_changed = true;
             }
             Command::ToggleTask(offset) => {
+                self.engine.prepare_position(&self.index, offset);
                 let layout = self.layout();
                 let task = layout
                     .block_at_source(offset)
@@ -1078,6 +1138,11 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         if follow && self.follow_caret() {
             outcome.viewport_changed = true;
         }
+        if outcome.needs_repaint() || outcome.document_changed {
+            let before = self.scroll;
+            self.prepare_viewport();
+            outcome.viewport_changed |= before != self.scroll;
+        }
         outcome
     }
 
@@ -1092,6 +1157,12 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// rebuilds it from the index.
     fn note_edit(&mut self) {
         if self.index.is_source() || !self.definitions_valid {
+            return;
+        }
+        if !self.index.has_definition_candidates() {
+            if !self.definitions.is_empty() {
+                self.definitions = DefinitionMap::new();
+            }
             return;
         }
         let Some(edit) = self.index.last_edit() else {
@@ -1134,6 +1205,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         }
         self.revealed_caret = self.caret.offset;
         self.layout_dirty = false;
+        self.prepare_selection();
         self.sync_empty_rows();
         self.clamp_scroll();
         if self.scroll != scroll_before {
@@ -1179,6 +1251,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let mut outcome = EditOutcome::default();
         self.sync_layout(&mut outcome);
         self.follow_caret();
+        self.prepare_viewport();
     }
 
     /// A selection made in source view can start inside an image, formula
@@ -1275,7 +1348,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// The block whose source range contains `source`, clamped to the nearest
     /// block (see [`Layout`](kern_layout::Layout::block_at_source)).
     fn block_containing(&self, source: usize) -> Option<usize> {
-        self.engine.layout().block_at_source(source)
+        self.layout().block_at_source(source)
     }
 
     /// The index block containing `source`, clamped like the layout.
@@ -1302,10 +1375,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
 
     /// Start of the block after `block`, if any.
     fn next_block_start(&self, block: usize) -> Option<usize> {
-        self.engine
-            .layout()
-            .block(block + 1)
-            .map(|next| next.source.start)
+        self.layout().block(block + 1).map(|next| next.source.start)
     }
 
     /// The last caret stop strictly inside `block`'s display.
@@ -1315,7 +1385,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// layout assigns a shared boundary to the later block), so the move has
     /// to stop one caret position earlier.
     fn last_stop_before(&self, block: usize) -> Caret {
-        let layout = self.engine.layout();
+        let layout = self.layout();
         let Some(map) = layout.block_display_map(block) else {
             let start = layout
                 .block_source_range(block)
@@ -1346,7 +1416,6 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             return Some(blank.caret);
         }
         let mut rect = self
-            .engine
             .layout()
             .caret_rect_with(caret.offset, caret.affinity)?;
         rect.y = self.line_y(rect.y);
@@ -1361,7 +1430,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// from [`LayoutView::caret_rect_with`].
     fn painted_line(&self, caret: Caret) -> Option<usize> {
         let rect = self.rect_of(caret)?;
-        self.engine.layout().line_at_y(self.layout_y(rect.y)?)
+        self.layout().line_at_y(self.layout_y(rect.y)?)
     }
 
     /// The caret at `source` with the affinity that paints on `line`,
@@ -1457,7 +1526,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let Some(block) = self.block_containing(offset) else {
             return Caret::new(offset, caret.affinity);
         };
-        let layout = self.engine.layout();
+        let layout = self.layout();
         let Some(range) = layout.block_source_range(block) else {
             return Caret::new(offset, caret.affinity);
         };
@@ -1610,7 +1679,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let Some(block) = self.block_containing(caret.offset) else {
             return Caret::new(end, Affinity::Before);
         };
-        let Some(range) = self.engine.layout().block_source_range(block) else {
+        let Some(range) = self.layout().block_source_range(block) else {
             return Caret::new(end, Affinity::Before);
         };
         if caret.offset < range.start {
@@ -1623,7 +1692,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             );
         }
         if caret.offset == range.end {
-            if let Some(map) = self.engine.layout().block_display_map(block) {
+            if let Some(map) = self.layout().block_display_map(block) {
                 let after = map.display_to_source_with(map.display().end, Affinity::After);
                 if after > caret.offset {
                     return Caret::new(after, Affinity::After);
@@ -1634,7 +1703,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 Affinity::Before,
             );
         }
-        let layout = self.engine.layout();
+        let layout = self.layout();
         let Some(map) = layout.block_display_map(block) else {
             return Caret::new(range.end, Affinity::After);
         };
@@ -1668,7 +1737,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let Some(block) = self.block_containing(caret.offset) else {
             return Caret::new(0, Affinity::Before);
         };
-        let Some(range) = self.engine.layout().block_source_range(block) else {
+        let Some(range) = self.layout().block_source_range(block) else {
             return Caret::new(0, Affinity::Before);
         };
         if caret.offset > range.end {
@@ -1678,7 +1747,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             if block > 0 {
                 return self.last_stop_before(block - 1);
             }
-            if let Some(map) = self.engine.layout().block_display_map(block) {
+            if let Some(map) = self.layout().block_display_map(block) {
                 let before = map.display_to_source_with(map.display().start, Affinity::Before);
                 if before < caret.offset {
                     return Caret::new(before, Affinity::Before);
@@ -1686,7 +1755,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             }
             return Caret::new(0, Affinity::Before);
         }
-        let layout = self.engine.layout();
+        let layout = self.layout();
         let Some(map) = layout.block_display_map(block) else {
             return Caret::new(range.start, Affinity::Before);
         };
@@ -1738,7 +1807,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 return Caret::before(if down { self.doc_end() } else { 0 });
             };
             if self.empty_rows.count() > 0 {
-                let layout = self.engine.layout();
+                let layout = self.layout();
                 let top = self.line_y(layout.y_for_line(line_index));
                 let adjacent = if down {
                     top + (layout.y_for_line(line_index + 1) - layout.y_for_line(line_index)) + 0.5
@@ -1760,17 +1829,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         if target >= self.engine.line_count() {
             return Caret::after(self.doc_end());
         }
-        let line = self
-            .engine
-            .layout()
-            .line(target)
-            .expect("target line exists");
+        let line = self.layout().line(target).expect("target line exists");
         let point = Point::new(desired, line.y + line.height / 2.0);
-        let Some(source) = self
-            .engine
-            .layout()
-            .offset_at_point_with(point, Affinity::Before)
-        else {
+        let Some(source) = self.layout().offset_at_point_with(point, Affinity::Before) else {
             return caret;
         };
         self.caret_on_line(
@@ -1802,14 +1863,10 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             return Caret::before(offset);
         }
         let point = Point::new(desired, y + line_height / 2.0);
-        let Some(source) = self
-            .engine
-            .layout()
-            .offset_at_point_with(point, Affinity::Before)
-        else {
+        let Some(source) = self.layout().offset_at_point_with(point, Affinity::Before) else {
             return caret;
         };
-        let Some(line) = self.engine.layout().line_at_y(y) else {
+        let Some(line) = self.layout().line_at_y(y) else {
             return Caret::new(source, Affinity::Before);
         };
         self.caret_on_line(
@@ -1858,7 +1915,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// by source containment (the later line at a shared boundary).
     fn caret_at_source(&self, source: usize) -> Caret {
         let normalized = self.normalize_caret(Caret::before(source));
-        match self.engine.layout().line_at_source(normalized.offset) {
+        match self.layout().line_at_source(normalized.offset) {
             Some(line) => self.caret_on_line(normalized.offset, line, Affinity::After),
             None => normalized,
         }
@@ -1883,7 +1940,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             Affinity::Before
         };
         if hard {
-            let layout = self.engine.layout();
+            let layout = self.layout();
             let Some(line_index) = layout.line_at_source(caret.offset) else {
                 return Caret::before(fallback);
             };
@@ -1910,7 +1967,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let Some(painted) = self.painted_line(caret) else {
             return Caret::before(fallback);
         };
-        let layout = self.engine.layout();
+        let layout = self.layout();
         let line = layout.line(painted).expect("painted line exists");
         let Some(map) = layout.block_display_map(line.block) else {
             return Caret::before(fallback);
@@ -1946,6 +2003,21 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             return;
         }
 
+        // The user can scroll away from the caret, evicting its adjacent
+        // pages. A Page key still moves relative to the insertion point.
+        if self.engine.is_windowed() && matches!(motion, Motion::PageUp | Motion::PageDown) {
+            if let Some(rect) = self.caret_rect() {
+                let y = self.project_y(rect.y).0;
+                self.engine.prepare_viewport(
+                    &self.index,
+                    y,
+                    self.viewport_height,
+                    self.caret.offset,
+                    self.selection.anchor.offset,
+                );
+                self.blank = self.blank_paragraph();
+            }
+        }
         let previous = self.caret;
         let vertical = matches!(
             motion,
@@ -2125,7 +2197,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         if range.is_empty() {
             return Vec::new();
         }
-        let layout = self.engine.layout();
+        let layout = self.layout();
         let count = layout.line_count();
         let lines = lines.start.min(count)..lines.end.min(count);
         let mut out = Vec::new();
@@ -2490,7 +2562,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     fn unit_before(&self, offset: usize) -> Option<Range<usize>> {
         let probe = offset.checked_sub(1)?;
         let block = self.block_containing(probe)?;
-        let range = self.engine.layout().block_source_range(block)?;
+        let range = self.layout().block_source_range(block)?;
         if probe < range.start || probe >= range.end {
             return None;
         }
@@ -2515,7 +2587,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             return None;
         }
         let block = self.block_containing(offset)?;
-        let range = self.engine.layout().block_source_range(block)?;
+        let range = self.layout().block_source_range(block)?;
         if offset < range.start || offset >= range.end {
             return None;
         }
@@ -2688,10 +2760,10 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             self.replace_source(range, "", GroupKind::None, outcome);
             return;
         }
-        let Some(line_index) = self.engine.layout().line_at_source(self.caret.offset) else {
+        let Some(line_index) = self.layout().line_at_source(self.caret.offset) else {
             return;
         };
-        let line = self.engine.layout().line(line_index).expect("line exists");
+        let line = self.layout().line(line_index).expect("line exists");
         let range = self.next_char_range(line.content_source.end);
         if range.is_empty() {
             return;
@@ -2850,7 +2922,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             let Some(block) = self.block_containing(caret.offset) else {
                 continue;
             };
-            let layout = self.engine.layout();
+            let layout = self.layout();
             let Some(map) = layout.block_display_map(block) else {
                 continue;
             };
@@ -2899,12 +2971,8 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 self.index.blocks().len()
             ));
         }
-        for (position, (laid, _indexed)) in self
-            .engine
-            .layout()
-            .blocks()
-            .zip(self.index.blocks())
-            .enumerate()
+        for (position, (laid, _indexed)) in
+            self.layout().blocks().zip(self.index.blocks()).enumerate()
         {
             let expected = self
                 .index
@@ -2931,7 +2999,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             ));
         }
         if !self.layout_dirty {
-            let synced = self.engine.layout().inset();
+            let synced = self.layout().inset();
             if synced != self.inset {
                 out.push(format!(
                     "layout inset {synced} differs from state inset {}",

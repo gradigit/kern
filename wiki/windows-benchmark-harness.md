@@ -1,20 +1,24 @@
 ---
 type: reference
 title: Windows Benchmark Harness
-description: kern-bench v2 claim-safe harness with fixture hashing, environment capture, R-7 percentiles, a variance gate, noise-aware baseline regression, and a versioned JSON schema.
+description: Windows application startup, typing, scroll and view change measurements alongside the kern-bench library protocol.
 tags: [benchmarks, windows, rust, harness]
-timestamp: 2026-12-07
+timestamp: 2026-12-27
 status: verified
 ---
 # Windows Benchmark Harness
 
 `windows/crates/kern-bench` is the Windows-side measurement harness. KU-win-003 built v1 (JSON schema v2). [S1]
 
-## What it records
+## Timing the application
+
+The [PowerShell driver](../windows/scripts/measure-windows.ps1) copies a release build and a disposable fixture to a local volume. It launches each process with a private profile and can alternate two executables with `-Control`. It records file and binary hashes, environment, actual renderer and DPI alongside per-run samples in `windows/target/perf`. In WSL use the shared GPU queue. The [message loop](../windows/scripts/measure-windows.cs) times launch through first redraw, then input through synchronous repaint. It checks dirty state, undo, both view switches and shutdown. Display composition, scanout and hardware input are outside those intervals. The driver uses nearest-rank percentiles per launch. Retain raw samples and follow the [claim requirements](../windows/benchmarks/CLAIMS-TEMPLATE.md) before drawing comparisons.
+
+## What the library records
 - Fixture path and SHA-256; document bytes, chars, lines, and parse events.
 - Environment: OS, arch, CPU count, rustc/cargo versions, git commit and dirty flag. Machine identity is recorded but not enforced in v1.
 - Warmup runs are discarded; N measured runs; per-metric p50/p95/p99, mean, SD, CV; batch repetition counts.
-- `measurement_mode: "library-warm"`: process-level cold/warm, first paint, and typing latency are not implemented yet.
+- `measurement_mode: "library-warm"`: this mode covers calls within one process. Use the application driver above for the Win32 loop.
 
 ## Gates
 - **Variance gate:** CV <= 10% (configurable with `--max-cv`, diagnostic only) and n >= 3; non-finite values fail.

@@ -1,7 +1,7 @@
 # GUI regression gate. Targets only the window this script creates.
 # No foreground keystrokes, user settings, or system clipboard are needed.
 [CmdletBinding()]
-param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures)
+param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (!$Executable) { $Executable = Join-Path $root 'target\release\kern-shell.exe' }
@@ -88,6 +88,7 @@ function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$se
     $probeInfo = New-Object Diagnostics.ProcessStartInfo
     $probeInfo.FileName = (Resolve-Path -LiteralPath $UiaProbe).ProviderPath
     $probeInfo.Arguments = [string]$window.ToInt64()
+    if ($CheckGeometry) { $probeInfo.Arguments += ' --geometry' }
     $probeInfo.UseShellExecute = $false
     $probeInfo.CreateNoWindow = $true
     $probeInfo.RedirectStandardOutput = $true
@@ -105,7 +106,7 @@ function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$se
     [IO.File]::WriteAllText((Join-Path $artifacts "$name.txt"),$result)
     $expected = $expected.Replace("`r","")
     $end = $start + $selection.Length
-    if ($exit -or $result -notmatch 'Probe=OK' -or
+    if ($exit -or $result -notmatch 'Probe=OK' -or ($CheckGeometry -and $result -notmatch 'Geometry=OK') -or
         $result -notmatch 'TextPattern2=OK' -or $result -match 'Pattern=ERR' -or
         !$result.Contains("Value=$expected ReadOnly=BOOL(1)") -or
         !$result.Contains("DocumentText.len=$($expected.Length) ") -or

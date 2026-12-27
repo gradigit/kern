@@ -81,7 +81,7 @@ use crate::gdi::{wide, GdiBrushes, GdiFont, GdiPainter};
 use crate::image::ImageStore;
 use crate::ime::{ImeMessage, ImeState, ImeTransition};
 use crate::latency::setup_from_env;
-use crate::paint::Painter;
+use crate::paint::{PaintPlan, Painter, Redraw};
 use crate::theme::Palette;
 use crate::PlatformMetrics;
 
@@ -372,6 +372,11 @@ unsafe extern "system" fn wndproc(
             }
             0
         }
+        #[cfg(feature = "uia")]
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_MOVE => {
+            update_accessible_origin(hwnd);
+            0
+        }
         WM_GETOBJECT => {
             // A UIA root request (UiaRootObjectId, -25): hand the fragment-root
             // provider to the accessibility core. Any other object id (the
@@ -379,6 +384,7 @@ unsafe extern "system" fn wndproc(
             // created on first request and lives with the host.
             #[cfg(feature = "uia")]
             if lparam as i32 == crate::uia::root_object_id() {
+                update_accessible_origin(hwnd);
                 let provider = with_host(hwnd, |host| host.a11y.root_provider(&host.app)).flatten();
                 if let Some(provider) = provider {
                     // SAFETY: the window is live and the provider is owned for
@@ -789,6 +795,14 @@ unsafe extern "system" fn wndproc(
     }
 }
 
+#[cfg(feature = "uia")]
+unsafe fn update_accessible_origin(hwnd: HWND) {
+    let mut point = POINT::default();
+    if windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut point) != 0 {
+        with_host(hwnd, |host| host.a11y.set_origin(point.x, point.y));
+    }
+}
+
 /// The double buffer, kept across paints.
 ///
 /// Recreating a full-window compatible bitmap on every `WM_PAINT` was the M0
@@ -800,6 +814,7 @@ struct BackBuffer {
     /// The bitmap the memory DC had selected before ours; restored on release
     /// (it is a stock object owned by the DC, never deleted).
     previous: HGDIOBJ,
+    frame: Option<(usize, PaintPlan)>,
     width: i32,
     height: i32,
 }
@@ -810,6 +825,7 @@ impl BackBuffer {
             memory: std::ptr::null_mut(),
             bitmap: std::ptr::null_mut(),
             previous: std::ptr::null_mut(),
+            frame: None,
             width: 0,
             height: 0,
         }
@@ -866,6 +882,7 @@ impl BackBuffer {
                 DeleteObject(self.bitmap);
             }
         }
+        self.frame = None;
         self.bitmap = std::ptr::null_mut();
         self.previous = std::ptr::null_mut();
         self.width = 0;
@@ -930,7 +947,25 @@ unsafe fn paint_frame(hwnd: HWND, dc: HDC, host: &mut Host) {
     };
     // SAFETY: the buffer, brushes and text target belong to the live host.
     unsafe {
-        FillRect(memory, &full, host.brushes.background());
+        let key = font.handle() as usize;
+        let damage = match host
+            .buffer
+            .frame
+            .as_ref()
+            .filter(|(old, _)| *old == key)
+            .map_or(Redraw::Full, |(_, old)| plan.redraw_from(old))
+        {
+            Redraw::Full => {
+                FillRect(memory, &full, host.brushes.background());
+                None
+            }
+            Redraw::Band(top, bottom) => Some((top, bottom)),
+            Redraw::Reuse => {
+                // A newly exposed window still needs a copy to its paint DC.
+                BitBlt(dc, 0, 0, width, height, memory, 0, 0, SRCCOPY);
+                return;
+            }
+        };
         match &dwrite {
             Some(dwrite) => {
                 // Shaped text inside the GDI frame: the sink draws one line's
@@ -944,6 +979,7 @@ unsafe fn paint_frame(hwnd: HWND, dc: HDC, host: &mut Host) {
                     tab_width,
                 );
                 GdiPainter::new(memory, &font, &host.brushes)
+                    .with_damage(damage)
                     .with_native_find(host.find_fields.as_ref().map(|fields| fields.status_right))
                     .with_text_sink(&mut sink)
                     .paint(&plan);
@@ -953,10 +989,12 @@ unsafe fn paint_frame(hwnd: HWND, dc: HDC, host: &mut Host) {
                 // frame is drawn entirely by GDI.
                 host.text_target = None;
                 GdiPainter::new(memory, &font, &host.brushes)
+                    .with_damage(damage)
                     .with_native_find(host.find_fields.as_ref().map(|fields| fields.status_right))
                     .paint(&plan);
             }
         }
+        host.buffer.frame = Some((key, plan));
         BitBlt(dc, 0, 0, width, height, memory, 0, 0, SRCCOPY);
     }
 }

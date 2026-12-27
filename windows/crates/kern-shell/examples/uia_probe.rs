@@ -67,6 +67,44 @@ fn main() -> windows::core::Result<()> {
             }
             Err(error) => println!("TextPattern2=ERR {error:?}"),
         }
+        if std::env::args().any(|arg| arg == "--geometry") {
+            use windows::Win32::Foundation::POINT;
+            use windows::Win32::System::Ole::{
+                SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetUBound,
+            };
+            let visible = text.GetVisibleRanges()?;
+            assert!(visible.Length()? > 0);
+            let rows = visible.GetElement(0)?;
+            let rectangles = rows.GetBoundingRectangles()?;
+            let length = SafeArrayGetUBound(rectangles, 1)? + 1;
+            assert!(length >= 4 && length % 4 == 0);
+            let mut first = [0_f64; 4];
+            for (i, value) in first.iter_mut().enumerate() {
+                SafeArrayGetElement(rectangles, &(i as i32), (value as *mut f64).cast())?;
+            }
+            SafeArrayDestroy(rectangles)?;
+            assert!(first[2] > 0. && first[3] > 0.);
+            let at = text.RangeFromPoint(POINT {
+                x: first[0].round() as i32,
+                y: (first[1] + first[3] * 0.5).round() as i32,
+            })?;
+            assert_eq!(at.GetText(-1)?.len(), 0);
+            assert!(
+                at.CompareEndpoints(
+                    TextPatternRangeEndpoint_Start,
+                    &rows,
+                    TextPatternRangeEndpoint_Start
+                )? >= 0
+            );
+            assert!(
+                at.CompareEndpoints(
+                    TextPatternRangeEndpoint_Start,
+                    &rows,
+                    TextPatternRangeEndpoint_End
+                )? <= 0
+            );
+            println!("Geometry=OK Rectangles={} First={first:?}", length / 4);
+        }
         let document_text = document.GetText(-1)?;
         let preview: String = document_text.to_string().chars().take(40).collect();
         println!("DocumentText.len={} {preview:?}", document_text.len());
