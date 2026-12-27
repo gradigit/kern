@@ -1,4 +1,4 @@
-//! Local images for image widgets: path policy, PNG decode, caching and the
+//! Local images for image widgets: path policy, raster decode, caching and the
 //! metrics wrapper that reserves their size.
 //!
 //! The Markdown inline model already produces
@@ -86,7 +86,7 @@ const REMOTE_SCHEMES: &[&str] = &[
 /// The pixels are not scaled to the column: the column is applied when the
 /// size is reserved and when the painter stretches the bitmap into the cell,
 /// so one decode serves every window width.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DecodedImage {
     /// The file the pixels came from (the resolved local path).
     pub path: PathBuf,
@@ -148,12 +148,12 @@ pub enum ImageError {
     TooLarge,
     /// The file could not be read (missing, permission, NUL in the path).
     Unreadable(String),
-    /// The bytes are not an image format this build decodes (only PNG).
+    /// The bytes are not an image format this build decodes.
     UnsupportedFormat,
     /// The widget is not an image at all (a Mermaid diagram, for instance):
     /// the image store has no pixels for it.
     NotAnImage,
-    /// The PNG is malformed or exceeds the decode limits.
+    /// The image is malformed or exceeds the decode limits.
     Decode(String),
 }
 
@@ -174,7 +174,7 @@ impl std::fmt::Display for ImageError {
             ImageError::NotAFile => write!(f, "not a regular file"),
             ImageError::TooLarge => write!(f, "image exceeds the size limit"),
             ImageError::Unreadable(message) => write!(f, "cannot read image: {message}"),
-            ImageError::UnsupportedFormat => write!(f, "unsupported image format (PNG only)"),
+            ImageError::UnsupportedFormat => write!(f, "unsupported image format"),
             ImageError::NotAnImage => write!(f, "not an image widget"),
             ImageError::Decode(message) => write!(f, "cannot decode image: {message}"),
         }
@@ -771,15 +771,27 @@ fn decode_file(path: &Path) -> Result<DecodedImage, ImageError> {
     if !opened.file_type().is_file() {
         return Err(ImageError::NotAFile);
     }
-    let mut bytes = Vec::new();
+    if opened.len() > MAX_IMAGE_FILE_BYTES {
+        return Err(ImageError::TooLarge);
+    }
+    let mut bytes = Vec::with_capacity(opened.len() as usize + 1);
     file.take(MAX_IMAGE_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
         .map_err(unreadable)?;
     if bytes.len() as u64 > MAX_IMAGE_FILE_BYTES {
         return Err(ImageError::TooLarge);
     }
+    #[cfg(windows)]
+    if !is_png(&bytes) {
+        return wic::decode(path, &bytes);
+    }
     decode_png(path, &bytes)
 }
+
+#[cfg(any(windows, test))]
+pub(crate) mod raster;
+#[cfg(windows)]
+mod wic;
 
 /// Whether `bytes` start with the PNG signature.
 pub fn is_png(bytes: &[u8]) -> bool {
@@ -824,12 +836,15 @@ pub fn decode_png(path: &Path, bytes: &[u8]) -> Result<DecodedImage, ImageError>
     {
         return Err(ImageError::TooLarge);
     }
-    let mut buffer = vec![0u8; reader.output_buffer_size()];
+    // Decode straight into the final allocation. Normalized RGB and
+    // grayscale expand from the end, leaving unread samples untouched.
+    let mut buffer = vec![0u8; reader.output_buffer_size().max(rgba_bytes as usize)];
     let info = reader
         .next_frame(&mut buffer)
         .map_err(|error| ImageError::Decode(error.to_string()))?;
-    let data = &buffer[..info.buffer_size()];
-    let rgba = to_rgba(data, info.color_type, width, height)?;
+    drop(reader);
+    buffer.truncate(info.buffer_size());
+    let rgba = to_rgba(buffer, info.color_type, width, height)?;
     // The dimension cap is a one-time downscale of the source pixels; the
     // column is applied later, so one decode serves every width.
     let (dst_width, dst_height) = capped_size(width, height);
@@ -863,7 +878,7 @@ fn capped_size(width: u32, height: u32) -> (u32, u32) {
 
 /// Convert one normalized PNG frame to straight RGBA8.
 fn to_rgba(
-    data: &[u8],
+    mut data: Vec<u8>,
     color: png::ColorType,
     width: u32,
     height: u32,
@@ -886,27 +901,21 @@ fn to_rgba(
             data.len()
         )));
     }
-    let mut rgba = Vec::with_capacity(pixels * 4);
-    match color {
-        png::ColorType::Grayscale => {
-            for &gray in &data[..pixels] {
-                rgba.extend_from_slice(&[gray, gray, gray, 255]);
-            }
+    data.resize(pixels * 4, 0);
+    if color != png::ColorType::Rgba {
+        for i in (0..pixels).rev() {
+            let pixel = match color {
+                png::ColorType::Grayscale => [data[i], data[i], data[i], 255],
+                png::ColorType::GrayscaleAlpha => {
+                    [data[2 * i], data[2 * i], data[2 * i], data[2 * i + 1]]
+                }
+                png::ColorType::Rgb => [data[3 * i], data[3 * i + 1], data[3 * i + 2], 255],
+                _ => unreachable!("indexed frames rejected and RGBA returned directly"),
+            };
+            data[4 * i..4 * i + 4].copy_from_slice(&pixel);
         }
-        png::ColorType::GrayscaleAlpha => {
-            for pixel in data[..pixels * 2].chunks_exact(2) {
-                rgba.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]);
-            }
-        }
-        png::ColorType::Rgb => {
-            for pixel in data[..pixels * 3].chunks_exact(3) {
-                rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
-            }
-        }
-        png::ColorType::Rgba => rgba.extend_from_slice(&data[..pixels * 4]),
-        png::ColorType::Indexed => unreachable!("rejected above"),
     }
-    Ok(rgba)
+    Ok(data)
 }
 
 /// Area-average downscale of straight RGBA8.
@@ -1156,6 +1165,37 @@ mod tests {
         chunk(&mut out, b"IDAT", &[0u8; 16]);
         chunk(&mut out, b"IEND", &[]);
         out
+    }
+
+    #[test]
+    fn normalized_png_channels_expand_in_the_original_allocation() {
+        use png::ColorType::*;
+        for (color, raw, want) in [
+            (Grayscale, vec![7, 13], vec![7, 7, 7, 255, 13, 13, 13, 255]),
+            (
+                GrayscaleAlpha,
+                vec![2, 3, 4, 5],
+                vec![2, 2, 2, 3, 4, 4, 4, 5],
+            ),
+            (
+                Rgb,
+                vec![1, 2, 3, 4, 5, 6],
+                vec![1, 2, 3, 255, 4, 5, 6, 255],
+            ),
+            (
+                Rgba,
+                vec![1, 2, 3, 4, 5, 6, 7, 8],
+                vec![1, 2, 3, 4, 5, 6, 7, 8],
+            ),
+        ] {
+            let mut buffer = Vec::with_capacity(8);
+            buffer.extend(raw);
+            let before = buffer.as_ptr();
+            let rgba = to_rgba(buffer, color, 2, 1).unwrap();
+            assert_eq!(rgba, want);
+            assert_eq!(rgba.as_ptr(), before);
+        }
+        assert!(to_rgba(vec![0; 5], Rgb, 2, 1).is_err());
     }
 
     fn scratch(name: &str) -> PathBuf {

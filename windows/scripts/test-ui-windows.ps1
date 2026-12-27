@@ -1,7 +1,7 @@
 # GUI regression gate. Targets only the window this script creates.
 # No foreground keystrokes, user settings, or system clipboard are needed.
 [CmdletBinding()]
-param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct, [switch]$CheckRich)
+param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct, [switch]$CheckRich, [switch]$CheckImages)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (!$Executable) { $Executable = Join-Path $root 'target\release\kern-shell.exe' }
@@ -352,7 +352,72 @@ try {
     $app.Dispose()
 }
 
-if ($IncludeFixtures) {
+
+function New-RasterFixture {
+    # Each raster is produced locally in the test directory. The sideways
+    # JPEG has an EXIF orientation of 6, which must swap its dimensions.
+    $bitmap = [Drawing.Bitmap]::new(64,32)
+    $surface = [Drawing.Graphics]::FromImage($bitmap)
+    try {
+        $surface.Clear([Drawing.Color]::FromArgb(236,35,14))
+        foreach ($fmt in 'Png','Jpeg','Bmp','Gif','Tiff') {
+            $file = Join-Path $artifacts "test.$fmt"
+            $bitmap.Save($file,[Drawing.Imaging.ImageFormat]::$fmt)
+            if ($fmt -eq 'Jpeg') {
+                $jpeg = [IO.File]::ReadAllBytes($file)
+                [byte[]]$app1 = @(255,225,0,34,69,120,105,102,0,0,73,73,42,0,8,0,0,0,1,0,18,1,3,0,1,0,0,0,6,0,0,0,0,0,0,0)
+                [IO.File]::WriteAllBytes($file,[byte[]]($jpeg[0..1] + $app1 + $jpeg[2..($jpeg.Length-1)]))
+            }
+        }
+    } finally { $surface.Dispose(); $bitmap.Dispose() }
+    $content = @'
+# Image checks
+
+![PNG](test.Png)   ![JPEG](test.Jpeg)   ![BMP](test.Bmp)   ![GIF](test.Gif)   ![TIFF](test.Tiff)
+
+> [!NOTE] Native by design
+> The camera photo rotates upright. All five files stay local.
+
+> [!TIP] Try a shortcut
+> Use **Tab** to go to the next cell.
+
+| Month | Drafts | Published |
+| --- | ---: | ---: |
+| January | 21 | 15 |
+| February | 6 | 3 |
+
+```swift
+let message = "Hello, Kern!" // editable
+print(message)
+```
+'@
+    [IO.File]::WriteAllText((Join-Path $artifacts 'raster.md'),$content)
+}
+function Assert-RasterFrame {
+    $bitmap = [Drawing.Bitmap]::new((Join-Path $artifacts 'raster.md-top.png'))
+    try {
+        # Search for a horizontal cross section of the five red rectangles.
+        # Text colors cannot satisfy either minimum height or width.
+        for ($y=55; $y -lt [Math]::Min(330,$bitmap.Height); $y+=4) {
+            $lengths = @()
+            $count = 0
+            for ($x=8; $x -lt $bitmap.Width; $x+=2) {
+                $pixel = $bitmap.GetPixel($x,$y)
+                if ($pixel.R -gt 200 -and $pixel.B -lt 55 -and $pixel.G -lt 70) {
+                    $count++
+                } else {
+                    if ($count -ge 10) { $lengths += $count }
+                    $count = 0
+                }
+            }
+            if ($lengths.Length -eq 5 -and $lengths[1] -lt $lengths[0]*0.65 -and
+                $lengths[1] -gt $lengths[0]*0.35 -and $lengths[4] -eq $lengths[0]) { return }
+        }
+        throw 'PNG, rotated JPEG, BMP, GIF or TIFF pixels missing from raster.md-top.png'
+    } finally { $bitmap.Dispose() }
+}
+
+if ($IncludeFixtures -or $CheckImages) {
     $fixtures = Join-Path (Split-Path -Parent $root) 'test-fixtures'
     Copy-Item -LiteralPath (Join-Path $fixtures 'benchmark-test-image.png') -Destination $artifacts
     $cases = @(
@@ -360,11 +425,13 @@ if ($IncludeFixtures) {
         'cross-editor-benchmark.md', 'stress-test.md', 'ultimate-stress-test.md',
         'mega-stress-test.md', 'native-editor-benchmark.md'
     )
+    if (!$IncludeFixtures) { $cases = @() }
+    if ($CheckImages) { New-RasterFixture; $cases = @('raster.md') + $cases }
     foreach ($name in $cases) {
         # Exercise only the copied file. Navigation uses scrollbar requests
         # so no global keyboard state or physical mouse movement is needed.
         $file = Join-Path $artifacts $name
-        Copy-Item -LiteralPath (Join-Path $fixtures $name) -Destination $file
+        if ($name -ne 'raster.md') { Copy-Item -LiteralPath (Join-Path $fixtures $name) -Destination $file }
         $hash = (Get-FileHash -LiteralPath $file).Hash
         $log = Join-Path $artifacts "$name-latency.csv"
         $info.Arguments = $name
@@ -380,6 +447,7 @@ if ($IncludeFixtures) {
             if ($i -eq 600) { throw "Window not ready for $name" }
             $window = $app.MainWindowHandle
             Save-Frame "$name-top"
+            if ($name -eq 'raster.md') { Assert-RasterFrame }
             [KernUi]::Send($window,0x115,7)
             Save-Frame "$name-end"
             [KernUi]::Send($window,0x115,6)

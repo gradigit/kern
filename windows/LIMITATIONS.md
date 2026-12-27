@@ -16,12 +16,14 @@ source, including syntax hidden in the rendered view. See the
   constructs. Callouts style one quoted paragraph and preserve fold markers
   without collapsing text. Standalone and heading checkboxes can appear
   literally in other editors.
-- **Images.** Local PNG files render relative to the saved document or
-  from an absolute local path. The image loader rejects URL schemes,
+- **Images.** Local PNG, JPEG, GIF, BMP and TIFF files render relative to
+  the saved document or from an absolute local path. GIF and TIFF display
+  the first frame. Windows reads JPEG and TIFF orientation metadata. The image loader rejects URL schemes,
   UNC and device paths. Other formats, remote references, missing files
   and oversized inputs use placeholders. Input is capped at 64 MiB.
   Images scale down to the column and at most 4096 pixels per side. A
   128 MiB pixel cache also bounds the number of remembered lookups.
+  Converted screen pixels have a separate 32 MiB budget.
   An image changed outside the editor may require reopening the document
   if the filesystem reports identical file metadata.
 - **Math.** Kern approximates common LaTeX using Unicode. For example,

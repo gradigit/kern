@@ -1,5 +1,9 @@
 # Event log
 
+## [2026-12-27] windows | Native image decoding and retained pixels
+
+- [Local images](windows-rewrite.md) now use Windows codecs for four additional formats. [Damage tracking](../windows/crates/kern-shell/src/paint.rs) and [GDI paint](../windows/crates/kern-shell/src/gdi.rs) share one rounded pixel boundary between neighbors. Outward rounding can make DirectWrite draw the same antialiased edges twice.
+
 ## [2026-12-27] windows | Native reading surface and table editing
 
 - [Windows implementation](windows-rewrite.md) records fitted table geometry, native callout projection, syntax colors and shared DirectWrite and GDI paint. The [typing tests](../windows/crates/kern-shell/tests/rendered_editing.rs) now exercise redo of a backward selection.

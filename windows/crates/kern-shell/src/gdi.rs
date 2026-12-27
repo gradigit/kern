@@ -583,6 +583,7 @@ pub struct GdiBrushes {
     diagram_node_fill: HBRUSH,
     surface: HBRUSH,
     border: HBRUSH,
+    images: std::cell::RefCell<crate::image::raster::RasterCache>,
     diagram_node_border: HPEN,
     diagram_edge: HPEN,
     diagram_edge_dotted: HPEN,
@@ -679,6 +680,7 @@ impl GdiBrushes {
                 diagram_node_fill: brushes[8],
                 surface: brushes[9],
                 border: brushes[10],
+                images: Default::default(),
                 diagram_node_border: pens[0],
                 diagram_edge: pens[1],
                 diagram_edge_dotted: pens[2],
@@ -856,7 +858,8 @@ impl Painter for GdiPainter<'_> {
             SetBkMode(self.dc, TRANSPARENT as i32);
             for line in &plan.lines {
                 if damage.is_some_and(|(top, bottom)| {
-                    line.y.floor() as i32 >= bottom || (line.y + line.height).ceil() as i32 <= top
+                    let (start, end) = line.pixel_band();
+                    bottom <= top || start >= bottom || end <= top
                 }) {
                     continue;
                 }
@@ -1228,7 +1231,7 @@ impl Painter for GdiPainter<'_> {
                 // Image widgets paint over their cell: the decoded pixels
                 // into the rectangle the layout reserved, clipped to it.
                 for image in &line.images {
-                    draw_image(self.dc, image, plan.palette.background);
+                    draw_image(self.dc, image, brushes);
                 }
                 if let Some(run) = &line.composition {
                     // Underline just below the baseline: the composition is
@@ -1521,34 +1524,31 @@ impl Painter for GdiPainter<'_> {
     }
 }
 
-/// Draw one decoded image into its cell with `StretchDIBits`.
-///
-/// GDI's 32bpp `BI_RGB` DIB has no alpha channel - the fourth byte is ignored
-/// (`BGRX`, not `BGRA`) - so the image's straight RGBA is composited over the
-/// frame background here and the result is opaque. The DIB is top-down
-/// (negative `biHeight`) with rows exactly as decoded (no stride padding:
-/// 32bpp rows are always 4-byte aligned), and the destination is clipped to
-/// the widget's rectangle so a partially visible image never paints outside
-/// its cell.
-fn draw_image(dc: HDC, paint: &ImagePaint, background: Color) {
+/// Blit a display-sized, top-down BGRX DIB. A scroll normally needs
+/// only a copy. A changed image, size or background rebuilds the pixels.
+fn draw_image(dc: HDC, paint: &ImagePaint, brushes: &GdiBrushes) {
     let image = &paint.image;
-    let width = image.width as i32;
-    let height = image.height as i32;
-    if width <= 0 || height <= 0 {
+    let rect = paint.rect;
+    let left = rect.x.round() as i32;
+    let top = rect.y.round() as i32;
+    let right = (rect.x + rect.width).round() as i32;
+    let bottom = (rect.y + rect.height).round() as i32;
+    let dest_width = (right - left).max(0);
+    let dest_height = (bottom - top).max(0);
+    if dest_width == 0 || dest_height == 0 {
         return;
     }
-    let mut bits = Vec::with_capacity(image.rgba.len());
-    for pixel in image.rgba.chunks_exact(4) {
-        let alpha = u32::from(pixel[3]);
-        let blend = |channel: u8, base: u8| -> u8 {
-            ((u32::from(channel) * alpha + u32::from(base) * (255 - alpha) + 127) / 255) as u8
-        };
-        // BGRX order: blue, green, red, unused.
-        bits.push(blend(pixel[2], background.b));
-        bits.push(blend(pixel[1], background.g));
-        bits.push(blend(pixel[0], background.r));
-        bits.push(0);
-    }
+    let width = image.width.min(dest_width as u32);
+    let height = image.height.min(dest_height as u32);
+    let Some(bits) =
+        brushes
+            .images
+            .borrow_mut()
+            .pixels(image, (width, height), brushes.palette.background)
+    else {
+        return;
+    };
+    let (width, height) = (width as i32, height as i32);
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -1564,16 +1564,6 @@ fn draw_image(dc: HDC, paint: &ImagePaint, background: Color) {
         },
         ..BITMAPINFO::default()
     };
-    let rect = paint.rect;
-    let left = rect.x.round() as i32;
-    let top = rect.y.round() as i32;
-    let right = (rect.x + rect.width).round() as i32;
-    let bottom = (rect.y + rect.height).round() as i32;
-    let dest_width = (right - left).max(0);
-    let dest_height = (bottom - top).max(0);
-    if dest_width == 0 || dest_height == 0 {
-        return;
-    }
     // SAFETY: `dc` is the painter's live device context, `bits` is a valid
     // buffer of `width * height` BGRX pixels and `info` describes it exactly;
     // the clip and stretch mode are restored before returning.
@@ -1581,10 +1571,10 @@ fn draw_image(dc: HDC, paint: &ImagePaint, background: Color) {
         let saved = SaveDC(dc);
         if saved != 0 {
             IntersectClipRect(dc, left, top, right, bottom);
-            // The source is the capped full-resolution bitmap; the cell may be
-            // much smaller, so scale with halftone rather than nearest.
-            SetStretchBltMode(dc, HALFTONE);
-            SetBrushOrgEx(dc, 0, 0, std::ptr::null_mut());
+            if (width, height) != (dest_width, dest_height) {
+                SetStretchBltMode(dc, HALFTONE);
+                SetBrushOrgEx(dc, 0, 0, std::ptr::null_mut());
+            }
         }
         StretchDIBits(
             dc,

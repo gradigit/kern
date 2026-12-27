@@ -662,6 +662,16 @@ pub(crate) enum Redraw {
 }
 
 #[cfg(any(windows, test))]
+impl LinePaint {
+    /// Both neighbors own the same rounded boundary. Rounding a row
+    /// outward would repaint a sliver of its neighbor in GDI while
+    /// DirectWrite blends that neighbor's entire glyph run a second time.
+    pub(crate) fn pixel_band(&self) -> (i32, i32) {
+        (self.y.round() as i32, (self.y + self.height).round() as i32)
+    }
+}
+
+#[cfg(any(windows, test))]
 impl PaintPlan {
     pub(crate) fn redraw_from(&self, old: &Self) -> Redraw {
         if self.width != old.width
@@ -685,8 +695,9 @@ impl PaintPlan {
                 return Redraw::Full;
             }
             if line != previous {
-                first = first.min(line.y.floor() as i32);
-                last = last.max((line.y + line.height).ceil() as i32);
+                let (top, bottom) = line.pixel_band();
+                first = first.min(top);
+                last = last.max(bottom);
             }
         }
         if first < last {
@@ -785,7 +796,7 @@ mod tests {
         next.lines[2].caret = next.lines[0].caret.take();
         assert_eq!(
             next.redraw_from(&before),
-            Redraw::Band(0, (next.lines[2].y + next.lines[2].height).ceil() as i32)
+            Redraw::Band(0, next.lines[2].pixel_band().1)
         );
         next.lines[0].y -= 1.;
         assert_eq!(next.redraw_from(&before), Redraw::Full);
@@ -794,6 +805,23 @@ mod tests {
         assert_eq!(status.redraw_from(&before), Redraw::Band(0, 0));
         app.handle(crate::Event::FindOpen);
         assert_eq!(app.paint_plan().redraw_from(&before), Redraw::Full);
+    }
+
+    #[test]
+    fn fractional_lines_do_not_borrow_pixels_from_either_neighbor() {
+        use kern_view::MockMetrics;
+        let app =
+            crate::App::from_text(MockMetrics::monospace(), "one\n\ntwo\n\nthree", 520., 400.);
+        let mut frame = app.paint_plan();
+        for (i, l) in frame.lines.iter_mut().enumerate() {
+            l.y = 25.375 * i as f32;
+            l.height = 25.375;
+        }
+        let mut next = frame.clone();
+        next.lines[1].runs.clear();
+        assert_eq!(next.redraw_from(&frame), Redraw::Band(25, 51));
+        assert_eq!(next.lines[0].pixel_band().1, 25);
+        assert_eq!(next.lines[2].pixel_band().0, 51);
     }
 
     #[test]

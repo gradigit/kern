@@ -488,6 +488,23 @@ fn retained_frame_equals_fresh_pixels_after_typing_and_undo() {
                 .map(|p| p & 0xffffff)
                 .collect::<Vec<_>>()
         };
+        let compare = |a: &[u32], b: &[u32], operation: &str| {
+            let mut changes = Vec::new();
+            for (row, (x, y)) in a
+                .chunks_exact(r.right as usize)
+                .zip(b.chunks_exact(r.right as usize))
+                .enumerate()
+            {
+                let count = x.iter().zip(y).filter(|(p, q)| p != q).count();
+                if count != 0 {
+                    changes.push((row, count));
+                }
+            }
+            assert!(
+                changes.is_empty(),
+                "{operation}, pixel differences by scan line: {changes:?}"
+            );
+        };
         with_host(hwnd, |host| {
             host.app.handle(Event::Text("# Notes\n\nKern **bold** and `inline`.\n\n- [x] Read\n- [ ] Edit\n\n> Callout\n\n```rust\nlet x = true;\n```".into()));
             host.app.state_mut().set_caret(kern_view::Caret::before(11));
@@ -498,10 +515,10 @@ fn retained_frame_equals_fresh_pixels_after_typing_and_undo() {
             assert_ne!(original.iter().zip(&partial).filter(|(a,b)|a!=b).count(), 0);
             host.buffer.frame=None;
             let full=capture(host);
-            assert_eq!(partial.iter().zip(&full).filter(|(a,b)|a!=b).count(),0, "partial frame diverged");
+            compare(&partial,&full,"partial frame diverged");
             host.app.state_mut().apply(kern_view::Command::Undo);
             let restored=capture(host);
-            assert_eq!(restored.iter().zip(&original).filter(|(a,b)|a!=b).count(),0, "undo left stale pixels");
+            compare(&restored,&original,"undo left stale pixels");
         }).unwrap();
         SelectObject(out, stock);
         DeleteObject(bitmap);

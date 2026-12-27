@@ -224,7 +224,7 @@ box. Include the log file (and what you did) in a bug report.
 ## Known limitations
 
 Kern opens one document per window. It uses DirectWrite with a GDI fallback
-and supports local PNG images, Unicode math and a Mermaid flowchart subset.
+and supports local PNG, JPEG, BMP, GIF and TIFF images, Unicode math and a Mermaid flowchart subset.
 Other image formats use placeholders. Unsupported diagrams remain editable
 code. The read-only accessibility provider exposes document text, selection
 and caret. For rendering limits, keyboard layouts and testing scope, see

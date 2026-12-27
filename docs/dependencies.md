@@ -41,10 +41,10 @@ dependency source of truth; update it with Cargo, not by hand.
 | Markdown parser | `pulldown-cmark` 0.13.6 | Vendored under `windows/vendor/pulldown-cmark` and redirected with `[patch.crates-io]`; only documented allocation-capacity tuning is patched. Workspace dependency disables the unused default `html` and `getopts` features. | `windows/Cargo.toml`, `windows/vendor/pulldown-cmark/PATCHES.md` |
 | Cursor and editing | `unicode-segmentation` 1.14 | Extended grapheme boundaries across UTF-8 rope chunks. | `windows/crates/kern-core/Cargo.toml` |
 | Inline label folding | `unicase` 2.10 | Direct pin for case-insensitive reference-label matching. | `windows/crates/kern-core/Cargo.toml` |
-| Local PNG images | `png` 0.17 | Pure-Rust decode; no native image library. | `windows/crates/kern-shell/Cargo.toml` |
+| Local PNG images | `png` 0.17 | Pure-Rust PNG decoder on all platforms. | `windows/crates/kern-shell/Cargo.toml` |
 | Settings and benchmark JSON | `serde` 1 (derive), `serde_json` 1 | Workspace lock pins; JSON schemas derive from Rust types. | `windows/crates/kern-shell/Cargo.toml`, `windows/crates/kern-bench/Cargo.toml` |
 | Fixture identity | `sha2` 0.10 | Direct pin shared by shell benchmark metadata and `kern-bench`. | `windows/crates/kern-shell/Cargo.toml`, `windows/crates/kern-bench/Cargo.toml` |
-| Windows APIs | `windows` 0.61, `windows-core` 0.61, `windows-sys` 0.101 | `cfg(windows)` dependencies for Win32, DirectWrite, and UI Automation. `windows-sys` sets the workspace MSRV to Rust 1.85. | `windows/crates/kern-shell/Cargo.toml` |
+| Windows APIs | `windows` 0.61, `windows-core` 0.61, `windows-sys` 0.101 | `cfg(windows)` dependencies for Win32, DirectWrite, UI Automation and Windows Imaging Component decoding of local JPEG, BMP, GIF and TIFF files. `windows-sys` sets the workspace MSRV to Rust 1.85. | `windows/crates/kern-shell/Cargo.toml` |
 | Test-only helpers | `miniz_oxide`, `roxmltree`, `serde_json`, `serde` (replay testkit) | Dev-dependencies only; not linked into the shipped shell binary. | `windows/crates/kern-shell/Cargo.toml`, `windows/crates/kern-core/Cargo.toml`, `windows/crates/kern-layout/Cargo.toml` |
 
 Windows contributors need Rust 1.85+ and the MSVC toolchain (PowerShell is
