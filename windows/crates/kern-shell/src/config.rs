@@ -11,6 +11,7 @@
 //!   "tab_width": 4,
 //!   "readable_width": null,
 //!   "reveal_syntax": false,
+//!   "autosave": false,
 //!   "recent_files": ["C:\\notes\\todo.md"]
 //! }
 //! ```
@@ -107,6 +108,8 @@ pub struct Config {
     pub readable_width: Option<f32>,
     /// Show the Markdown for the construct under the caret.
     pub reveal_syntax: bool,
+    /// Save idle edits to an existing file after conflict checks.
+    pub autosave: bool,
     /// Recently opened or saved files, most recent first (quick open's list).
     ///
     /// Stored as display strings (a path that is not valid Unicode is stored
@@ -140,6 +143,7 @@ impl Default for Config {
             tab_width: DEFAULT_TAB_WIDTH,
             readable_width: None,
             reveal_syntax: false,
+            autosave: false,
             recent_files: Vec::new(),
         }
     }
@@ -358,6 +362,7 @@ impl Config {
         field!("tab_width", config.tab_width);
         field!("readable_width", config.readable_width);
         field!("reveal_syntax", config.reveal_syntax);
+        field!("autosave", config.autosave);
         field!("recent_files", config.recent_files);
         config
     }
@@ -838,6 +843,7 @@ mod tests {
                 tab_width: 8,
                 readable_width: Some(720.0),
                 reveal_syntax: true,
+                autosave: true,
                 ..Config::default()
             };
             let json = config.to_json();

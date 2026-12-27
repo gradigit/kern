@@ -332,6 +332,44 @@ pub fn encode_with_encoding(text: &str, meta: &FileMeta) -> (Vec<u8>, Encoding) 
     (bytes, encoding)
 }
 
+/// Encode a persistent document snapshot. UTF-8 and UTF-8 with a BOM
+/// write directly from rope chunks to the final byte array. An embedder
+/// can still supply non-normalized input, which needs the full codec.
+pub(crate) fn encode_buffer(
+    buffer: &kern_core::TextBuffer,
+    meta: &FileMeta,
+) -> (Vec<u8>, Encoding) {
+    let encoding = meta.encoding;
+    if !matches!(encoding, Encoding::Utf8 | Encoding::Utf8Bom) {
+        return encode_with_encoding(&buffer.to_string(), meta);
+    }
+    let prefix = bom(encoding);
+    let extra = if meta.line_ending == LineEnding::CrLf {
+        buffer.len_lines().saturating_sub(1)
+    } else {
+        0
+    };
+    let mut out = Vec::with_capacity(prefix.len() + buffer.len_bytes() + extra);
+    out.extend_from_slice(prefix);
+    for chunk in buffer.chunks() {
+        if chunk.as_bytes().contains(&b'\r') {
+            return encode_with_encoding(&buffer.to_string(), meta);
+        }
+        if meta.line_ending == LineEnding::Lf {
+            out.extend_from_slice(chunk.as_bytes());
+        } else {
+            let mut rest = chunk;
+            while let Some((line, next)) = rest.split_once('\n') {
+                out.extend_from_slice(line.as_bytes());
+                out.extend_from_slice(meta.line_ending.as_str().as_bytes());
+                rest = next;
+            }
+            out.extend_from_slice(rest.as_bytes());
+        }
+    }
+    (out, encoding)
+}
+
 /// The dominant line-ending style of `text`: the most frequent of LF, CRLF
 /// and CR; a tie goes to the tied style that appears first; no line break at
 /// all is LF.
@@ -482,4 +520,34 @@ fn latin1_bytes(text: &str) -> Option<Vec<u8>> {
     text.chars()
         .map(|ch| u8::try_from(u32::from(ch)).ok())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn encoding_a_rope_snapshot_matches_the_full_codec_for_every_format() {
+        for text in ["", "x\n", "a\rb\r\nc", &"café 🌊\n한글\n".repeat(800)] {
+            let buffer = kern_core::TextBuffer::from_text(text);
+            for encoding in [
+                Encoding::Utf8,
+                Encoding::Utf8Bom,
+                Encoding::Utf16Le,
+                Encoding::Utf16Be,
+                Encoding::Latin1,
+            ] {
+                for line_ending in [LineEnding::Lf, LineEnding::Cr, LineEnding::CrLf] {
+                    let meta = FileMeta {
+                        encoding,
+                        line_ending,
+                    };
+                    assert_eq!(
+                        encode_buffer(&buffer, &meta),
+                        encode_with_encoding(text, &meta)
+                    );
+                }
+            }
+        }
+    }
+
+    use super::*;
 }

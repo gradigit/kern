@@ -61,6 +61,10 @@ pub enum Action {
     ToggleSource,
     /// Show or hide Markdown syntax at the caret.
     ToggleReveal,
+    /// Reopen the current file with confirmation for unsaved edits.
+    Reload,
+    /// Enable or disable automatic saves to existing documents.
+    ToggleAutosave,
     /// Open the settings sheet.
     Settings,
     /// Forget every recent file.
@@ -77,7 +81,7 @@ impl Action {
     /// A new variant is a compile error in [`id`](Self::id) and in the app's
     /// dispatch; its membership here, and the order against `COMMANDS`, are
     /// kept honest by the registry test rather than by the compiler.
-    pub const ALL: [Action; 14] = [
+    pub const ALL: [Action; 16] = [
         Action::New,
         Action::OpenFile,
         Action::Save,
@@ -88,6 +92,8 @@ impl Action {
         Action::Outline,
         Action::ToggleSource,
         Action::ToggleReveal,
+        Action::Reload,
+        Action::ToggleAutosave,
         Action::Settings,
         Action::ClearRecents,
         Action::ClosePicker,
@@ -111,6 +117,8 @@ impl Action {
             Action::Outline => "app.outline",
             Action::ToggleSource => "view.source",
             Action::ToggleReveal => "view.reveal",
+            Action::Reload => "file.reload",
+            Action::ToggleAutosave => "file.autosave",
             Action::Settings => "app.settings",
             Action::ClearRecents => "app.clear-recents",
             Action::ClosePicker => "app.close-picker",
@@ -228,6 +236,18 @@ pub const COMMANDS: &[Command] = &[
         label: "Reveal syntax at caret",
         detail: Some("Ctrl+Shift+R"),
         when: |context| context.has_document,
+    },
+    Command {
+        action: Action::Reload,
+        label: "Reload from disk",
+        detail: Some("Ctrl+R"),
+        when: |context| context.has_document && context.has_path,
+    },
+    Command {
+        action: Action::ToggleAutosave,
+        label: "Toggle autosave",
+        detail: Some("Ctrl+Shift+A"),
+        when: |_| true,
     },
     Command {
         action: Action::Settings,
@@ -497,6 +517,8 @@ mod tests {
                 (Action::Outline, context.has_document),
                 (Action::ToggleSource, context.has_document),
                 (Action::ToggleReveal, context.has_document),
+                (Action::Reload, context.has_document && context.has_path),
+                (Action::ToggleAutosave, true),
                 (Action::Settings, true),
                 (
                     Action::ClearRecents,

@@ -57,18 +57,19 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
     GetMessageW, GetScrollInfo, GetWindowLongPtrW, IsWindow, LoadCursorW, LoadIconW, MessageBoxW,
-    PostQuitMessage, RegisterClassW, SetCursor, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-    ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA,
-    HTCLIENT, IDC_HAND, IDC_IBEAM, IDNO, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONWARNING, MB_OK,
-    MB_YESNO, MB_YESNOCANCEL, MSG, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP,
-    SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_DISABLENOSCROLL, SIF_PAGE,
-    SIF_POS, SIF_RANGE, SIF_TRACKPOS, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW,
-    SW_SHOWNORMAL, WHEEL_DELTA, WM_CHAR, WM_CLOSE, WM_COPY, WM_CREATE, WM_CUT, WM_DESTROY,
-    WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETOBJECT, WM_IME_CHAR,
-    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION,
-    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_PASTE, WM_QUERYENDSESSION, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE,
-    WM_SYSKEYDOWN, WM_VSCROLL, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VSCROLL,
+    PostQuitMessage, RegisterClassW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW,
+    CW_USEDEFAULT, GWLP_USERDATA, HTCLIENT, IDC_HAND, IDC_IBEAM, IDNO, IDYES, MB_DEFBUTTON2,
+    MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO, MB_YESNOCANCEL, MSG, SB_BOTTOM, SB_LINEDOWN,
+    SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT,
+    SCROLLINFO, SIF_DISABLENOSCROLL, SIF_PAGE, SIF_POS, SIF_RANGE, SIF_TRACKPOS, SIZE_MINIMIZED,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, SW_SHOWNORMAL, WHEEL_DELTA, WM_CHAR, WM_CLOSE, WM_COPY,
+    WM_CREATE, WM_CUT, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+    WM_GETOBJECT, WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_PASTE, WM_QUERYENDSESSION,
+    WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WM_VSCROLL, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW, WS_VSCROLL,
 };
 
 use crate::app::{
@@ -284,9 +285,21 @@ unsafe extern "system" fn wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    const CHECK_FILE_TIMER: usize = 0x4649;
     match message {
+        WM_TIMER if wparam == CHECK_FILE_TIMER => {
+            // The window owns its timer. No timer callback holds the host
+            // across a modal call and DestroyWindow retires the timer.
+            if with_host(hwnd, |host| !host.in_size_move && host.app.path().is_some())
+                .unwrap_or(false)
+            {
+                dispatch(hwnd, Event::FileTick);
+            }
+            0
+        }
         WM_CREATE => {
             if create_host(hwnd) {
+                SetTimer(hwnd, CHECK_FILE_TIMER, 900, None);
                 0
             } else {
                 -1
@@ -1137,6 +1150,7 @@ unsafe fn with_host<T>(hwnd: HWND, f: impl FnOnce(&mut Host) -> T) -> Option<T> 
 ///
 /// `hwnd` must be a live window.
 unsafe fn dispatch(hwnd: HWND, event: Event) {
+    let file_tick = matches!(&event, Event::FileTick);
     let activate_find = match &event {
         Event::FindOpen | Event::FindToggleReplace => true,
         Event::Key(key) => {
@@ -1157,6 +1171,9 @@ unsafe fn dispatch(hwnd: HWND, event: Event) {
     let mut notification = None;
     let effects = match with_host(hwnd, |host| {
         let effects = host.app.handle(event);
+        if file_tick && effects.is_empty() {
+            return effects;
+        }
         // Publish the new state (no COM/UIA call) while the app is borrowed.
         #[cfg(feature = "uia")]
         {
@@ -1167,6 +1184,9 @@ unsafe fn dispatch(hwnd: HWND, event: Event) {
         Some(effects) => effects,
         None => return,
     };
+    if file_tick && effects.is_empty() {
+        return;
+    }
     // The borrow is over: raising can pump messages safely now.
     #[cfg(feature = "uia")]
     if let Some(notification) = notification {

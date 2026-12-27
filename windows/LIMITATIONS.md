@@ -49,11 +49,14 @@ source, including syntax hidden in the rendered view. See the
   views. Drag a single file into a window to open it. The outline is a
   picker. The theme and readable width are configurable, with no font
   family picker or custom palette editor.
-- **Saving.** The editor checks for external changes before overwriting
-  the current path. It does not watch files in the background or merge
-  concurrent edits. Another process can still write between the check and
-  replacement. Atomic replacement can break hard links. Explicitly choose
-  a different name to retain both copies.
+- **Saving.** Background checks use file size and timestamps. Changes
+  that preserve all three values can require a manual reload. The editor
+  waits for two matching samples before reloading a clean document. Large
+  replacements over 128 MiB, repaired text, and conflicting local edits
+  require a decision. Autosave is optional. Both save paths compare the
+  saved bytes with the file before replacing it. Another writer can still
+  act between the check and replacement. Atomic replacement can break
+  hard links. Use Save As to keep both versions.
 - **Encoding.** UTF-16 detection needs a BOM. Ambiguous bytes fall back
   to Latin-1. Open only text files. After an edit, mixed line endings can
   normalize, repaired text can replace invalid input and Latin-1 can upgrade

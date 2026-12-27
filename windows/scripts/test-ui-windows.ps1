@@ -1,7 +1,7 @@
 # GUI regression gate. Targets only the window this script creates.
 # No foreground keystrokes, user settings, or system clipboard are needed.
 [CmdletBinding()]
-param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct, [switch]$CheckRich, [switch]$CheckImages)
+param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct, [switch]$CheckRich, [switch]$CheckImages, [switch]$CheckFiles)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (!$Executable) { $Executable = Join-Path $root 'target\release\kern-shell.exe' }
@@ -195,6 +195,42 @@ try {
         Assert-Document $sample
     }
     Assert-AccessibleDocument 'uia-open' $sample
+    if ($CheckFiles) {
+        # Auto reload only a clean document. Probe the live buffer, then
+        # check an idle save and conflict refusal without touching user files.
+        $updated = 'Changed on disk'
+        [IO.File]::WriteAllText($path,$updated)
+        Start-Sleep -Milliseconds 4250
+        Assert-AccessibleDocument 'uia-reload' $updated
+        Invoke-MenuItem 107
+        Invoke-MenuItem 207
+        Enter-Text 'Autosave checkpoint'
+        for ($attempt=0; $attempt -lt 100; $attempt++) {
+            Start-Sleep -Milliseconds 100
+            $app.Refresh()
+            if (!$app.MainWindowTitle.StartsWith('*') -and [IO.File]::ReadAllText($path) -ceq 'Autosave checkpoint') { break }
+        }
+        Assert-Document 'Autosave checkpoint'
+        Invoke-MenuItem 207
+        Enter-Text 'keep mine'
+        [IO.File]::WriteAllText($path,'The other editor wrote this')
+        Start-Sleep -Milliseconds 4250
+        Assert-Document 'The other editor wrote this'
+        Assert-AccessibleDocument 'uia-conflict' 'keep mine' '' 9
+        Save-Frame 'conflict'
+        Invoke-MenuItem 107
+        Invoke-MenuItem 201
+        $app.Refresh()
+        if ($app.MainWindowTitle.StartsWith('*')) {
+            # Replacing a selection starts a separate undo group.
+            Invoke-MenuItem 201
+        }
+        [IO.File]::WriteAllText($path,$sample)
+        Invoke-MenuItem 106
+        Assert-AccessibleDocument 'uia-manual-reload' $sample
+        $prefs = Get-Content -LiteralPath (Join-Path $artifacts 'Kern\config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($prefs.autosave) { throw 'Autosave preference failed to persist' }
+    }
     $nl = if ($sample.Contains("`r")) { "`r`n" } else { "`n" }
     Invoke-MenuItem 501
     $app.Refresh()

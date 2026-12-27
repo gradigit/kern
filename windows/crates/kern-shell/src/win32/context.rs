@@ -47,22 +47,26 @@ pub(super) unsafe fn build() -> Option<HMENU> {
 
 /// WM_INITMENUPOPUP also runs when the menu bar is used from the keyboard.
 pub(super) unsafe fn refresh(hwnd: HWND, menu: HMENU) {
-    let Some((field, modal, undo, redo, selection, source, reveal)) = with_host(hwnd, |host| {
-        let app = &host.app;
-        let state = app.state();
-        (
-            app.find_focused(),
-            app.modal_open(),
-            state.can_undo(),
-            state.can_redo(),
-            !state.selection().is_collapsed(),
-            state.index().is_source(),
-            state.reveal_syntax(),
-        )
-    }) else {
+    let Some((field, modal, undo, redo, selection, source, reveal, autosave, named)) =
+        with_host(hwnd, |host| {
+            let app = &host.app;
+            let state = app.state();
+            (
+                app.find_focused(),
+                app.modal_open(),
+                state.can_undo(),
+                state.can_redo(),
+                !state.selection().is_collapsed(),
+                state.index().is_source(),
+                state.reveal_syntax(),
+                app.config().autosave,
+                app.path().is_some(),
+            )
+        })
+    else {
         return;
     };
-    for (id, checked) in [(501, source), (502, reveal && !source)] {
+    for (id, checked) in [(501, source), (502, reveal && !source), (107, autosave)] {
         CheckMenuItem(
             menu,
             id,
@@ -74,6 +78,16 @@ pub(super) unsafe fn refresh(hwnd: HWND, menu: HMENU) {
             MF_BYCOMMAND | if modal { MF_GRAYED } else { MF_ENABLED },
         );
     }
+    EnableMenuItem(
+        menu,
+        106,
+        MF_BYCOMMAND
+            | if modal || !named {
+                MF_GRAYED
+            } else {
+                MF_ENABLED
+            },
+    );
     for id in 201..=207 {
         // EDIT owns its selection and private undo stack. Let the control
         // handle these commands while a search field has focus.

@@ -165,7 +165,7 @@ pub fn keymap(event: KeyEvent) -> Option<Command> {
 /// Ctrl bindings (Alt is already excluded; Ctrl+S belongs to the shell).
 fn ctrl(key: Key, shift: bool) -> Option<Command> {
     Some(match key {
-        Key::Char('a' | 'A') => Command::SelectAll,
+        Key::Char('a' | 'A') if !shift => Command::SelectAll,
         Key::Char('b' | 'B') if !shift => Command::ToggleFormat(InlineFormat::Bold),
         Key::Char('i' | 'I') if !shift => Command::ToggleFormat(InlineFormat::Italic),
         Key::Char('x' | 'X') if shift => Command::ToggleFormat(InlineFormat::Strike),

@@ -1,5 +1,9 @@
 # Event log
 
+## [2026-12-27] windows | File changes and opt-in autosave
+
+- [File handling](windows-rewrite.md) records the reload and save protocol. [Tests](../windows/crates/kern-shell/src/app/files.rs) cover edits on either side of replacement, disk conflicts with preserved timestamps, deleted files, encoding changes and an open document switch.
+
 ## [2026-12-27] windows | Native image decoding and retained pixels
 
 - [Local images](windows-rewrite.md) now use Windows codecs for four additional formats. [Damage tracking](../windows/crates/kern-shell/src/paint.rs) and [GDI paint](../windows/crates/kern-shell/src/gdi.rs) share one rounded pixel boundary between neighbors. Outward rounding can make DirectWrite draw the same antialiased edges twice.

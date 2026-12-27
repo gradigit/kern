@@ -63,6 +63,8 @@ fn action_of(id: &str) -> Option<Action> {
         "app.outline" => Action::Outline,
         "view.source" => Action::ToggleSource,
         "view.reveal" => Action::ToggleReveal,
+        "file.reload" => Action::Reload,
+        "file.autosave" => Action::ToggleAutosave,
         "app.settings" => Action::Settings,
         "app.clear-recents" => Action::ClearRecents,
         "app.close-picker" => Action::ClosePicker,
@@ -190,6 +192,8 @@ fn shortcut_details_agree_with_the_key_table() {
         (Action::Outline, ShellAction::Outline),
         (Action::ToggleSource, ShellAction::ToggleSource),
         (Action::ToggleReveal, ShellAction::ToggleReveal),
+        (Action::Reload, ShellAction::Reload),
+        (Action::ToggleAutosave, ShellAction::ToggleAutosave),
         (Action::Settings, ShellAction::Settings),
     ];
     for (action, shell) in pairs {
@@ -222,6 +226,7 @@ fn a_displayed_chord_selects_its_own_row() {
     // characters over its label and detail (`"ctrl+s"` used to select
     // Outline, `"esc"` Settings).
     let mut app = app_with("hello", 400.0, 240.0);
+    app.open_text("doc.md".into(), "hello"); // Reload needs a named file
     app.handle(Event::Text("!".into())); // dirty, so Save is listed too
     for command in COMMANDS {
         let Some(detail) = command.detail else {
@@ -346,6 +351,8 @@ fn query_for(action: Action) -> &'static str {
         Action::Outline => "outline",
         Action::ToggleSource => "markdown source",
         Action::ToggleReveal => "reveal syntax",
+        Action::Reload => "reload from disk",
+        Action::ToggleAutosave => "toggle autosave",
         Action::Settings => "settings",
         Action::ClearRecents => "clear",
         Action::ClosePicker => "close",
@@ -366,7 +373,7 @@ fn every_action_dispatches_to_its_entry_point() {
             Config::default()
         };
         let mut app = app_with("hello", 400.0, 240.0).with_config(config);
-        if action == Action::Save {
+        if matches!(action, Action::Save | Action::Reload) {
             // A saved path plus an edit: Save has something to write.
             app.open_text(std::path::PathBuf::from("doc.md"), "hello");
             app.handle(Event::Text("!".into()));
@@ -416,6 +423,10 @@ fn every_action_dispatches_to_its_entry_point() {
             Action::Outline => assert!(app.outline().is_some(), "the outline page opened"),
             Action::ToggleSource => assert!(app.state().index().is_source()),
             Action::ToggleReveal => assert!(app.state().reveal_syntax()),
+            Action::ToggleAutosave => assert!(app.config().autosave),
+            Action::Reload => assert!(effects
+                .iter()
+                .any(|e| matches!(e, Effect::ConfirmDiscard(_)))),
             Action::Settings => assert!(app.settings_open(), "the sheet opened"),
             Action::ClearRecents => {
                 assert!(app.config().recent_files.is_empty());
@@ -944,7 +955,11 @@ fn seeded_randomized_palette_events_keep_invariants() {
                     ),
                     Action::QuickOpen => assert!(app.quick_open().is_some(), "{context}"),
                     Action::Outline => assert!(app.outline().is_some(), "{context}"),
-                    Action::ToggleReveal => assert!(
+                    Action::Reload => assert!(effects.iter().any(|e| matches!(
+                        e,
+                        Effect::ConfirmDiscard(_) | Effect::Repaint | Effect::ShowError(_)
+                    ))),
+                    Action::ToggleReveal | Action::ToggleAutosave => assert!(
                         effects
                             .iter()
                             .any(|e| matches!(e, Effect::SaveConfig(_) | Effect::ShowWarning(_))),

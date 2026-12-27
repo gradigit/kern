@@ -40,6 +40,19 @@ unsigned and Windows may ask for confirmation on first run.
 | `Ctrl+O` | Open a file (the system file dialog) |
 | `Ctrl+S` | Save (asks for a path when the document is untitled) |
 | `Ctrl+Shift+S` | Save as |
+| `Ctrl+R` | Reload from disk |
+| `Ctrl+Shift+A` | Toggle autosave |
+
+Kern watches the file while it is open. If another app saves a new version
+and you have no unsaved edits, Kern reloads it and restores your position.
+Use **File → Reload from Disk** to reload manually, including when the
+other app preserves the file's size and timestamps. A reload starts a new
+undo history. Kern asks before discarding unsaved work.
+
+**File → Autosave** is off by default. When enabled, it saves a named
+document after a few idle seconds. Saving pauses for conflicts, deleted
+files, non-round-tripping input, and changes requiring an encoding upgrade.
+Use Save or Save As to resolve them.
 
 Kern checks the current file against its last saved contents. If another
 program changed or deleted it, the overwrite prompt defaults to **No**.

@@ -131,8 +131,9 @@ use crate::commands::{self, Action, CommandContext};
 use crate::config::{
     recent_key, Config, ConfigWarning, LoadedConfig, CONFIG_VERSION, MAX_RECENT_FILES,
 };
+mod files;
 use crate::encoding::{
-    decode_file_owned, detect_line_ending, encode, encode_with_encoding, normalize_line_endings,
+    decode_file_owned, detect_line_ending, encode, encode_buffer, normalize_line_endings,
     DecodedFile, Encoding, FileMeta,
 };
 use crate::image::{placeholder_text, ImageStore};
@@ -239,6 +240,9 @@ pub enum Event {
     FindPrev,
     /// Save the document: write it, or ask for a path first (Ctrl+S).
     Save,
+    /// Periodic disk check. The worker performs file reads, encoding
+    /// and preparation of autosave writes away from the input thread.
+    FileTick,
     /// The host wrote the pending save successfully.
     Saved,
     /// The host could not write the pending save.
@@ -336,6 +340,7 @@ impl Event {
             Event::FindNext => "find_next",
             Event::FindPrev => "find_prev",
             Event::Save => "save",
+            Event::FileTick => "file_tick",
             Event::Saved => "saved",
             Event::SaveFailed(_) => "save_failed",
             Event::SaveCancelled => "save_cancelled",
@@ -718,7 +723,8 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
     /// The exact bytes on disk, kept only when re-encoding the text would not
     /// reproduce them (mixed endings, a repaired decode, a misdetected
     /// encoding, binary content): a clean save writes them unchanged.
-    original_bytes: Option<Vec<u8>>,
+    original_bytes: Option<std::sync::Arc<Vec<u8>>>,
+    disk: files::Tracking,
     /// The open bytes were malformed and repaired for display: saving edited
     /// text writes the repair.
     repaired: bool,
@@ -995,7 +1001,7 @@ struct OverlayLayout {
 /// A write the host has not confirmed yet.
 struct PendingSave {
     /// The document text being written: on success it becomes the save point.
-    text: String,
+    text: TextBuffer,
     /// Where the host is writing. Committed to [`App`]'s path on success.
     path: PathBuf,
     /// A Save As path chosen while this write was in flight: written after
@@ -1047,6 +1053,7 @@ impl<M: TextMetrics + Clone> App<M> {
             pending_save: None,
             file_meta: FileMeta::default(),
             original_bytes: None,
+            disk: files::Tracking::default(),
             repaired: false,
             repair_warned: false,
             saved_text,
@@ -1129,10 +1136,13 @@ impl<M: TextMetrics + Clone> App<M> {
 
     /// [`open_path`](Self::open_path) without the latency wrapper.
     fn open_path_inner(&mut self, path: impl AsRef<Path>) -> std::io::Result<()> {
+        self.finish_autosave();
         let path = path.as_ref();
+        let stamp = files::Stamp::read(path).ok();
         let bytes = std::fs::read(path)?;
         let (decoded, original) = decode_file_owned(bytes);
         self.open_decoded(path.to_path_buf(), decoded, original);
+        self.disk.observed = stamp;
         Ok(())
     }
 
@@ -1214,7 +1224,11 @@ impl<M: TextMetrics + Clone> App<M> {
         self.status_message = None;
         self.pending_save = None;
         self.file_meta = decoded.meta;
-        self.original_bytes = if decoded.round_trips { None } else { original };
+        self.original_bytes = if decoded.round_trips {
+            None
+        } else {
+            original.map(std::sync::Arc::new)
+        };
         self.repaired = decoded.repaired;
         self.repair_warned = false;
         self.saved_text = self.state.index().text_buffer().clone();
@@ -1261,6 +1275,7 @@ impl<M: TextMetrics + Clone> App<M> {
     /// The editor state, for a host that needs a view setter the app does not
     /// wrap (M0: sealing the history on focus loss).
     pub fn state_mut(&mut self) -> &mut EditorState<M> {
+        self.finish_autosave();
         &mut self.state
     }
 
@@ -1290,23 +1305,11 @@ impl<M: TextMetrics + Clone> App<M> {
         if self.path() != Some(path) {
             return Ok(false);
         }
-        let encoded;
-        let bytes = if let Some(original) = &self.original_bytes {
-            original
-        } else if self.file_meta == FileMeta::default() {
-            return Ok(!crate::file::file_matches(
-                path,
-                self.saved_text.len_bytes(),
-                self.saved_text.chunks().map(str::as_bytes),
-            )?);
-        } else {
-            encoded = encode(&self.saved_text.to_string(), &self.file_meta);
-            &encoded
-        };
-        Ok(!crate::file::file_matches(
+        Ok(!files::matches_saved(
             path,
-            bytes.len(),
-            [bytes.as_slice()],
+            &self.saved_text,
+            &self.file_meta,
+            self.original_bytes.as_deref().map(Vec::as_slice),
         )?)
     }
 
@@ -1554,7 +1557,11 @@ impl<M: TextMetrics + Clone> App<M> {
             selection_chars: range_chars(buffer, self.state.selection().range()),
             encoding: meta.encoding,
             line_ending: meta.line_ending,
-            message: self.status_message.clone(),
+            message: self
+                .disk
+                .warning
+                .map(str::to_owned)
+                .or_else(|| self.status_message.clone()),
         }
     }
 
@@ -1816,6 +1823,18 @@ impl<M: TextMetrics + Clone> App<M> {
             }
         }
         let mut effects = Vec::new();
+        if !matches!(
+            &event,
+            Event::FileTick
+                | Event::Wheel(_)
+                | Event::ScrollBar(_)
+                | Event::Resize { .. }
+                | Event::DpiChanged(_)
+                | Event::Focus(_)
+        ) && self.finish_autosave()
+        {
+            effects.push(Effect::Repaint);
+        }
         let find_was_open = self.find.is_some();
         let find_was_focused = self.find_focused();
         // One routing table decides which modal layer owns the event (the
@@ -1970,22 +1989,19 @@ impl<M: TextMetrics + Clone> App<M> {
             Event::FindNext => self.find_step(true, &mut effects),
             Event::FindPrev => self.find_step(false, &mut effects),
             Event::Save => self.save(&mut effects),
+            Event::FileTick => {
+                self.file_tick(&mut effects);
+                if effects.is_empty() {
+                    return effects;
+                }
+            }
             Event::Saved => {
                 if let Some(pending) = self.pending_save.take() {
                     let recents_before = self.config.recent_files.clone();
-                    // The save point is the text the host wrote, not the text
-                    // now: edits made while the write was in flight stay dirty.
-                    // When nothing changed during the write, snapshot the live
-                    // rope so later undo/redo back to the save point can prove
-                    // equality from shared chunks instead of a full scan.
-                    let current = self.state.index().text_buffer();
-                    self.saved_text = if current.len_bytes() == pending.text.len()
-                        && current.eq_str(&pending.text)
-                    {
-                        current.clone()
-                    } else {
-                        TextBuffer::from_text(&pending.text)
-                    };
+                    // A cheap snapshot of the exact revision that was written.
+                    // Further typing while the host saved must remain dirty.
+                    self.saved_text = pending.text;
+                    self.disk.reset();
                     self.error = None;
                     if !pending.passthrough {
                         // The encoding actually written becomes the file's:
@@ -2357,6 +2373,31 @@ impl<M: TextMetrics + Clone> App<M> {
             ShellAction::Save => self.save(effects),
             ShellAction::SaveAs => effects.push(Effect::SaveAsDialog),
             ShellAction::Open => effects.push(Effect::OpenDialog),
+            ShellAction::Reload => {
+                if let Some(path) = self.path.clone() {
+                    self.open_or_confirm(path, effects);
+                }
+            }
+            ShellAction::ToggleAutosave => {
+                self.config.autosave = !self.config.autosave;
+                self.disk.last_revision = None;
+                self.status_message = Some(
+                    if self.config.autosave {
+                        "Autosave on"
+                    } else {
+                        "Autosave off"
+                    }
+                    .into(),
+                );
+                effects.push(Effect::Repaint);
+                if self.config_read_only {
+                    effects.push(Effect::ShowWarning(
+                        "This version can only change autosave for the current window.".into(),
+                    ));
+                } else {
+                    effects.push(Effect::SaveConfig(self.config.clone()));
+                }
+            }
             ShellAction::Copy => self.copy(CopyFlavor::Plain, effects),
             ShellAction::CopyMarkdown => self.copy(CopyFlavor::Markdown, effects),
             ShellAction::Cut => self.cut(effects),
@@ -3592,7 +3633,7 @@ impl<M: TextMetrics + Clone> App<M> {
             // One write in flight: the confirmation of the first one decides.
             return;
         }
-        let text = self.state.text();
+        let text = self.state.index().text_buffer().clone();
         // A clean document has nothing to save: pass the bytes read at open
         // through untouched (mixed endings, repaired input, a misdetected
         // encoding or binary content all survive a no-edit save).
@@ -3608,7 +3649,7 @@ impl<M: TextMetrics + Clone> App<M> {
                 });
                 effects.push(Effect::Save {
                     path,
-                    contents: original,
+                    contents: original.as_ref().clone(),
                 });
                 return;
             }
@@ -3616,7 +3657,7 @@ impl<M: TextMetrics + Clone> App<M> {
         // The bytes are fixed now, with the text the save point will record:
         // the host never re-reads the document and never has to know what a
         // BOM is.
-        let (contents, encoding) = encode_with_encoding(&text, &self.file_meta);
+        let (contents, encoding) = encode_buffer(&text, &self.file_meta);
         if self.repaired && !self.repair_warned {
             // The open repaired malformed bytes; this save replaces them.
             self.repair_warned = true;
@@ -3911,6 +3952,8 @@ impl<M: TextMetrics + Clone> App<M> {
             Action::Outline => self.run_shell_action(ShellAction::Outline, effects),
             Action::ToggleSource => self.run_shell_action(ShellAction::ToggleSource, effects),
             Action::ToggleReveal => self.run_shell_action(ShellAction::ToggleReveal, effects),
+            Action::Reload => self.run_shell_action(ShellAction::Reload, effects),
+            Action::ToggleAutosave => self.run_shell_action(ShellAction::ToggleAutosave, effects),
             Action::Settings => self.run_shell_action(ShellAction::Settings, effects),
             Action::ClearRecents => self.clear_recents(effects),
             Action::ClosePicker => self.overlay_cancel(effects),
@@ -3943,6 +3986,7 @@ impl<M: TextMetrics + Clone> App<M> {
     /// Start a new document generation: no answer to a prompt about the old
     /// document may act on the one that replaces it.
     fn advance_generation(&mut self) {
+        self.disk.reset();
         self.generation = self.generation.wrapping_add(1);
         self.prompt_generation = None;
     }
@@ -4192,6 +4236,8 @@ impl<M: TextMetrics + Clone> App<M> {
             Some(
                 ShellAction::Find
                 | ShellAction::Replace
+                | ShellAction::Reload
+                | ShellAction::ToggleAutosave
                 | ShellAction::ToggleSource
                 | ShellAction::ToggleReveal
                 | ShellAction::Copy
@@ -5110,6 +5156,10 @@ pub enum ShellAction {
     SaveAs,
     /// Open another file (Ctrl+O).
     Open,
+    /// Reload the open path (Ctrl+R), confirming unsaved work.
+    Reload,
+    /// Enable or disable autosave for named documents.
+    ToggleAutosave,
     /// Copy the selection (Ctrl+C).
     Copy,
     /// Copy selected source including hidden Markdown syntax.
@@ -5153,6 +5203,8 @@ pub fn shell_shortcut(key: KeyEvent) -> Option<ShellAction> {
         Key::Char('o' | 'O') if key.modifiers.shift => Some(ShellAction::Outline),
         Key::Char('m' | 'M') if key.modifiers.shift => Some(ShellAction::ToggleSource),
         Key::Char('r' | 'R') if key.modifiers.shift => Some(ShellAction::ToggleReveal),
+        Key::Char('r' | 'R') => Some(ShellAction::Reload),
+        Key::Char('a' | 'A') if key.modifiers.shift => Some(ShellAction::ToggleAutosave),
         Key::Char('o' | 'O') => Some(ShellAction::Open),
         Key::Char('c' | 'C') if key.modifiers.shift => Some(ShellAction::CopyMarkdown),
         Key::Char('c' | 'C') => Some(ShellAction::Copy),

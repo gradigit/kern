@@ -49,7 +49,7 @@ pub(crate) fn file_matches<'a>(
         return Ok(false);
     }
     let mut reader = match File::open(path) {
-        Ok(file) => BufReader::new(file),
+        Ok(file) => BufReader::with_capacity(size.clamp(8 * 1024, 256 * 1024), file),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
@@ -82,11 +82,52 @@ pub fn write_atomic(path: &Path, contents: &str) -> io::Result<()> {
 /// install is the only step that touches the target, and a failed write
 /// removes its temp.
 pub fn write_atomic_bytes(path: &Path, contents: &[u8]) -> io::Result<()> {
+    prepare_write(path, contents)?.install()
+}
+
+/// A synchronized sibling temporary. Only the owner of the matching live
+/// editor revision may install it. A stale result just drops the temporary.
+#[derive(Debug)]
+pub(crate) struct PreparedWrite {
+    path: PathBuf,
+    temp: Option<PathBuf>,
+}
+
+impl Drop for PreparedWrite {
+    fn drop(&mut self) {
+        if let Some(path) = self.temp.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl PreparedWrite {
+    pub(crate) fn target(&self) -> &Path {
+        &self.path
+    }
+    pub(crate) fn install(mut self) -> io::Result<()> {
+        let path = &self.path;
+        let temp = self.temp.as_ref().expect("uninstalled temporary");
+        install(temp, path)?;
+        self.temp = None;
+        // Best effort after commit. The rename already happened, so a
+        // directory sync failure must not be reported as an unsaved file.
+        #[cfg(unix)]
+        if let Some(parent) = path.parent() {
+            if let Ok(directory) = File::open(parent) {
+                let _ = directory.sync_all();
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn prepare_write(path: &Path, contents: &[u8]) -> io::Result<PreparedWrite> {
     let target = resolve(path);
     for _ in 0..32 {
         let temp = temp_path(&target)?;
         match create_temp(&temp) {
-            Ok(file) => return finish_write(&target, &temp, file, contents),
+            Ok(file) => return stage(target, temp, file, contents),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
@@ -148,7 +189,13 @@ fn temp_path(path: &Path) -> io::Result<PathBuf> {
 /// at each stage.
 #[cfg(test)]
 fn write_atomic_via(path: &Path, temp: &Path, contents: &[u8]) -> io::Result<()> {
-    finish_write(path, temp, create_temp(temp)?, contents)
+    stage(
+        path.to_owned(),
+        temp.to_owned(),
+        create_temp(temp)?,
+        contents,
+    )?
+    .install()
 }
 
 // Never truncate or clean up a pre-existing file, even a stale temp from
@@ -163,37 +210,20 @@ fn create_temp(temp: &Path) -> io::Result<File> {
     options.write(true).create_new(true).open(temp)
 }
 
-fn finish_write(path: &Path, temp: &Path, file: File, contents: &[u8]) -> io::Result<()> {
-    let write = move || -> io::Result<()> {
-        let mut file = file;
-        // Protect the content like the file it will replace, before writing
-        // it: on Unix a 0600 document must not spend a moment at 0664.
-        #[cfg(unix)]
-        if let Ok(metadata) = std::fs::metadata(path) {
-            file.set_permissions(metadata.permissions())?;
-        }
-        file.write_all(contents)?;
-        // The data must be on disk before the install makes it visible:
-        // otherwise a crash can leave a renamed but empty file.
-        file.sync_all()
+fn stage(path: PathBuf, temp: PathBuf, file: File, contents: &[u8]) -> io::Result<PreparedWrite> {
+    let pending = PreparedWrite {
+        path,
+        temp: Some(temp),
     };
-    if let Err(error) = write().and_then(|()| install(temp, path)) {
-        // Bounded temp policy: a failed save does not accumulate copies.
-        let _ = std::fs::remove_file(temp);
-        return Err(error);
-    }
-    // The install is durable only after its directory is synced. Not
-    // representable on Windows; there the install's own error is what matters.
+    // Drop the handle before the temporary's cleanup guard on every exit.
+    let mut file = file;
     #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            if let Ok(directory) = File::open(parent) {
-                // Best effort: the save already happened.
-                let _ = directory.sync_all();
-            }
-        }
+    if let Ok(metadata) = std::fs::metadata(&pending.path) {
+        file.set_permissions(metadata.permissions())?;
     }
-    Ok(())
+    file.write_all(contents)?;
+    file.sync_all()?;
+    Ok(pending)
 }
 
 /// Install the written temp over the target.
