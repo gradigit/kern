@@ -15,7 +15,10 @@ source, including syntax hidden in the rendered view. See the
   pass on recognized fences up to 64 KiB. They can miss language-specific
   constructs. Callouts style one quoted paragraph and preserve fold markers
   without collapsing text. Standalone and heading checkboxes can appear
-  literally in other editors.
+  literally in other editors. A single construct longer than 32,768 Unicode
+  scalar values uses literal text pages to limit shaping time. A long
+  physical line may wrap earlier at a page boundary. The saved Markdown
+  and hard-line navigation keep their original line boundaries.
 - **Images.** Local PNG, JPEG, GIF, BMP and TIFF files render relative to
   the saved document or from an absolute local path. GIF and TIFF display
   the first frame. Windows reads JPEG and TIFF orientation metadata. The image loader rejects URL schemes,
@@ -85,6 +88,7 @@ They do not measure the Windows app's input-to-paint latency. Earlier
 benchmark packets in the repository have different gate outcomes and
 incomplete source provenance. This build makes no comparative speed claim.
 For large documents, Kern lays out nearby pages as you scroll. Scrollbar
-size and position can adjust as estimates become exact. Large edits,
-reference-definition changes, long unbroken lines and
-accessibility text snapshots can require work across the whole document.
+size and position can adjust as estimates become exact. Switching views
+can retain a second sparse index until the next edit. Structural edits,
+reference-definition changes and accessibility text snapshots can require
+work across the whole document.

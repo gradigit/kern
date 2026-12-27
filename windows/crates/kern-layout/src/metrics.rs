@@ -103,9 +103,10 @@ impl ShapeStyle {
     pub fn from_block(kind: BlockKind) -> Self {
         match kind {
             BlockKind::AtxHeading(_) | BlockKind::SetextHeading(_) => Self::BOLD,
-            BlockKind::SourceLine | BlockKind::FencedCode | BlockKind::IndentedCode => {
-                Self::MONOSPACE
-            }
+            BlockKind::SourceLine
+            | BlockKind::CodePage
+            | BlockKind::FencedCode
+            | BlockKind::IndentedCode => Self::MONOSPACE,
             _ => Self::REGULAR,
         }
     }

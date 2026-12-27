@@ -2814,7 +2814,7 @@ fn slot_lines<M: TextMetrics>(
                 metrics.line_geometry(
                     wrapped.height,
                     base,
-                    lines.is_empty() && leaf != BlockKind::SourceLine,
+                    lines.is_empty() && leaf != BlockKind::SourceLine && !leaf.is_page(),
                     depth,
                 )
             };

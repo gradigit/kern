@@ -229,6 +229,19 @@ impl TextBuffer {
         self.rope.chars()
     }
 
+    /// Walk from a byte boundary with one rope seek. Forward begins at
+    /// the character at the boundary, backward at the preceding character.
+    pub fn chars_from_byte(&self, offset: usize, forward: bool) -> impl Iterator<Item = char> + '_ {
+        let chars = self
+            .rope
+            .chars_at(self.byte_to_char(offset.min(self.len_bytes())));
+        if forward {
+            chars
+        } else {
+            chars.reversed()
+        }
+    }
+
     /// Whether the buffer's text is exactly `other`.
     ///
     /// Exact and allocation-free: the rope's chunks are compared against

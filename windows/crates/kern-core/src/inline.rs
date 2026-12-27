@@ -427,6 +427,9 @@ pub fn parse_inline_tree_with(
     let Some(block) = index.blocks().get(block_index) else {
         return InlineParse::default();
     };
+    if block.leaf.is_page() {
+        return InlineParse::default();
+    }
     let buffer = index.text_buffer();
     let source = buffer.slice(block.range.clone());
     let start_byte = buffer.char_to_byte(block.range.start);
@@ -523,6 +526,9 @@ pub fn parse_inlines_with(
     let Some(block) = index.blocks().get(block_index) else {
         return Vec::new();
     };
+    if block.leaf.is_page() {
+        return Vec::new();
+    }
     let buffer = index.text_buffer();
     let source = buffer.slice(block.range.clone());
     let start_byte = buffer.char_to_byte(block.range.start);

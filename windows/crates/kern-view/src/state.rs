@@ -83,6 +83,7 @@ mod typing;
 pub struct EditorState<M: TextMetrics = MockMetrics> {
     index: BlockIndex,
     engine: EditorLayout<M>,
+    alternate: Option<Box<Projection<M>>>,
     width: f32,
     /// The readable column width, if one is set: the layout centers a column
     /// of this width inside [`width`](Self::width).
@@ -128,6 +129,17 @@ pub struct EditorState<M: TextMetrics = MockMetrics> {
     /// Last block's links, kept for the pointer queries (hand cursor, click):
     /// a hover over one block must parse it once, not once per mouse move.
     link_cache: RefCell<Option<LinkCacheEntry>>,
+}
+
+/// The other presentation of the same rope, retained only until an
+/// edit or a change of metrics. Selection, history and scroll always belong
+/// to the live editor. The host does not pay for this on document open.
+#[derive(Debug)]
+struct Projection<M: TextMetrics> {
+    index: BlockIndex,
+    engine: EditorLayout<M>,
+    definitions: DefinitionMap,
+    empty_rows: EmptyRows,
 }
 
 /// One cached block parse for [`EditorState::link_at`].
@@ -248,6 +260,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let mut state = Self {
             index,
             engine,
+            alternate: None,
             width,
             readable_width: readable,
             inset,
@@ -881,17 +894,40 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             Some((line.source.start, top - line.y))
         });
         self.typing.clear();
-        self.index = self.index.reindexed(source);
-        self.engine = EditorLayout::new_with_inset(
-            &self.index,
-            self.width,
-            self.metrics().clone(),
-            self.inset,
-        );
-        self.definitions = self.index.cached_definitions().cloned().unwrap_or_default();
+        let mut projection = self.alternate.take().unwrap_or_else(|| {
+            let index = self.index.reindexed(source);
+            let engine = EditorLayout::new_with_inset(
+                &index,
+                self.width,
+                self.metrics().clone(),
+                self.inset,
+            );
+            let definitions = index.cached_definitions().cloned().unwrap_or_default();
+            Box::new(Projection {
+                index,
+                engine,
+                definitions,
+                empty_rows: EmptyRows::default(),
+            })
+        });
+        debug_assert_eq!(projection.index.is_source(), source);
+        debug_assert_eq!(projection.index.revision(), self.index.revision());
+        std::mem::swap(&mut self.index, &mut projection.index);
+        std::mem::swap(&mut self.engine, &mut projection.engine);
+        std::mem::swap(&mut self.definitions, &mut projection.definitions);
+        std::mem::swap(&mut self.empty_rows, &mut projection.empty_rows);
+        self.engine.set_inset(self.inset);
+        // Keep only sparse layouts. Bound the retained block metadata and
+        // never retain an index whose references still need to be refreshed.
+        if self.definitions_valid
+            && projection.engine.is_windowed()
+            && projection.index.blocks().len() <= 300_000
+            && projection.engine.resident_blocks() <= 384
+        {
+            self.alternate = Some(projection);
+        }
         self.definitions_valid = true;
         self.link_cache.get_mut().take();
-        self.empty_rows = EmptyRows::default();
         self.last_edits.clear();
         // Reveal at the old head *before* normalizing. A caret inside
         // image or math syntax must not jump out of its widget.
@@ -982,6 +1018,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let readable_changed = readable != self.readable_width;
         let metrics_changed = metrics.is_some();
         if let Some(metrics) = metrics {
+            self.alternate = None;
             self.engine.set_metrics(metrics);
         }
         if readable_changed || metrics_changed {
@@ -1257,6 +1294,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// opener, or restructures lines) it is marked invalid and the next use
     /// rebuilds it from the index.
     fn note_edit(&mut self) {
+        self.alternate = None;
         if self.index.is_source() || !self.definitions_valid {
             return;
         }
@@ -2003,33 +2041,23 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         )
     }
 
-    /// Whether the char at `offset` is a word char (see the type docs).
-    fn is_word_at(&self, offset: usize) -> bool {
-        self.char_at(offset)
-            .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
-    }
-
-    /// Start of the next word: skip the current word, then the separators.
-    fn word_right(&self, offset: usize) -> usize {
-        let end = self.doc_end();
-        let mut pos = offset.min(end);
-        while pos < end && self.is_word_at(pos) {
-            pos += self.char_at(pos).map_or(1, char::len_utf8);
-        }
-        while pos < end && !self.is_word_at(pos) {
-            pos += self.char_at(pos).map_or(1, char::len_utf8);
-        }
-        pos
-    }
-
-    /// Start of the previous word.
-    fn word_left(&self, offset: usize) -> usize {
+    /// Skip word characters then separators in the forward direction,
+    /// separators then word characters backward. Seek the rope only once.
+    fn word_boundary(&self, offset: usize, forward: bool) -> usize {
         let mut pos = offset.min(self.doc_end());
-        while pos > 0 && !self.is_word_at(self.prev_char_offset(pos)) {
-            pos = self.prev_char_offset(pos);
-        }
-        while pos > 0 && self.is_word_at(self.prev_char_offset(pos)) {
-            pos = self.prev_char_offset(pos);
+        let mut second = false;
+        for ch in self.index.text_buffer().chars_from_byte(pos, forward) {
+            let word = ch.is_alphanumeric() || ch == '_';
+            let next_phase = word != forward;
+            if second && !next_phase {
+                break;
+            }
+            second = next_phase;
+            if forward {
+                pos += ch.len_utf8()
+            } else {
+                pos -= ch.len_utf8()
+            }
         }
         pos
     }
@@ -2063,6 +2091,21 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             Affinity::Before
         };
         if hard {
+            // A literal page can be a fragment of one physical line.
+            // Its other end may have no resident map at all.
+            if self
+                .index_block_at(caret.offset)
+                .is_some_and(|at| self.index.blocks()[at].leaf.is_page())
+            {
+                let buffer = self.index.text_buffer();
+                let number = buffer.char_to_line(buffer.byte_to_char(caret.offset));
+                if let Some(range) = buffer.line_range(number) {
+                    return Caret::new(
+                        buffer.char_to_byte(if end { range.end } else { range.start }),
+                        preferred,
+                    );
+                }
+            }
             let layout = self.layout();
             let Some(line_index) = layout.line_at_source(caret.offset) else {
                 return Caret::before(fallback);
@@ -2159,8 +2202,8 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             Motion::Right => self.horizontal_step(previous, true),
             Motion::Up => self.move_line(previous, false),
             Motion::Down => self.move_line(previous, true),
-            Motion::WordLeft => self.caret_at_source(self.word_left(previous.offset)),
-            Motion::WordRight => self.caret_at_source(self.word_right(previous.offset)),
+            Motion::WordLeft => self.caret_at_source(self.word_boundary(previous.offset, false)),
+            Motion::WordRight => self.caret_at_source(self.word_boundary(previous.offset, true)),
             Motion::LineStart => self.line_edge(previous, false, false),
             Motion::LineEnd => self.line_edge(previous, false, true),
             Motion::HardLineStart => self.line_edge(previous, true, false),
@@ -2215,22 +2258,14 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let Some(class) = class else {
             return offset..offset;
         };
-        let mut start = offset;
-        while start > 0 {
-            let previous = self.prev_char_offset(start);
-            match self.char_at(previous) {
-                Some(ch) if char_class(ch) == class => start = previous,
-                _ => break,
-            }
-        }
-        let mut stop = offset;
-        while stop < end {
-            match self.char_at(stop) {
-                Some(ch) if char_class(ch) == class => stop += ch.len_utf8(),
-                _ => break,
-            }
-        }
-        start..stop.min(end)
+        let run = |forward| {
+            buffer
+                .chars_from_byte(offset, forward)
+                .take_while(|ch| char_class(*ch) == class)
+                .map(char::len_utf8)
+                .sum::<usize>()
+        };
+        offset - run(false)..(offset + run(true)).min(end)
     }
 
     /// Source range of the widget at `offset`, if any.
@@ -2945,9 +2980,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         }
         let offset = self.caret.offset;
         let range = if forward {
-            offset..self.word_right(offset)
+            offset..self.word_boundary(offset, true)
         } else {
-            self.word_left(offset)..offset
+            self.word_boundary(offset, false)..offset
         };
         if range.start < range.end {
             self.replace_visible(range, "", GroupKind::None, outcome);

@@ -1,5 +1,9 @@
 # Event log
 
+## [2026-12-27] windows | Giant lines and source view
+
+- [Large document handling](windows-rewrite.md) covers single constructs and literal line packing. [Editing regressions](../windows/crates/kern-shell/tests/oversized_blocks.rs) exercise hard line and word movement across offscreen pages, edits around both types of fence, CRLF, graphemes, undo and view reuse. The [window script](../windows/scripts/test-ui-windows.ps1) accepts `-CheckLarge` for generated files.
+
 ## [2026-12-27] windows | File changes and opt-in autosave
 
 - [File handling](windows-rewrite.md) records the reload and save protocol. [Tests](../windows/crates/kern-shell/src/app/files.rs) cover edits on either side of replacement, disk conflicts with preserved timestamps, deleted files, encoding changes and an open document switch.

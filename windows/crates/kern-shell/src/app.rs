@@ -1034,7 +1034,7 @@ impl<M: TextMetrics + Clone> App<M> {
         let status_height = metrics.line_height().max(0.0) + STATUS_PADDING;
         let config = Config::default();
         let state = EditorState::new_configured(
-            BlockIndex::new(text),
+            BlockIndex::interactive(text, false),
             width,
             (height - status_height).max(0.0),
             metrics,
@@ -1382,11 +1382,7 @@ impl<M: TextMetrics + Clone> App<M> {
     }
 
     fn index_for_window(&self, text: &str) -> BlockIndex {
-        if self.state.index().is_source() {
-            BlockIndex::source(text)
-        } else {
-            BlockIndex::new(text)
-        }
+        BlockIndex::interactive(text, self.state.index().is_source())
     }
 
     /// Whether the window has keyboard focus (the caret paints only then).

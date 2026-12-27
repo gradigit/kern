@@ -8,6 +8,10 @@ use super::*;
 const WINDOW_THRESHOLD: usize = 1024;
 const CACHE_BLOCKS: usize = 384;
 
+fn use_window(index: &BlockIndex) -> bool {
+    index.blocks().len() >= WINDOW_THRESHOLD || index.text_buffer().len_chars() >= 32 * 1024
+}
+
 /// Layout for a single editor, borrowing the current index when queried.
 /// Call `prepare_viewport` and `prepare_position` before using pixel geometry.
 /// Block source ranges are exact everywhere. On a large document other
@@ -35,7 +39,7 @@ impl<M: TextMetrics> std::fmt::Debug for EditorLayout<M> {
 
 impl<M: TextMetrics> EditorLayout<M> {
     pub fn new_with_inset(index: &BlockIndex, width: f32, metrics: M, inset: f32) -> Self {
-        if !metrics.document_layout() || index.blocks().len() < WINDOW_THRESHOLD {
+        if !metrics.document_layout() || !use_window(index) {
             return Self {
                 engine: LayoutEngine::new_with_inset(index, width, metrics, inset),
                 window: None,
@@ -107,10 +111,7 @@ impl<M: TextMetrics> EditorLayout<M> {
         M: Clone,
     {
         // Promote an empty editor before a large paste can build dense slots.
-        if self.window.is_none()
-            && self.engine.metrics.document_layout()
-            && index.blocks().len() >= WINDOW_THRESHOLD
-        {
+        if self.window.is_none() && self.engine.metrics.document_layout() && use_window(index) {
             let mut stats = SyncStats {
                 lines_before: self.engine.line_count(),
                 blocks_total: index.blocks().len(),
@@ -415,7 +416,10 @@ impl Estimate {
     }
 
     fn height(&self, block: &kern_core::Block) -> f64 {
-        let first = if block.leaf == BlockKind::SourceLine || !block.container_path().is_empty() {
+        let first = if block.leaf == BlockKind::SourceLine
+            || block.leaf.is_page()
+            || !block.container_path().is_empty()
+        {
             self.line
         } else {
             self.paragraph

@@ -1,7 +1,7 @@
 # GUI regression gate. Targets only the window this script creates.
 # No foreground keystrokes, user settings, or system clipboard are needed.
 [CmdletBinding()]
-param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct, [switch]$CheckRich, [switch]$CheckImages, [switch]$CheckFiles)
+param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct, [switch]$CheckRich, [switch]$CheckImages, [switch]$CheckFiles, [switch]$CheckLarge)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (!$Executable) { $Executable = Join-Path $root 'target\release\kern-shell.exe' }
@@ -453,7 +453,7 @@ function Assert-RasterFrame {
     } finally { $bitmap.Dispose() }
 }
 
-if ($IncludeFixtures -or $CheckImages) {
+if ($IncludeFixtures -or $CheckImages -or $CheckLarge) {
     $fixtures = Join-Path (Split-Path -Parent $root) 'test-fixtures'
     Copy-Item -LiteralPath (Join-Path $fixtures 'benchmark-test-image.png') -Destination $artifacts
     $cases = @(
@@ -463,11 +463,21 @@ if ($IncludeFixtures -or $CheckImages) {
     )
     if (!$IncludeFixtures) { $cases = @() }
     if ($CheckImages) { New-RasterFixture; $cases = @('raster.md') + $cases }
+    if ($CheckLarge) {
+        # The first emoji straddles the normal page size. Keep every
+        # generated file in this run's private artifacts directory.
+        $emoji = [char]::ConvertFromUtf32(0x1f469) + [char]0x200d + [char]::ConvertFromUtf32(0x1f4bb)
+        $line = ('x' * 2047) + $emoji + ('Long words ' * 100000)
+        $code = '```rust' + "`n" + ("let x = 1;`n" * 100000) + '```' + "`n`n# Tail"
+        [IO.File]::WriteAllText((Join-Path $artifacts 'giant-line.md'),$line)
+        [IO.File]::WriteAllText((Join-Path $artifacts 'giant-fence.md'),$code)
+        $cases = @('giant-line.md','giant-fence.md') + $cases
+    }
     foreach ($name in $cases) {
         # Exercise only the copied file. Navigation uses scrollbar requests
         # so no global keyboard state or physical mouse movement is needed.
         $file = Join-Path $artifacts $name
-        if ($name -ne 'raster.md') { Copy-Item -LiteralPath (Join-Path $fixtures $name) -Destination $file }
+        if ($name -notin @('raster.md','giant-line.md','giant-fence.md')) { Copy-Item -LiteralPath (Join-Path $fixtures $name) -Destination $file }
         $hash = (Get-FileHash -LiteralPath $file).Hash
         $log = Join-Path $artifacts "$name-latency.csv"
         $info.Arguments = $name

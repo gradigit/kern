@@ -103,7 +103,9 @@ fn index_roles(index: &BlockIndex) -> Vec<Option<Role>> {
     for block in index.blocks() {
         let line = buffer.char_to_line(block.range.start);
         roles[line] = Some(match block.kind {
-            BlockKind::SourceLine => unreachable!("Markdown scan emitted a source-view block"),
+            BlockKind::SourceLine | BlockKind::TextPage | BlockKind::CodePage => {
+                unreachable!("strict Markdown scan emitted an editor-only block")
+            }
             BlockKind::BlockQuote => Role::Quote,
             BlockKind::UnorderedList | BlockKind::OrderedList | BlockKind::TaskList => Role::List,
             BlockKind::Paragraph => Role::Paragraph,

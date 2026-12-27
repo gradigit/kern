@@ -41,6 +41,9 @@ use std::sync::OnceLock;
 use crate::buffer::TextBuffer;
 use crate::definitions::DefinitionMap;
 
+mod pages;
+use pages::{Page, LITERAL_THRESHOLD};
+
 /// Kind of a block in the index.
 ///
 /// Heading kinds carry their level (1..=6). List kinds describe the outermost
@@ -50,6 +53,10 @@ use crate::definitions::DefinitionMap;
 pub enum BlockKind {
     /// One literal physical line in the editor's Markdown source view.
     SourceLine,
+    /// An editor-only literal slice of a very large prose block.
+    TextPage,
+    /// An editor-only literal slice of a very large code block or source line.
+    CodePage,
     Paragraph,
     AtxHeading(u8),
     SetextHeading(u8),
@@ -63,6 +70,13 @@ pub enum BlockKind {
     ThematicBreak,
     HtmlBlock,
     ReferenceDefinition,
+}
+
+impl BlockKind {
+    /// Literal portions of a construct that is too large to shape at once.
+    pub fn is_page(self) -> bool {
+        matches!(self, Self::TextPage | Self::CodePage)
+    }
 }
 
 /// One open container level.
@@ -128,6 +142,7 @@ pub struct Block {
     /// re-slice and rescan every block of the document.
     definition_relevant: bool,
     physical_lines: u32,
+    page: Option<Page>,
 }
 
 impl Block {
@@ -157,7 +172,7 @@ impl Block {
     /// Whether the block may take part in a reference definition (see the
     /// field docs): it contains `]:`, or has more `[` than `]`.
     pub fn may_affect_definitions(&self) -> bool {
-        self.leaf != BlockKind::SourceLine && self.definition_relevant
+        self.leaf != BlockKind::SourceLine && !self.leaf.is_page() && self.definition_relevant
     }
 }
 
@@ -203,6 +218,7 @@ impl Edit {
 pub struct BlockIndex {
     buffer: TextBuffer,
     source_mode: bool,
+    interactive: bool,
     blocks: Vec<Block>,
     /// Whether each block's start boundary is fully described by its
     /// container path, parallel to `blocks`.
@@ -241,19 +257,31 @@ const CHECKPOINT_INTERVAL: usize = 32;
 impl BlockIndex {
     /// Build an index over `text`.
     pub fn new(text: &str) -> Self {
-        Self::from_buffer(TextBuffer::from_text(text), false, 0)
+        Self::from_buffer(TextBuffer::from_text(text), false, 0, false)
     }
 
     /// Index literal lines, including whitespace-only ones, without
     /// interpreting Markdown. Uses the same edit and checkpoint machinery.
     pub fn source(text: &str) -> Self {
-        Self::from_buffer(TextBuffer::from_text(text), true, 0)
+        Self::from_buffer(TextBuffer::from_text(text), true, 0, false)
+    }
+
+    /// Editor projection. Very large constructs become literal layout
+    /// pages so shaping and caret geometry stay local even for a document
+    /// with only one physical line. `new` and `source` retain exact blocks.
+    pub fn interactive(text: &str, source_mode: bool) -> Self {
+        Self::from_buffer(TextBuffer::from_text(text), source_mode, 0, true)
     }
 
     /// Re-index the shared rope without changing the document revision.
     /// Block IDs and caches are local to each projection.
     pub fn reindexed(&self, source_mode: bool) -> Self {
-        Self::from_buffer(self.buffer.clone(), source_mode, self.revision)
+        Self::from_buffer(
+            self.buffer.clone(),
+            source_mode,
+            self.revision,
+            self.interactive,
+        )
     }
 
     /// Whether blocks represent literal lines instead of Markdown constructs.
@@ -261,12 +289,18 @@ impl BlockIndex {
         self.source_mode
     }
 
-    fn from_buffer(buffer: TextBuffer, source_mode: bool, revision: u64) -> Self {
-        let (blocks, convergeable, checkpoints) = full_scan(&buffer, source_mode);
+    fn from_buffer(
+        buffer: TextBuffer,
+        source_mode: bool,
+        revision: u64,
+        interactive: bool,
+    ) -> Self {
+        let (blocks, convergeable, checkpoints) = scan_document(&buffer, source_mode, interactive);
         let next_id = blocks.len() as u64;
         Self {
             buffer,
             source_mode,
+            interactive,
             definition_candidates: blocks.iter().filter(|b| b.definition_candidate()).count(),
             definition_context_changed: false,
             blocks,
@@ -385,11 +419,15 @@ impl BlockIndex {
 
     /// Fully rescan the current text and return the blocks.
     ///
+    /// The interactive projection can keep interior page boundaries close
+    /// to their original locations while typing. A fresh projection can
+    /// split the same literal construct at different grapheme boundaries.
+    ///
     /// Ids are assigned from zero and are not comparable with the ids of the
     /// incrementally maintained index; this helper exists for tests and
     /// diagnostics.
     pub fn full_parse(&self) -> Vec<Block> {
-        full_scan(&self.buffer, self.source_mode).0
+        scan_document(&self.buffer, self.source_mode, self.interactive).0
     }
 
     /// Whether block `idx` starts at a boundary no edit at or after it can
@@ -454,6 +492,32 @@ impl BlockIndex {
         let removed_text = self.buffer.slice(start..end);
         let byte_range = self.buffer.char_to_byte(start)..self.buffer.char_to_byte(end);
 
+        if self.interactive
+            && (len > LITERAL_THRESHOLD || len.saturating_add_signed(delta) > LITERAL_THRESHOLD)
+        {
+            let local = self.try_page_edit(
+                start..end,
+                byte_range.clone(),
+                &removed_text,
+                replacement,
+                delta,
+            );
+            if self.source_mode && !local {
+                self.repage_source(start..end, replacement, delta);
+            }
+            if local || self.source_mode {
+                self.definitions.take();
+                self.revision += 1;
+                self.last_edit = Some(Edit {
+                    char_range: start..end,
+                    byte_range,
+                    removed: removed_text,
+                    inserted: replacement.to_owned(),
+                });
+                return;
+            }
+        }
+
         // Reparse from the block containing the edit start, expanded
         // backwards to the nearest resume checkpoint at or before the edit:
         // the snapshot stored there is a function of the text before its line,
@@ -516,6 +580,7 @@ impl BlockIndex {
             Some(checkpoint) => Scanner::resume_at(buffer, checkpoint, line_start, self.next_id),
             None => Scanner::resume(buffer, Vec::new(), self.next_id),
         };
+        scanner.interactive = self.interactive;
         // Old block containing the current scan offset; the offset only grows.
         let mut cursor = from_idx;
         let stop_line = scanner.scan_until(from_line, self.source_mode, |offset, scanner| {
@@ -800,6 +865,7 @@ impl<'a> BlockReader<'a> {
 }
 
 struct Scanner<'a> {
+    interactive: bool,
     reader: Option<BlockReader<'a>>,
     buffer: &'a TextBuffer,
     state: ScanState,
@@ -839,6 +905,7 @@ impl<'a> Scanner<'a> {
     fn resume(buffer: &'a TextBuffer, containers: Vec<Container>, next_id: u64) -> Self {
         Self {
             buffer,
+            interactive: false,
             reader: None,
             state: ScanState {
                 containers,
@@ -882,6 +949,7 @@ impl<'a> Scanner<'a> {
         });
         Self {
             buffer,
+            interactive: false,
             reader: None,
             state: checkpoint.state,
             blocks: Vec::new(),
@@ -986,46 +1054,55 @@ impl<'a> Scanner<'a> {
             }
         }
         if let Some(current) = self.current.take() {
-            // Hash and scan the block's bytes straight from the rope chunks:
-            // no per-block slice allocation. `]:` can straddle a chunk
-            // boundary, so `prev` persists across chunks.
-            let mut hash = FNV_OFFSET_BASIS;
-            let mut has_definition_marker = false;
-            let mut bracket_depth: usize = 0;
-            let mut prev = 0u8;
-            let mut breaks = 0usize;
-            let reader = self
-                .reader
-                .get_or_insert_with(|| BlockReader::new(self.buffer, current.start));
-            reader.until(current.start, |_| {});
-            reader.until(current.end, |chunk| {
-                for &byte in chunk.as_bytes() {
-                    hash = (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
-                    match byte {
-                        b'\n' => breaks += 1,
-                        b'[' => bracket_depth += 1,
-                        b']' => bracket_depth = bracket_depth.saturating_sub(1),
-                        b':' if prev == b']' => has_definition_marker = true,
-                        _ => {}
-                    }
-                    prev = byte;
-                }
-            });
-            let lines = breaks + usize::from(prev != b'\n');
-            self.blocks.push(Block {
-                id: current.id,
-                kind: current.kind,
-                leaf: current.leaf,
-                content_hash: hash,
-                range: current.start..current.end,
-                containers: current.containers,
-                has_definition_marker,
-                definition_relevant: has_definition_marker || bracket_depth > 0,
-                physical_lines: lines.min(u32::MAX as usize) as u32,
-            });
-            self.convergeable.push(current.convergeable);
-            self.checkpoints.push(current.resume);
+            if self.interactive && current.end - current.start > LITERAL_THRESHOLD {
+                self.emit_pages(current);
+            } else {
+                self.emit_block(current, None);
+            }
         }
+    }
+
+    fn emit_block(&mut self, current: Builder, page: Option<Page>) {
+        // Hash and scan the block's bytes straight from the rope chunks:
+        // no per-block slice allocation. `]:` can straddle a chunk
+        // boundary, so `prev` persists across chunks.
+        let mut hash = FNV_OFFSET_BASIS;
+        let mut has_definition_marker = false;
+        let mut bracket_depth: usize = 0;
+        let mut prev = 0u8;
+        let mut breaks = 0usize;
+        let reader = self
+            .reader
+            .get_or_insert_with(|| BlockReader::new(self.buffer, current.start));
+        reader.until(current.start, |_| {});
+        reader.until(current.end, |chunk| {
+            for &byte in chunk.as_bytes() {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
+                match byte {
+                    b'\n' => breaks += 1,
+                    b'[' => bracket_depth += 1,
+                    b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                    b':' if prev == b']' => has_definition_marker = true,
+                    _ => {}
+                }
+                prev = byte;
+            }
+        });
+        let lines = breaks + usize::from(prev != b'\n');
+        self.blocks.push(Block {
+            id: current.id,
+            kind: current.kind,
+            leaf: current.leaf,
+            content_hash: hash,
+            range: current.start..current.end,
+            containers: current.containers,
+            page,
+            has_definition_marker: page.is_none() && has_definition_marker,
+            definition_relevant: page.is_none() && (has_definition_marker || bracket_depth > 0),
+            physical_lines: lines.min(u32::MAX as usize) as u32,
+        });
+        self.convergeable.push(current.convergeable);
+        self.checkpoints.push(current.resume);
     }
 
     fn start_block(&mut self, kind: BlockKind, start: usize, end: usize) {
@@ -1539,11 +1616,25 @@ fn checkpoint_matches(scanner: &Scanner<'_>, checkpoint: &ResumeState, line_star
             == checkpoint.pending_blank_back
 }
 
+#[cfg(test)]
 fn full_scan(
     buffer: &TextBuffer,
     source_mode: bool,
 ) -> (Vec<Block>, Vec<bool>, Vec<Option<Box<ResumeState>>>) {
+    scan_document(buffer, source_mode, false)
+}
+
+fn scan_document(
+    buffer: &TextBuffer,
+    source_mode: bool,
+    interactive: bool,
+) -> (Vec<Block>, Vec<bool>, Vec<Option<Box<ResumeState>>>) {
     let mut scanner = Scanner::resume(buffer, Vec::new(), 0);
+    scanner.interactive = interactive;
+    if interactive && source_mode && buffer.len_chars() > LITERAL_THRESHOLD {
+        scanner.emit_source_pages(0..buffer.len_chars());
+        return (scanner.blocks, scanner.convergeable, scanner.checkpoints);
+    }
     let reserve = if source_mode {
         buffer.len_lines()
     } else {
