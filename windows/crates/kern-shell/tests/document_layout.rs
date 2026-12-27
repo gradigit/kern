@@ -4,7 +4,7 @@ use kern_layout::{Layout, Rect};
 use kern_shell::{
     App, BlockPaint, Event, ImageMetrics, ImageStore, MouseEvent, MouseKind, TabbedMetrics,
 };
-use kern_view::{Key, KeyEvent, MockMetrics, Modifiers, Reveal, TextMetrics};
+use kern_view::{Key, KeyEvent, MockMetrics, Modifiers, TextMetrics};
 
 type Editor = App<ImageMetrics<TabbedMetrics<MockMetrics>>>;
 
@@ -22,7 +22,7 @@ fn check_layout(app: &Editor) {
         state.index(),
         state.width(),
         state.metrics().clone(),
-        Reveal::caret(state.caret().offset),
+        state.reveal(),
         state.inset(),
     );
     let layout = state.layout();
@@ -513,6 +513,7 @@ fn task_forms_render_and_toggle_at_the_same_source_locations() {
 fn consecutive_task_lines_reveal_independently_and_rebase_the_later_caret() {
     let source = "Intro\n\n[] first\n[X] completed\nplain\n[ ] 한국어";
     let mut app = editor(source);
+    app.state_mut().set_reveal_syntax(true);
     assert_eq!(tasks(&app).len(), 3);
     app.handle(Event::Key(KeyEvent::new(Key::End).with(Modifiers::CTRL)));
     assert_eq!(tasks(&app).len(), 2);
@@ -934,6 +935,7 @@ fn table_header_and_divider_follow_fitted_columns_and_click_reveals_the_source()
     ] {
         let text = format!("Intro\n\n{header}\n{divider}\n{row}\n");
         let mut app = editor(&text);
+        app.state_mut().set_reveal_syntax(true);
         let check = |app: &Editor| {
             let layout = app.state().layout();
             let width = layout.table_width(1).unwrap();

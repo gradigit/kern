@@ -1,7 +1,7 @@
 //! Exercise the same rich layout policy as the Win32 host. The unrestricted
 //! layout remains an independent oracle for each materialized visual line.
 use kern_shell::TabbedMetrics;
-use kern_view::{BlockIndex, Caret, Command, EditorState, Layout, MockMetrics, Motion, Reveal};
+use kern_view::{BlockIndex, Caret, Command, EditorState, Layout, MockMetrics, Motion};
 
 type Editor = EditorState<TabbedMetrics<MockMetrics>>;
 
@@ -36,7 +36,7 @@ fn exact_on_screen(state: &Editor) {
         state.index(),
         state.width(),
         *state.metrics(),
-        Reveal::caret(state.caret().offset),
+        state.reveal(),
         state.inset(),
     );
     assert!(!viewport.lines.is_empty());

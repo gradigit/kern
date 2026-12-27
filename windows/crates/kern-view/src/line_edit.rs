@@ -44,6 +44,7 @@ pub(crate) fn continuation(
                 let at = start + span.start;
                 if map.entry_at_source(at).is_some_and(|i| {
                     matches!(map.entries()[i].kind, kern_core::DisplayKind::Text { styles } if styles.is_empty())
+                        || matches!(map.entries()[i].kind, kern_core::DisplayKind::Hidden(Some(TaskBox { .. })))
                 }) {
                     markers.push((span, TaskBox { checked }));
                 }

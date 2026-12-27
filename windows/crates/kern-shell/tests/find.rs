@@ -369,6 +369,10 @@ fn hidden_only_matches_are_counted_but_not_painted_until_selected() {
         painted(&app) > 0,
         "selecting the match reveals its markers, so the next frame paints them"
     );
+    assert!(app.state().reveal_syntax());
+    assert!(!app.config().reveal_syntax);
+    key(&mut app, Key::Escape);
+    assert!(!app.state().reveal_syntax());
 }
 
 #[test]

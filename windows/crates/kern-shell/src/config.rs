@@ -10,6 +10,7 @@
 //!   "font_size": 16.0,
 //!   "tab_width": 4,
 //!   "readable_width": null,
+//!   "reveal_syntax": false,
 //!   "recent_files": ["C:\\notes\\todo.md"]
 //! }
 //! ```
@@ -104,6 +105,8 @@ pub struct Config {
     /// when it does not fit) and wraps at the scaled width. Only a finite
     /// positive length is a column; anything else normalizes to `None`.
     pub readable_width: Option<f32>,
+    /// Show the Markdown for the construct under the caret.
+    pub reveal_syntax: bool,
     /// Recently opened or saved files, most recent first (quick open's list).
     ///
     /// Stored as display strings (a path that is not valid Unicode is stored
@@ -136,6 +139,7 @@ impl Default for Config {
             font_size: DEFAULT_FONT_SIZE,
             tab_width: DEFAULT_TAB_WIDTH,
             readable_width: None,
+            reveal_syntax: false,
             recent_files: Vec::new(),
         }
     }
@@ -353,6 +357,7 @@ impl Config {
         field!("font_size", config.font_size);
         field!("tab_width", config.tab_width);
         field!("readable_width", config.readable_width);
+        field!("reveal_syntax", config.reveal_syntax);
         field!("recent_files", config.recent_files);
         config
     }
@@ -832,6 +837,7 @@ mod tests {
                 font_size: 21.5,
                 tab_width: 8,
                 readable_width: Some(720.0),
+                reveal_syntax: true,
                 ..Config::default()
             };
             let json = config.to_json();

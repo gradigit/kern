@@ -1,7 +1,7 @@
 # Kern for Windows — scope and limitations
 
 The Windows editor uses one local Markdown document per window. It saves
-source, including syntax that is hidden when the caret moves away. See the
+source, including syntax hidden in the rendered view. See the
 [usage guide](USAGE.md) for shortcuts, installation and file handling.
 
 ## Markdown display

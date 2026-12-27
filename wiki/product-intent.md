@@ -12,7 +12,7 @@ Kern is a native WYSIWYG Markdown editor for macOS and Windows. Both apps open l
 
 ## What it is for
 - Local files only, no project/workspace model. [S1]
-- macOS defaults to WYSIWYG and offers hybrid syntax reveal and full source modes. [S2] [Windows](../windows/USAGE.md) defaults to syntax reveal at the caret and offers literal Markdown source in the same window.
+- Both platforms default to WYSIWYG and offer hybrid syntax reveal and full source modes. [S2] The [Windows controls](../windows/USAGE.md) change the presentation of one Markdown buffer.
 - GFM-first Markdown with optional Kern extensions. [S3]
 - The native macOS codec handles import and export. [S1] Windows keeps Markdown in a [source buffer](../windows/crates/kern-core/src/buffer.rs) and preserves [original file bytes on a clean save](../windows/crates/kern-shell/tests/file_lifecycle.rs).
 

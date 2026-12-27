@@ -702,15 +702,21 @@ impl DisplayMap {
     /// [`display_to_source_with`]: Self::display_to_source_with
     pub fn normalize_caret_position(&self, offset: usize) -> usize {
         let offset = offset.clamp(self.display.start, self.display.end);
+        let pos = self
+            .entries
+            .partition_point(|entry| entry.display.end <= offset);
         let Some(entry) = self
             .entries
-            .iter()
-            .find(|entry| entry.display.start < offset && offset < entry.display.end)
+            .get(pos)
+            .filter(|entry| entry.display.start < offset)
         else {
             return offset;
         };
         match &entry.kind {
             DisplayKind::Text { .. } => {
+                if entry.display.len() == entry.source.len() {
+                    return offset;
+                }
                 let target = offset - entry.display.start;
                 let mut accumulated = 0usize;
                 let mut pos = entry.source.start;
@@ -802,6 +808,9 @@ impl DisplayMap {
     /// at a char that `offset` splits.
     fn utf16_prefix(&self, entry: &DisplayEntry, offset: usize) -> usize {
         let target = offset.min(entry.source.end);
+        if entry.display.len() == entry.source.len() {
+            return target - entry.source.start;
+        }
         let mut units = 0usize;
         let mut pos = entry.source.start;
         while pos < target {
@@ -819,6 +828,9 @@ impl DisplayMap {
     /// Source byte offset of the char prefix that spans `units` UTF-16 units
     /// of `entry`; a target inside a surrogate pair maps to the pair start.
     fn source_at_prefix(&self, entry: &DisplayEntry, units: usize) -> usize {
+        if entry.display.len() == entry.source.len() {
+            return entry.source.start + units.min(entry.source.len());
+        }
         let mut accumulated = 0usize;
         let mut pos = entry.source.start;
         while pos < entry.source.end {

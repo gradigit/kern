@@ -14,6 +14,8 @@ status: verified
 
 The [PowerShell driver](../windows/scripts/measure-windows.ps1) copies a release build and a disposable fixture to a local volume. It launches each process with a private profile and can alternate two executables with `-Control`. It records file and binary hashes, environment, actual renderer and DPI alongside per-run samples in `windows/target/perf`. In WSL use the shared GPU queue. The [message loop](../windows/scripts/measure-windows.cs) times launch through first redraw, then input through synchronous repaint. It checks dirty state, undo, both view switches and shutdown. Display composition, scanout and hardware input are outside those intervals. The driver uses nearest-rank percentiles per launch. Retain raw samples and follow the [claim requirements](../windows/benchmarks/CLAIMS-TEMPLATE.md) before drawing comparisons.
 
+The 2026-12-27 desktop smoke runs used an intermediate MSVC build with on-demand layout and the earlier hybrid default. The [alternating runs](raw/windows-2026-12-27-paging-runs.csv) and [environment](raw/windows-2026-12-27-paging-environment.json) identify both binaries by SHA-256. The [larger fixture runs](raw/windows-2026-12-27-paging-10x-runs.csv) used [ten copies](raw/windows-2026-12-27-paging-10x-environment.json). Background workloads were active. Use these files to debug the measurement path only.
+
 ## What the library records
 - Fixture path and SHA-256; document bytes, chars, lines, and parse events.
 - Environment: OS, arch, CPU count, rustc/cargo versions, git commit and dirty flag. Machine identity is recorded but not enforced in v1.

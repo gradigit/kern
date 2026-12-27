@@ -62,6 +62,7 @@ fn action_of(id: &str) -> Option<Action> {
         "app.quick-open" => Action::QuickOpen,
         "app.outline" => Action::Outline,
         "view.source" => Action::ToggleSource,
+        "view.reveal" => Action::ToggleReveal,
         "app.settings" => Action::Settings,
         "app.clear-recents" => Action::ClearRecents,
         "app.close-picker" => Action::ClosePicker,
@@ -188,6 +189,7 @@ fn shortcut_details_agree_with_the_key_table() {
         (Action::QuickOpen, ShellAction::QuickOpen),
         (Action::Outline, ShellAction::Outline),
         (Action::ToggleSource, ShellAction::ToggleSource),
+        (Action::ToggleReveal, ShellAction::ToggleReveal),
         (Action::Settings, ShellAction::Settings),
     ];
     for (action, shell) in pairs {
@@ -343,6 +345,7 @@ fn query_for(action: Action) -> &'static str {
         Action::QuickOpen => "quick open",
         Action::Outline => "outline",
         Action::ToggleSource => "markdown source",
+        Action::ToggleReveal => "reveal syntax",
         Action::Settings => "settings",
         Action::ClearRecents => "clear",
         Action::ClosePicker => "close",
@@ -412,6 +415,7 @@ fn every_action_dispatches_to_its_entry_point() {
             Action::QuickOpen => assert!(app.quick_open().is_some(), "the files page opened"),
             Action::Outline => assert!(app.outline().is_some(), "the outline page opened"),
             Action::ToggleSource => assert!(app.state().index().is_source()),
+            Action::ToggleReveal => assert!(app.state().reveal_syntax()),
             Action::Settings => assert!(app.settings_open(), "the sheet opened"),
             Action::ClearRecents => {
                 assert!(app.config().recent_files.is_empty());
@@ -940,6 +944,12 @@ fn seeded_randomized_palette_events_keep_invariants() {
                     ),
                     Action::QuickOpen => assert!(app.quick_open().is_some(), "{context}"),
                     Action::Outline => assert!(app.outline().is_some(), "{context}"),
+                    Action::ToggleReveal => assert!(
+                        effects
+                            .iter()
+                            .any(|e| matches!(e, Effect::SaveConfig(_) | Effect::ShowWarning(_))),
+                        "{context}"
+                    ),
                     Action::ToggleSource => {
                         assert!(effects.contains(&Effect::Repaint), "{context}")
                     }

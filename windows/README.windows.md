@@ -1,8 +1,8 @@
 # Kern for Windows
 
-Kern edits Markdown directly on a native Windows surface. Open a local file,
-move the caret into a heading or inline style to reveal its syntax, and save
-the result as Markdown. The Rust application uses Win32 and DirectWrite with
+Kern edits the rendered document directly and saves local Markdown.
+Use `Ctrl+Shift+R` to reveal syntax around the caret or return to rendered
+editing. The Rust application uses Win32 and DirectWrite with
 a GDI fallback. It runs without a browser runtime.
 
 Press `Ctrl+Shift+M` or choose **View → Markdown Source** to edit the raw

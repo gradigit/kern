@@ -1071,6 +1071,9 @@ fn display_line_atoms_into<M: TextMetrics>(
                 let style = base.union(ShapeStyle::from_set(*styles));
                 let atom_start = atoms.len();
                 push_text_atoms(atoms, text, start, display, metrics, style, clusters);
+                if metrics.document_layout() && !text.is_ascii() {
+                    merge_graphemes(text, start, atoms, atom_start);
+                }
                 let atom_end = atoms.len();
                 // Apply this run's break opportunities now: its atoms are
                 // contiguous and later entries only append past `atom_end`.
@@ -1134,6 +1137,31 @@ fn display_line_atoms_into<M: TextMetrics>(
             DisplayKind::LineBreak => {}
         }
     }
+}
+
+/// Intersect the font's cluster boundaries with Unicode grapheme
+/// boundaries. Some font runs split one emoji or combining sequence into
+/// several glyphs. Wrapping and pointer hit testing must keep them together.
+fn merge_graphemes(text: &str, start: usize, atoms: &mut Vec<Atom>, first: usize) {
+    let mut bounds = kern_core::buffer::grapheme_starts(text).peekable();
+    let mut out = first;
+    for i in first..atoms.len() {
+        let offset = atoms[i].source.start - start;
+        while bounds.peek().is_some_and(|&b| b < offset) {
+            bounds.next();
+        }
+        if out == first || bounds.peek() == Some(&offset) {
+            if out != i {
+                atoms.swap(out, i);
+            }
+            out += 1;
+        } else {
+            atoms[out - 1].source.end = atoms[i].source.end;
+            atoms[out - 1].display.end = atoms[i].display.end;
+            atoms[out - 1].advance += atoms[i].advance;
+        }
+    }
+    atoms.truncate(out);
 }
 
 /// Push one atom per shaped cluster of `text` in `style`.

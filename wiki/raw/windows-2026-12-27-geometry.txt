@@ -1,0 +1,49 @@
+Name=Kern document
+ControlType=UIA_CONTROLTYPE_ID(50030)
+IsKeyboardFocusable=BOOL(1)
+HasKeyboardFocus=BOOL(1)
+Value=# Field notes
+
+A **bold idea**, an *aside*, ~~old text~~ and `inline code`.
+
+- [x] Check the first draft
+- [ ] Review the changes
+
+## Relationships
+
+```mermaid
+flowchart LR
+    A[Read] --> B[Edit]
+    B --> C[Save]
+```
+
+A short formula $x^2 + y^2$ and a [link](https://example.com).
+
+## [ ] Checklist
+
+| Item | Owner | Status |
+| --- | --- | --- |
+| Notes | Alex | Done |
+| Review changes | Sam | Open |
+
+```rust
+fn main() {
+    println!("Hello, Kern!");
+}
+```
+
+> A local document, ready to share. ReadOnly=BOOL(1)
+TextPattern2=OK Caret.Active=BOOL(1) Caret.Text= Caret.Offset=0
+Geometry=OK Rectangles=15 First=[314.81875228881836, 311.0, 167.302734375, 58.09781265258789]
+DocumentText.len=497 "# Field notes\n\nA **bold idea**, an *asid"
+Document.Length=1
+Selection.Length=1
+Selection.Text=
+Selection.Offset=0
+Selection.EndOffset=0
+Selection.Start.Cmp=0
+Selection.End.Cmp=0
+Clone.Compare=0
+Selection.Move(3)=3
+Selection.Moved.Text=
+Probe=OK

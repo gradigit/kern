@@ -14,6 +14,13 @@ use std::fmt;
 use std::ops::Range;
 
 use ropey::Rope;
+use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete, UnicodeSegmentation};
+
+/// Boundaries of extended grapheme clusters within a visible text run.
+/// Shapers can report smaller clusters for a font fallback sequence.
+pub fn grapheme_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
+    text.grapheme_indices(true).map(|(start, _)| start)
+}
 
 /// A growable text buffer addressed by character offsets.
 ///
@@ -39,6 +46,57 @@ impl TextBuffer {
     pub fn from_text(text: &str) -> Self {
         Self {
             rope: Rope::from_str(text),
+        }
+    }
+
+    /// Nearest extended grapheme boundary in the selected direction.
+    /// Offsets are bytes. With `inclusive` a legal boundary is kept.
+    /// Read only the chunks a cluster straddles, including required
+    /// look-behind for regional indicators and combining sequences.
+    pub fn grapheme_boundary(&self, at: usize, forward: bool, inclusive: bool) -> usize {
+        let n = self.len_bytes();
+        let at = at.min(n);
+        if at == 0 && (!forward || inclusive) || at == n && (forward || inclusive) {
+            return at;
+        }
+        let (mut text, mut base, _, _) = self.rope.chunk_at_byte(at);
+        let mut pos = at;
+        while !text.is_char_boundary(pos - base) {
+            pos -= 1;
+        }
+        let mut cursor = GraphemeCursor::new(pos, n, true);
+        let mut check = inclusive && (pos == at || !forward);
+        loop {
+            let step = if check {
+                match cursor.is_boundary(text, base) {
+                    Ok(true) => return pos,
+                    Ok(false) => {
+                        check = false;
+                        continue;
+                    }
+                    Err(need) => Err(need),
+                }
+            } else if forward {
+                cursor.next_boundary(text, base)
+            } else {
+                cursor.prev_boundary(text, base)
+            };
+            match step {
+                Ok(boundary) => return boundary.unwrap_or(if forward { n } else { 0 }),
+                Err(GraphemeIncomplete::NextChunk) => {
+                    (text, base, _, _) = self.rope.chunk_at_byte(base + text.len());
+                }
+                Err(GraphemeIncomplete::PrevChunk) => {
+                    (text, base, _, _) = self.rope.chunk_at_byte(base - 1);
+                }
+                Err(GraphemeIncomplete::PreContext(end)) => {
+                    let (previous, start, _, _) = self.rope.chunk_at_byte(end - 1);
+                    cursor.provide_context(&previous[..end - start], start);
+                }
+                Err(GraphemeIncomplete::InvalidOffset) => {
+                    unreachable!("cursor stays in the active rope chunk")
+                }
+            }
         }
     }
 
@@ -776,5 +834,33 @@ mod tests {
         assert!(TextBuffer::new().eq_buffer(&TextBuffer::new()));
         assert!(!TextBuffer::new().eq_buffer(&TextBuffer::from("x")));
         assert!(!TextBuffer::from("x").eq_buffer(&TextBuffer::new()));
+    }
+}
+
+#[cfg(test)]
+mod grapheme_tests {
+    use super::*;
+    #[test]
+    fn rope_steps_match_contiguous_segmentation_across_chunk_boundaries() {
+        let text = format!(
+            "{}{}{}",
+            "a🇰🇷한👩🏽‍💻한e\u{301}\r\n".repeat(80),
+            "e\u{301}".repeat(250),
+            "\u{301}".repeat(2800)
+        );
+        let buffer = TextBuffer::from_text(&text);
+        let mut stops: Vec<_> = grapheme_starts(&text).collect();
+        stops.push(text.len());
+        for pair in stops.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            assert_eq!(buffer.grapheme_boundary(a, true, false), b, "next {a}");
+            assert_eq!(buffer.grapheme_boundary(b, false, false), a, "previous {b}");
+            assert_eq!(buffer.grapheme_boundary(a, false, true), a);
+            let mid = a + text[a..].chars().next().unwrap().len_utf8();
+            if mid < b {
+                assert_eq!(buffer.grapheme_boundary(mid, false, true), a);
+                assert_eq!(buffer.grapheme_boundary(mid, true, true), b);
+            }
+        }
     }
 }

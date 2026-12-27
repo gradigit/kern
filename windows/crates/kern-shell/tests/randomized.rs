@@ -73,10 +73,15 @@ fn mixed_view_edits_and_history_preserve_markdown() {
         "[ref]: /url\n",
         "## [ ] 제목\n",
     ];
-    for seed in 0..8 {
+    for seed in 0..16 {
         let initial = markdown_document(&mut rng).replace("\r\n", "\n");
         let metrics = TabbedMetrics::new(MockMetrics::monospace(), 4).with_document_layout();
         let mut app = App::from_text(metrics, &initial, 235.0, 112.0);
+        if seed >= 8 {
+            app.handle(Event::Key(
+                KeyEvent::new(Key::Char('r')).with(Modifiers::CTRL_SHIFT),
+            ));
+        }
         let mut model = initial.clone();
         for step in 0..160 {
             let old = app.state().index().revision();
@@ -138,7 +143,13 @@ fn mixed_view_edits_and_history_preserve_markdown() {
                 app.handle(toggle.clone());
             }
             app.handle(undo.clone());
-            app.state().assert_invariants();
+            let errors = app.state().invariant_violations();
+            assert!(
+                errors.is_empty(),
+                "undo {undone} seed {seed} source={} {errors:?} {:?}",
+                app.state().index().is_source(),
+                app.text()
+            );
             undone += 1;
         }
         assert_eq!(app.text(), initial, "seed {seed} undo");
@@ -151,7 +162,13 @@ fn mixed_view_edits_and_history_preserve_markdown() {
                 app.handle(toggle.clone());
             }
             app.handle(redo.clone());
-            app.state().assert_invariants();
+            let errors = app.state().invariant_violations();
+            assert!(
+                errors.is_empty(),
+                "redo seed {seed} source={} {errors:?} {:?}",
+                app.state().index().is_source(),
+                app.text()
+            );
         }
         assert_eq!(app.text(), model, "seed {seed} redo");
     }

@@ -20,7 +20,7 @@ cargo build --release --locked -p kern-shell --bin kern-shell
 
 [Windows shortcuts](windows/USAGE.md) · [Windows limitations](windows/LIMITATIONS.md) · [Validation](windows/BRING-UP.md) · [Packaging](windows/packaging/README.md)
 
-The Windows editor reveals Markdown at the caret. Use **View → Markdown Source** (`Ctrl+Shift+M`) to edit [the same document as plain Markdown](wiki/raw/windows-2026-12-27-source.png). Both views share the selection and undo history.
+Kern for Windows starts in rendered view. Press `Ctrl+Shift+R` to reveal Markdown at the caret. Use **View → Markdown Source** (`Ctrl+Shift+M`) to edit [the same document as plain Markdown](wiki/raw/windows-2026-12-27-source.png). All three views share the same text and undo history.
 
 <p align="center">
   <img src="wiki/raw/windows-2026-12-27-document.png" width="800" alt="Kern for Windows editing a local Markdown document with tasks, a flowchart, math, a table and fenced code">

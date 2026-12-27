@@ -1,7 +1,7 @@
 # GUI regression gate. Targets only the window this script creates.
 # No foreground keystrokes, user settings, or system clipboard are needed.
 [CmdletBinding()]
-param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry)
+param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (!$Executable) { $Executable = Join-Path $root 'target\release\kern-shell.exe' }
@@ -178,6 +178,22 @@ try {
     $window = $app.MainWindowHandle
     if ([KernUi]::GetMenuItemCount([KernUi]::GetMenu($window)) -ne 5) { throw 'Missing native menus' }
     Save-Frame 'document'
+    if ($CheckProduct) {
+        Invoke-MenuItem 502
+        Save-Frame 'hybrid'
+        $prefs = Get-Content -LiteralPath (Join-Path $artifacts 'Kern\config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        if (!$prefs.reveal_syntax) { throw 'Hybrid mode not saved' }
+        Invoke-MenuItem 502
+        $prefs = Get-Content -LiteralPath (Join-Path $artifacts 'Kern\config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($prefs.reveal_syntax) { throw 'Rendered mode not restored' }
+        # A keystroke at the first visible position belongs in the title.
+        Enter-Text 'X'
+        Invoke-MenuItem 103
+        Assert-Document ($sample.Replace('# Field','# XField'))
+        Invoke-MenuItem 201
+        Invoke-MenuItem 103
+        Assert-Document $sample
+    }
     Assert-AccessibleDocument 'uia-open' $sample
     $nl = if ($sample.Contains("`r")) { "`r`n" } else { "`n" }
     Invoke-MenuItem 501
@@ -246,6 +262,26 @@ try {
     [KernUi]::Send($window,0x100,27)
     Invoke-MenuItem 207
     $text = [string][char]0xD55C + [char]0xAE00 + [char]::ConvertFromUtf32(0x1F642)
+    if ($CheckProduct) {
+        # True inline editing, deleting a combined glyph, and one undo.
+        Enter-Text 'a'
+        Enter-Text ([char]::ConvertFromUtf32(0x1F469) + [char]0x200D + [char]::ConvertFromUtf32(0x1F4BB))
+        [KernUi]::Send($window,0x100,8)
+        Invoke-MenuItem 103
+        Assert-Document 'a'
+        Invoke-MenuItem 201
+        Invoke-MenuItem 103
+        Assert-Document ('a' + [char]::ConvertFromUtf32(0x1F469) + [char]0x200D + [char]::ConvertFromUtf32(0x1F4BB))
+        Invoke-MenuItem 207
+        [KernUi]::Send($window,0x100,8)
+        Invoke-MenuItem 301
+        Enter-Text 'two words'
+        Invoke-MenuItem 301
+        Enter-Text ' plain'
+        Invoke-MenuItem 103
+        Assert-Document '**two words** plain'
+        Invoke-MenuItem 207
+    }
     Enter-Text '- [x] first'
     [KernUi]::Send($window,0x100,13)
     Enter-Text 'second'

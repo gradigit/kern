@@ -360,6 +360,7 @@ fn action_keyword(action: ShellAction) -> &'static str {
         ShellAction::QuickOpen => "quick open",
         ShellAction::Outline => "outline",
         ShellAction::ToggleSource => "source",
+        ShellAction::ToggleReveal => "reveal",
         ShellAction::Commands => "command palette",
     }
 }
@@ -385,6 +386,7 @@ const SHELL_ACTIONS: &[&str] = &[
     "QuickOpen",
     "Outline",
     "ToggleSource",
+    "ToggleReveal",
     "Commands",
 ];
 

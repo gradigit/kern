@@ -18,13 +18,9 @@
 //!
 //! # Reveal
 //!
-//! The layout is synced with [`Reveal::caret`] at the
-//! caret, so the Markdown markers on the caret's line render as text and
-//! their height is accounted for. A command that changes neither the caret
-//! offset, the document, nor the wrap width does no layout work; a caret
-//! offset change, an edit or a width change syncs the engine, which
-//! re-measures only the affected blocks (a width change rewraps every block
-//! but reuses their display maps).
+//! The interactive app uses rendered editing by default. Hybrid editing
+//! shows local Markdown with [`Reveal::caret`]. Source view presents all
+//! literal lines. Only hybrid editing changes the layout on caret motion.
 
 #![forbid(unsafe_code)]
 

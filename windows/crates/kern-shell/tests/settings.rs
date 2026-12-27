@@ -318,6 +318,7 @@ fn the_paint_plan_resolves_every_color_from_its_palette() {
         400.0,
         200.0,
     );
+    app.state_mut().set_reveal_syntax(true);
     app.state_mut()
         .set_selection(Selection::new(Caret::before(0), Caret::before(4)));
     let plan = app.paint_plan();

@@ -165,6 +165,7 @@ fn math_paints_normalized_text_with_the_math_style() {
     // unrevealed and renders normalized.
     let text = "before *a/b* $\\frac{a}{b}$ after\n\nsecond line\n";
     let mut app = app_with(text, 800.0, 300.0);
+    app.state_mut().set_reveal_syntax(true);
     let end = app.state().byte_len();
     app.state_mut()
         .set_selection(Selection::new(Caret::before(end), Caret::before(end)));
@@ -591,6 +592,7 @@ fn mermaid_source_reveals_on_the_caret_line() {
 
     let text = "```mermaid\nflowchart TD\n  A --> B\n```\n\nafter\n";
     let mut app = app_with(text, 800.0, 400.0);
+    app.state_mut().set_reveal_syntax(true);
     let inside = text.find("A --> B").expect("edge text");
     app.state_mut()
         .set_selection(Selection::new(Caret::before(inside), Caret::before(inside)));

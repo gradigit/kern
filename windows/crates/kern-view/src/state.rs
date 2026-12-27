@@ -19,6 +19,9 @@ use crate::find::FindQuery;
 use crate::history::{AppliedEdit, EditRecord, GroupKind, History};
 use crate::paragraphs::EmptyRows;
 
+mod rendered;
+mod typing;
+
 /// The editor state machine: one document, one layout, one caret and
 /// selection, one scroll offset.
 ///
@@ -30,12 +33,9 @@ use crate::paragraphs::EmptyRows;
 ///
 /// # Layout synchronization
 ///
-/// The layout is reveal-aware: the incremental [`EditorLayout`] is synced with
-/// [`Reveal::caret`] at the caret, so the markers on the caret's line are
-/// visible and its height accounts for them. After every command the engine is
-/// synced when the document changed or the caret offset changed - inline
-/// markers reveal per node range, so even two offsets on one line can
-/// decorate differently - and only the affected blocks are measured again. A
+/// Rendered and source modes keep [`Reveal::NONE`] as the caret moves.
+/// Hybrid mode syncs [`EditorLayout`] with [`Reveal::caret`] at the exact
+/// offset because two offsets on one line can expose different syntax. A
 /// small document keeps every display map. Large rich documents measure
 /// the viewport and its neighbors on demand and retain compact prefix sums
 /// when a map is evicted. Scroll anchoring keeps the same text in view.
@@ -98,15 +98,19 @@ pub struct EditorState<M: TextMetrics = MockMetrics> {
     /// Column kept across a run of vertical motions.
     desired_x: Option<f32>,
     history: History,
+    typing: typing::Typing,
     /// The caret offset the current layout was revealed for.
     ///
     /// The exact offset, not its line: inline markers reveal per node range,
     /// so two offsets on one line can decorate differently.
     revealed_caret: usize,
+    /// Hybrid editing shows the local Markdown. Rendered editing leaves
+    /// the layout stable while the selection moves. Source mode overrides both.
+    reveal_syntax: bool,
     /// The layout no longer matches the document or the width.
     ///
     /// The layout contract is: the engine has been synced at
-    /// `(index, width, inset, Reveal::caret(revealed_caret))`.
+    /// `(index, width, inset, reveal())`.
     layout_dirty: bool,
     /// Retained definition map, kept in the document's current byte
     /// coordinates by [`EditorState::note_edit`].
@@ -213,6 +217,19 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         metrics: M,
         readable: Option<f32>,
     ) -> Self {
+        Self::new_configured(index, width, viewport_height, metrics, readable, true)
+    }
+
+    /// Construct a document in its requested editing mode without first
+    /// laying out, then discarding, another presentation.
+    pub fn new_configured(
+        index: BlockIndex,
+        width: f32,
+        viewport_height: f32,
+        metrics: M,
+        readable: Option<f32>,
+        reveal_syntax: bool,
+    ) -> Self {
         let readable = readable.filter(|width| width.is_finite() && *width > 0.0);
         let inset = metrics.document_inset(width, readable);
         let caret = Caret::before(index.blocks().first().map_or(0, |block| {
@@ -223,8 +240,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         // one (a `]:` marker exists); an empty map is provably correct
         // otherwise, so the view never forces the parse the engine skipped.
         let definitions = index.cached_definitions().cloned().unwrap_or_default();
-        // `EditorLayout::new` lays out unrevealed; reveal the initial caret.
-        engine.sync_with_definitions(&index, width, Reveal::caret(caret.offset), &definitions);
+        if reveal_syntax && !index.is_source() {
+            engine.sync_with_definitions(&index, width, Reveal::caret(caret.offset), &definitions);
+        }
         let revealed_caret = caret.offset;
         let mut state = Self {
             index,
@@ -240,7 +258,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             blank: None,
             desired_x: None,
             history: History::new(),
+            typing: typing::Typing::default(),
             revealed_caret,
+            reveal_syntax,
             layout_dirty: false,
             definitions,
             definitions_valid: true,
@@ -739,6 +759,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// Place the caret (collapsing the selection), normalized to a legal
     /// caret position.
     pub fn set_caret(&mut self, caret: Caret) {
+        self.typing.clear();
         self.engine.prepare_position(&self.index, caret.offset);
         let caret = self.normalize_caret(caret);
         self.caret = caret;
@@ -755,6 +776,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// layout: moving the caret can turn a revealed widget back into an atomic
     /// one, which can leave the other end inside it (F-AR-005).
     pub fn set_selection(&mut self, selection: Selection) {
+        self.typing.clear();
         self.engine
             .prepare_position(&self.index, selection.head.offset);
         self.engine
@@ -777,6 +799,66 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         self.set_selection(Selection::new(anchor, head));
     }
 
+    /// Whether to show local Markdown when editing outside source mode.
+    pub fn reveal_syntax(&self) -> bool {
+        self.reveal_syntax
+    }
+
+    /// Reveal state of the active presentation.
+    pub fn reveal(&self) -> Reveal {
+        if self.reveal_syntax && !self.index.is_source() {
+            Reveal::caret(self.caret.offset)
+        } else {
+            Reveal::NONE
+        }
+    }
+
+    /// Switch from rendered to hybrid editing or back. The document,
+    /// history and raw source offsets belong to both modes.
+    pub fn set_reveal_syntax(&mut self, reveal: bool) -> EditOutcome {
+        let mut outcome = EditOutcome::default();
+        if self.reveal_syntax == reveal {
+            return outcome;
+        }
+        self.typing.clear();
+        self.reveal_syntax = reveal;
+        if self.index.is_source() {
+            return outcome;
+        }
+        let selection = self.selection;
+        let scroll = self.scroll;
+        let follow = self
+            .caret_rect()
+            .is_some_and(|r| r.bottom() > scroll && r.y < scroll + self.viewport_height);
+        self.history.seal();
+        self.desired_x = None;
+        self.rebuild_layout(&mut outcome);
+        self.normalize_after_toggle();
+        if follow {
+            self.follow_caret();
+        }
+        self.prepare_viewport();
+        outcome.viewport_changed |= scroll != self.scroll;
+        outcome.selection_changed = selection != self.selection;
+        outcome
+    }
+
+    fn normalize_after_toggle(&mut self) {
+        self.selection = self.selection_with_atomic_anchor(self.selection);
+        let old = self.selection;
+        let head = self.normalize_caret_fixed(old.head);
+        let anchor = if old.is_collapsed() {
+            head
+        } else {
+            self.normalize_caret_fixed(old.anchor)
+        };
+        self.caret = head;
+        self.selection = Selection::new(anchor, head);
+        if self.reveal().caret.is_some() && self.revealed_caret != self.caret.offset {
+            self.rebuild_layout(&mut EditOutcome::default());
+        }
+    }
+
     /// Switch the projection of the same document. The history and IME
     /// composition refer to source offsets so both survive re-indexing.
     pub fn set_source_mode(&mut self, source: bool) -> EditOutcome {
@@ -797,6 +879,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             let line = layout.line(layout.line_at_y(top)?)?;
             Some((line.source.start, top - line.y))
         });
+        self.typing.clear();
         self.index = self.index.reindexed(source);
         self.engine = EditorLayout::new_with_inset(
             &self.index,
@@ -813,7 +896,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         // image or math syntax must not jump out of its widget.
         self.layout_dirty = true;
         self.rebuild_layout(&mut EditOutcome::default());
-        self.set_selection(self.selection_with_atomic_anchor(selection));
+        self.history.seal();
+        self.desired_x = None;
+        self.normalize_after_toggle();
         if let Some((offset, dy)) = anchor {
             self.engine.prepare_position(&self.index, offset);
             let layout = self.layout();
@@ -947,9 +1032,31 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     pub fn apply(&mut self, command: Command) -> EditOutcome {
         let mut outcome = EditOutcome::default();
         self.last_edits.clear();
+        if matches!(
+            command,
+            Command::Move(_)
+                | Command::Select(_)
+                | Command::SelectAll
+                | Command::ReplaceRange { .. }
+                | Command::ReplaceAll { .. }
+                | Command::Undo
+                | Command::Redo
+                | Command::Join
+                | Command::Enter
+                | Command::Indent
+                | Command::Outdent
+                | Command::Backspace
+                | Command::Delete
+                | Command::DeleteSelection
+                | Command::DeleteWordBackward
+                | Command::DeleteWordForward
+                | Command::ToggleTask(_)
+        ) {
+            self.typing.clear();
+        }
         // Preserve legal undo positions verbatim. Normalizing an anchor
         // again at hidden syntax can drift it (F-AR-002).
-        let restoring = matches!(command, Command::Undo);
+        let restoring = matches!(command, Command::Undo | Command::Redo);
         let edit = matches!(
             command,
             Command::Insert(_)
@@ -1041,24 +1148,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                     );
                 }
             }
-            Command::ToggleFormat(format) => {
-                // Source lines have no semantic blocks. Only parse Markdown
-                // on demand for a formatting command, never as we type.
-                let parsed = self.index.is_source().then(|| self.index.reindexed(false));
-                let index = parsed.as_ref().unwrap_or(&self.index);
-                let block = Self::block_in(index, self.selection.range().start);
-                if !Self::code_at(index, self.caret.offset) {
-                    if let Some(edit) = format.edit(index, block, self.selection) {
-                        self.replace_source_parked(
-                            edit.range,
-                            &edit.replacement,
-                            GroupKind::None,
-                            Some(edit.selection),
-                            &mut outcome,
-                        );
-                    }
-                }
-            }
+            Command::ToggleFormat(format) => self.toggle_format(format, &mut outcome),
             Command::Insert(text) => self.insert_text(&text, &mut outcome),
             Command::InsertPaste(text) => self.insert_paste(&text, &mut outcome),
             Command::Backspace => self.backspace(&mut outcome),
@@ -1131,7 +1221,11 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         // Undo can restore an anchor recorded in the other view. The head
         // already controls the reveal, but the anchor might now be hidden.
         if restoring && outcome.document_changed {
-            self.selection = self.selection_with_atomic_anchor(self.selection);
+            if self.rendered() {
+                self.normalize_after_toggle();
+            } else {
+                self.selection = self.selection_with_atomic_anchor(self.selection);
+            }
         } else if outcome.needs_repaint() {
             self.settle_selection();
         }
@@ -1196,7 +1290,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let stats = self.engine.sync_with_definitions(
             &self.index,
             self.width,
-            Reveal::caret(self.caret.offset),
+            self.reveal(),
             &self.definitions,
         );
         if stats.definitions_changed {
@@ -1219,8 +1313,14 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// Rebuild when the layout no longer matches the document, the width or
     /// the revealed caret.
     fn sync_layout(&mut self, outcome: &mut EditOutcome) {
-        if self.layout_dirty || self.caret.offset != self.revealed_caret {
+        if self.layout_dirty
+            || (self.reveal().caret.is_some() && self.caret.offset != self.revealed_caret)
+        {
             self.rebuild_layout(outcome);
+        } else if self.caret.offset != self.revealed_caret {
+            self.prepare_selection();
+            self.revealed_caret = self.caret.offset;
+            self.blank = self.blank_paragraph();
         }
     }
 
@@ -1536,6 +1636,18 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let Some(map) = layout.block_display_map(block) else {
             return Caret::new(offset, caret.affinity);
         };
+        // Several source positions can share a pixel. Respect a command's
+        // exact boundary (e.g. the inside edge of a bold marker) so a
+        // subsequent replacement does not eat the delimiter.
+        if self.rendered()
+            && map.entry_at_source(offset).is_some_and(|i| {
+                let entry = &map.entries()[i];
+                let local = offset - range.start;
+                local == entry.source.start || local == entry.source.end
+            })
+        {
+            return Caret::new(offset, caret.affinity);
+        }
         Self::normalize_in_block_map(&map, offset, caret.affinity)
     }
 
@@ -1658,7 +1770,11 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 return Caret::before(offset);
             }
         }
-        let target = normal();
+        let mut target = normal();
+        target.offset = self
+            .index
+            .text_buffer()
+            .grapheme_boundary(target.offset, forward, true);
         if forward && target.offset >= range.end && caret.offset < range.end {
             if let Some(offset) = self.empty_rows.boundary(&self.index, block + 1, true) {
                 return Caret::before(offset);
@@ -2400,7 +2516,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             return;
         }
         if !range.is_empty() || !text.is_empty() {
-            self.replace_source(range, text, GroupKind::None, outcome);
+            self.replace_visible(range, text, GroupKind::None, outcome);
         }
         // `replace_source` already cleared it, but an identity commit (the
         // document already holds the text) returns early: commit clears the
@@ -2487,10 +2603,17 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                     .char_to_byte(char_range.start + inserted),
             ),
         };
-        // Normalize against the *new* document before the one layout build:
-        // the edited block's fresh map is enough, the rest of the layout is
-        // stale anyway.
-        let caret = self.normalize_caret_fresh(raw_caret);
+        // A rendered or literal layout is independent of the head. Use
+        // its new map directly, avoiding a second parse per keystroke.
+        let fixed = self.reveal().caret.is_none();
+        let caret = if fixed {
+            self.caret = raw_caret;
+            self.selection = park.unwrap_or_else(|| Selection::caret(raw_caret));
+            self.rebuild_layout(outcome);
+            self.normalize_caret_fixed(raw_caret)
+        } else {
+            self.normalize_caret_fresh(raw_caret)
+        };
         self.caret = caret;
         self.selection = Selection::new(park.map_or(caret, |s| s.anchor), caret);
         self.desired_x = None;
@@ -2506,8 +2629,10 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         };
         self.last_edits.push(record.applied());
         self.history.record(record, group);
-        self.layout_dirty = true;
-        self.rebuild_layout(outcome);
+        if !fixed {
+            self.layout_dirty = true;
+            self.rebuild_layout(outcome);
+        }
 
         outcome.document_changed = true;
         outcome.selection_changed = true;
@@ -2536,7 +2661,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         } else {
             GroupKind::None
         };
-        self.replace_source(range, text, group, outcome);
+        self.replace_visible(range, text, group, outcome);
     }
 
     /// Insert pasted `text`, replacing the selection, as its own undo step.
@@ -2548,7 +2673,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             return;
         }
         let range = self.insert_range();
-        self.replace_source(range, text, GroupKind::None, outcome);
+        self.replace_visible(range, text, GroupKind::None, outcome);
     }
 
     /// The atomic unit before `offset`, when it is a hidden marker entry or a
@@ -2612,6 +2737,12 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         if offset == 0 {
             return 0..0;
         }
+        if self.metrics().document_layout() {
+            return self
+                .index
+                .text_buffer()
+                .grapheme_boundary(offset, false, false)..offset;
+        }
         let mut start = self.prev_char_offset(offset);
         if self.char_at(start) == Some('\n') && start > 0 {
             let before = self.prev_char_offset(start);
@@ -2628,6 +2759,13 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         if offset >= end {
             return offset..offset;
         }
+        if self.metrics().document_layout() {
+            return offset
+                ..self
+                    .index
+                    .text_buffer()
+                    .grapheme_boundary(offset, true, false);
+        }
         let first = self.char_at(offset).map_or(0, char::len_utf8);
         let mut stop = offset + first;
         if self.char_at(offset) == Some('\r') && self.char_at(stop) == Some('\n') {
@@ -2641,7 +2779,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// fenced code and at hard line breaks, each newline is its own step.
     fn deletion_range(&self, forward: bool) -> Range<usize> {
         let offset = self.caret.offset;
-        let unit = if forward {
+        let unit = if self.rendered() {
+            self.visible_unit(forward)
+        } else if forward {
             self.unit_after(offset)
                 .unwrap_or_else(|| self.next_char_range(offset))
         } else {
@@ -2674,21 +2814,21 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     fn backspace(&mut self, outcome: &mut EditOutcome) {
         if !self.selection.is_collapsed() {
             let range = self.selection.range();
-            self.replace_source(range, "", GroupKind::None, outcome);
+            self.replace_visible(range, "", GroupKind::None, outcome);
             return;
         }
-        if self.caret.offset == 0 {
+        if self.caret.offset == 0 && !self.rendered() {
             return;
         }
         let range = self.deletion_range(false);
-        self.replace_source(range, "", GroupKind::Backspace, outcome);
+        self.replace_visible(range, "", GroupKind::Backspace, outcome);
     }
 
     /// Delete the selection or the unit after the caret.
     fn delete_forward(&mut self, outcome: &mut EditOutcome) {
         if !self.selection.is_collapsed() {
             let range = self.selection.range();
-            self.replace_source(range, "", GroupKind::None, outcome);
+            self.replace_visible(range, "", GroupKind::None, outcome);
             return;
         }
         let range = self.deletion_range(true);
@@ -2697,7 +2837,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         }
         // Delete keeps the caret at the start of the removed unit, which is
         // where `replace_source` leaves it.
-        self.replace_source(range, "", GroupKind::Delete, outcome);
+        self.replace_visible(range, "", GroupKind::Delete, outcome);
     }
 
     /// Delete the selection as one undoable edit (no-op when collapsed).
@@ -2706,7 +2846,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             return;
         }
         let range = self.selection.range();
-        self.replace_source(range, "", GroupKind::None, outcome);
+        self.replace_visible(range, "", GroupKind::None, outcome);
     }
 
     /// Whether the caret is inside a code block.
@@ -2722,7 +2862,11 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// Split at the caret: a blank line between paragraphs, a plain break in
     /// code.
     fn enter(&mut self, outcome: &mut EditOutcome) {
-        let range = self.selection.range();
+        let mut range = self.selection.range();
+        if self.rendered() && range.is_empty() {
+            let at = self.after_prefix(range.start);
+            range = at..at;
+        }
         if self.index.is_source() {
             self.replace_source(range, "\n", GroupKind::None, outcome);
             return;
@@ -2750,7 +2894,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         } else {
             "\n\n"
         };
-        self.replace_source(range, text, GroupKind::None, outcome);
+        self.replace_visible(range, text, GroupKind::None, outcome);
     }
 
     /// Join the caret's visual line with the next one.
@@ -2780,7 +2924,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     fn delete_word(&mut self, forward: bool, outcome: &mut EditOutcome) {
         if !self.selection.is_collapsed() {
             let range = self.selection.range();
-            self.replace_source(range, "", GroupKind::None, outcome);
+            self.replace_visible(range, "", GroupKind::None, outcome);
             return;
         }
         let offset = self.caret.offset;
@@ -2790,7 +2934,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             self.word_left(offset)..offset
         };
         if range.start < range.end {
-            self.replace_source(range, "", GroupKind::None, outcome);
+            self.replace_visible(range, "", GroupKind::None, outcome);
         }
     }
 

@@ -6,7 +6,7 @@ palette #ffffff #1e1e1e #6b6b6b #0066cc #008080 #785aa0 #7b2d8e #000000 #3399ff 
 find none
 status x=0 y=376 width=480 height=24
  item label=file value="Untitled"
- item label=position value="Ln 20, Col 1"
+ item label=position value="Ln 20, Col 4"
  item label=selection value="517 sel"
  item label=encoding value="UTF-8"
  item label=eol value="LF"
@@ -70,8 +70,7 @@ line 17 x=0 y=336 height=20 baseline=15 caret_visible=false caret=none
  run x=0 width=472 style=text shape=regular text="Export settings decide how portable the Markdown should be."
  sel x=0 width=472
 line 18 x=0 y=356 height=20 baseline=15 caret_visible=true caret=0,356,1,20
- run x=0 width=24 style=text:marker shape=bold text="## "
- run x=24 width=160 style=text shape=bold text="Rich Markdown blocks"
+ run x=0 width=160 style=text shape=bold text="Rich Markdown blocks"
 == scenario find
 plan width=480 height=188
 palette #ffffff #1e1e1e #6b6b6b #0066cc #008080 #785aa0 #7b2d8e #000000 #3399ff #ffee8c #ffaa3c #f2f2f2 #1e1e1e #eef3f9 #3f6693 #1c2b3a #55636f #404a54
@@ -83,9 +82,8 @@ status x=0 y=216 width=480 height=24
  item label=encoding value="UTF-8"
  item label=eol value="LF"
 line 0 x=0 y=0 height=20 baseline=15 caret_visible=true caret=0,0,1,20
- run x=0 width=16 style=text:marker shape=bold text="# "
- run x=16 width=32 style=text shape=bold text="Kern"
- hit x=16 width=32 active=false
+ run x=0 width=32 style=text shape=bold text="Kern"
+ hit x=0 width=32 active=false
 line 1 x=0 y=20 height=20 baseline=15 caret_visible=false caret=none
  run x=0 width=448 style=text shape=regular text="A fully native macOS WYSIWYG Markdown editor built with "
 line 2 x=0 y=40 height=20 baseline=15 caret_visible=false caret=none
@@ -187,8 +185,7 @@ status x=0 y=376 width=480 height=24
  item label=encoding value="UTF-8"
  item label=eol value="LF"
 line 0 x=90 y=0 height=20 baseline=15 caret_visible=true caret=90,0,1,20
- run x=90 width=16 style=text:marker shape=bold text="# "
- run x=106 width=32 style=text shape=bold text="Kern"
+ run x=90 width=32 style=text shape=bold text="Kern"
 line 1 x=90 y=20 height=20 baseline=15 caret_visible=false caret=none
  run x=90 width=304 style=text shape=regular text="A fully native macOS WYSIWYG Markdown "
 line 2 x=90 y=40 height=20 baseline=15 caret_visible=false caret=none

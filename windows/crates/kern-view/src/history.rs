@@ -85,7 +85,12 @@ impl EditRecord {
                     && next.removed.is_empty()
                     && !self.inserted.contains('\n')
                     && !next.inserted.contains('\n')
-                    && self.start + self.inserted_len() == next.start
+                    && (self.start + self.inserted_len() == next.start
+                        // The first styled character inserts both markers and
+                        // parks the caret just before the closing delimiter.
+                        || (self.start < next.start
+                            && next.start < self.start + self.inserted_len()
+                            && self.caret_after == next.caret_before))
             }
             GroupKind::Backspace => {
                 next.inserted.is_empty()

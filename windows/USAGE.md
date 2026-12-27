@@ -65,6 +65,7 @@ files** from the command palette to forget them.
 | `Ctrl+Shift+X` / `Ctrl+E` | Toggle strikethrough / inline code |
 | `Ctrl+Shift+C` | Copy as Markdown, including hidden markers |
 | `Ctrl+Shift+M` | Toggle Markdown source view |
+| `Ctrl+Shift+R` | Reveal Markdown syntax at the caret or return to rendered editing |
 | `Shift+Enter` | Insert one newline |
 | `Ctrl+Z` | Undo |
 | `Ctrl+Y` / `Ctrl+Shift+Z` | Redo |
@@ -81,14 +82,17 @@ files** from the command palette to forget them.
 | `Tab` / `Shift+Tab` | Indent / outdent |
 | `Enter`, `Backspace`, `Delete` | Insert a line break, delete before / after the caret |
 
-Move into styled text to reveal its Markdown. Select part of a single line
+Kern keeps Markdown hidden while you type. Choose **View → Reveal Syntax at
+Caret** to inspect or edit the local Markdown. Kern remembers this preference
+when you open another file. Select part of a single line
 and choose **Format** to wrap it in markers, or use the same command inside
-an existing style to remove its markers. The shortcuts leave code blocks alone.
+an existing style to remove its markers. With no selection, press a shortcut before typing to start the style. Press
+it again to continue in plain text. Kern leaves code blocks alone.
 
 Choose **View → Markdown Source** to see and edit every marker, link
 destination and blank line in a monospaced font. In this view, Enter inserts
 one newline, lists do not continue automatically and Copy includes the
-selected Markdown. Switch back with the same shortcut. Both views share
+selected Markdown. Switch back with the same shortcut. All three views share
 one document and undo history. The view applies to this window until you
 switch again or close it.
 
@@ -108,10 +112,10 @@ Click a rendered task box to toggle it. Kern recognizes standalone tasks
 (`[ ] Pack`), list tasks (`- [x] Book` or `1. [ ] Call`) and heading tasks
 (`## [ ] Trip`). A checked task appears dimmed and struck through. You can
 start with `[] Pack`. The first check expands the shortcut to `[x] Pack`.
-Move the caret away from the line to show its checkbox.
+In hybrid mode the checkbox reappears as you leave the line.
 
 Use **Copy** in a top-level fenced code block's header to copy only its body.
-Move into the block to edit the Markdown.
+To edit the fence itself, reveal the Markdown or switch to source view.
 
 ## Find and replace
 

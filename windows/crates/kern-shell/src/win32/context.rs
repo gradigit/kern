@@ -47,7 +47,7 @@ pub(super) unsafe fn build() -> Option<HMENU> {
 
 /// WM_INITMENUPOPUP also runs when the menu bar is used from the keyboard.
 pub(super) unsafe fn refresh(hwnd: HWND, menu: HMENU) {
-    let Some((field, modal, undo, redo, selection, source)) = with_host(hwnd, |host| {
+    let Some((field, modal, undo, redo, selection, source, reveal)) = with_host(hwnd, |host| {
         let app = &host.app;
         let state = app.state();
         (
@@ -57,20 +57,23 @@ pub(super) unsafe fn refresh(hwnd: HWND, menu: HMENU) {
             state.can_redo(),
             !state.selection().is_collapsed(),
             state.index().is_source(),
+            state.reveal_syntax(),
         )
     }) else {
         return;
     };
-    CheckMenuItem(
-        menu,
-        501,
-        MF_BYCOMMAND | if source { MF_CHECKED } else { MF_UNCHECKED },
-    );
-    EnableMenuItem(
-        menu,
-        501,
-        MF_BYCOMMAND | if modal { MF_GRAYED } else { MF_ENABLED },
-    );
+    for (id, checked) in [(501, source), (502, reveal && !source)] {
+        CheckMenuItem(
+            menu,
+            id,
+            MF_BYCOMMAND | if checked { MF_CHECKED } else { MF_UNCHECKED },
+        );
+        EnableMenuItem(
+            menu,
+            id,
+            MF_BYCOMMAND | if modal { MF_GRAYED } else { MF_ENABLED },
+        );
+    }
     for id in 201..=207 {
         // EDIT owns its selection and private undo stack. Let the control
         // handle these commands while a search field has focus.

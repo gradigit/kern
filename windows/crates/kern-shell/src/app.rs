@@ -549,6 +549,8 @@ pub struct FindBar {
     pre_find_selection: Selection,
     /// The document revision the pre-find selection belongs to.
     pre_find_revision: u64,
+    /// A selected hidden marker temporarily reveals its enclosing syntax.
+    reveal_match: bool,
     /// Whether the find bar owns the keyboard (the editor does not).
     focused: bool,
     /// Which field typing goes to while the bar is focused.
@@ -1024,11 +1026,14 @@ impl<M: TextMetrics + Clone> App<M> {
         // The status line is bottom chrome: the editor starts with the space
         // above it.
         let status_height = metrics.line_height().max(0.0) + STATUS_PADDING;
-        let state = EditorState::new(
+        let config = Config::default();
+        let state = EditorState::new_configured(
             BlockIndex::new(text),
             width,
             (height - status_height).max(0.0),
             metrics,
+            None,
+            config.reveal_syntax,
         );
         let reported_title = title_for(None, false, false);
         let reported_scroll = Some(scroll_metrics(&state));
@@ -1061,7 +1066,7 @@ impl<M: TextMetrics + Clone> App<M> {
             pending_config_save: None,
             dropped_composition: false,
             find_composition: None,
-            config: Config::default(),
+            config,
             config_read_only: false,
             palette: Palette::default(),
             custom_palette: None,
@@ -1184,12 +1189,13 @@ impl<M: TextMetrics + Clone> App<M> {
         // The readable column is a setting of the app, not of the document:
         // pass it to the constructor so the new document is laid out once at
         // its inset instead of full width and then re-wrapped.
-        self.state = EditorState::new_with_readable_width(
+        self.state = EditorState::new_configured(
             self.index_for_window(&decoded.text),
             width,
             height,
             metrics,
             self.readable_width_px(self.config.readable_width),
+            self.config.reveal_syntax,
         );
         self.find = None;
         // The list-overlay picker's purpose is fulfilled by an open, whoever
@@ -1699,6 +1705,7 @@ impl<M: TextMetrics + Clone> App<M> {
         // Custom keeps the host's palette when there is one, and has a defined
         // fallback when there is not - never a silent leftover theme.
         self.palette = Palette::for_choice_with(config.theme, self.custom_palette);
+        self.state.set_reveal_syntax(config.reveal_syntax);
         self.config = config;
         // Readable width is layout state, not just a stored value: applying it
         // here centers the column at the current width (a no-op at full
@@ -2276,6 +2283,7 @@ impl<M: TextMetrics + Clone> App<M> {
         // A custom palette is the host's: choosing Custom keeps it, and
         // without one Custom falls back to dark instead of a stale palette.
         self.sync_palette(config.theme, effects);
+        self.state.set_reveal_syntax(config.reveal_syntax);
         self.config = config;
         effects.push(Effect::Repaint);
         if self.config_read_only {
@@ -2361,6 +2369,20 @@ impl<M: TextMetrics + Clone> App<M> {
             ShellAction::ToggleSource => {
                 let outcome = self.state.set_source_mode(!self.state.index().is_source());
                 self.note_outcome(outcome, effects);
+            }
+            ShellAction::ToggleReveal => {
+                self.config.reveal_syntax = !self.config.reveal_syntax;
+                let outcome = self.state.set_reveal_syntax(self.config.reveal_syntax);
+                self.note_outcome(outcome, effects);
+                if self.state.index().is_source() {
+                    let outcome = self.state.set_source_mode(false);
+                    self.note_outcome(outcome, effects);
+                }
+                if self.config_read_only {
+                    effects.push(Effect::ShowWarning("The settings file belongs to a newer Kern. This view choice applies to this window only.".into()));
+                } else {
+                    effects.push(Effect::SaveConfig(self.config.clone()));
+                }
             }
             ShellAction::Commands => self.open_commands(effects),
         }
@@ -2989,6 +3011,7 @@ impl<M: TextMetrics + Clone> App<M> {
             state: FindState::new(FindQuery::smart_case(""), "", DEFAULT_MATCH_CAP),
             pre_find_selection,
             pre_find_revision: self.state.index().revision(),
+            reveal_match: false,
             focused: true,
             field: if replace_visible {
                 FindField::Replace
@@ -3099,6 +3122,9 @@ impl<M: TextMetrics + Clone> App<M> {
         let Some(find) = self.find.take() else {
             return;
         };
+        if find.reveal_match {
+            self.state.set_reveal_syntax(self.config.reveal_syntax);
+        }
         let outcome = self.apply_layout(
             Command::SetViewportHeight(self.editor_viewport_height()),
             "find_strip",
@@ -3422,10 +3448,46 @@ impl<M: TextMetrics + Clone> App<M> {
 
     /// Select a source range: the find bar's match, with the caret at its end.
     fn select_source_range(&mut self, range: Range<usize>) {
-        self.state.set_selection(Selection::new(
-            Caret::before(range.start),
-            Caret::after(range.end),
-        ));
+        let selection = Selection::new(Caret::before(range.start), Caret::after(range.end));
+        if self
+            .find
+            .as_mut()
+            .is_some_and(|f| std::mem::take(&mut f.reveal_match))
+        {
+            self.state.set_reveal_syntax(self.config.reveal_syntax);
+        }
+        self.state.set_selection(selection);
+        if self.state.index().is_source() || self.state.reveal_syntax() || range.is_empty() {
+            return;
+        }
+        // A match consisting solely of hidden syntax would otherwise
+        // select a zero-width span. Reveal it until the next match or Esc.
+        let layout = self.state.layout();
+        let hidden = layout
+            .block_at_source(range.start)
+            .and_then(|i| layout.block_display_map(i))
+            .is_some_and(|map| {
+                if range.end > map.block().end {
+                    return false;
+                }
+                let Some(i) = map.entry_at_source(range.start) else {
+                    return false;
+                };
+                let entry = &map.entries()[i];
+                map.source_to_display(range.start, Affinity::Before)
+                    == map.source_to_display(range.end, Affinity::After)
+                    || (matches!(
+                        entry.kind,
+                        DisplayKind::Widget { .. } | DisplayKind::Math { .. }
+                    ) && range.end < map.block().start + entry.source.end)
+            });
+        if hidden {
+            if let Some(find) = &mut self.find {
+                find.reveal_match = true;
+            }
+            self.state.set_reveal_syntax(true);
+            self.state.set_selection(selection);
+        }
     }
 
     /// The editor viewport height the client height, the status line and the
@@ -3848,6 +3910,7 @@ impl<M: TextMetrics + Clone> App<M> {
             Action::QuickOpen => self.run_shell_action(ShellAction::QuickOpen, effects),
             Action::Outline => self.run_shell_action(ShellAction::Outline, effects),
             Action::ToggleSource => self.run_shell_action(ShellAction::ToggleSource, effects),
+            Action::ToggleReveal => self.run_shell_action(ShellAction::ToggleReveal, effects),
             Action::Settings => self.run_shell_action(ShellAction::Settings, effects),
             Action::ClearRecents => self.clear_recents(effects),
             Action::ClosePicker => self.overlay_cancel(effects),
@@ -3927,12 +3990,13 @@ impl<M: TextMetrics + Clone> App<M> {
         if let Some(images) = &self.image_store {
             images.set_document_dir(None);
         }
-        self.state = EditorState::new_with_readable_width(
+        self.state = EditorState::new_configured(
             self.index_for_window(""),
             width,
             height,
             metrics,
             self.readable_width_px(self.config.readable_width),
+            self.config.reveal_syntax,
         );
         self.find = None;
         // The picker's purpose is fulfilled by a new document, like an open.
@@ -4129,6 +4193,7 @@ impl<M: TextMetrics + Clone> App<M> {
                 ShellAction::Find
                 | ShellAction::Replace
                 | ShellAction::ToggleSource
+                | ShellAction::ToggleReveal
                 | ShellAction::Copy
                 | ShellAction::CopyMarkdown
                 | ShellAction::Cut
@@ -5030,6 +5095,8 @@ pub enum ShellAction {
     Outline,
     /// Toggle literal Markdown in this window (Ctrl+Shift+M).
     ToggleSource,
+    /// Switch between rendered and hybrid Markdown editing.
+    ToggleReveal,
     /// Open the command palette (Ctrl+Shift+P).
     Commands,
 }
@@ -5050,6 +5117,7 @@ pub fn shell_shortcut(key: KeyEvent) -> Option<ShellAction> {
         Key::Char('s' | 'S') => Some(ShellAction::Save),
         Key::Char('o' | 'O') if key.modifiers.shift => Some(ShellAction::Outline),
         Key::Char('m' | 'M') if key.modifiers.shift => Some(ShellAction::ToggleSource),
+        Key::Char('r' | 'R') if key.modifiers.shift => Some(ShellAction::ToggleReveal),
         Key::Char('o' | 'O') => Some(ShellAction::Open),
         Key::Char('c' | 'C') if key.modifiers.shift => Some(ShellAction::CopyMarkdown),
         Key::Char('c' | 'C') => Some(ShellAction::Copy),

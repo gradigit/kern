@@ -60,7 +60,13 @@ pub(crate) const MENUS: &[(&str, &[Item])] = &[
             ctrl(304, "Inline &Code", 'e'),
         ],
     ),
-    ("&View", &[shifted(501, "Markdown &Source", 'm')]),
+    (
+        "&View",
+        &[
+            shifted(501, "Markdown &Source", 'm'),
+            shifted(502, "&Reveal Syntax at Caret", 'r'),
+        ],
+    ),
     (
         "&Go",
         &[

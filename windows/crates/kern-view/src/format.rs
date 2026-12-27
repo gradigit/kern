@@ -30,7 +30,7 @@ fn oriented(range: Range<usize>, backwards: bool) -> Selection {
 }
 
 impl InlineFormat {
-    fn marker(self) -> (&'static str, InlineKind) {
+    pub(crate) fn marker(self) -> (&'static str, InlineKind) {
         match self {
             Self::Bold => ("**", InlineKind::Strong),
             Self::Italic => ("*", InlineKind::Emphasis),
@@ -44,6 +44,7 @@ impl InlineFormat {
         index: &BlockIndex,
         block: Option<usize>,
         selection: Selection,
+        definitions: &kern_core::DefinitionMap,
     ) -> Option<FormatEdit> {
         let (marker, kind) = self.marker();
         let buffer = index.text_buffer();
@@ -62,7 +63,7 @@ impl InlineFormat {
         }
 
         if let Some(block) = block {
-            let parsed = index.parse_inline_tree(block);
+            let parsed = index.parse_inline_tree_with(block, definitions);
             for node in parsed.nodes.iter().rev() {
                 if node.range.start > range.start || node.range.end < range.end {
                     continue;

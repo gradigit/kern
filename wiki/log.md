@@ -1,5 +1,10 @@
 # Event log
 
+## [2026-12-27] windows | Rendered editing as the default
+
+- [Product intent](product-intent.md) and [editing behavior](windows-rewrite.md) now distinguish rendered, hybrid and literal editing. A [generated cross-mode program](../windows/crates/kern-shell/tests/randomized.rs) found a restored redo caret inside a collapsed image. Both history directions now recheck endpoints.
+- The [process timing guide](windows-benchmark-harness.md) links raw smoke data for an intermediate build with on-demand layout. See [geometry output](raw/windows-2026-12-27-geometry.txt) for the native text range checks.
+
 ## [2026-12-27] windows | Large documents and application timing
 
 - [Layout policy](windows-rewrite.md) records when the interactive editor uses estimates, which positions need preparation and how to verify visible geometry. The [Windows benchmark guide](windows-benchmark-harness.md) distinguishes the process test from library timing.
