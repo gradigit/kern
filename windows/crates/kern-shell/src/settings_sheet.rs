@@ -42,6 +42,16 @@ pub const SHEET_THEMES: [ThemeChoice; 3] = [
 /// width).
 pub const READABLE_WIDTH_PRESETS: [Option<f32>; 4] = [None, Some(640.0), Some(800.0), Some(1000.0)];
 
+/// Common document faces reachable without a native dialog.
+pub const FONT_PRESETS: [&str; 6] = [
+    "Segoe UI",
+    "Georgia",
+    "Cambria",
+    "Calibri",
+    "Consolas",
+    "Malgun Gothic",
+];
+
 /// One adjustable setting, in the sheet's top-to-bottom order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsRow {
@@ -53,15 +63,18 @@ pub enum SettingsRow {
     TabWidth,
     /// The maximum text column width (off is full width).
     ReadableWidth,
+    /// Body typeface. The native font dialog offers additional installed fonts.
+    FontFamily,
 }
 
 impl SettingsRow {
     /// Every row, in sheet order.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Theme,
         Self::FontSize,
         Self::TabWidth,
         Self::ReadableWidth,
+        Self::FontFamily,
     ];
 
     /// The row's label in the sheet.
@@ -71,6 +84,7 @@ impl SettingsRow {
             Self::FontSize => "Font size",
             Self::TabWidth => "Tab width",
             Self::ReadableWidth => "Readable width",
+            Self::FontFamily => "Font family",
         }
     }
 
@@ -86,6 +100,7 @@ impl SettingsRow {
             Self::FontSize => 1,
             Self::TabWidth => 2,
             Self::ReadableWidth => 3,
+            Self::FontFamily => 4,
         }
     }
 
@@ -96,11 +111,20 @@ impl SettingsRow {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Hit {
+    Select(SettingsRow),
+    Step(SettingsRow, i32),
+    ChooseFont,
+    Done,
+}
+
 /// The settings sheet's headless state: which row is selected and whether the
 /// read-only warning was shown this session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsSheet {
     selected: SettingsRow,
+    pub(crate) pressed: Option<Hit>,
     /// The read-only settings warning was already shown since the sheet
     /// opened (the host shows warnings as modal boxes: one per session, not
     /// one per key press).
@@ -112,6 +136,7 @@ impl SettingsSheet {
     pub fn new() -> Self {
         Self {
             selected: SettingsRow::Theme,
+            pressed: None,
             warned_read_only: false,
         }
     }
@@ -156,6 +181,7 @@ impl Default for SettingsSheet {
 pub fn value(config: &Config, row: SettingsRow, custom_installed: bool) -> String {
     match row {
         SettingsRow::Theme => theme_value(config.theme, custom_installed).to_string(),
+        SettingsRow::FontFamily => config.font_family.clone(),
         SettingsRow::FontSize => format!("{} px", config.font_size),
         SettingsRow::TabWidth => {
             let width = config.tab_width;
@@ -202,6 +228,15 @@ pub fn adjust(config: &mut Config, row: SettingsRow, delta: i32) -> bool {
     }
     let before = config.clone();
     match row {
+        SettingsRow::FontFamily => {
+            let index = FONT_PRESETS
+                .iter()
+                .position(|name| name.eq_ignore_ascii_case(&config.font_family))
+                .map(|index| index as i64)
+                .unwrap_or(if delta > 0 { -1 } else { 0 });
+            let next = (index + i64::from(delta)).rem_euclid(FONT_PRESETS.len() as i64) as usize;
+            config.font_family = FONT_PRESETS[next].into();
+        }
         SettingsRow::Theme => config.theme = step_theme(config.theme, delta),
         SettingsRow::FontSize => {
             let stepped = config.font_size + FONT_SIZE_STEP * delta as f32;
@@ -282,27 +317,34 @@ mod tests {
                 SettingsRow::Theme,
                 SettingsRow::FontSize,
                 SettingsRow::TabWidth,
-                SettingsRow::ReadableWidth
+                SettingsRow::ReadableWidth,
+                SettingsRow::FontFamily
             ]
         );
         let labels: Vec<&str> = SettingsRow::ALL.iter().map(|row| row.label()).collect();
         assert_eq!(
             labels,
-            ["Theme", "Font size", "Tab width", "Readable width"]
+            [
+                "Theme",
+                "Font size",
+                "Tab width",
+                "Readable width",
+                "Font family"
+            ]
         );
-        // Every walk of 4 rows comes back, in both directions.
+        // Every walk of 5 rows comes back, in both directions.
         for row in SettingsRow::ALL {
             assert_eq!(row.next(0), row);
-            assert_eq!(row.next(4), row);
-            assert_eq!(row.next(-4), row);
+            assert_eq!(row.next(5), row);
+            assert_eq!(row.next(-5), row);
             assert_eq!(row.next(1).next(-1), row);
         }
-        assert_eq!(SettingsRow::ReadableWidth.next(1), SettingsRow::Theme);
-        assert_eq!(SettingsRow::Theme.next(-1), SettingsRow::ReadableWidth);
+        assert_eq!(SettingsRow::FontFamily.next(1), SettingsRow::Theme);
+        assert_eq!(SettingsRow::Theme.next(-1), SettingsRow::FontFamily);
         // Huge deltas do not overflow and still land in the cycle.
         assert_eq!(
             SettingsRow::Theme.next(i32::MAX),
-            SettingsRow::Theme.next(i32::MAX % 4)
+            SettingsRow::Theme.next(i32::MAX % 5)
         );
         assert!(SettingsRow::ALL.contains(&SettingsRow::Theme.next(i32::MIN)));
     }
@@ -317,6 +359,7 @@ mod tests {
             SettingsRow::FontSize,
             SettingsRow::TabWidth,
             SettingsRow::ReadableWidth,
+            SettingsRow::FontFamily,
         ];
         assert_eq!(SettingsRow::ALL, every);
         for row in every {
@@ -526,7 +569,7 @@ mod tests {
         sheet.move_selection(-1);
         assert_eq!(sheet.selected(), SettingsRow::Theme);
         sheet.move_selection(-1);
-        assert_eq!(sheet.selected(), SettingsRow::ReadableWidth);
+        assert_eq!(sheet.selected(), SettingsRow::FontFamily);
         sheet.select(SettingsRow::TabWidth);
         assert_eq!(sheet.selected(), SettingsRow::TabWidth);
         assert_eq!(SettingsSheet::default(), SettingsSheet::new());

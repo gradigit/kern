@@ -359,6 +359,8 @@ fn rows_navigate_with_up_down_tab_and_wrap() {
     order.push(selected(&app));
     press(&mut app, Key::Tab);
     order.push(selected(&app));
+    press(&mut app, Key::Tab);
+    order.push(selected(&app));
     assert_eq!(
         order,
         [
@@ -366,19 +368,20 @@ fn rows_navigate_with_up_down_tab_and_wrap() {
             SettingsRow::FontSize,
             SettingsRow::TabWidth,
             SettingsRow::ReadableWidth,
+            SettingsRow::FontFamily,
             SettingsRow::Theme,
         ]
     );
     press(&mut app, Key::Up);
-    assert_eq!(selected(&app), SettingsRow::ReadableWidth);
+    assert_eq!(selected(&app), SettingsRow::FontFamily);
     press_with(&mut app, Key::Tab, Modifiers::SHIFT);
-    assert_eq!(selected(&app), SettingsRow::TabWidth);
+    assert_eq!(selected(&app), SettingsRow::ReadableWidth);
 
     // The dedicated event moves (and wraps) the same way.
     app.handle(Event::SettingsMove(2));
     assert_eq!(selected(&app), SettingsRow::Theme);
     app.handle(Event::SettingsMove(-1));
-    assert_eq!(selected(&app), SettingsRow::ReadableWidth);
+    assert_eq!(selected(&app), SettingsRow::FontFamily);
     app.handle(Event::SettingsMove(i32::MIN));
     assert!(SettingsRow::ALL.contains(&selected(&app)));
     app.handle(Event::SettingsMove(i32::MIN));
@@ -748,10 +751,16 @@ fn the_sheet_paints_as_an_overlay_without_breaking_editor_tiling() {
     let labels: Vec<&str> = sheet.rows.iter().map(|row| row.label.as_str()).collect();
     assert_eq!(
         labels,
-        ["Theme", "Font size", "Tab width", "Readable width"]
+        [
+            "Theme",
+            "Font size",
+            "Tab width",
+            "Readable width",
+            "Font family"
+        ]
     );
     let values: Vec<&str> = sheet.rows.iter().map(|row| row.value.as_str()).collect();
-    assert_eq!(values, ["Light", "16 px", "4 columns", "Off"]);
+    assert_eq!(values, ["Light", "16 px", "4 columns", "Off", "Segoe UI"]);
     assert_eq!(sheet.rows.iter().filter(|row| row.selected).count(), 1);
     assert_eq!(sheet.rows.iter().position(|row| row.selected), Some(0));
     assert!(!sheet.footer.is_empty());
@@ -831,11 +840,20 @@ fn the_sheet_does_not_shift_when_the_find_strip_opens() {
 
 /// The rows in sheet order, written out literally (not `SettingsRow::ALL`,
 /// which is part of the code under test through `SettingsRow::next`).
-const MODEL_ROWS: [SettingsRow; 4] = [
+const MODEL_FONTS: [&str; 6] = [
+    "Segoe UI",
+    "Georgia",
+    "Cambria",
+    "Calibri",
+    "Consolas",
+    "Malgun Gothic",
+];
+const MODEL_ROWS: [SettingsRow; 5] = [
     SettingsRow::Theme,
     SettingsRow::FontSize,
     SettingsRow::TabWidth,
     SettingsRow::ReadableWidth,
+    SettingsRow::FontFamily,
 ];
 
 /// The built-in theme cycle, written out literally.
@@ -858,6 +876,7 @@ struct SheetModel {
     font_size: f32,
     tab_width: usize,
     readable: usize,
+    family: usize,
     /// A change was applied and is waiting for the sheet to close.
     pending: bool,
 }
@@ -874,6 +893,7 @@ impl SheetModel {
                 .expect("the default theme is in the model"),
             font_size: config.font_size,
             tab_width: config.tab_width,
+            family: 0,
             readable: MODEL_READABLE
                 .iter()
                 .position(|width| *width == config.readable_width)
@@ -886,6 +906,7 @@ impl SheetModel {
     fn config(&self) -> Config {
         Config {
             theme: MODEL_THEMES[self.theme],
+            font_family: MODEL_FONTS[self.family].to_owned(),
             font_size: self.font_size,
             tab_width: self.tab_width,
             readable_width: MODEL_READABLE[self.readable],
@@ -893,9 +914,9 @@ impl SheetModel {
         }
     }
 
-    /// The values the four painted rows must show, written independently of
+    /// The values the five painted rows must show, written independently of
     /// the sheet's formatting code.
-    fn values(&self) -> [String; 4] {
+    fn values(&self) -> [String; 5] {
         [
             ["Light", "Dark", "High Contrast"][self.theme].to_string(),
             format!("{} px", self.font_size),
@@ -908,12 +929,19 @@ impl SheetModel {
                 None => "Off".to_string(),
                 Some(width) => format!("{width} px"),
             },
+            MODEL_FONTS[self.family].to_owned(),
         ]
     }
 
     /// Step the selected value by `delta`, recording that a save is due.
     fn adjust(&mut self, delta: i32) {
-        let before = (self.theme, self.font_size, self.tab_width, self.readable);
+        let before = (
+            self.theme,
+            self.font_size,
+            self.tab_width,
+            self.readable,
+            self.family,
+        );
         let len = |values: usize| values as i64;
         match MODEL_ROWS[self.selected] {
             SettingsRow::Theme => {
@@ -926,12 +954,23 @@ impl SheetModel {
             SettingsRow::TabWidth => {
                 self.tab_width = (self.tab_width as i64 + i64::from(delta)).clamp(1, 32) as usize;
             }
+            SettingsRow::FontFamily => {
+                self.family = (self.family as i64 + i64::from(delta))
+                    .rem_euclid(len(MODEL_FONTS.len())) as usize;
+            }
             SettingsRow::ReadableWidth => {
                 self.readable = (self.readable as i64 + i64::from(delta))
                     .rem_euclid(len(MODEL_READABLE.len())) as usize;
             }
         }
-        if (self.theme, self.font_size, self.tab_width, self.readable) != before {
+        if (
+            self.theme,
+            self.font_size,
+            self.tab_width,
+            self.readable,
+            self.family,
+        ) != before
+        {
             self.pending = true;
         }
     }
@@ -954,7 +993,7 @@ impl SheetModel {
             Event::SettingsMove(delta) => {
                 if self.open {
                     self.selected =
-                        (self.selected as i64 + i64::from(*delta)).rem_euclid(4) as usize;
+                        (self.selected as i64 + i64::from(*delta)).rem_euclid(5) as usize;
                 }
             }
             Event::SettingsAdjust(delta) => {
@@ -975,12 +1014,12 @@ impl SheetModel {
                         self.open = false;
                     } else if !(key.modifiers.ctrl || key.modifiers.alt) {
                         match key.key {
-                            Key::Up => self.selected = (self.selected + 3) % 4,
-                            Key::Down => self.selected = (self.selected + 1) % 4,
+                            Key::Up => self.selected = (self.selected + 4) % 5,
+                            Key::Down => self.selected = (self.selected + 1) % 5,
                             Key::Tab if key.modifiers.shift => {
-                                self.selected = (self.selected + 3) % 4
+                                self.selected = (self.selected + 4) % 5
                             }
-                            Key::Tab => self.selected = (self.selected + 1) % 4,
+                            Key::Tab => self.selected = (self.selected + 1) % 5,
                             Key::Left | Key::Char('-') => self.adjust(-1),
                             Key::Right | Key::Char('+') | Key::Char('=') => self.adjust(1),
                             Key::Enter => self.adjust(1),
@@ -1209,5 +1248,125 @@ fn sheet_value_helpers_match_the_painted_rows() {
             row.value,
             settings_sheet::value(app.config(), row.row, custom_installed)
         );
+    }
+}
+
+#[test]
+fn settings_buttons_share_paint_geometry_cancel_drags_and_never_type() {
+    let mut app = app_with("untouched", 640., 475.);
+    open_sheet(&mut app);
+    let sheet = app.paint_plan().sheet.unwrap();
+    let row = &sheet.rows[1];
+    let next = row.next;
+    let previous = row.previous;
+    let pointer = |kind, control: kern_view::Rect| {
+        Event::Mouse(MouseEvent {
+            kind,
+            x: control.x + control.width * 0.5,
+            y: control.y + control.height * 0.5,
+            modifiers: Modifiers::NONE,
+        })
+    };
+    app.handle(pointer(MouseKind::Down, next));
+    app.handle(pointer(MouseKind::Up, previous));
+    assert_eq!(app.config().font_size, 16.);
+    app.handle(pointer(MouseKind::Down, next));
+    app.handle(Event::Focus(false));
+    app.handle(pointer(MouseKind::Up, next));
+    assert_eq!(app.config().font_size, 16.);
+    app.handle(Event::Focus(true));
+    for (control, size) in [(next, 17.), (previous, 16.)] {
+        app.handle(pointer(MouseKind::Down, control));
+        let effects = app.handle(pointer(MouseKind::Up, control));
+        assert!(effects.contains(&Effect::Repaint));
+        assert!(!saves(&effects));
+        assert_eq!(selected(&app), SettingsRow::FontSize);
+        assert_eq!(app.config().font_size, size);
+    }
+    let family = sheet.rows.last().unwrap();
+    app.handle(pointer(MouseKind::Down, family.next));
+    app.handle(pointer(MouseKind::Up, family.next));
+    assert_eq!(app.config().font_family, "Georgia");
+    let mut name = family.next;
+    name.x -= 56.;
+    app.handle(pointer(MouseKind::Down, name));
+    assert!(app
+        .handle(pointer(MouseKind::Up, name))
+        .contains(&Effect::ChooseFont));
+    assert!(
+        press_with(&mut app, Key::Char('f'), Modifiers::CTRL_SHIFT).contains(&Effect::ChooseFont)
+    );
+    app.handle(pointer(MouseKind::Down, sheet.done));
+    let effects = app.handle(pointer(MouseKind::Up, sheet.done));
+    assert!(saves(&effects));
+    assert!(!app.settings_open());
+    assert_eq!(app.text(), "untouched");
+    assert!(!app.is_dirty());
+}
+
+#[test]
+fn zoom_clamps_and_resets_without_document_changes_or_altgr_interception() {
+    let mut app = app_with("Zoom me", 500., 340.);
+    for (key, steps, expected) in [
+        ('=', 1, 17.),
+        ('+', 100, MAX_FONT_SIZE),
+        ('-', 100, MIN_FONT_SIZE),
+        ('0', 1, 16.),
+    ] {
+        for _ in 0..steps {
+            press_with(&mut app, Key::Char(key), Modifiers::CTRL);
+        }
+        assert_eq!(app.config().font_size, expected);
+        app.state().assert_invariants();
+    }
+    assert_eq!(app.text(), "Zoom me");
+    assert!(!app.is_dirty());
+    // AltGr is text input. The keymap must leave these characters in
+    // the document without treating them as Ctrl shortcuts.
+    for key in ['+', '=', '0', '-', 'f'] {
+        press_with(
+            &mut app,
+            Key::Char(key),
+            Modifiers {
+                ctrl: true,
+                alt: true,
+                shift: false,
+            },
+        );
+        assert_eq!(app.config().font_size, 16.);
+    }
+    assert_eq!(app.text(), "+=0-fZoom me");
+    assert!(app.is_dirty());
+}
+
+#[test]
+fn font_names_round_trip_and_fit_the_native_dialog_buffer() {
+    let path = scratch_dir("faces").join("preferences.json");
+    for face in ["Segoe UI", "맑은 고딕", "Georgia", "Source Serif 4"] {
+        let config = Config {
+            font_family: face.into(),
+            ..Config::default()
+        };
+        config.save(&path).unwrap();
+        let loaded = Config::load(&path);
+        assert_eq!(loaded.config, config);
+        assert!(loaded.warnings.is_empty());
+    }
+    for face in [
+        "",
+        "@vertical",
+        "bad\\name\0ignored",
+        "one\ntwo",
+        &"🖋".repeat(16),
+    ] {
+        let (config, warnings) = Config {
+            font_family: face.into(),
+            font_size: 24.,
+            ..Config::default()
+        }
+        .normalized();
+        assert_eq!(config.font_family, "Segoe UI");
+        assert_eq!(config.font_size, 24.);
+        assert_eq!(warnings.len(), 1);
     }
 }

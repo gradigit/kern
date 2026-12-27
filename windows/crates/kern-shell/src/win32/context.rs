@@ -15,8 +15,6 @@ use windows_sys::Win32::{
     },
 };
 
-pub(super) const EXIT: usize = 106;
-
 /// The context menu and main menu use the same IDs, labels and dispatch.
 pub(super) unsafe fn build() -> Option<HMENU> {
     let popup = CreatePopupMenu();

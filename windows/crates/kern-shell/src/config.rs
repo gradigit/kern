@@ -7,6 +7,7 @@
 //! {
 //!   "version": 1,
 //!   "theme": "dark",
+//!   "font_family": "Segoe UI",
 //!   "font_size": 16.0,
 //!   "tab_width": 4,
 //!   "readable_width": null,
@@ -61,6 +62,9 @@ use crate::theme::ThemeChoice;
 /// The config schema version this build writes and understands.
 pub const CONFIG_VERSION: u32 = 1;
 
+/// The default DirectWrite body typeface.
+pub const DEFAULT_FONT_FAMILY: &str = "Segoe UI";
+
 /// The default font size, in logical pixels at 96 DPI.
 pub const DEFAULT_FONT_SIZE: f32 = 16.0;
 
@@ -92,6 +96,9 @@ pub struct Config {
     pub version: u32,
     /// The theme selection.
     pub theme: ThemeChoice,
+    /// Windows family for document text. Code and application controls
+    /// have their own fonts.
+    pub font_family: String,
     /// The font size in logical pixels at 96 DPI.
     pub font_size: f32,
     /// The number of columns between tab stops.
@@ -139,6 +146,7 @@ impl Default for Config {
         Self {
             version: CONFIG_VERSION,
             theme: ThemeChoice::default(),
+            font_family: DEFAULT_FONT_FAMILY.to_owned(),
             font_size: DEFAULT_FONT_SIZE,
             tab_width: DEFAULT_TAB_WIDTH,
             readable_width: None,
@@ -259,6 +267,21 @@ impl Config {
     pub fn normalized(self) -> (Self, Vec<ConfigWarning>) {
         let mut warnings = Vec::new();
         let mut config = self;
+        let face = config.font_family.trim();
+        // LOGFONTW has room for 31 UTF-16 units plus a terminator.
+        if face.is_empty()
+            || face.starts_with('@')
+            || face.chars().any(char::is_control)
+            || face.encode_utf16().count() > 31
+        {
+            warnings.push(ConfigWarning::Field {
+                field: "font_family",
+                error: "Expected a horizontal Windows font family name".into(),
+            });
+            config.font_family = DEFAULT_FONT_FAMILY.to_owned();
+        } else if face != config.font_family {
+            config.font_family = face.to_owned();
+        }
         let font_size = clamp_font_size(config.font_size);
         if font_size != config.font_size {
             warnings.push(ConfigWarning::ClampedFontSize {
@@ -358,6 +381,7 @@ impl Config {
         }
         field!("version", config.version);
         field!("theme", config.theme);
+        field!("font_family", config.font_family);
         field!("font_size", config.font_size);
         field!("tab_width", config.tab_width);
         field!("readable_width", config.readable_width);

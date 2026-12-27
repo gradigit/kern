@@ -88,6 +88,7 @@ use crate::PlatformMetrics;
 
 mod context;
 mod find;
+mod typography;
 
 /// Everything the window procedure owns.
 struct Host {
@@ -117,6 +118,8 @@ struct Host {
     surrogate: Option<u16>,
     /// Inside a modal resize/move loop: resizes are coalesced until it ends.
     in_size_move: bool,
+    wheel_remainder: i32,
+    pending_zoom: Option<Config>,
     /// Latest size seen during the loop.
     pending_resize: Option<(f32, f32)>,
     /// Time and client point of a potential triple click's second press.
@@ -245,7 +248,7 @@ unsafe fn install_menu(hwnd: HWND) {
                 || AppendMenuW(
                     popup,
                     MF_STRING,
-                    context::EXIT,
+                    crate::menu::EXIT,
                     wide("E&xit\tAlt+F4").as_ptr(),
                 ) == 0)
         {
@@ -287,6 +290,10 @@ unsafe extern "system" fn wndproc(
 ) -> LRESULT {
     const CHECK_FILE_TIMER: usize = 0x4649;
     match message {
+        WM_TIMER if wparam == typography::ZOOM_TIMER => {
+            typography::flush_zoom(hwnd);
+            0
+        }
         WM_TIMER if wparam == CHECK_FILE_TIMER => {
             // The window owns its timer. No timer callback holds the host
             // across a modal call and DestroyWindow retires the timer.
@@ -313,7 +320,7 @@ unsafe extern "system" fn wndproc(
             context::refresh(hwnd, wparam as _);
             0
         }
-        WM_COMMAND if lparam == 0 && wparam == context::EXIT => {
+        WM_COMMAND if lparam == 0 && wparam == crate::menu::EXIT => {
             dispatch(hwnd, Event::Close);
             0
         }
@@ -581,15 +588,20 @@ unsafe extern "system" fn wndproc(
             // re-lays out and re-clamps. On failure keep the old font *and*
             // the old metrics - recording the new DPI while still measuring
             // with the old font would lie about the scale.
-            let (font_size, tab_width) = with_host(hwnd, |host| {
-                (host.app.config().font_size, host.app.config().tab_width)
+            let (font_size, tab_width, family) = with_host(hwnd, |host| {
+                (
+                    host.app.config().font_size,
+                    host.app.config().tab_width,
+                    host.app.config().font_family.clone(),
+                )
             })
             .unwrap_or((
                 crate::config::DEFAULT_FONT_SIZE,
                 crate::config::DEFAULT_TAB_WIDTH,
+                crate::config::DEFAULT_FONT_FAMILY.to_owned(),
             ));
             if let Some(font) = GdiFont::new_for_dpi(dpi, font_size) {
-                let inner = crate::dwrite_com::platform_metrics(&font, tab_width);
+                let inner = crate::dwrite_com::platform_metrics_for(&font, tab_width, &family);
                 crate::dwrite_com::report_backend(inner.base().inner());
                 // The app owns the metrics (and through them the font family
                 // the painter draws with): there is no second host font to
@@ -604,18 +616,17 @@ unsafe extern "system" fn wndproc(
             0
         }
         WM_MOUSEWHEEL => {
-            // Forwarded whatever is open: the app routes the wheel by modal
-            // layer (the list overlay scrolls its rows, the settings sheet
-            // ignores it, the editor scrolls the document).
-            let delta = ((wparam >> 16) & 0xFFFF) as u16 as i16 as f32;
-            let effects = with_host(hwnd, |host| {
-                let line_height = host.app.state().metrics().line_height();
-                // Wheel forward (positive) scrolls up: a negative pixel delta.
-                let pixels = -delta / WHEEL_DELTA as f32 * 3.0 * line_height;
-                host.app.handle(Event::Wheel(pixels))
-            });
-            if let Some(effects) = effects {
-                apply_effects(hwnd, effects);
+            let delta = (wparam >> 16) as i16;
+            const MK_CONTROL: usize = 8;
+            if wparam & MK_CONTROL != 0 && !modal_open(hwnd) {
+                typography::wheel(hwnd, delta);
+            } else if let Some(height) = with_host(hwnd, |host| {
+                host.wheel_remainder = 0;
+                host.app.state().metrics().line_height()
+            }) {
+                // Use the full dispatcher to publish scrolled UIA ranges.
+                let pixels = -f32::from(delta) / WHEEL_DELTA as f32 * 3.0 * height;
+                dispatch(hwnd, Event::Wheel(pixels));
             }
             0
         }
@@ -756,6 +767,7 @@ unsafe extern "system" fn wndproc(
             0
         }
         WM_QUERYENDSESSION => {
+            typography::flush_zoom(hwnd);
             // Windows is shutting down or logging off: protect unsaved work
             // with the same prompt as WM_CLOSE. 1 allows the session to end,
             // 0 vetoes it.
@@ -790,6 +802,7 @@ unsafe extern "system" fn wndproc(
         }
         WM_ERASEBKGND => 1,
         WM_CLOSE => {
+            typography::flush_zoom(hwnd);
             // Ask the app: it closes the window (`Effect::Close`) or asks
             // save/discard/cancel first (`Effect::ConfirmClose`).
             dispatch(hwnd, Event::Close);
@@ -1067,7 +1080,7 @@ unsafe fn attach_host(hwnd: HWND, loaded: crate::config::LoadedConfig) -> bool {
     // DpiChanged dispatch below), so images scale to the full client width.
     images.set_max_width(width);
     let metrics = crate::image::ImageMetrics::new(
-        crate::dwrite_com::platform_metrics(&font, config.tab_width),
+        crate::dwrite_com::platform_metrics_for(&font, config.tab_width, &config.font_family),
         images.clone(),
     );
     crate::dwrite_com::report_backend(metrics.base().base().inner());
@@ -1103,6 +1116,8 @@ unsafe fn attach_host(hwnd: HWND, loaded: crate::config::LoadedConfig) -> bool {
         ime: ImeState::default(),
         surrogate: None,
         in_size_move: false,
+        wheel_remainder: 0,
+        pending_zoom: None,
         pending_resize: None,
         last_double: None,
         #[cfg(feature = "uia")]
@@ -1150,6 +1165,12 @@ unsafe fn with_host<T>(hwnd: HWND, f: impl FnOnce(&mut Host) -> T) -> Option<T> 
 ///
 /// `hwnd` must be a live window.
 unsafe fn dispatch(hwnd: HWND, event: Event) {
+    use crate::ShellAction::{ResetZoom, ZoomIn, ZoomOut};
+    let zoom = matches!(&event, Event::Key(key) if matches!(shell_shortcut(*key),Some(ZoomIn | ZoomOut | ResetZoom)));
+    dispatch_inner(hwnd, event, zoom);
+}
+
+unsafe fn dispatch_inner(hwnd: HWND, event: Event, zoom: bool) {
     let file_tick = matches!(&event, Event::FileTick);
     let activate_find = match &event {
         Event::FindOpen | Event::FindToggleReplace => true,
@@ -1169,7 +1190,7 @@ unsafe fn dispatch(hwnd: HWND, event: Event) {
     // first.
     #[cfg(feature = "uia")]
     let mut notification = None;
-    let effects = match with_host(hwnd, |host| {
+    let mut effects = match with_host(hwnd, |host| {
         let effects = host.app.handle(event);
         if file_tick && effects.is_empty() {
             return effects;
@@ -1186,6 +1207,9 @@ unsafe fn dispatch(hwnd: HWND, event: Event) {
     };
     if file_tick && effects.is_empty() {
         return;
+    }
+    if zoom {
+        typography::coalesce_zoom(hwnd, &mut effects);
     }
     // The borrow is over: raising can pump messages safely now.
     #[cfg(feature = "uia")]
@@ -1352,6 +1376,7 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
                 dispatch(hwnd, Event::NewConfirmed(choice));
             }
             Effect::Close => {
+                typography::flush_zoom(hwnd);
                 DestroyWindow(hwnd);
             }
             Effect::SetPalette(palette) => {
@@ -1382,7 +1407,10 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
                 }
                 InvalidateRect(hwnd, ptr::null(), 0);
             }
+            Effect::ChooseFont => typography::choose(hwnd),
             Effect::SaveConfig(config) => {
+                // A later config write also contains the current font size.
+                typography::drop_pending(hwnd);
                 // The app already applied the settings and synced the palette
                 // (`SetPalette`): this arm only writes the file.
                 if let Some(path) = config_path() {
@@ -1752,6 +1780,9 @@ unsafe fn cancel_ime_composition(hwnd: HWND) {
 /// two): a plain letter - and an AltGr (Ctrl+Alt) letter - must reach
 /// `WM_CHAR` as text, or it would insert twice.
 fn key_from_vk(vk: u16, modifiers: Modifiers) -> Option<Key> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        VK_0, VK_ADD, VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_SUBTRACT,
+    };
     let shortcut = modifiers.ctrl ^ modifiers.alt;
     Some(match vk {
         VK_LEFT => Key::Left,
@@ -1771,6 +1802,9 @@ fn key_from_vk(vk: u16, modifiers: Modifiers) -> Option<Key> {
         // what is bound, so adding a command needs no second allowlist.
         VK_A..=VK_Z if shortcut => Key::Char((vk as u8).to_ascii_lowercase() as char),
         VK_OEM_COMMA if shortcut => Key::Char(','),
+        VK_OEM_PLUS | VK_ADD if shortcut => Key::Char('='),
+        VK_OEM_MINUS | VK_SUBTRACT if shortcut => Key::Char('-'),
+        VK_0 | VK_NUMPAD0 if shortcut => Key::Char('0'),
         _ => return None,
     })
 }

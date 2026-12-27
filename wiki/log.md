@@ -1,5 +1,9 @@
 # Event log
 
+## [2026-12-27] windows | Font selection, zoom and native menu routing
+
+- [Windows controls](windows-rewrite.md) include a font chooser and clickable settings. [The window test](../windows/scripts/test-ui-windows.ps1) can check preference changes in its isolated profile. [File menu dispatch](../windows/crates/kern-shell/src/win32.rs) now distinguishes Reload from Exit, which had shared ID 106.
+
 ## [2026-12-27] windows | Giant lines and source view
 
 - [Large document handling](windows-rewrite.md) covers single constructs and literal line packing. [Editing regressions](../windows/crates/kern-shell/tests/oversized_blocks.rs) exercise hard line and word movement across offscreen pages, edits around both types of fence, CRLF, graphemes, undo and view reuse. The [window script](../windows/scripts/test-ui-windows.ps1) accepts `-CheckLarge` for generated files.

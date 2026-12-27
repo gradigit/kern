@@ -159,8 +159,7 @@ impl FontInner {
         self.chrome
             .get_or_init(|| {
                 // SAFETY: this cache owns the lazily created family and its DC.
-                unsafe { Self::create(self.dpi, self.font_size.clamp(14.0, 22.0) * 0.85, UI_FACE) }
-                    .map(Rc::new)
+                unsafe { Self::create(self.dpi, 14.0, UI_FACE) }.map(Rc::new)
             })
             .as_ref()
             .unwrap_or(self)
@@ -1486,32 +1485,92 @@ impl Painter for GdiPainter<'_> {
                 if clipped != 0 {
                     IntersectClipRect(self.dc, panel.left, panel.top, panel.right, panel.bottom);
                 }
+                let palette = &plan.palette;
+                let height = ui_metrics.tmHeight;
+                let center = |rect: RECT, content: &str| {
+                    let text =
+                        elide_to_width(self.dc, content, (rect.right - rect.left - 2).max(0));
+                    let width = text_width(self.dc, &text);
+                    draw_text(
+                        self.dc,
+                        (rect.left + rect.right - width) / 2,
+                        (rect.top + rect.bottom - height) / 2,
+                        &text,
+                    );
+                };
+                let done = pixel_rect(sheet.done);
+                let left = panel.left + (panel.right - done.right).max(0);
+                let edge = palette.find_bar.mix(palette.text, 56);
+                SelectObject(self.dc, ui.variants[Variant::Bold.index()]);
+                SetTextColor(self.dc, colorref(palette.text));
+                draw_text(
+                    self.dc,
+                    left + 4,
+                    (done.top + done.bottom - height) / 2,
+                    &elide_to_width(self.dc, "Settings", (done.left - left - 8).max(0)),
+                );
+                rounded(self.dc, done, 10, palette.link, palette.link);
+                SetTextColor(self.dc, colorref(palette.background));
+                center(done, "Done");
                 SelectObject(self.dc, ui_font);
-                SetTextColor(self.dc, colorref(plan.palette.text));
-                let left = panel.left + 8;
-                let right = panel.right - 8;
                 for row in &sheet.rows {
+                    let top = row.y.round() as i32;
+                    let bottom = (row.y + row.height).round() as i32;
                     if row.selected {
                         let selected = RECT {
-                            left: panel.left + 4,
-                            top: row.y.round() as i32,
-                            right: panel.right - 4,
-                            bottom: (row.y + row.height).round() as i32,
+                            left: left - 4,
+                            top,
+                            right: done.right + 4,
+                            bottom,
                         };
-                        FillRect(self.dc, &selected, brushes.selection);
+                        rounded(self.dc, selected, 10, palette.selection, palette.selection);
                     }
-                    let y = row.y.round() as i32;
-                    // The marker column is reserved whether or not the row is
-                    // selected so labels do not jump when the selection moves.
-                    let marker = if row.selected { "> " } else { "  " };
-                    draw_text(self.dc, left, y, &format!("{marker}{}", row.label));
-                    draw_right(self.dc, right, y, &row.value);
+                    let prev = pixel_rect(row.previous);
+                    let next = pixel_rect(row.next);
+                    SetTextColor(self.dc, colorref(palette.text));
+                    let label = elide_to_width(self.dc, &row.label, (prev.left - left - 12).max(0));
+                    draw_text(self.dc, left + 4, (top + bottom - height) / 2, &label);
+                    let value = RECT {
+                        left: prev.right + 2,
+                        right: next.left - 2,
+                        top,
+                        bottom,
+                    };
+                    if row.row == crate::settings_sheet::SettingsRow::FontFamily {
+                        SetTextColor(self.dc, colorref(palette.link));
+                    }
+                    center(value, &row.value);
+                    let number = matches!(
+                        row.row,
+                        crate::settings_sheet::SettingsRow::FontSize
+                            | crate::settings_sheet::SettingsRow::TabWidth
+                    );
+                    for (control, text) in [
+                        (prev, if number { "−" } else { "‹" }),
+                        (next, if number { "+" } else { "›" }),
+                    ] {
+                        if control.right <= control.left {
+                            continue;
+                        }
+                        rounded(self.dc, control, 8, palette.background, edge);
+                        SetTextColor(self.dc, colorref(palette.link));
+                        center(control, text);
+                    }
                 }
-                let footer_y = sheet
+                let bottom = sheet
                     .rows
                     .last()
-                    .map_or(panel.top + 8, |row| (row.y + row.height).round() as i32);
-                draw_text(self.dc, left, footer_y, &sheet.footer);
+                    .map_or(done.bottom, |row| (row.y + row.height).round() as i32);
+                SetTextColor(self.dc, colorref(palette.marker));
+                center(
+                    RECT {
+                        left,
+                        top: bottom,
+                        right: done.right,
+                        bottom: panel.bottom,
+                    },
+                    &sheet.footer,
+                );
                 if clipped != 0 {
                     RestoreDC(self.dc, clipped);
                 }

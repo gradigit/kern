@@ -41,6 +41,14 @@ use crate::overlay::ListItem;
 /// shortcut uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Action {
+    /// Zoom in.
+    ZoomIn,
+    /// Zoom out.
+    ZoomOut,
+    /// Reset zoom.
+    ResetZoom,
+    /// Choose font.
+    ChooseFont,
     /// Start a new untitled document (prompting when dirty).
     New,
     /// Ask the host for a file to open.
@@ -81,7 +89,7 @@ impl Action {
     /// A new variant is a compile error in [`id`](Self::id) and in the app's
     /// dispatch; its membership here, and the order against `COMMANDS`, are
     /// kept honest by the registry test rather than by the compiler.
-    pub const ALL: [Action; 16] = [
+    pub const ALL: [Action; 20] = [
         Action::New,
         Action::OpenFile,
         Action::Save,
@@ -94,6 +102,10 @@ impl Action {
         Action::ToggleReveal,
         Action::Reload,
         Action::ToggleAutosave,
+        Action::ZoomIn,
+        Action::ZoomOut,
+        Action::ResetZoom,
+        Action::ChooseFont,
         Action::Settings,
         Action::ClearRecents,
         Action::ClosePicker,
@@ -119,6 +131,10 @@ impl Action {
             Action::ToggleReveal => "view.reveal",
             Action::Reload => "file.reload",
             Action::ToggleAutosave => "file.autosave",
+            Action::ZoomIn => "view.zoom-in",
+            Action::ZoomOut => "view.zoom-out",
+            Action::ResetZoom => "view.zoom-reset",
+            Action::ChooseFont => "view.font",
             Action::Settings => "app.settings",
             Action::ClearRecents => "app.clear-recents",
             Action::ClosePicker => "app.close-picker",
@@ -247,6 +263,30 @@ pub const COMMANDS: &[Command] = &[
         action: Action::ToggleAutosave,
         label: "Toggle autosave",
         detail: Some("Ctrl+Shift+A"),
+        when: |_| true,
+    },
+    Command {
+        action: Action::ZoomIn,
+        label: "Zoom in",
+        detail: Some("Ctrl+="),
+        when: |_| true,
+    },
+    Command {
+        action: Action::ZoomOut,
+        label: "Zoom out",
+        detail: Some("Ctrl+-"),
+        when: |_| true,
+    },
+    Command {
+        action: Action::ResetZoom,
+        label: "Reset zoom",
+        detail: Some("Ctrl+0"),
+        when: |_| true,
+    },
+    Command {
+        action: Action::ChooseFont,
+        label: "Choose font",
+        detail: Some("Ctrl+Shift+F"),
         when: |_| true,
     },
     Command {
@@ -519,6 +559,10 @@ mod tests {
                 (Action::ToggleReveal, context.has_document),
                 (Action::Reload, context.has_document && context.has_path),
                 (Action::ToggleAutosave, true),
+                (Action::ZoomIn, true),
+                (Action::ZoomOut, true),
+                (Action::ResetZoom, true),
+                (Action::ChooseFont, true),
                 (Action::Settings, true),
                 (
                     Action::ClearRecents,

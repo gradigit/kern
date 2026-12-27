@@ -188,14 +188,24 @@ through the **Edit** and **Format** menus and their shortcuts.
 | Shortcut | Action |
 |---|---|
 | `Ctrl+,` | Open the settings sheet |
+| `Ctrl+=` / `Ctrl+-` | Zoom in or out by one pixel |
+| `Ctrl+0` | Reset zoom to 16 pixels |
+| `Ctrl+Shift+F` | Choose a document font |
 | `Up` / `Down` / `Tab` | Move between rows |
 | `Left` / `Right` / `-` / `+` | Change the selected value |
 | `Enter` | Advance the selected value |
 | `Escape` | Close (changes are already applied) |
 
-The sheet holds theme, font size, tab width and readable width. Changes apply
-immediately and are saved when the sheet closes (or the window does). The
-theme row cycles the built-in themes - Light, Dark and High Contrast.
+Hold Ctrl and roll the mouse wheel to zoom. The plus and minus keys on
+the numeric keypad also work with Ctrl. Choose Font uses the Windows font
+dialog. Body text and headings use the selected family. Source view and
+code keep their monospace font.
+
+Click the arrow or plus and minus buttons to change a setting. Click the
+font name for the Windows chooser, or use the arrows for six presets.
+The theme row cycles through Light, Dark and High Contrast. Click **Done**
+or press Escape to close. Changes apply immediately and persist when the
+panel or window closes.
 
 A settings value of `Custom` (only possible by hand-editing the config) has no
 theme editor behind it: when the host installed no custom palette, Kern paints

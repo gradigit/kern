@@ -50,8 +50,9 @@ source, including syntax hidden in the rendered view. See the
 
 - **Windows.** Use one window per document. There are no tabs or split
   views. Drag a single file into a window to open it. The outline is a
-  picker. The theme and readable width are configurable, with no font
-  family picker or custom palette editor.
+  picker. DirectWrite supports the Windows font chooser for the body
+  family and size. The GDI fallback keeps its fixed-width family.
+  The editor includes three themes and no custom palette designer.
 - **Saving.** Background checks use file size and timestamps. Changes
   that preserve all three values can require a manual reload. The editor
   waits for two matching samples before reloading a clean document. Large

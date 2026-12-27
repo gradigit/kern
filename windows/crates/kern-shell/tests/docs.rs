@@ -239,7 +239,7 @@ fn ctrl_events() -> Vec<KeyEvent> {
         Key::Escape,
     ];
     keys.extend(('a'..='z').map(Key::Char));
-    keys.push(Key::Char(','));
+    keys.extend([',', '=', '-', '0'].map(Key::Char));
     let mut events = Vec::new();
     for key in keys {
         for modifiers in [Modifiers::CTRL, Modifiers::CTRL_SHIFT] {
@@ -358,6 +358,10 @@ fn action_keyword(action: ShellAction) -> &'static str {
         ShellAction::Paste => "paste",
         ShellAction::Find => "find",
         ShellAction::Replace => "replace",
+        ShellAction::ZoomIn => "zoom",
+        ShellAction::ZoomOut => "zoom",
+        ShellAction::ResetZoom => "reset",
+        ShellAction::ChooseFont => "font",
         ShellAction::Settings => "settings",
         ShellAction::QuickOpen => "quick open",
         ShellAction::Outline => "outline",
@@ -386,6 +390,10 @@ const SHELL_ACTIONS: &[&str] = &[
     "Paste",
     "Find",
     "Replace",
+    "ZoomIn",
+    "ZoomOut",
+    "ResetZoom",
+    "ChooseFont",
     "Settings",
     "QuickOpen",
     "Outline",

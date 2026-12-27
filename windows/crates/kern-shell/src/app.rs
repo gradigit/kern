@@ -635,6 +635,8 @@ impl FindBar {
 /// One thing the host must do after an event.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
+    /// Open the system font chooser for document text.
+    ChooseFont,
     /// Repaint the client area.
     Repaint,
     /// Show (`true`) or hide (`false`) the find strip; the host repaints.
@@ -823,20 +825,11 @@ const STATUS_PADDING: f32 = 4.0;
 /// Margin between the settings sheet panel and the client edges.
 const SHEET_MARGIN: f32 = 16.0;
 
-/// Padding inside the settings sheet panel.
-const SHEET_PADDING: f32 = 12.0;
-
-/// Gap between settings rows: a row is one line height plus this.
-const SHEET_ROW_GAP: f32 = 4.0;
-
-/// Horizontal text margin inside the settings sheet panel.
-const SHEET_TEXT_MARGIN: f32 = 8.0;
-
 /// Maximum width of the settings sheet panel.
 const SHEET_MAX_WIDTH: f32 = 560.0;
 
 /// The hint line under the settings rows.
-const SHEET_FOOTER: &str = "Up/Down | Left/Right | Esc close";
+const SHEET_FOOTER: &str = "Tab to move    ← → to adjust    Esc to close";
 
 /// Horizontal margin between the list overlay panel and the client edges.
 const OVERLAY_MARGIN: f32 = 16.0;
@@ -1844,8 +1837,10 @@ impl<M: TextMetrics + Clone> App<M> {
                 // so its commit cannot land in the document after it closes.
                 self.track_dropped_composition(&event);
                 let resync_scroll = matches!(&event, Event::ScrollBar(_));
-                if let Event::Key(key) = event {
-                    self.handle_sheet_key(key, &mut effects);
+                match event {
+                    Event::Key(key) => self.handle_sheet_key(key, &mut effects),
+                    Event::Mouse(mouse) => self.handle_sheet_mouse(mouse, &mut effects),
+                    _ => {}
                 }
                 if resync_scroll {
                     // The native thumb already moved with the drag this event
@@ -2253,8 +2248,9 @@ impl<M: TextMetrics + Clone> App<M> {
         // pure app state and must not be blocked by a backend that cannot
         // rebuild them. Readable width is not metric-owned either, but it is
         // layout-affecting: it changes the content inset and the wrap width.
-        let metrics_changed =
-            config.font_size != self.config.font_size || config.tab_width != self.config.tab_width;
+        let metrics_changed = config.font_size != self.config.font_size
+            || config.tab_width != self.config.tab_width
+            || config.font_family != self.config.font_family;
         let readable_changed = config.readable_width != self.config.readable_width;
         let metrics = if metrics_changed {
             let Some(metrics) = self.state.metrics().with_config(&config) else {
@@ -2363,8 +2359,26 @@ impl<M: TextMetrics + Clone> App<M> {
     /// actions they do not swallow, and
     /// [`run_command`](Self::run_command) delegates the palette actions both
     /// vocabularies share - so a shortcut and its palette row cannot drift.
-    fn run_shell_action(&mut self, action: ShellAction, effects: &mut Vec<Effect>) {
+    fn run_shell_action(&mut self, action: ShellAction, effects: &mut Vec<Effect>)
+    where
+        M: ConfigMetrics,
+    {
         match action {
+            ShellAction::ChooseFont => effects.push(Effect::ChooseFont),
+            ShellAction::ZoomIn | ShellAction::ZoomOut | ShellAction::ResetZoom => {
+                let mut config = self.config.clone();
+                if action == ShellAction::ResetZoom {
+                    config.font_size = crate::config::DEFAULT_FONT_SIZE;
+                } else {
+                    let delta = if action == ShellAction::ZoomIn { 1 } else { -1 };
+                    settings_sheet::adjust(
+                        &mut config,
+                        settings_sheet::SettingsRow::FontSize,
+                        delta,
+                    );
+                }
+                self.apply_settings(config, effects);
+            }
             ShellAction::New => self.request_new(effects),
             ShellAction::Save => self.save(effects),
             ShellAction::SaveAs => effects.push(Effect::SaveAsDialog),
@@ -2426,7 +2440,10 @@ impl<M: TextMetrics + Clone> App<M> {
     }
 
     /// One key press: the shell's own shortcuts first, then the pure keymap.
-    fn handle_key(&mut self, key: KeyEvent, effects: &mut Vec<Effect>) {
+    fn handle_key(&mut self, key: KeyEvent, effects: &mut Vec<Effect>)
+    where
+        M: ConfigMetrics,
+    {
         // Escape closes the bar wherever focus is: it is the bar's cancel, not
         // an editor key.
         if self.find.is_some() && key.key == Key::Escape {
@@ -2456,7 +2473,10 @@ impl<M: TextMetrics + Clone> App<M> {
     /// all, Escape closes and restores the selection. File shortcuts still
     /// work; every other key is swallowed so it cannot edit the document
     /// behind the bar.
-    fn handle_find_key(&mut self, key: KeyEvent, effects: &mut Vec<Effect>) {
+    fn handle_find_key(&mut self, key: KeyEvent, effects: &mut Vec<Effect>)
+    where
+        M: ConfigMetrics,
+    {
         match shell_shortcut(key) {
             // Copy/cut must not affect a selection behind the bar. Paste
             // follows the focused field, including the native menu route.
@@ -3552,6 +3572,11 @@ impl<M: TextMetrics + Clone> App<M> {
     /// Track focus: losing it seals the undo run, ends a live composition and
     /// drops the drag anchor.
     fn handle_focus(&mut self, focused: bool, effects: &mut Vec<Effect>) {
+        if !focused {
+            if let Some(sheet) = &mut self.sheet {
+                sheet.pressed = None;
+            }
+        }
         if self.focused == focused {
             return;
         }
@@ -3763,6 +3788,52 @@ impl<M: TextMetrics + Clone> App<M> {
         self.adjust_settings(1, effects);
     }
 
+    // Match press and release on the same control. A drag out cancels
+    // the click. No part of the gesture reaches the document below.
+    fn handle_sheet_mouse(&mut self, mouse: MouseEvent, effects: &mut Vec<Effect>)
+    where
+        M: ConfigMetrics,
+    {
+        use settings_sheet::{Hit, SettingsRow};
+        let hit = self
+            .sheet
+            .as_ref()
+            .and_then(|sheet| self.sheet_paint(sheet).hit(mouse.x, mouse.y));
+        let Some(sheet) = &mut self.sheet else {
+            return;
+        };
+        match mouse.kind {
+            MouseKind::Down | MouseKind::DoubleClick | MouseKind::TripleClick => {
+                sheet.pressed = hit;
+            }
+            MouseKind::Up => {
+                if sheet.pressed.take() != hit {
+                    return;
+                }
+                match hit {
+                    None => {}
+                    Some(Hit::Done) => self.close_settings(effects),
+                    Some(Hit::Select(row)) => {
+                        sheet.select(row);
+                        effects.push(Effect::Repaint);
+                    }
+                    Some(Hit::Step(row, delta)) => {
+                        sheet.select(row);
+                        self.adjust_settings(delta, effects);
+                        if !effects.contains(&Effect::Repaint) {
+                            effects.push(Effect::Repaint);
+                        }
+                    }
+                    Some(Hit::ChooseFont) => {
+                        sheet.select(SettingsRow::FontFamily);
+                        effects.extend([Effect::Repaint, Effect::ChooseFont]);
+                    }
+                }
+            }
+            MouseKind::Drag | MouseKind::Context => {}
+        }
+    }
+
     /// One key press while the settings sheet is open.
     ///
     /// The sheet is modal: navigation and value keys go to it and every other
@@ -3784,7 +3855,8 @@ impl<M: TextMetrics + Clone> App<M> {
                 action @ (ShellAction::New
                 | ShellAction::Save
                 | ShellAction::SaveAs
-                | ShellAction::Open),
+                | ShellAction::Open
+                | ShellAction::ChooseFont),
             ) => {
                 self.run_shell_action(action, effects);
                 return;
@@ -3936,7 +4008,10 @@ impl<M: TextMetrics + Clone> App<M> {
     /// [`run_shell_action`](Self::run_shell_action), the same bridge the key
     /// handlers use, so the two surfaces cannot drift; `Replace` uses
     /// [`show_replace`](Self::show_replace) instead of Ctrl+H's toggle.
-    fn run_command(&mut self, action: Action, effects: &mut Vec<Effect>) {
+    fn run_command(&mut self, action: Action, effects: &mut Vec<Effect>)
+    where
+        M: ConfigMetrics,
+    {
         match action {
             Action::New => self.run_shell_action(ShellAction::New, effects),
             Action::OpenFile => self.run_shell_action(ShellAction::Open, effects),
@@ -3950,6 +4025,10 @@ impl<M: TextMetrics + Clone> App<M> {
             Action::ToggleReveal => self.run_shell_action(ShellAction::ToggleReveal, effects),
             Action::Reload => self.run_shell_action(ShellAction::Reload, effects),
             Action::ToggleAutosave => self.run_shell_action(ShellAction::ToggleAutosave, effects),
+            Action::ZoomIn => self.run_shell_action(ShellAction::ZoomIn, effects),
+            Action::ZoomOut => self.run_shell_action(ShellAction::ZoomOut, effects),
+            Action::ResetZoom => self.run_shell_action(ShellAction::ResetZoom, effects),
+            Action::ChooseFont => self.run_shell_action(ShellAction::ChooseFont, effects),
             Action::Settings => self.run_shell_action(ShellAction::Settings, effects),
             Action::ClearRecents => self.clear_recents(effects),
             Action::ClosePicker => self.overlay_cancel(effects),
@@ -4146,7 +4225,10 @@ impl<M: TextMetrics + Clone> App<M> {
     /// the outline moves the caret to the row's source offset, which
     /// [`EditorState::set_caret`] normalizes and follows with the viewport, so
     /// the heading scrolls into view. Enter on an empty list does nothing.
-    fn overlay_accept(&mut self, effects: &mut Vec<Effect>) {
+    fn overlay_accept(&mut self, effects: &mut Vec<Effect>)
+    where
+        M: ConfigMetrics,
+    {
         self.picker.press = None;
         let Some(item) = self.picker.overlay.accept() else {
             return;
@@ -4202,7 +4284,10 @@ impl<M: TextMetrics + Clone> App<M> {
     /// overlay must never block them - and Ctrl+, opens the sheet above the
     /// overlay. Everything else is swallowed so it cannot edit the document
     /// behind the overlay.
-    fn handle_overlay_key(&mut self, key: KeyEvent, effects: &mut Vec<Effect>) {
+    fn handle_overlay_key(&mut self, key: KeyEvent, effects: &mut Vec<Effect>)
+    where
+        M: ConfigMetrics,
+    {
         match shell_shortcut(key) {
             Some(ShellAction::QuickOpen) => {
                 if self.picker.kind == PickerPage::Files {
@@ -4233,6 +4318,10 @@ impl<M: TextMetrics + Clone> App<M> {
                 ShellAction::Find
                 | ShellAction::Replace
                 | ShellAction::Reload
+                | ShellAction::ZoomIn
+                | ShellAction::ZoomOut
+                | ShellAction::ResetZoom
+                | ShellAction::ChooseFont
                 | ShellAction::ToggleAutosave
                 | ShellAction::ToggleSource
                 | ShellAction::ToggleReveal
@@ -4289,7 +4378,10 @@ impl<M: TextMetrics + Clone> App<M> {
     ///
     /// The hit test is [`OverlayPaint::row_at`] over the current paint plan,
     /// so a click can only land on a row that is really drawn.
-    fn handle_overlay_mouse(&mut self, mouse: MouseEvent, effects: &mut Vec<Effect>) {
+    fn handle_overlay_mouse(&mut self, mouse: MouseEvent, effects: &mut Vec<Effect>)
+    where
+        M: ConfigMetrics,
+    {
         let paint = self.overlay_paint();
         let hit = paint.row_at(mouse.x, mouse.y);
         match mouse.kind {
@@ -4900,17 +4992,38 @@ impl<M: TextMetrics + Clone> App<M> {
         // The sheet covers the whole client area: the height the host last
         // reported already includes the find strip and the status line.
         let client_height = self.client_height;
-        let line_height = metrics.line_height();
-        let row_height = line_height + SHEET_ROW_GAP;
+        let scale = self.dpi() as f32 / 96.;
+        let margin = SHEET_MARGIN * scale;
         let rows_count = settings_sheet::SettingsRow::ALL.len() as f32;
-        let panel_width = (width - 2.0 * SHEET_MARGIN).clamp(0.0, SHEET_MAX_WIDTH);
-        let panel_height = SHEET_PADDING * 2.0 + rows_count * row_height + line_height;
+        let panel_width = (width - 2.0 * margin).clamp(0.0, SHEET_MAX_WIDTH * scale);
+        let row_height =
+            ((client_height - 2. * margin) / (rows_count + 2.5)).clamp(24. * scale, 42. * scale);
+        let panel_height = (rows_count + 2.5) * row_height;
         let x = ((width - panel_width) / 2.0).max(0.0);
-        // Centered when it fits, the top margin otherwise (a short window
-        // clips the bottom rows rather than hiding the top ones).
-        let y = ((client_height - panel_height) / 2.0).max(SHEET_MARGIN);
-        let content_width = (panel_width - 2.0 * SHEET_TEXT_MARGIN).max(0.0);
-        let marker_width = metrics.run_advance("> ");
+        let y = ((client_height - panel_height) / 2.0).max(0.);
+        let pad = (12. * scale).min(panel_width / 4.);
+        let right = x + panel_width - pad;
+        let content_width = (panel_width - (2. * pad).max(16.)).max(0.);
+        let button = (row_height - 8. * scale)
+            .min(28. * scale)
+            .min(content_width / 4.);
+        let controls = (214. * scale).min(content_width * 0.62);
+        let done_width = (66. * scale).min(content_width);
+        let done = kern_view::Rect::new(
+            right - done_width,
+            y + row_height * 0.24,
+            done_width,
+            row_height * 0.82,
+        );
+        // The Windows chrome uses its own 14 px Segoe UI even when
+        // zooming the body. Reserve in the document's measurement units
+        // and apply the final clipping with the real UI font in GDI.
+        let units = if metrics.document_layout() {
+            (metrics.line_height() / (17. * scale)).max(1.)
+        } else {
+            1.
+        };
+        let content_width = content_width * units;
         let gap = metrics.advance(' ').max(0.0);
         let rows = settings_sheet::SettingsRow::ALL
             .iter()
@@ -4922,13 +5035,18 @@ impl<M: TextMetrics + Clone> App<M> {
                     metrics,
                 );
                 let value_width = metrics.run_advance(&value);
-                let label_budget = (content_width - value_width - gap - marker_width).max(0.0);
+                let label_budget =
+                    (content_width - value_width - gap - button * 2. * units).max(0.0);
+                let top = y + (index as f32 + 1.35) * row_height;
+                let button_y = top + (row_height - button) * 0.5;
                 SheetRowPaint {
                     row: *row,
                     label: elide(row.label(), label_budget, metrics),
                     value,
                     selected: sheet.selected() == *row,
-                    y: y + SHEET_PADDING + index as f32 * row_height,
+                    previous: kern_view::Rect::new(right - controls, button_y, button, button),
+                    next: kern_view::Rect::new(right - button, button_y, button, button),
+                    y: top,
                     height: row_height,
                 }
             })
@@ -4944,6 +5062,7 @@ impl<M: TextMetrics + Clone> App<M> {
         };
         SheetPaint {
             rect: kern_view::Rect::new(x, y, panel_width, panel_height),
+            done,
             rows,
             footer,
         }
@@ -5144,6 +5263,14 @@ fn warning_message(warnings: &[ConfigWarning]) -> Option<String> {
 /// A file command the shell owns before the view keymap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellAction {
+    /// Zoom in.
+    ZoomIn,
+    /// Zoom out.
+    ZoomOut,
+    /// Reset zoom.
+    ResetZoom,
+    /// Choose font.
+    ChooseFont,
     /// Start a new document (Ctrl+N).
     New,
     /// Save the document (Ctrl+S).
@@ -5206,6 +5333,10 @@ pub fn shell_shortcut(key: KeyEvent) -> Option<ShellAction> {
         Key::Char('c' | 'C') => Some(ShellAction::Copy),
         Key::Char('x' | 'X') if !key.modifiers.shift => Some(ShellAction::Cut),
         Key::Char('v' | 'V') => Some(ShellAction::Paste),
+        Key::Char('=' | '+') => Some(ShellAction::ZoomIn),
+        Key::Char('-') => Some(ShellAction::ZoomOut),
+        Key::Char('0') if !key.modifiers.shift => Some(ShellAction::ResetZoom),
+        Key::Char('f' | 'F') if key.modifiers.shift => Some(ShellAction::ChooseFont),
         Key::Char('f' | 'F') => Some(ShellAction::Find),
         Key::Char('h' | 'H') => Some(ShellAction::Replace),
         Key::Char('p' | 'P') if key.modifiers.shift => Some(ShellAction::Commands),

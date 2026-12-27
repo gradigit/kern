@@ -58,7 +58,7 @@ use crate::text_backend::{attempt, TextPath};
 use crate::theme::Palette;
 
 /// The proportional UI face.
-const PROPORTIONAL_FAMILY: &str = "Segoe UI";
+const PROPORTIONAL_FAMILY: &str = crate::config::DEFAULT_FONT_FAMILY;
 /// The monospace code face.
 const MONOSPACE_FAMILY: &str = "Consolas";
 
@@ -157,6 +157,7 @@ struct DwriteText {
     ascent: f32,
     dpi: u32,
     font_size: f32,
+    family: String,
     /// The font size in device pixels (`font_size` scaled to `dpi`).
     pixels: f32,
 }
@@ -171,6 +172,10 @@ impl DwriteText {
     /// `CoInitializeEx` at startup); DirectWrite creation is otherwise plain
     /// COM.
     fn new(dpi: u32, font_size: f32) -> Option<Self> {
+        Self::with_family(dpi, font_size, PROPORTIONAL_FAMILY)
+    }
+
+    fn with_family(dpi: u32, font_size: f32, family: &str) -> Option<Self> {
         // SAFETY: DWrite creation is a plain COM call with no Rust-side
         // preconditions; every returned object is owned by the result.
         unsafe {
@@ -182,7 +187,7 @@ impl DwriteText {
             let rendering_params = factory.CreateRenderingParams().ok()?;
             let pixels =
                 crate::paint::scale_for_dpi(font_size.round().max(1.0) as i32, dpi).max(1) as f32;
-            let regular = create_format(&factory, ShapeStyle::REGULAR, pixels)?;
+            let regular = create_format(&factory, ShapeStyle::REGULAR, pixels, family)?;
             let (line_height, ascent) = vertical_metrics(&factory, &regular)?;
             let mut formats = HashMap::new();
             formats.insert(ShapeStyle::REGULAR, regular);
@@ -196,6 +201,7 @@ impl DwriteText {
                 ascent,
                 dpi,
                 font_size,
+                family: family.to_owned(),
                 pixels,
             })
         }
@@ -208,7 +214,14 @@ impl DwriteText {
         }
         // SAFETY: format creation is a plain COM call; the result is cached
         // and owns its object.
-        let format = unsafe { create_format(&self.factory, style, self.pixels * style.scale()) }?;
+        let format = unsafe {
+            create_format(
+                &self.factory,
+                style,
+                self.pixels * style.scale(),
+                &self.family,
+            )
+        }?;
         self.formats.borrow_mut().insert(style, format.clone());
         Some(format)
     }
@@ -301,6 +314,11 @@ impl DwriteText {
     /// digests promise equal advances and line metrics.
     fn fingerprint(&self) -> u64 {
         let mut hash = u64::from(self.dpi);
+        for byte in self.family.bytes() {
+            hash = hash
+                .wrapping_mul(0x0000_0100_0000_01b3)
+                .wrapping_add(u64::from(byte));
+        }
         for bits in [self.font_size, self.pixels, self.line_height, self.ascent] {
             hash = hash
                 .wrapping_mul(0x0000_0100_0000_01b3)
@@ -319,11 +337,12 @@ unsafe fn create_format(
     factory: &IDWriteFactory,
     style: ShapeStyle,
     pixels: f32,
+    body_family: &str,
 ) -> Option<IDWriteTextFormat> {
     let family = wide(if style.monospace {
         MONOSPACE_FAMILY
     } else {
-        PROPORTIONAL_FAMILY
+        body_family
     });
     let locale = wide("");
     let weight = if style.bold {
@@ -430,6 +449,12 @@ impl DirectWriteMetrics {
         })
     }
 
+    fn with_family(dpi: u32, font_size: f32, family: &str) -> Option<Self> {
+        DwriteText::with_family(dpi, font_size, family).map(|text| Self {
+            text: Rc::new(text),
+        })
+    }
+
     /// The DPI the formats are scaled to.
     pub fn dpi(&self) -> u32 {
         self.text.dpi
@@ -446,11 +471,11 @@ impl DirectWriteMetrics {
     }
 
     /// The family `style` shapes with.
-    pub fn family(&self, style: ShapeStyle) -> &'static str {
+    pub fn family(&self, style: ShapeStyle) -> &str {
         if style.monospace {
             MONOSPACE_FAMILY
         } else {
-            PROPORTIONAL_FAMILY
+            &self.text.family
         }
     }
 
@@ -660,7 +685,8 @@ impl ConfigMetrics for FallbackMetrics {
         let dwrite = if self.forced_gdi {
             None
         } else {
-            attempt(|| DirectWriteMetrics::new(dpi, config.font_size)).into_primary()
+            attempt(|| DirectWriteMetrics::with_family(dpi, config.font_size, &config.font_family))
+                .into_primary()
         };
         let configured = Self {
             gdi,
@@ -691,12 +717,22 @@ pub fn platform_metrics(
     font: &GdiFont,
     tab_width: usize,
 ) -> TabbedMetrics<kern_view::CachingMetrics<FallbackMetrics>> {
+    platform_metrics_for(font, tab_width, PROPORTIONAL_FAMILY)
+}
+
+/// Build the document metrics at startup or after a monitor change.
+pub(crate) fn platform_metrics_for(
+    font: &GdiFont,
+    tab_width: usize,
+    family: &str,
+) -> TabbedMetrics<kern_view::CachingMetrics<FallbackMetrics>> {
     let gdi = font.metrics();
     let forced_gdi = std::env::var_os(TEXT_BACKEND_ENV).is_some_and(|value| value == "gdi");
     let dwrite = if forced_gdi {
         None
     } else {
-        attempt(|| DirectWriteMetrics::new(font.dpi(), font.font_size())).into_primary()
+        attempt(|| DirectWriteMetrics::with_family(font.dpi(), font.font_size(), family))
+            .into_primary()
     };
     TabbedMetrics::new(
         kern_view::CachingMetrics::new(FallbackMetrics {
@@ -1258,6 +1294,26 @@ mod tests {
             forced.contains("disabled by KERN_TEXT_BACKEND=gdi"),
             "{forced}"
         );
+    }
+
+    #[test]
+    fn document_font_changes_advances_without_changing_code_or_dpi() {
+        com();
+        for dpi in [96, 144, 192] {
+            let default = DirectWriteMetrics::new(dpi, 16.).unwrap();
+            let serif = DirectWriteMetrics::with_family(dpi, 16., "Georgia").unwrap();
+            assert_eq!(serif.family(ShapeStyle::BOLD), "Georgia");
+            assert_eq!(serif.family(ShapeStyle::MONOSPACE), MONOSPACE_FAMILY);
+            assert_ne!(default.fingerprint(), serif.fingerprint());
+            let run = "Window settings 한글";
+            assert_ne!(default.run_advance(run), serif.run_advance(run));
+            let style = ShapeStyle::MONOSPACE;
+            assert_eq!(
+                default.shape_styled(run, style),
+                serif.shape_styled(run, style)
+            );
+            assert_eq!(default.dpi(), serif.dpi());
+        }
     }
 
     #[test]

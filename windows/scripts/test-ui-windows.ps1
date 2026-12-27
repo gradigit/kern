@@ -1,7 +1,7 @@
 # GUI regression gate. Targets only the window this script creates.
 # No foreground keystrokes, user settings, or system clipboard are needed.
 [CmdletBinding()]
-param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct, [switch]$CheckRich, [switch]$CheckImages, [switch]$CheckFiles, [switch]$CheckLarge)
+param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct, [switch]$CheckRich, [switch]$CheckImages, [switch]$CheckFiles, [switch]$CheckLarge, [switch]$CheckPreferences)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (!$Executable) { $Executable = Join-Path $root 'target\release\kern-shell.exe' }
@@ -178,6 +178,48 @@ try {
     $window = $app.MainWindowHandle
     if ([KernUi]::GetMenuItemCount([KernUi]::GetMenu($window)) -ne 5) { throw 'Missing native menus' }
     Save-Frame 'document'
+    if ($CheckPreferences) {
+        $prefsPath = Join-Path $artifacts 'Kern\config.json'
+        # Partial wheel deltas add up to one step, plus the View command.
+        Invoke-MenuItem 503
+        foreach ($delta in @(40,40,40)) {
+            [KernUi]::Send($window,0x20a,(($delta -shl 16) -bor 8))
+        }
+        for ($attempt=0; $attempt -lt 60; $attempt++) {
+            Start-Sleep -Milliseconds 100
+            if (Test-Path -LiteralPath $prefsPath) {
+                $prefs = Get-Content -LiteralPath $prefsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($prefs.font_size -eq 18) { break }
+            }
+        }
+        if ($attempt -eq 60) { throw 'Zoom preference did not reach 18' }
+        Save-Frame 'zoom'
+        Invoke-MenuItem 504
+        Invoke-MenuItem 505
+        Invoke-MenuItem 105
+        foreach ($i in 1..4) { [KernUi]::Send($window,0x100,40) }
+        [KernUi]::Send($window,0x100,39)
+        Save-Frame 'settings'
+        [KernUi]::Send($window,0x100,27)
+        $prefs = Get-Content -LiteralPath $prefsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($prefs.font_family -ne 'Georgia' -or $prefs.font_size -ne 16) { throw 'Font update failed' }
+        Save-Frame 'serif'
+        if (![KernUi]::PostMessageW($window,0x111,[IntPtr]506,[IntPtr]::Zero)) { throw 'Font menu failed' }
+        for ($attempt=0; $attempt -lt 100; $attempt++) {
+            Start-Sleep -Milliseconds 100
+            $popup = [KernUi]::GetLastActivePopup($window)
+            if ($popup -ne $window -and [KernUi]::GetDlgItem($popup,2) -ne [IntPtr]::Zero) { break }
+        }
+        if ($attempt -eq 100) { throw 'No font dialog' }
+        [KernUi]::Send($popup,0x111,2)
+        Invoke-MenuItem 105
+        [KernUi]::Send($window,0x100,38)
+        [KernUi]::Send($window,0x100,37)
+        [KernUi]::Send($window,0x100,27)
+        $prefs = Get-Content -LiteralPath $prefsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($prefs.font_family -ne 'Segoe UI') { throw 'Font not restored' }
+        Assert-Document $sample
+    }
     if ($CheckProduct) {
         Invoke-MenuItem 502
         Save-Frame 'hybrid'

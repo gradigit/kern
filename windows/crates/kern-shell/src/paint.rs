@@ -435,10 +435,41 @@ pub struct FindStrip {
 pub struct SheetPaint {
     /// The panel rectangle in window pixels.
     pub rect: Rect,
+    /// Header button. Uses the same client coordinates as the rows.
+    pub done: Rect,
     /// One row per setting, top to bottom.
     pub rows: Vec<SheetRowPaint>,
     /// The hint line at the bottom of the panel.
     pub footer: String,
+}
+
+impl SheetPaint {
+    pub(crate) fn hit(&self, x: f32, y: f32) -> Option<crate::settings_sheet::Hit> {
+        use crate::settings_sheet::Hit;
+        let inside = |rect: Rect| {
+            x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
+        };
+        if !inside(self.rect) {
+            return None;
+        }
+        if inside(self.done) {
+            return Some(Hit::Done);
+        }
+        let row = self.rows.iter().find(|r| y >= r.y && y < r.y + r.height)?;
+        Some(if inside(row.previous) {
+            Hit::Step(row.row, -1)
+        } else if inside(row.next) {
+            Hit::Step(row.row, 1)
+        } else if x >= row.previous.x + row.previous.width && x < row.next.x {
+            if row.row == SettingsRow::FontFamily {
+                Hit::ChooseFont
+            } else {
+                Hit::Step(row.row, 1)
+            }
+        } else {
+            Hit::Select(row.row)
+        })
+    }
 }
 
 /// Horizontal inset of a list overlay row's painted band from the panel
@@ -594,6 +625,10 @@ impl OverlayPaint {
 pub struct SheetRowPaint {
     /// Which setting this row is.
     pub row: SettingsRow,
+    /// Previous value button.
+    pub previous: Rect,
+    /// Next value button.
+    pub next: Rect,
     /// Left-aligned label.
     pub label: String,
     /// Right-aligned current value.
