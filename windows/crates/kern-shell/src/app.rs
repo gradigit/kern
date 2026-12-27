@@ -34,8 +34,8 @@
 //! caret, a drag extends from the press, Shift+click extends from the
 //! selection anchor, a double click selects a word and a triple click a line -
 //! hit testing itself is the layout's. Clipboard actions are shell shortcuts:
-//! Copy and Cut put the selection's plain text on the clipboard through
-//! [`Effect::SetClipboard`], Paste asks the host to read it
+//! Copy writes the selection via [`Effect::SetClipboard`]. Cut waits for
+//! [`Event::CutCopied`] before removing text. Paste asks the host to read it
 //! ([`Effect::RequestClipboard`]) and the returned [`Event::Clipboard`] text is
 //! normalized to LF and inserted. Focus ([`Event::Focus`]) hides the caret and
 //! seals the undo run, and the scrollbar is kept in sync by
@@ -119,7 +119,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use kern_core::{DisplayKind, TextBuffer, WidgetKind};
+use kern_core::{BlockKind, BlockMarkerRole, DisplayKind, TextBuffer, WidgetKind};
 use kern_layout::ShapeStyle;
 use kern_view::{
     keymap, link_url, Affinity, BlockIndex, Caret, Command, Composition, CopyFlavor, EditOutcome,
@@ -141,14 +141,23 @@ use crate::metrics::ConfigMetrics;
 use crate::outline::outline_rows;
 use crate::overlay::{ListItem, ListOverlay};
 use crate::paint::{
-    DiagramEdgePaint, DiagramLabelPaint, DiagramNodePaint, DiagramPaint, DiagramShape, FindStrip,
-    HitSpan, ImagePaint, LinePaint, OverlayPaint, OverlayRowPaint, PaintPlan, SelectionSpan,
-    SheetPaint, SheetRowPaint, StatusPaint, Style, TextRun, OVERLAY_TEXT_MARGIN,
+    BlockPaint, DiagramEdgePaint, DiagramLabelPaint, DiagramNodePaint, DiagramPaint, DiagramShape,
+    FindStrip, HitSpan, ImagePaint, LinePaint, OverlayPaint, OverlayRowPaint, PaintPlan,
+    SelectionSpan, SheetPaint, SheetRowPaint, StatusPaint, Style, TextRun, OVERLAY_TEXT_MARGIN,
 };
 use crate::settings_sheet::{self, SettingsSheet};
 use crate::status::{caret_line_column, range_chars, StatusInfo};
 use crate::theme::{Palette, ThemeChoice};
 use crate::PlatformMetrics;
+
+/// The selection a Cut is allowed to remove once the host has successfully
+/// transferred its text. Clipboard calls can pump messages, including edits.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CutTarget {
+    generation: u64,
+    revision: u64,
+    selection: Selection,
+}
 
 /// One input to the app, translated from a host message.
 #[derive(Debug, Clone, PartialEq)]
@@ -199,6 +208,8 @@ pub enum Event {
     Copy,
     /// Cut the selection (Ctrl+X, `WM_CUT`).
     Cut,
+    /// A [`Effect::CutToClipboard`] succeeded. Send nothing on failure.
+    CutCopied(CutTarget),
     /// Paste from the clipboard (Ctrl+V, `WM_PASTE`): asks the host with
     /// [`Effect::RequestClipboard`], which answers with [`Event::Clipboard`].
     Paste,
@@ -207,6 +218,8 @@ pub enum Event {
     /// Close the find bar and restore the selection from before it opened
     /// (Escape).
     FindClose,
+    /// The native text control for this field received focus.
+    FindFocus(FindField),
     /// Replace the find query with this text (the host's edit control changed).
     FindQueryChanged(String),
     /// Show or hide the replacement row and focus it (Ctrl+H).
@@ -230,6 +243,8 @@ pub enum Event {
     Saved,
     /// The host could not write the pending save.
     SaveFailed(String),
+    /// The user declined to overwrite an externally changed file.
+    SaveCancelled,
     /// Ask the host for a file to open (Ctrl+O).
     OpenRequested,
     /// The open dialog returned: a path, or `None` when cancelled.
@@ -308,9 +323,11 @@ impl Event {
             Event::ScrollBar(_) => "scrollbar",
             Event::Copy => "copy",
             Event::Cut => "cut",
+            Event::CutCopied(_) => "cut-copied",
             Event::Paste => "paste",
             Event::FindOpen => "find_open",
             Event::FindClose => "find_close",
+            Event::FindFocus(_) => "find_focus",
             Event::FindQueryChanged(_) => "find_query_changed",
             Event::FindToggleReplace => "find_toggle_replace",
             Event::FindReplaceChanged(_) => "find_replace_changed",
@@ -321,6 +338,7 @@ impl Event {
             Event::Save => "save",
             Event::Saved => "saved",
             Event::SaveFailed(_) => "save_failed",
+            Event::SaveCancelled => "save_cancelled",
             Event::OpenRequested => "open_requested",
             Event::OpenPath(_) => "open_path",
             Event::Open(_) => "open",
@@ -406,6 +424,8 @@ pub struct MouseEvent {
 pub enum MouseKind {
     /// The primary button went down (first click).
     Down,
+    /// Open the context menu at a client point without activating a link or task.
+    Context,
     /// The primary button went up.
     Up,
     /// The pointer moved with the primary button held.
@@ -519,9 +539,8 @@ pub enum FindField {
 /// The find bar's headless state: query, replacement, matches, active match,
 /// field focus and the selection to restore when it closes.
 ///
-/// The Win32 host has no child edit control in M0: while the bar is focused
-/// every printable key edits the focused field, so the whole interaction is
-/// testable without a window.
+/// Native controls send whole-field changes. The keyboard path also works
+/// headlessly and provides a fallback if a control cannot be created.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FindBar {
     state: FindState,
@@ -634,6 +653,13 @@ pub enum Effect {
     /// Put `text` on the clipboard as plain Unicode text (the host owns the
     /// OS clipboard).
     SetClipboard(String),
+    /// Write the selection, returning [`Event::CutCopied`] only on success.
+    CutToClipboard {
+        /// Plain text for the system clipboard.
+        text: String,
+        /// Identifies the exact selection that was copied.
+        target: CutTarget,
+    },
     /// Open `url` with the operating system's default handler (the host owns
     /// the shell call). Only emitted after the scheme allowlist accepted it.
     OpenUrl(String),
@@ -663,6 +689,11 @@ pub enum Effect {
     /// with [`Event::OpenPath`], the same round trip as the open dialog, so
     /// the dirty guard and the title keep working.
     OpenPath(PathBuf),
+}
+
+enum BlockAction {
+    ToggleTask(usize),
+    CopyCode(usize),
 }
 
 /// The editor application: document, caret, scroll, file and window size.
@@ -746,6 +777,9 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
     /// A composition was typed into the modal sheet and dropped: swallow its
     /// commit when the IME delivers it after the sheet closed.
     dropped_composition: bool,
+    /// Uncommitted input belongs to exactly one search field. It is only
+    /// displayed there, never used to change matches or edit the document.
+    find_composition: Option<(FindField, String)>,
     /// The settings in use.
     config: Config,
     /// The settings file was written by a newer Kern: apply in memory, never
@@ -996,7 +1030,7 @@ impl<M: TextMetrics + Clone> App<M> {
             (height - status_height).max(0.0),
             metrics,
         );
-        let reported_title = title_for(None, false);
+        let reported_title = title_for(None, false, false);
         let reported_scroll = Some(scroll_metrics(&state));
         let saved_text = state.index().text_buffer().clone();
         Self {
@@ -1026,6 +1060,7 @@ impl<M: TextMetrics + Clone> App<M> {
             picker: Picker::default(),
             pending_config_save: None,
             dropped_composition: false,
+            find_composition: None,
             config: Config::default(),
             config_read_only: false,
             palette: Palette::default(),
@@ -1139,10 +1174,10 @@ impl<M: TextMetrics + Clone> App<M> {
         // store before the layout that will decode them.
         if let Some(images) = &self.image_store {
             images.set_document_dir(path.parent().map(Path::to_path_buf));
-            let inset = kern_layout::centered_inset(
-                width,
-                self.readable_width_px(self.config.readable_width),
-            );
+            let inset = self
+                .state
+                .metrics()
+                .document_inset(width, self.readable_width_px(self.config.readable_width));
             images.set_max_width(kern_layout::content_width(width, inset));
         }
         let metrics = self.state.metrics().clone();
@@ -1150,7 +1185,7 @@ impl<M: TextMetrics + Clone> App<M> {
         // pass it to the constructor so the new document is laid out once at
         // its inset instead of full width and then re-wrapped.
         self.state = EditorState::new_with_readable_width(
-            BlockIndex::new(&decoded.text),
+            self.index_for_window(&decoded.text),
             width,
             height,
             metrics,
@@ -1166,7 +1201,7 @@ impl<M: TextMetrics + Clone> App<M> {
         // list follows every open, however it was requested (dialog, command
         // line, quick open itself). The host persists the list (see
         // `persist_recents`).
-        self.config.remember_recent(&path);
+        self.config.remember_document(&path);
         self.path = Some(path);
         self.dirty = false;
         self.error = None;
@@ -1185,15 +1220,22 @@ impl<M: TextMetrics + Clone> App<M> {
         self.drag_anchor = None;
     }
 
-    /// Re-measure after the image store changed (a document-directory move or
-    /// a column change that no resize re-wrap covered).
-    ///
-    /// [`ImageMetrics`](crate::image::ImageMetrics) freezes its store
-    /// generation in its fingerprint, so the refreshed value compares
-    /// different and [`EditorState::reconfigure`](kern_view::EditorState::reconfigure)
-    /// actually re-lays out; an unchanged store is a no-op.
-    fn refresh_images(&mut self) {
-        if self.image_store.is_none() {
+    /// Only a move to a new directory changes relative image destinations.
+    /// A previous resize may have advanced the image generation, but it
+    /// already measured the new column. Reconfiguring on every save would
+    /// reflow it again and scroll the viewport back to the caret.
+    fn update_saved_image_directory(&mut self) {
+        let Some(images) = &self.image_store else {
+            return;
+        };
+        let old = images.generation();
+        images.set_document_dir(
+            self.path
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf),
+        );
+        if old == images.generation() {
             return;
         }
         let Some(metrics) = self.state.metrics().refreshed() else {
@@ -1233,6 +1275,33 @@ impl<M: TextMetrics + Clone> App<M> {
     /// The file the document was opened from, if any.
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    /// Check the current file against the exact last save point. Save As to
+    /// another name has its own system overwrite prompt. A deleted file is a
+    /// conflict too, so a save never silently undoes an external deletion.
+    pub fn save_conflicts_with(&self, path: &Path) -> std::io::Result<bool> {
+        if self.path() != Some(path) {
+            return Ok(false);
+        }
+        let encoded;
+        let bytes = if let Some(original) = &self.original_bytes {
+            original
+        } else if self.file_meta == FileMeta::default() {
+            return Ok(!crate::file::file_matches(
+                path,
+                self.saved_text.len_bytes(),
+                self.saved_text.chunks().map(str::as_bytes),
+            )?);
+        } else {
+            encoded = encode(&self.saved_text.to_string(), &self.file_meta);
+            &encoded
+        };
+        Ok(!crate::file::file_matches(
+            path,
+            bytes.len(),
+            [bytes.as_slice()],
+        )?)
     }
 
     /// How the open file is stored (encoding and line ending).
@@ -1296,7 +1365,19 @@ impl<M: TextMetrics + Clone> App<M> {
     /// The window title: the file name (or `Untitled`), a `*` when dirty and
     /// the app name.
     pub fn title(&self) -> String {
-        title_for(self.path.as_deref(), self.dirty)
+        title_for(
+            self.path.as_deref(),
+            self.dirty,
+            self.state.index().is_source(),
+        )
+    }
+
+    fn index_for_window(&self, text: &str) -> BlockIndex {
+        if self.state.index().is_source() {
+            BlockIndex::source(text)
+        } else {
+            BlockIndex::new(text)
+        }
     }
 
     /// Whether the window has keyboard focus (the caret paints only then).
@@ -1416,12 +1497,22 @@ impl<M: TextMetrics + Clone> App<M> {
     /// The height the strip would have with `replace_visible` rows.
     fn strip_height(&self, replace_visible: bool) -> f32 {
         let rows = if replace_visible { 2.0 } else { 1.0 };
-        self.state.metrics().line_height() * rows + FIND_STRIP_PADDING
+        self.find_row_height() * rows + FIND_STRIP_PADDING
+    }
+
+    fn find_row_height(&self) -> f32 {
+        let metrics = self.state.metrics();
+        if metrics.document_layout() {
+            // Leave room for control borders and space between the two rows.
+            (metrics.line_height() * 1.36).ceil()
+        } else {
+            metrics.line_height()
+        }
     }
 
     /// The document height in pixels: the scrollable extent.
     pub fn document_height(&self) -> f32 {
-        self.state.layout().total_height()
+        self.state.document_height()
     }
 
     /// The scrollbar metrics of the current state.
@@ -1476,7 +1567,7 @@ impl<M: TextMetrics + Clone> App<M> {
     /// keeps its height first, the find strip gets what remains (it can be
     /// clipped to nothing in a degenerate window), the editor gets the rest.
     /// That is what keeps the two strips from overlapping.
-    fn find_rect(&self) -> Option<kern_view::Rect> {
+    pub(crate) fn find_rect(&self) -> Option<kern_view::Rect> {
         self.find.as_ref()?;
         let status = self.status_rect();
         let height = self.find_strip_height().min(status.y).max(0.0);
@@ -1710,7 +1801,7 @@ impl<M: TextMetrics + Clone> App<M> {
         // up to the next press (the start of a new gesture).
         if let Event::Mouse(mouse) = &event {
             if self.suppress_gesture {
-                if mouse.kind == MouseKind::Down {
+                if matches!(mouse.kind, MouseKind::Down | MouseKind::Context) {
                     self.suppress_gesture = false;
                 } else {
                     return Vec::new();
@@ -1719,6 +1810,7 @@ impl<M: TextMetrics + Clone> App<M> {
         }
         let mut effects = Vec::new();
         let find_was_open = self.find.is_some();
+        let find_was_focused = self.find_focused();
         // One routing table decides which modal layer owns the event (the
         // sheet is topmost, then the list overlay); each layer then handles
         // what it was given and everything else is dropped.
@@ -1738,7 +1830,7 @@ impl<M: TextMetrics + Clone> App<M> {
                     // reports: put it back where the view actually is.
                     effects.push(Effect::SetScrollInfo(self.scroll_metrics()));
                 }
-                return self.report_state_changes(find_was_open, effects);
+                return self.report_state_changes(find_was_open, find_was_focused, effects);
             }
             Some(ModalLayer::Picker) => {
                 // The list overlay is modal too, one layer under the sheet.
@@ -1763,7 +1855,7 @@ impl<M: TextMetrics + Clone> App<M> {
                 if resync_scroll {
                     effects.push(Effect::SetScrollInfo(self.scroll_metrics()));
                 }
-                return self.report_state_changes(find_was_open, effects);
+                return self.report_state_changes(find_was_open, find_was_focused, effects);
             }
             None => {}
         }
@@ -1795,10 +1887,10 @@ impl<M: TextMetrics + Clone> App<M> {
                 // first.
                 if let Some(images) = &self.image_store {
                     let width = self.state.width();
-                    let inset = kern_layout::centered_inset(
-                        width,
-                        self.readable_width_px(self.config.readable_width),
-                    );
+                    let inset = self
+                        .state
+                        .metrics()
+                        .document_inset(width, self.readable_width_px(self.config.readable_width));
                     images.set_max_width(kern_layout::content_width(width, inset));
                 }
                 if self.config.readable_width.is_some() {
@@ -1813,7 +1905,7 @@ impl<M: TextMetrics + Clone> App<M> {
                 // already right.
                 if let Some(images) = &self.image_store {
                     if width.is_finite() && width > 0.0 {
-                        let inset = kern_layout::centered_inset(
+                        let inset = self.state.metrics().document_inset(
                             width,
                             self.readable_width_px(self.config.readable_width),
                         );
@@ -1845,11 +1937,24 @@ impl<M: TextMetrics + Clone> App<M> {
             Event::Clipboard(text) => self.handle_clipboard(text, &mut effects),
             Event::Focus(focused) => self.handle_focus(focused, &mut effects),
             Event::ScrollBar(request) => self.handle_scrollbar(request, &mut effects),
-            Event::Copy => self.copy(&mut effects),
-            Event::Cut => self.cut(&mut effects),
+            Event::Copy if !self.find_focused() => self.copy(CopyFlavor::Plain, &mut effects),
+            Event::Cut if !self.find_focused() => self.cut(&mut effects),
+            Event::CutCopied(target) if !self.find_focused() && target == self.cut_target() => {
+                self.delete_cut(&mut effects);
+            }
+            Event::Copy | Event::Cut | Event::CutCopied(_) => {}
             Event::Paste => effects.push(Effect::RequestClipboard),
             Event::FindOpen => self.open_find(&mut effects),
             Event::FindClose => self.close_find(&mut effects),
+            Event::FindFocus(field) => {
+                if let Some(find) = &mut self.find {
+                    if field == FindField::Query || find.replace_visible {
+                        find.focused = true;
+                        find.field = field;
+                        effects.push(Effect::Repaint);
+                    }
+                }
+            }
             Event::FindQueryChanged(text) => self.set_find_query(text, &mut effects),
             Event::FindToggleReplace => self.toggle_replace(&mut effects),
             Event::FindReplaceChanged(text) => self.set_find_replace(text, &mut effects),
@@ -1890,7 +1995,7 @@ impl<M: TextMetrics + Clone> App<M> {
                     effects.push(Effect::Repaint);
                     // The file that was written is a recent file (Save As
                     // included): persist the list before any close effect.
-                    self.config.remember_recent(&pending.path);
+                    self.config.remember_document(&pending.path);
                     self.persist_recents(recents_before, &mut effects);
                     if let Some(next) = pending.next_path {
                         // A Save As chosen during the write: write there next.
@@ -1902,15 +2007,7 @@ impl<M: TextMetrics + Clone> App<M> {
                         // A Save As moves the document: relative images now
                         // resolve against the new directory. Re-measure so the
                         // reserved cells follow the new pixels.
-                        if let Some(images) = &self.image_store {
-                            images.set_document_dir(
-                                self.path
-                                    .as_deref()
-                                    .and_then(Path::parent)
-                                    .map(Path::to_path_buf),
-                            );
-                            self.refresh_images();
-                        }
+                        self.update_saved_image_directory();
                         // A close or new document approved for save happens
                         // only once the document is clean.
                         if let Some(after) = self.after_save.take() {
@@ -1930,6 +2027,12 @@ impl<M: TextMetrics + Clone> App<M> {
                             }
                         }
                     }
+                }
+            }
+            Event::SaveCancelled => {
+                if self.pending_save.take().is_some() {
+                    self.after_save = None;
+                    self.prompt_generation = None;
                 }
             }
             Event::SaveFailed(message) => {
@@ -2022,7 +2125,7 @@ impl<M: TextMetrics + Clone> App<M> {
             | Event::OverlayCancel => {}
             Event::ClearRecentFiles => self.clear_recents(&mut effects),
         }
-        self.report_state_changes(find_was_open, effects)
+        self.report_state_changes(find_was_open, find_was_focused, effects)
     }
 
     /// Report the state changes every event ends with: the find strip's
@@ -2030,8 +2133,26 @@ impl<M: TextMetrics + Clone> App<M> {
     fn report_state_changes(
         &mut self,
         find_was_open: bool,
+        find_was_focused: bool,
         mut effects: Vec<Effect>,
     ) -> Vec<Effect> {
+        // Cancel on a focus transfer. A settings change, resize or repaint
+        // with unchanged focus must keep an existing preedit intact.
+        if !find_was_focused && self.find_focused() && self.state.composition().is_some() {
+            self.state.cancel_composition();
+            self.dropped_composition = true;
+            effects.push(Effect::Repaint);
+        }
+        if self.find_composition.as_ref().is_some_and(|(field, _)| {
+            !self.find_focused()
+                || self.find_field() != Some(*field)
+                || self.modal_open()
+                || !self.focused
+        }) {
+            self.find_composition = None;
+            self.dropped_composition = true;
+            effects.push(Effect::Repaint);
+        }
         // The find strip follows whether the bar is open, whoever opened or
         // closed it (an event, Escape, or opening another document).
         if find_was_open != self.find.is_some() {
@@ -2131,10 +2252,10 @@ impl<M: TextMetrics + Clone> App<M> {
             // Images scale to the readable column this reconfigure lays out at.
             if let Some(images) = &self.image_store {
                 let width = self.state.width();
-                let inset = kern_layout::centered_inset(
-                    width,
-                    self.readable_width_px(config.readable_width),
-                );
+                let inset = metrics
+                    .as_ref()
+                    .unwrap_or_else(|| self.state.metrics())
+                    .document_inset(width, self.readable_width_px(config.readable_width));
                 images.set_max_width(kern_layout::content_width(width, inset));
             }
             // One layout: the new metrics and the new inset are staged before
@@ -2228,7 +2349,8 @@ impl<M: TextMetrics + Clone> App<M> {
             ShellAction::Save => self.save(effects),
             ShellAction::SaveAs => effects.push(Effect::SaveAsDialog),
             ShellAction::Open => effects.push(Effect::OpenDialog),
-            ShellAction::Copy => self.copy(effects),
+            ShellAction::Copy => self.copy(CopyFlavor::Plain, effects),
+            ShellAction::CopyMarkdown => self.copy(CopyFlavor::Markdown, effects),
             ShellAction::Cut => self.cut(effects),
             ShellAction::Paste => effects.push(Effect::RequestClipboard),
             ShellAction::Find => self.open_find(effects),
@@ -2236,6 +2358,10 @@ impl<M: TextMetrics + Clone> App<M> {
             ShellAction::Settings => self.open_settings(effects),
             ShellAction::QuickOpen => self.open_quick_open(effects),
             ShellAction::Outline => self.open_outline(effects),
+            ShellAction::ToggleSource => {
+                let outcome = self.state.set_source_mode(!self.state.index().is_source());
+                self.note_outcome(outcome, effects);
+            }
             ShellAction::Commands => self.open_commands(effects),
         }
     }
@@ -2273,8 +2399,9 @@ impl<M: TextMetrics + Clone> App<M> {
     /// behind the bar.
     fn handle_find_key(&mut self, key: KeyEvent, effects: &mut Vec<Effect>) {
         match shell_shortcut(key) {
-            // The clipboard stays the editor's while the bar owns the keys.
-            Some(ShellAction::Copy | ShellAction::Cut | ShellAction::Paste) => return,
+            // Copy/cut must not affect a selection behind the bar. Paste
+            // follows the focused field, including the native menu route.
+            Some(ShellAction::Copy | ShellAction::CopyMarkdown | ShellAction::Cut) => return,
             Some(action) => {
                 self.run_shell_action(action, effects);
                 return;
@@ -2354,15 +2481,6 @@ impl<M: TextMetrics + Clone> App<M> {
     /// composition started (so a selection made before it is replaced even if
     /// the selection moved since).
     fn handle_composition(&mut self, event: CompositionEvent, effects: &mut Vec<Effect>) {
-        if self.find_focused() {
-            // The find fields are plain strings, not the editor: a composition
-            // over them is out of scope (the child EDIT control is a later
-            // unit), so any editor composition is ended - including on Cancel,
-            // which used to leave it alive - and the repaint is reported.
-            let outcome = self.state.cancel_composition();
-            self.note_outcome(outcome, effects);
-            return;
-        }
         // A composition that ran while the sheet was modal was typed into the
         // sheet: its text is discarded, including a commit the IME delivers
         // after the sheet closed. A fresh Start ends the dropped one.
@@ -2372,11 +2490,26 @@ impl<M: TextMetrics + Clone> App<M> {
                 CompositionEvent::Update(_) => return,
                 CompositionEvent::Commit(_) | CompositionEvent::Cancel => {
                     self.dropped_composition = false;
+                    effects.push(Effect::Repaint);
                     let outcome = self.state.cancel_composition();
                     self.note_outcome(outcome, effects);
                     return;
                 }
             }
+        }
+        if self.find_focused() {
+            let field = self.find_field().expect("a focused bar has a field");
+            match event {
+                CompositionEvent::Start => self.find_composition = Some((field, String::new())),
+                CompositionEvent::Update(text) => self.find_composition = Some((field, text)),
+                CompositionEvent::Commit(text) => {
+                    self.find_composition = None;
+                    self.append_find_text(&text, effects);
+                }
+                CompositionEvent::Cancel => self.find_composition = None,
+            }
+            effects.push(Effect::Repaint);
+            return;
         }
         let outcome = match event {
             CompositionEvent::Start => {
@@ -2406,8 +2539,11 @@ impl<M: TextMetrics + Clone> App<M> {
                     self.latency_record("composition", Phase::Edit, start);
                     outcome
                 } else {
-                    // The result string is trusted text even without a start.
-                    self.apply_edit(Command::Insert(text), "composition")
+                    // A missing or empty result cannot replace a selection.
+                    if text.is_empty() {
+                        return;
+                    }
+                    self.apply_edit(Command::InsertPaste(text), "composition")
                 }
             }
             CompositionEvent::Cancel => self.state.cancel_composition(),
@@ -2431,7 +2567,7 @@ impl<M: TextMetrics + Clone> App<M> {
         if mouse.kind != MouseKind::Drag {
             if let Some(rect) = find {
                 if mouse.y >= rect.y && mouse.y < rect.y + rect.height {
-                    let line_height = self.state.metrics().line_height();
+                    let line_height = self.find_row_height();
                     let second_row = mouse.y >= rect.y + line_height + FIND_STRIP_PADDING / 2.0;
                     if let Some(find) = &mut self.find {
                         find.focused = true;
@@ -2458,7 +2594,7 @@ impl<M: TextMetrics + Clone> App<M> {
                 return;
             }
         }
-        if find.is_some() && mouse.kind == MouseKind::Down {
+        if find.is_some() && matches!(mouse.kind, MouseKind::Down | MouseKind::Context) {
             // A click in the editor moves focus back to it; the bar stays
             // open and Ctrl+F focuses it again.
             if let Some(find) = &mut self.find {
@@ -2468,6 +2604,30 @@ impl<M: TextMetrics + Clone> App<M> {
         }
         match mouse.kind {
             MouseKind::Down => {
+                if mouse.modifiers == Modifiers::NONE {
+                    if let Some(action) = self.block_action_at(mouse.x, mouse.y) {
+                        self.drag_anchor = None;
+                        match action {
+                            BlockAction::ToggleTask(offset) => {
+                                let outcome = self.apply_edit(Command::ToggleTask(offset), "task");
+                                self.note_outcome(outcome, effects);
+                            }
+                            BlockAction::CopyCode(block) => {
+                                let index = self.state.index();
+                                let source = index
+                                    .text_buffer()
+                                    .slice(index.blocks()[block].range.clone());
+                                if let Some(body) =
+                                    kern_core::block_index::fenced_code_body(&source)
+                                        .filter(|s| !s.is_empty())
+                                {
+                                    effects.push(Effect::SetClipboard(body.to_owned()));
+                                }
+                            }
+                        }
+                        return;
+                    }
+                }
                 let caret = self.caret_at(mouse.x, mouse.y);
                 if link_click_opens(mouse.modifiers) {
                     if let Some(link) = self.link_at_point(mouse.x, mouse.y) {
@@ -2491,6 +2651,15 @@ impl<M: TextMetrics + Clone> App<M> {
                 } else {
                     self.state.set_caret(caret);
                     self.drag_anchor = Some(caret);
+                }
+                effects.push(Effect::Repaint);
+            }
+            MouseKind::Context => {
+                self.drag_anchor = None;
+                let target = self.caret_at(mouse.x, mouse.y);
+                let range = self.state.selection().range();
+                if range.is_empty() || target.offset < range.start || target.offset > range.end {
+                    self.state.set_caret(target);
                 }
                 effects.push(Effect::Repaint);
             }
@@ -2536,7 +2705,10 @@ impl<M: TextMetrics + Clone> App<M> {
 
     /// The source offset nearest to a client point, in layout coordinates.
     fn offset_at(&self, x: f32, y: f32) -> Option<usize> {
-        let point = Point::new(x, y + self.state.scroll());
+        let Some(y) = self.state.layout_y(y + self.state.scroll()) else {
+            return self.state.blank_offset_at(y + self.state.scroll());
+        };
+        let point = Point::new(x, y);
         self.state
             .layout()
             .offset_at_point_with(point, Affinity::Before)
@@ -2546,6 +2718,42 @@ impl<M: TextMetrics + Clone> App<M> {
     /// hit offset without the link geometry rules.
     pub fn source_offset_at(&self, x: f32, y: f32) -> Option<usize> {
         self.offset_at(x, y)
+    }
+
+    /// Test the same painted controls for cursor feedback and mouse presses.
+    fn block_action_at(&self, x: f32, y: f32) -> Option<BlockAction> {
+        if !self.state.metrics().document_layout() {
+            return None;
+        }
+        let layout = self.state.layout();
+        let line = layout.line(layout.line_at_y(self.state.layout_y(y + self.state.scroll())?)?)?;
+        // A checkbox sits in the margin. Only a code header can be
+        // clickable to the right of a line's text origin.
+        if x >= line.x && self.state.index().blocks()[line.block].leaf != BlockKind::FencedCode {
+            return None;
+        }
+        let inside = |rect: kern_view::Rect| {
+            (rect.x..rect.right()).contains(&x) && (rect.y..rect.bottom()).contains(&y)
+        };
+        self.block_markers(&line, self.state.line_y(line.y) - self.state.scroll())
+            .into_iter()
+            .find_map(|marker| match marker {
+                BlockPaint::Task { rect, offset, .. } if inside(rect) => {
+                    Some(BlockAction::ToggleTask(offset))
+                }
+                BlockPaint::CodeHeader { copy, .. } if inside(copy) => {
+                    Some(BlockAction::CopyCode(line.block))
+                }
+                _ => None,
+            })
+    }
+
+    /// Whether this client point warrants the native hand cursor.
+    pub fn has_action_at_point(&self, x: f32, y: f32) -> bool {
+        !self.modal_open()
+            && (0.0..self.state.width()).contains(&x)
+            && (0.0..self.state.viewport_height()).contains(&y)
+            && (self.block_action_at(x, y).is_some() || self.link_at_point(x, y).is_some())
     }
 
     /// The link under a client point, if the point is really on it.
@@ -2562,7 +2770,7 @@ impl<M: TextMetrics + Clone> App<M> {
         if !x.is_finite() || !y.is_finite() {
             return None;
         }
-        let point = Point::new(x, y + self.state.scroll());
+        let point = Point::new(x, self.state.layout_y(y + self.state.scroll())?);
         let layout = self.state.layout();
         let line_index = layout.line_at_y(point.y)?;
         let line = layout.line(line_index)?;
@@ -2596,6 +2804,27 @@ impl<M: TextMetrics + Clone> App<M> {
     /// Open a resolved link, or refuse its destination with a status message.
     fn open_link(&mut self, link: &LinkInfo, effects: &mut Vec<Effect>) {
         let url = open_url_for(link);
+        if let Some(fragment) = url.strip_prefix('#') {
+            // Internal destinations never reach ShellExecute. Leave the
+            // selection and scroll untouched when a heading no longer exists.
+            if let Some(target) = crate::outline::fragment_target(self.state.index(), fragment) {
+                self.status_message = None;
+                self.drag_anchor = None;
+                self.state.set_caret(if target == 0 {
+                    Caret::before(0)
+                } else {
+                    Caret::after(target)
+                });
+                if let Some(rect) = self.state.caret_rect() {
+                    self.state
+                        .scroll_to(rect.y - self.state.metrics().line_height());
+                }
+            } else {
+                self.status_message = Some("Heading not found in this document".into());
+            }
+            effects.push(Effect::Repaint);
+            return;
+        }
         let policy = link_policy(&url);
         if let Some(message) = refusal_message(&url, policy) {
             self.status_message = Some(message);
@@ -2632,7 +2861,14 @@ impl<M: TextMetrics + Clone> App<M> {
     /// the previous line: the affinity is flipped to `After` exactly there
     /// (F-TR-002).
     fn caret_at(&self, x: f32, y: f32) -> kern_view::Caret {
-        let point = Point::new(x, y + self.state.scroll());
+        let Some(y) = self.state.layout_y(y + self.state.scroll()) else {
+            return self
+                .state
+                .blank_offset_at(y + self.state.scroll())
+                .map(Caret::before)
+                .unwrap_or(self.state.caret());
+        };
+        let point = Point::new(x, y);
         let layout = self.state.layout();
         let Some(offset) = layout.offset_at_point_with(point, Affinity::Before) else {
             return self.state.caret();
@@ -2640,7 +2876,12 @@ impl<M: TextMetrics + Clone> App<M> {
         let at_line_start = layout
             .line_at_y(point.y)
             .and_then(|index| layout.line(index))
-            .is_some_and(|line| line.source.start == offset && offset > 0);
+            // After selects the lower side of a soft wrap. On a collapsed
+            // block marker it instead jumps over the whole hidden line
+            // (including its LF), preventing a click from revealing it.
+            .is_some_and(|line| {
+                line.source.start == offset && offset > 0 && !line.content_display.is_empty()
+            });
         kern_view::Caret::new(
             offset,
             if at_line_start {
@@ -2654,10 +2895,15 @@ impl<M: TextMetrics + Clone> App<M> {
     /// Source start of the visual line under a client point: the unit a
     /// triple click selects. Falls back to the hit-tested offset.
     fn line_start_at(&self, x: f32, y: f32) -> usize {
-        let point = Point::new(x, y + self.state.scroll());
+        let Some(document_y) = self.state.layout_y(y + self.state.scroll()) else {
+            return self
+                .state
+                .blank_offset_at(y + self.state.scroll())
+                .unwrap_or(self.state.caret().offset);
+        };
         let layout = self.state.layout();
         layout
-            .line_at_y(point.y)
+            .line_at_y(document_y)
             .and_then(|line| layout.line(line))
             .map(|line| line.source.start)
             .or_else(|| self.offset_at(x, y))
@@ -2668,16 +2914,23 @@ impl<M: TextMetrics + Clone> App<M> {
     ///
     /// A collapsed selection or an empty payload (a selection of only hidden
     /// source) is a no-op: it must never wipe the clipboard (F-AR-007).
-    fn copy(&mut self, effects: &mut Vec<Effect>) {
-        let payload = self.state.copy_text(CopyFlavor::Plain);
+    fn copy(&mut self, flavor: CopyFlavor, effects: &mut Vec<Effect>) {
+        let payload = self.state.copy_text(flavor);
         if payload.is_empty() {
             return;
         }
         effects.push(Effect::SetClipboard(payload));
     }
 
-    /// Copy the selection's plain text, then delete the selection as one
-    /// undoable edit.
+    fn cut_target(&self) -> CutTarget {
+        CutTarget {
+            generation: self.generation,
+            revision: self.state.index().revision(),
+            selection: self.state.selection(),
+        }
+    }
+
+    /// Defer deletion until the host confirms clipboard ownership.
     ///
     /// Like [`copy`](Self::copy), an empty payload claims no copy; the
     /// selection is still deleted because Cut was an explicit delete request.
@@ -2686,9 +2939,17 @@ impl<M: TextMetrics + Clone> App<M> {
             return;
         }
         let payload = self.state.copy_text(CopyFlavor::Plain);
-        if !payload.is_empty() {
-            effects.push(Effect::SetClipboard(payload));
+        if payload.is_empty() {
+            self.delete_cut(effects);
+        } else {
+            effects.push(Effect::CutToClipboard {
+                text: payload,
+                target: self.cut_target(),
+            });
         }
+    }
+
+    fn delete_cut(&mut self, effects: &mut Vec<Effect>) {
         let outcome = self.apply_edit(Command::DeleteSelection, "cut");
         self.note_outcome(outcome, effects);
     }
@@ -2699,6 +2960,10 @@ impl<M: TextMetrics + Clone> App<M> {
         let Some(text) = text else {
             return;
         };
+        if self.find_focused() {
+            self.append_find_text(&text, effects);
+            return;
+        }
         let outcome = self.apply_edit(Command::InsertPaste(normalize_line_endings(&text)), "paste");
         self.note_outcome(outcome, effects);
     }
@@ -3520,7 +3785,12 @@ impl<M: TextMetrics + Clone> App<M> {
     /// level; the query starts empty. It replaces an open quick open (one
     /// overlay slot).
     fn open_outline(&mut self, effects: &mut Vec<Effect>) {
-        let items = outline_rows(self.state.index());
+        let index = self.state.index();
+        let items = if index.is_source() {
+            outline_rows(&index.reindexed(false))
+        } else {
+            outline_rows(index)
+        };
         self.open_picker(PickerPage::Outline, items, effects);
     }
 
@@ -3577,6 +3847,7 @@ impl<M: TextMetrics + Clone> App<M> {
             Action::Replace => self.show_replace(effects),
             Action::QuickOpen => self.run_shell_action(ShellAction::QuickOpen, effects),
             Action::Outline => self.run_shell_action(ShellAction::Outline, effects),
+            Action::ToggleSource => self.run_shell_action(ShellAction::ToggleSource, effects),
             Action::Settings => self.run_shell_action(ShellAction::Settings, effects),
             Action::ClearRecents => self.clear_recents(effects),
             Action::ClosePicker => self.overlay_cancel(effects),
@@ -3657,7 +3928,7 @@ impl<M: TextMetrics + Clone> App<M> {
             images.set_document_dir(None);
         }
         self.state = EditorState::new_with_readable_width(
-            BlockIndex::new(""),
+            self.index_for_window(""),
             width,
             height,
             metrics,
@@ -3857,7 +4128,9 @@ impl<M: TextMetrics + Clone> App<M> {
             Some(
                 ShellAction::Find
                 | ShellAction::Replace
+                | ShellAction::ToggleSource
                 | ShellAction::Copy
+                | ShellAction::CopyMarkdown
                 | ShellAction::Cut
                 | ShellAction::Paste,
             ) => return,
@@ -3888,10 +4161,8 @@ impl<M: TextMetrics + Clone> App<M> {
             Key::Home => self.overlay_edit(ListOverlay::select_first, effects),
             Key::End => self.overlay_edit(ListOverlay::select_last, effects),
             Key::Backspace => self.overlay_edit(ListOverlay::pop_query, effects),
-            Key::Char(ch) => {
-                if !ch.is_control() {
-                    self.overlay_edit(|overlay| overlay.push_query(ch), effects);
-                }
+            Key::Char(ch) if !ch.is_control() => {
+                self.overlay_edit(|overlay| overlay.push_query(ch), effects);
             }
             _ => {}
         }
@@ -3987,7 +4258,7 @@ impl<M: TextMetrics + Clone> App<M> {
                     }
                 }
             }
-            MouseKind::TripleClick => {}
+            MouseKind::TripleClick | MouseKind::Context => {}
         }
     }
 
@@ -4173,6 +4444,147 @@ impl<M: TextMetrics + Clone> App<M> {
         plan
     }
 
+    /// Read only entries intersecting this visual line. BlockMap entries have
+    /// local offsets, including after a lazy suffix shift in the layout engine.
+    fn block_markers(&self, line: &kern_layout::LineBox, y: f32) -> Vec<BlockPaint> {
+        let layout = self.state.layout();
+        let mut markers = Vec::new();
+        if !self.state.metrics().document_layout() {
+            return markers;
+        }
+        let Some(map) = layout.block_display_map(line.block) else {
+            return markers;
+        };
+        let base = map.block().start;
+        let entries = map.entries();
+        let start = entries.partition_point(|entry| base + entry.source.end <= line.source.start);
+        let em = self.state.metrics().line_height();
+        let block = &self.state.index().blocks()[line.block];
+        let right = self.state.width() - self.state.inset();
+        let width = (right - line.x).max(0.0);
+        let code = matches!(block.leaf, BlockKind::IndentedCode | BlockKind::FencedCode)
+            && !matches!(entries.first().map(|e| &e.kind), Some(DisplayKind::Widget { widget, .. }) if matches!(widget.as_ref(), WidgetKind::Mermaid { .. }));
+        let table = layout.table_width(line.block);
+        if code || (table.is_some() && line.line == 0) {
+            let padding = if code {
+                (em * 0.5).min(self.state.inset())
+            } else {
+                0.0
+            };
+            let space = if line.line == 0 && block.container_path().is_empty() {
+                em * 0.3
+            } else {
+                0.0
+            };
+            markers.push(BlockPaint::Panel(kern_view::Rect::new(
+                line.x - padding,
+                y + space,
+                table.unwrap_or(width) + padding * 2.0,
+                (line.height - space).max(0.0),
+            )));
+        }
+        let mut list = None;
+        let mut quote_x = self.state.inset();
+        for entry in &entries[start..] {
+            if base + entry.source.start >= line.source.end {
+                break;
+            }
+            match entry.kind.block_marker() {
+                Some(BlockMarkerRole::CodeFence)
+                    if line.line == 0 && width > em * 5.0 && block.container_path().is_empty() =>
+                {
+                    let max_chars = ((width / em - 4.0).max(0.0) as usize).min(24);
+                    let language = if entry.source.len() < 4096 {
+                        self.state
+                            .index()
+                            .text_buffer()
+                            .slice_bytes(base + entry.source.start..base + entry.source.end)
+                            .unwrap_or_default()
+                            .trim_start_matches(['`', '~'])
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or_default()
+                            .chars()
+                            .take(max_chars)
+                            .collect()
+                    } else {
+                        String::new()
+                    };
+                    let copy = kern_view::Rect::new(
+                        right - em * 3.0,
+                        y + line.baseline - self.state.metrics().ascent(),
+                        em * 3.0,
+                        em,
+                    );
+                    markers.push(BlockPaint::CodeHeader { language, copy });
+                }
+                Some(BlockMarkerRole::TableDelimiter) => {
+                    markers.push(BlockPaint::Rule(kern_view::Rect::new(
+                        line.x,
+                        y + line.height * 0.3,
+                        table.unwrap_or(width),
+                        1.0,
+                    )));
+                }
+                Some(BlockMarkerRole::TaskBox { checked }) => {
+                    let scale = self.state.metrics().block_style(block.leaf).scale();
+                    let size = (em * 0.67 * scale).round().min((line.x - 2.0).max(1.0));
+                    let left = (line.x - size - em * 0.33).max(0.0);
+                    let rect = kern_view::Rect::new(left, y + line.baseline - size, size, size);
+                    if let Some(BlockPaint::List { label, .. }) = list.take() {
+                        markers.push(BlockPaint::List {
+                            label,
+                            right: left - em * 0.3,
+                        });
+                    }
+                    list = Some(BlockPaint::Task {
+                        rect,
+                        offset: base + entry.source.start + 1,
+                        checked,
+                    });
+                }
+                Some(BlockMarkerRole::ListMarker) => {
+                    let range = base + entry.source.start..base + entry.source.end;
+                    let text = self
+                        .state
+                        .index()
+                        .text_buffer()
+                        .slice_bytes(range)
+                        .unwrap_or_default();
+                    let label = if text.starts_with(|ch: char| ch.is_ascii_digit()) {
+                        text.trim().to_string()
+                    } else {
+                        "•".to_string()
+                    };
+                    list = Some(BlockPaint::List {
+                        label,
+                        right: line.x - em * 0.35,
+                    });
+                }
+                Some(BlockMarkerRole::QuoteMarker) => {
+                    markers.push(BlockPaint::Rule(kern_view::Rect::new(
+                        quote_x,
+                        y,
+                        (em * 0.14).max(2.0),
+                        line.height,
+                    )));
+                    quote_x += em * 1.15;
+                }
+                Some(BlockMarkerRole::ThematicBreak) => {
+                    markers.push(BlockPaint::Rule(kern_view::Rect::new(
+                        line.x,
+                        y + line.height * 0.5,
+                        (self.state.width() - self.state.inset() - line.x).max(0.0),
+                        1.0,
+                    )));
+                }
+                _ => {}
+            }
+        }
+        markers.extend(list);
+        markers
+    }
+
     /// [`paint_plan`](Self::paint_plan) without the latency wrapper.
     fn build_paint_plan(&self) -> PaintPlan {
         let layout = self.state.layout();
@@ -4202,7 +4614,7 @@ impl<M: TextMetrics + Clone> App<M> {
             let Some(line) = layout.line(index) else {
                 continue;
             };
-            let y = line.y - top;
+            let y = self.state.line_y(line.y) - top;
             let caret =
                 caret.filter(|caret| caret.y < y + line.height && caret.y + caret.height > y);
             let mut selection = Vec::new();
@@ -4226,6 +4638,7 @@ impl<M: TextMetrics + Clone> App<M> {
             );
             lines.push(LinePaint {
                 line: index,
+                markers: self.block_markers(&line, y),
                 x: line.x,
                 y,
                 height: line.height,
@@ -4249,46 +4662,68 @@ impl<M: TextMetrics + Clone> App<M> {
                 caret,
             });
         }
-        if lines.is_empty() && viewport.height > 0.0 && layout.line_count() == 0 {
+        let blank = self.state.blank_caret();
+        if viewport.height > 0.0 && (blank.is_some() || layout.line_count() == 0) {
             let height = self.state.metrics().line_height();
             // No line box exists to carry the inset: the synthetic caret line
             // starts at the content inset itself.
             let inset = self.state.inset();
+            let y = blank.map_or(0.0, |rect| rect.y - top);
             let caret = self
                 .focused
-                .then(|| kern_view::Rect::new(inset, 0.0, 1.0, height));
-            lines.push(LinePaint {
-                line: 0,
-                x: inset,
-                y: 0.0,
-                height,
-                baseline: self.state.metrics().ascent(),
-                runs: Vec::new(),
-                images: Vec::new(),
-                diagrams: Vec::new(),
-                hits: Vec::new(),
-                selection: Vec::new(),
-                // The view synthesizes the composition piece for the empty
-                // document (line 0, at the content inset), exactly like the
-                // caret.
-                composition: composition.as_ref().map(|piece| TextRun {
-                    x: piece.x,
-                    width: piece.width,
-                    text: piece.text.clone(),
-                    style: Style::Composition,
-                    shape: ShapeStyle::REGULAR,
-                }),
-                caret_visible: caret.is_some(),
-                caret,
-            });
+                .then(|| kern_view::Rect::new(inset, y, 1.0, height));
+            if y < viewport.height && y + height > 0.0 {
+                let at = lines.partition_point(|l| l.y < y);
+                lines.insert(
+                    at,
+                    LinePaint {
+                        line: layout.line_count(),
+                        markers: Vec::new(),
+                        x: inset,
+                        y,
+                        height,
+                        baseline: self.state.metrics().ascent(),
+                        runs: Vec::new(),
+                        images: Vec::new(),
+                        diagrams: Vec::new(),
+                        hits: Vec::new(),
+                        selection: Vec::new(),
+                        // The view synthesizes the composition piece for the empty
+                        // document (line 0, at the content inset), exactly like the
+                        // caret.
+                        composition: composition
+                            .as_ref()
+                            .filter(|piece| piece.line == layout.line_count())
+                            .map(|piece| TextRun {
+                                x: piece.x,
+                                width: piece.width,
+                                text: piece.text.clone(),
+                                style: Style::Composition,
+                                shape: ShapeStyle::REGULAR,
+                            }),
+                        caret_visible: caret.is_some(),
+                        caret,
+                    },
+                );
+            }
         }
         let find = self.find.as_ref().and_then(|find| {
             let rect = self.find_rect()?;
+            let mut query = find.state.query().text.clone();
+            let mut replace = find.replace.clone();
+            if let Some((field, pending)) = &self.find_composition {
+                let text = if *field == FindField::Query {
+                    &mut query
+                } else {
+                    &mut replace
+                };
+                text.push_str(pending);
+            }
             Some(FindStrip {
                 y: rect.y,
                 height: rect.height,
-                query: find.state.query().text.clone(),
-                replace: find.replace.clone(),
+                query,
+                replace,
                 replace_visible: find.replace_visible,
                 field: find.focused.then_some(find.field),
                 match_count: find.state.match_count(),
@@ -4577,6 +5012,8 @@ pub enum ShellAction {
     Open,
     /// Copy the selection (Ctrl+C).
     Copy,
+    /// Copy selected source including hidden Markdown syntax.
+    CopyMarkdown,
     /// Cut the selection (Ctrl+X).
     Cut,
     /// Paste from the clipboard (Ctrl+V).
@@ -4591,6 +5028,8 @@ pub enum ShellAction {
     QuickOpen,
     /// Open the outline (Ctrl+Shift+O).
     Outline,
+    /// Toggle literal Markdown in this window (Ctrl+Shift+M).
+    ToggleSource,
     /// Open the command palette (Ctrl+Shift+P).
     Commands,
 }
@@ -4610,9 +5049,11 @@ pub fn shell_shortcut(key: KeyEvent) -> Option<ShellAction> {
         Key::Char('s' | 'S') if key.modifiers.shift => Some(ShellAction::SaveAs),
         Key::Char('s' | 'S') => Some(ShellAction::Save),
         Key::Char('o' | 'O') if key.modifiers.shift => Some(ShellAction::Outline),
+        Key::Char('m' | 'M') if key.modifiers.shift => Some(ShellAction::ToggleSource),
         Key::Char('o' | 'O') => Some(ShellAction::Open),
+        Key::Char('c' | 'C') if key.modifiers.shift => Some(ShellAction::CopyMarkdown),
         Key::Char('c' | 'C') => Some(ShellAction::Copy),
-        Key::Char('x' | 'X') => Some(ShellAction::Cut),
+        Key::Char('x' | 'X') if !key.modifiers.shift => Some(ShellAction::Cut),
         Key::Char('v' | 'V') => Some(ShellAction::Paste),
         Key::Char('f' | 'F') => Some(ShellAction::Find),
         Key::Char('h' | 'H') => Some(ShellAction::Replace),
@@ -4843,9 +5284,11 @@ fn modal_captures(event: &Event) -> bool {
             | Event::ScrollBar(_)
             | Event::Copy
             | Event::Cut
+            | Event::CutCopied(_)
             | Event::Paste
             | Event::FindOpen
             | Event::FindClose
+            | Event::FindFocus(_)
             | Event::FindQueryChanged(_)
             | Event::FindToggleReplace
             | Event::FindReplaceChanged(_)
@@ -4869,22 +5312,20 @@ fn window_start(selected: usize, len: usize, window: usize) -> usize {
 fn scroll_metrics<M: TextMetrics + Clone>(state: &EditorState<M>) -> ScrollMetrics {
     ScrollMetrics {
         position: state.scroll(),
-        max: state.layout().total_height(),
+        max: state.document_height(),
         page: state.viewport_height(),
     }
 }
 
 /// The title of a document at `path` with the given dirty flag.
-fn title_for(path: Option<&Path>, dirty: bool) -> String {
+fn title_for(path: Option<&Path>, dirty: bool, source_mode: bool) -> String {
     let name = path.and_then(Path::file_name).map_or_else(
         || "Untitled".to_string(),
         |name| name.to_string_lossy().into_owned(),
     );
-    if dirty {
-        format!("*{name} - Kern")
-    } else {
-        format!("{name} - Kern")
-    }
+    let mark = if dirty { "*" } else { "" };
+    let mode = if source_mode { " [Source]" } else { "" };
+    format!("{mark}{name}{mode} - Kern")
 }
 
 /// Build the text runs, image paints and diagram paints of one visual line
@@ -4925,6 +5366,8 @@ fn line_runs<M: TextMetrics + Clone>(
     let base = layout
         .block_base_style(line.block)
         .unwrap_or(ShapeStyle::REGULAR);
+    let table = state.metrics().document_layout()
+        && state.index().blocks()[line.block].leaf == BlockKind::Table;
     let buffer = state.index().text_buffer();
     let mut runs: Vec<TextRun> = Vec::new();
     let mut painted: Vec<ImagePaint> = Vec::new();
@@ -4947,6 +5390,19 @@ fn line_runs<M: TextMetrics + Clone>(
                 let chars = buffer.byte_to_char(segment.source.start)
                     ..buffer.byte_to_char(segment.source.end);
                 let text = buffer.slice(chars);
+                if table && styles.contains(kern_core::StyleSet::MARKER) && text == "|" {
+                    // Padding belongs to the separator's advance so the next
+                    // cell always begins at the same stop. Draw at its end.
+                    let width = state.metrics().advance('|').min(segment.advance);
+                    runs.push(TextRun {
+                        x: start_x + segment.x + segment.advance - width,
+                        width,
+                        text,
+                        style: Style::from_set(*styles),
+                        shape: base,
+                    });
+                    continue;
+                }
                 push_text(
                     &mut runs,
                     start_x + segment.x,
@@ -4960,9 +5416,12 @@ fn line_runs<M: TextMetrics + Clone>(
                 // The math entry is one atom, so the segment is the whole
                 // entry: the normalized text is painted at the measured
                 // advance with the math style.
+                // Stops use absolute display offsets. A retained block's
+                // entries stay local even when earlier Unicode text shifts.
+                let display_base = map.display().start;
                 debug_assert!(
-                    segment.display.start >= entry.display.start
-                        && segment.display.end <= entry.display.end,
+                    segment.display.start >= display_base + entry.display.start
+                        && segment.display.end <= display_base + entry.display.end,
                     "math segment outside its entry"
                 );
                 push_text(
@@ -5019,7 +5478,7 @@ fn line_runs<M: TextMetrics + Clone>(
                     ));
                 }
             },
-            DisplayKind::Hidden | DisplayKind::LineBreak => {}
+            DisplayKind::Hidden(_) | DisplayKind::LineBreak => {}
         }
     }
     (runs, painted, diagrams)
@@ -5055,7 +5514,8 @@ fn diagram_paint<M: TextMetrics>(
             },
         });
         for label in &node.labels {
-            push_diagram_label(&mut labels, metrics, x, y, label, rect.width - 4.0, false);
+            let remaining = rect.right() - (x + label.x) - 2.0;
+            push_diagram_label(&mut labels, metrics, x, y, label, remaining, false);
         }
     }
     let mut edges = Vec::with_capacity(layout.edges.len());
@@ -5071,7 +5531,25 @@ fn diagram_paint<M: TextMetrics>(
             thick: edge.style == kern_core::mermaid::EdgeStyle::Thick,
         });
         if let Some(label) = &edge.label {
-            push_diagram_label(&mut labels, metrics, x, y, label, cell.width, true);
+            // The geometry can shrink while the font stays readable. Keep
+            // labels inside the cell and stop at the next occupied rectangle.
+            let left = x + label.x;
+            let top = y + label.y;
+            let height = metrics.line_height();
+            if left < cell.x || top < cell.y || top + height > cell.bottom() {
+                continue;
+            }
+            let occupied = nodes.iter().map(|node| node.rect).chain(
+                labels
+                    .iter()
+                    .filter(|label| label.edge)
+                    .map(|label| kern_view::Rect::new(label.x, label.y, label.width, height)),
+            );
+            let limit = occupied
+                .filter(|r| r.bottom() > top && r.y < top + height && r.right() > left)
+                .map(|r| r.x - 2.0)
+                .fold(cell.right(), f32::min);
+            push_diagram_label(&mut labels, metrics, x, y, label, limit - left, true);
         }
     }
     DiagramPaint {
@@ -5092,7 +5570,7 @@ fn push_diagram_label<M: TextMetrics>(
     budget: f32,
     edge: bool,
 ) {
-    let text = elide_advance(metrics, &label.text, budget);
+    let text = elide_advance(metrics, &label.text, budget.min(label.max_width));
     if text.is_empty() {
         return;
     }

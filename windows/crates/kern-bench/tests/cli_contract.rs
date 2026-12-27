@@ -12,6 +12,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
+// This integration test checks the CLI, including regression reporting when
+// the second live run is slower. For three nonnegative samples even the
+// sample CV is bounded by sqrt(3). Keep the default gate in the failure tests
+// and exercise precise CV thresholds with fixed samples in gate.rs.
+const DIAGNOSTIC_RUN: &[&str] = &["--runs", "3", "--warmup", "0", "--max-cv", "200"];
+
 fn serial() -> MutexGuard<'static, ()> {
     SERIAL
         .lock()
@@ -103,16 +109,9 @@ fn exit_1_and_no_baseline_file_when_the_gate_fails() {
 }
 
 #[test]
-fn exit_0_on_a_stable_run() {
+fn exit_0_on_a_passing_diagnostic_run() {
     let _guard = serial();
-    // `--max-cv 100` is a diagnostic override: this test exercises the
-    // exit-code plumbing, not the claim-safe gate (which the shared machine's
-    // external load can trip). The default-threshold failure behavior is
-    // covered by the tests above.
-    let status = bench()
-        .args(["--runs", "3", "--warmup", "0", "--max-cv", "100"])
-        .status()
-        .expect("spawns");
+    let status = bench().args(DIAGNOSTIC_RUN).status().expect("spawns");
     assert_eq!(status.code(), Some(0));
 }
 
@@ -122,44 +121,63 @@ fn json_combines_with_save_and_compare_baseline() {
     let baseline = unique_path("baseline");
 
     let save = bench()
-        .args([
-            "--runs",
-            "3",
-            "--warmup",
-            "0",
-            "--max-cv",
-            "100",
-            "--json",
-            "--save-baseline",
-        ])
+        .args(DIAGNOSTIC_RUN)
+        .args(["--json", "--save-baseline"])
         .arg(&baseline)
         .output()
         .expect("spawns");
-    assert_eq!(save.status.code(), Some(0));
+    assert_eq!(
+        save.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&save.stderr)
+    );
     let saved: serde_json::Value = serde_json::from_slice(&save.stdout).expect("valid JSON");
     assert!(saved["schema_version"].is_number());
     assert_eq!(saved["variance_gate"]["policy"], "strict");
     assert_eq!(saved["variance_gate"]["passed"], true);
-    assert!(baseline.exists(), "baseline file must be written");
+    let file: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&baseline).unwrap()).unwrap();
+    assert_eq!(file, saved);
 
     let compare = bench()
-        .args([
-            "--runs",
-            "3",
-            "--warmup",
-            "0",
-            "--max-cv",
-            "100",
-            "--json",
-            "--baseline",
-        ])
+        .args(DIAGNOSTIC_RUN)
+        .args(["--json", "--baseline"])
         .arg(&baseline)
         .output()
         .expect("spawns");
-    assert_eq!(compare.status.code(), Some(0));
+    std::fs::remove_file(&baseline).expect("remove the test's own baseline");
     let compared: serde_json::Value = serde_json::from_slice(&compare.stdout).expect("valid JSON");
-    assert!(compared["baseline"].is_object());
-    assert_eq!(compared["baseline"]["passed"], true);
+    assert_eq!(compared["variance_gate"]["passed"], true);
+    assert_eq!(compared["edit_equivalence"], true);
+    // Compare against the documented threshold and pooled noise independently.
+    // Expecting successive measurements always to agree made CI depend on
+    // what else happened to run on the host.
+    let report = &compared["baseline"];
+    assert_eq!(report["threshold_pct"], 10.0);
+    assert_eq!(report["path"], baseline.to_string_lossy().as_ref());
+    let prior = saved["metrics"].as_object().unwrap();
+    let now = compared["metrics"].as_object().unwrap();
+    assert!(!prior.is_empty());
+    assert_eq!(prior.len(), now.len());
+    let mut expected = Vec::new();
+    for (name, old) in prior {
+        let current = &now[name];
+        let delta = 100.0 * (current["p50"].as_f64().unwrap() / old["p50"].as_f64().unwrap() - 1.0);
+        let noise = current["cv_pct"].as_f64().unwrap() + old["cv_pct"].as_f64().unwrap();
+        if delta > 10.0 && delta > noise {
+            expected.push(name.as_str());
+        }
+    }
+    let actual: Vec<_> = report["regressions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["metric"].as_str().unwrap())
+        .collect();
+    assert_eq!(actual, expected);
+    assert_eq!(report["passed"], expected.is_empty());
+    assert_eq!(compare.status.code(), Some(i32::from(!expected.is_empty())));
 }
 
 #[test]

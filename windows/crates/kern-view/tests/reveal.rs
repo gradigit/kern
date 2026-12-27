@@ -30,7 +30,7 @@ fn hidden_entries(state: &kern_view::EditorState, block: usize) -> usize {
         .expect("block has a display map")
         .entries()
         .iter()
-        .filter(|entry| matches!(entry.kind, kern_core::DisplayKind::Hidden))
+        .filter(|entry| matches!(entry.kind, kern_core::DisplayKind::Hidden(_)))
         .count()
 }
 
@@ -101,7 +101,7 @@ fn quote_markers_reveal_per_line() {
     let hidden: Vec<std::ops::Range<usize>> = map
         .entries()
         .iter()
-        .filter(|entry| matches!(entry.kind, kern_core::DisplayKind::Hidden))
+        .filter(|entry| matches!(entry.kind, kern_core::DisplayKind::Hidden(_)))
         .map(|entry| base + entry.source.start..base + entry.source.end)
         .collect();
     let line_starts: Vec<usize> = text

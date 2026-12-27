@@ -1,14 +1,54 @@
 ---
 type: evidence
 title: Windows Bring-Up Evidence
-description: First real Windows run of Kern on 2026-12-12 - MSVC build, launched window, verified typing and backspace by pixels and title, clean exit, native shell test suite.
+description: Native Windows observations, repeatable editor and packaging checks, and the limits of historical benchmark runs.
 tags: [windows, bring-up, validation, evidence]
-timestamp: 2026-12-12
-status: verified
+timestamp: 2026-12-27
+status: stable
 ---
 # Windows Bring-Up Evidence
 
-The interactive host had only ever been type-checked. On 2026-12-12 it was built and run on real Windows through WSL interop. [S1]
+## 2026-12-27 release build
+
+The [validation recipe](../windows/BRING-UP.md) supersedes the initial bring-up checklist. This run used Windows 11 x64 build 22631, Rust 1.96 MSVC, the checked-out `windows` workspace through WSL and a separate Cargo target directory. Disable incremental compilation for MSVC builds on the WSL share. The [scope](v1-scope.md) distinguishes native observations from headless coverage.
+
+- The [portable ZIP](../windows/scripts/package-windows.ps1) was extracted, compared with the executable and tracked documents, and run with both DirectWrite and forced GDI. [Rendered view](raw/windows-2026-12-27-document.png), [Markdown source](raw/windows-2026-12-27-source.png) and [Find and Replace](raw/windows-2026-12-27-find.png) are unedited captures of the portable DirectWrite build on the synthetic sample. The installed and extracted applications had identical SHA-256 hashes.
+- The [accessibility probe](../windows/crates/kern-shell/examples/uia_probe.rs) returned the [exact selected text and offsets](raw/windows-2026-12-27-uia.txt) for `한글🙂` inside bold markers. [Read redirected stdout explicitly as UTF-8](../windows/scripts/test-ui-windows.ps1) on Windows PowerShell 5.1. A length-only check missed the original console code page conversion.
+- [Window test](../windows/scripts/test-ui-windows.ps1) — the native menus, rendered task click, save and undo, ordered actions on a Unicode sample, overwrite refusal, UIA client probe and exit succeeded. The script isolates APPDATA, captures its own window and writes the sample and probe output under Cargo's ignored target tree.
+- [Private editor tests](../windows/crates/kern-shell/src/win32/tests.rs) — the Korean IME accepted `한글` via `ImmSetCompositionStringW`, displayed that preedit in editor state and committed it once after `ImmNotifyIME`. Synchronous `WM_DPICHANGED` at 96, 144, 192 and 96 DPI recreated the font while preserving text and selection. The two real displays both reported 96 DPI. A physical keyboard session and mixed-scale monitor transition remain unverified.
+- [Packaging](../windows/packaging/README.md) — the x64 ZIP and unsigned Inno Setup 7.1.1 installer compiled. The [Setup test](../windows/scripts/test-installer-windows.ps1) installed twice, checked all payload hashes and removed the payload while retaining a personal note. It disabled registration, shortcuts and automatic launch. It also confirmed that Setup and the development install script refused to take over each other's folders. The [script test](../windows/scripts/test-install-windows.ps1) checked modified files and a pre-receipt upgrade.
+
+The installed 0.1.0 app and the executable from the [ZIP](../windows/scripts/package-windows.ps1) matched SHA-256 `9dfe0344a7080df89d78c23a652d68ce53d4145b911fe7ae94d4c56af45326ca`. Both packages passed their checksum checks. Each package has its own checksum because build timestamps can change on repackaging.
+
+The [window test](../windows/scripts/test-ui-windows.ps1) ran with `-IncludeFixtures` against both the installed app and the extracted ZIP. It scrolled copies of eight documents, including [the stress document](../test-fixtures/stress-test.md) and [the 3.8 MB benchmark](../test-fixtures/native-editor-benchmark.md), to the end and back. It edited, undid and saved. It also saved an insertion at the start of the source and undid it in rendered view. The final files matched the input bytes.
+
+The [wide chart capture](raw/windows-2026-12-27-flowchart.png) shows the Windows editor rendering the [macOS showcase fixture](../test-fixtures/readme-showcase.md). The text in the boxes comes from that fixture. Two-point connectors lost their arrowheads because the [GDI drawing code](../windows/crates/kern-shell/src/gdi.rs) discarded the first point before finding the final segment. An offscreen bitmap regression compares directed and undirected strokes. The [layout tests](../windows/crates/kern-layout/src/mermaid.rs) check branch labels in all four directions and word wrapping in wide columns. The [paint tests](../windows/crates/kern-shell/tests/paint_plan.rs) cover shortening a long label.
+
+The [GDI capture](raw/windows-2026-12-27-gdi.png) shows the same formula with the corrected subscript letters. On this Windows installation, Consolas lacked ₕ, ₖ, ₗ, ₘ, ₙ, ₚ, ₛ and ₜ. The [native glyph test](../windows/crates/kern-shell/src/gdi.rs) reproduced the missing characters with `GetGlyphIndicesW` and checked the advance in an independent device context. The GDI backend now uses Times New Roman for normalized formulas at the requested size and weight. [Shape cache keys](../windows/crates/kern-layout/src/metrics.rs) distinguish formulas from ordinary italics. The [source view](../windows/crates/kern-shell/tests/paint_plan.rs) keeps the original markup editable. See [display limits](../windows/LIMITATIONS.md).
+
+The first MSVC build imported `VCRUNTIME140.dll`. The [x64 Cargo configuration](../windows/.cargo/config.toml) now links the C runtime statically. The [final executable's import list](raw/windows-2026-12-27-imports.txt) came from `objdump -p kern-shell.exe` filtered to the DLL names, with its type and SHA-256 recorded alongside. The [packager](../windows/scripts/package-windows.ps1) refused the previous dynamic binary and an x64 executable offered as x86 before changing the ZIP. Start Cargo inside `windows/` for configuration discovery.
+
+### Automated checks on this build
+
+The [workspace checks](../windows/BRING-UP.md) ran 84 suites per configuration. The Windows commands used MSVC. Debug runs kept assertions enabled and set `CARGO_PROFILE_TEST_DEBUG=0` to reduce the size of temporary artifacts.
+
+| Configuration | Passed | Failed | Ignored |
+|---|---:|---:|---:|
+| Windows x64 release | 1,487 | 0 | 6 |
+| Windows x64 debug | 1,487 | 0 | 6 |
+| Linux debug, one test thread | 1,469 | 0 | 4 |
+
+The [Korean IMM test](../windows/crates/kern-shell/src/win32/tests.rs) is one of the six ignored on Windows. It passed in a separate run with the other eight native window tests. The opt-in [DirectWrite probe](../windows/crates/kern-shell/src/dwrite_com.rs) also passed. Its [cluster lengths and advances](raw/windows-2026-12-27-directwrite.txt) exactly matched all four [replay examples](../windows/crates/kern-shell/src/dwrite.rs), including the combining accent and astral emoji.
+
+The remaining four ignored tests regenerate fixtures. Regenerating the [two paint fixtures](../windows/crates/kern-shell/tests/paint_plan_golden.rs) left both files unchanged. The [core corpus](../windows/crates/kern-core/tests/spec_conformance.rs) covers source, decoration and display mapping for 1,322 CommonMark and GFM examples. It does not compare rendered HTML.
+
+The [line query budget](../windows/crates/kern-core/tests/fixture_line_perf.rs) and [reference scaling check](../windows/crates/kern-core/tests/reference_links.rs) failed on earlier Linux runs under concurrent load. Both passed in the full run with `-- --test-threads=1` and unchanged thresholds. Formatting, Clippy on Linux and both Windows targets, the GNU cross-check, the shell build check without UI Automation and the [icon comparison](../windows/scripts/gen-icon.py) passed.
+
+The macOS [typing](../scripts/run-typing-behavior-gate.sh), [strict spec](../scripts/test-markdown-spec-conformance.sh) and [snapshot](../scripts/test-native-editor.sh) scripts could not run their tests on WSL. The first two require XcodeGen and the last requires `/usr/bin/defaults`.
+
+## Historical record from 2026-12-12 onward
+
+The following measurements and paths describe earlier checkouts. They do not establish current performance. The interactive host had only ever been type-checked. On 2026-12-12 it was built and run on real Windows through WSL interop. [S1]
 
 ## Environment
 - Windows-side Rust: stable 1.96.0, `x86_64-pc-windows-msvc`, Visual Studio 2022 Community (linker + `rc.exe`).
@@ -139,19 +179,9 @@ Cross-editor open-to-window on the same 3.8 MB fixture (p50 of 5): **Kern 37 ms*
 
 Test totals: **1,218 Linux tests**, **136 native Windows `kern-shell` tests**, all passing; clippy `-D warnings` and fmt clean on both targets.
 
-## What this proves
-- The MSVC build, Win32 window creation, message loop, GDI painting, keyboard text input, backspace, dirty-title updates, and clean shutdown work on real Windows.
-- Find, quick open, outline, command palette, settings sheet, mouse click, wheel scroll, typing and saving all function end-to-end on real Windows.
-- The `kern-shell` test suite (including the encoding/UTF-16/CRLF fixture round trip) passes natively on Windows.
-- The claim-safe harness runs natively on Windows with real timings.
+## Interpreting earlier results
 
-## What it does not prove
-- IME, DPI changes, and the native file dialogs were not driven on Windows.
-- No visual judgment of the rendering (only pixel-change and pixel-restore measurements); the input was synthetic (posted messages and `keybd_event`), not a human.
-- No cross-editor benchmark was run on Windows, and the variance gate was not clean.
-
-## Cleanup
-The Windows build tree `C:\kern-build` and its captures remain for later cleanup; nothing in the repo was deleted.
+Treat the startup comparisons above as exploratory observations. They have fewer than 50 measured runs. The strict-policy packet lacks a commit ID and is a library measurement. For public numbers, use a pinned checkout and follow the [Windows claims policy](../windows/benchmarks/CLAIMS-TEMPLATE.md).
 
 ## Sources
 [S1] Local: windows/ subagent bring-up session output; `C:\kern-build` artifacts (qa2-before.png, qa2-typed.png, qa2-backspaced.png).

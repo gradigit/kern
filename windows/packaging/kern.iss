@@ -1,23 +1,38 @@
 ; Inno Setup script for Kern for Windows.
 ; Compile with:  iscc windows\packaging\kern.iss
-; (Inno Setup 6 must be installed; see README.md in this directory.)
+; (Use Inno Setup 6.3+ or 7. See README.md in this directory.)
 ; The result is an unsigned per-user installer - no admin rights required.
 
 #define AppName "Kern"
-#define AppVersion "0.1.4"
+#ifndef KernBinary
+  #define KernBinary SourcePath + "..\target\release\kern-shell.exe"
+#endif
+#define AppVersion GetStringFileInfo(KernBinary, "ProductVersion")
+#if AppVersion == ""
+  #error Kern executable is missing its product version
+#endif
 #define AppPublisher "Kern"
 #define AppExe "Kern.exe"
 
 [Setup]
+#ifdef KernSmokeTest
+AppId=KernInstallerSmokeTest
+CreateUninstallRegKey=no
+UsePreviousAppDir=no
+#else
 AppId={{8F4B2C1E-6A7D-4E2B-9C3F-2D5A1B7E9C40}
+ChangesAssociations=yes
+#endif
 AppName={#AppName}
 AppVersion={#AppVersion}
+VersionInfoVersion={#AppVersion}
+VersionInfoProductName={#AppName}
 AppPublisher={#AppPublisher}
 DefaultDirName={localappdata}\Programs\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-OutputDir=..\..\..\.swarm\scratch\installer
+OutputDir=..\target\package
 OutputBaseFilename=Kern-{#AppVersion}-windows-x64-setup
 SetupIconFile=..\assets\kern.ico
 UninstallDisplayIcon={app}\{#AppExe}
@@ -33,11 +48,19 @@ ArchitecturesInstallIn64BitMode=x64compatible
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
-Source: "..\target\release\kern-shell.exe"; DestDir: "{app}"; DestName: "{#AppExe}"; Flags: ignoreversion
+Source: "{#KernBinary}"; DestDir: "{app}"; DestName: "{#AppExe}"; Flags: ignoreversion
 Source: "..\USAGE.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.windows.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LIMITATIONS.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+
+#ifndef KernSmokeTest
+; Offer Kern in "Open with" without changing the user's default editor.
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\Applications\Kern.exe"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "{#AppName}"; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKCU; Subkey: "Software\Classes\Applications\Kern.exe\shell\open\command"; ValueType: string; ValueData: """{app}\{#AppExe}"" ""%1"""; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKCU; Subkey: "Software\Classes\Applications\Kern.exe\SupportedTypes"; ValueType: string; ValueName: ".md"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKCU; Subkey: "Software\Classes\Applications\Kern.exe\SupportedTypes"; ValueType: string; ValueName: ".markdown"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"
@@ -48,6 +71,28 @@ Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription:
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent
+#endif
 
-[UninstallDelete]
-Type: filesandordirs; Name: "{app}"
+[Code]
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Folder: String;
+begin
+  Result := '';
+  Folder := AddBackslash(ExpandConstant('{app}'));
+  { Keep the two uninstallers from claiming the same files. }
+  if FileExists(Folder + 'kern-install.json') then
+  begin
+    Result := 'This folder contains a Kern PowerShell installation. Choose a different folder or remove that copy with uninstall-windows.ps1 first.';
+    Exit;
+  end;
+  { An upgrade may replace the files owned by a previous Kern Setup.
+    A new install must leave pre-existing documents with those names alone. }
+  if FileExists(Folder + 'unins000.exe') and FileExists(Folder + 'unins000.dat')
+     and FileExists(Folder + '{#AppExe}') then
+    Exit;
+  if FileExists(Folder + '{#AppExe}') or FileExists(Folder + 'USAGE.md') or
+     FileExists(Folder + 'README.windows.md') or FileExists(Folder + 'LIMITATIONS.md') or
+     FileExists(Folder + 'LICENSE') then
+    Result := 'This folder already contains files with names used by Kern. Choose another installation folder to keep those files.';
+end;

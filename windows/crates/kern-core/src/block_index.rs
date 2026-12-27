@@ -48,6 +48,8 @@ use crate::definitions::DefinitionMap;
 /// whether its list is ordered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlockKind {
+    /// One literal physical line in the editor's Markdown source view.
+    SourceLine,
     Paragraph,
     AtxHeading(u8),
     SetextHeading(u8),
@@ -144,7 +146,7 @@ impl Block {
     /// Whether the block may take part in a reference definition (see the
     /// field docs): it contains `]:`, or has more `[` than `]`.
     pub fn may_affect_definitions(&self) -> bool {
-        self.definition_relevant
+        self.leaf != BlockKind::SourceLine && self.definition_relevant
     }
 }
 
@@ -189,6 +191,7 @@ impl Edit {
 #[derive(Debug, Clone)]
 pub struct BlockIndex {
     buffer: TextBuffer,
+    source_mode: bool,
     blocks: Vec<Block>,
     /// Whether each block's start boundary is fully described by its
     /// container path, parallel to `blocks`.
@@ -225,17 +228,38 @@ const CHECKPOINT_INTERVAL: usize = 32;
 impl BlockIndex {
     /// Build an index over `text`.
     pub fn new(text: &str) -> Self {
-        let buffer = TextBuffer::from_text(text);
-        let (blocks, convergeable, checkpoints) = full_scan(&buffer);
+        Self::from_buffer(TextBuffer::from_text(text), false, 0)
+    }
+
+    /// Index literal lines, including whitespace-only ones, without
+    /// interpreting Markdown. Uses the same edit and checkpoint machinery.
+    pub fn source(text: &str) -> Self {
+        Self::from_buffer(TextBuffer::from_text(text), true, 0)
+    }
+
+    /// Re-index the shared rope without changing the document revision.
+    /// Block IDs and caches are local to each projection.
+    pub fn reindexed(&self, source_mode: bool) -> Self {
+        Self::from_buffer(self.buffer.clone(), source_mode, self.revision)
+    }
+
+    /// Whether blocks represent literal lines instead of Markdown constructs.
+    pub fn is_source(&self) -> bool {
+        self.source_mode
+    }
+
+    fn from_buffer(buffer: TextBuffer, source_mode: bool, revision: u64) -> Self {
+        let (blocks, convergeable, checkpoints) = full_scan(&buffer, source_mode);
         let next_id = blocks.len() as u64;
         Self {
             buffer,
+            source_mode,
             blocks,
             convergeable,
             checkpoints,
             next_id,
             definitions: OnceLock::new(),
-            revision: 0,
+            revision,
             last_edit: None,
             last_reparse: None,
         }
@@ -337,7 +361,7 @@ impl BlockIndex {
     /// incrementally maintained index; this helper exists for tests and
     /// diagnostics.
     pub fn full_parse(&self) -> Vec<Block> {
-        full_scan(&self.buffer).0
+        full_scan(&self.buffer, self.source_mode).0
     }
 
     /// Whether block `idx` starts at a boundary no edit at or after it can
@@ -466,7 +490,7 @@ impl BlockIndex {
         };
         // Old block containing the current scan offset; the offset only grows.
         let mut cursor = from_idx;
-        let stop_line = scanner.scan_until(from_line, |offset, scanner| {
+        let stop_line = scanner.scan_until(from_line, self.source_mode, |offset, scanner| {
             if offset < new_end {
                 return false;
             }
@@ -837,6 +861,7 @@ impl<'a> Scanner<'a> {
     fn scan_until(
         &mut self,
         from_line: usize,
+        source_mode: bool,
         mut stop: impl FnMut(usize, &Scanner<'_>) -> bool,
     ) -> usize {
         let total = self.buffer.len_lines();
@@ -852,7 +877,7 @@ impl<'a> Scanner<'a> {
                     return line;
                 }
             }
-            self.process(line, &mut line_buf);
+            self.process(line, &mut line_buf, source_mode);
             line += 1;
         }
         self.finish();
@@ -960,9 +985,7 @@ impl<'a> Scanner<'a> {
             && !starts_new_block(rest, true)
     }
 
-    fn process(&mut self, line: usize, line_buf: &mut String) {
-        assert!(self.buffer.line_into(line, line_buf), "line in range");
-        let text = line_buf.as_str();
+    fn process(&mut self, line: usize, line_buf: &mut String, source_mode: bool) {
         let start = self.buffer.line_to_char(line).expect("line start");
         let end = self
             .buffer
@@ -986,6 +1009,17 @@ impl<'a> Scanner<'a> {
                 None => self.pending_checkpoint = Some(checkpoint),
             }
         }
+        if source_mode {
+            // As in the Markdown index, the trailing insertion position
+            // after a final LF is owned by the view, not a zero-byte block.
+            if start < end {
+                self.start_block(BlockKind::SourceLine, start, end);
+                self.close_current();
+            }
+            return;
+        }
+        assert!(self.buffer.line_into(line, line_buf), "line in range");
+        let text = line_buf.as_str();
         let bytes = text.as_bytes();
         self.line_start_leaf = self.state.leaf;
         self.containers_changed = false;
@@ -1408,11 +1442,14 @@ fn checkpoint_matches(scanner: &Scanner<'_>, checkpoint: &ResumeState, line_star
             == checkpoint.pending_blank_back
 }
 
-fn full_scan(buffer: &TextBuffer) -> (Vec<Block>, Vec<bool>, Vec<Option<Box<ResumeState>>>) {
+fn full_scan(
+    buffer: &TextBuffer,
+    source_mode: bool,
+) -> (Vec<Block>, Vec<bool>, Vec<Option<Box<ResumeState>>>) {
     let mut scanner = Scanner::resume(buffer, Vec::new(), 0);
     let mut line_buf = String::new();
     for line in 0..buffer.len_lines() {
-        scanner.process(line, &mut line_buf);
+        scanner.process(line, &mut line_buf, source_mode);
     }
     scanner.finish();
     (scanner.blocks, scanner.convergeable, scanner.checkpoints)
@@ -1490,6 +1527,22 @@ pub(crate) fn atx_heading(text: &str) -> Option<u8> {
     match bytes.get(level) {
         None | Some(b' ' | b'\t') => Some(level as u8),
         _ => None,
+    }
+}
+
+/// The verbatim body of one top-level fenced block, without opening and
+/// closing lines. A shorter run inside a longer fence is regular content.
+pub fn fenced_code_body(source: &str) -> Option<&str> {
+    let (open, body) = source.split_once('\n')?;
+    let (ch, len) = fence_open(open.trim_start_matches(' '))?;
+    let end = body.strip_suffix('\n').unwrap_or(body);
+    let last = end.rfind('\n').map_or(0, |pos| pos + 1);
+    let line = end[last..].trim_end_matches('\r');
+    let candidate = line.trim_start_matches(' ');
+    if line.len() - candidate.len() <= 3 && fence_close(candidate, ch, len) {
+        Some(&body[..last])
+    } else {
+        Some(body)
     }
 }
 
@@ -2497,7 +2550,7 @@ mod tests {
             !buffer.chunks().any(|chunk| chunk.contains("]:")),
             "the marker must straddle a chunk boundary"
         );
-        let (blocks, _, _) = full_scan(&buffer);
+        let (blocks, _, _) = full_scan(&buffer, false);
         assert_eq!(blocks.len(), 1);
         let block = &blocks[0];
         let text = buffer.slice(block.range.clone());
@@ -2625,7 +2678,7 @@ mod tests {
         for (case, document) in documents.iter().enumerate() {
             let index = index(document);
             let full = index.full_parse();
-            let full_convergeable = full_scan(&index.buffer).1;
+            let full_convergeable = full_scan(&index.buffer, false).1;
             let mut checked = 0usize;
             for (position, checkpoint) in index.checkpoints.iter().enumerate() {
                 let Some(checkpoint) = checkpoint else {
@@ -2637,7 +2690,7 @@ mod tests {
                     Scanner::resume_at(&index.buffer, (**checkpoint).clone(), line_start, 0);
                 let mut line_buf = String::new();
                 for line in from_line..index.buffer.len_lines() {
-                    scanner.process(line, &mut line_buf);
+                    scanner.process(line, &mut line_buf, false);
                 }
                 scanner.finish();
                 let normalize = |blocks: &[Block]| -> Vec<_> {

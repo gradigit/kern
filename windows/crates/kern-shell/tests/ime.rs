@@ -85,15 +85,15 @@ fn a_result_without_start_still_suppresses() {
 }
 
 #[test]
-fn commit_wins_over_update_in_one_message() {
+fn a_result_and_the_next_composition_can_share_a_message() {
     let mut state = ImeState::default();
     assert_eq!(
         state.handle(ImeMessage::Composition {
             update: true,
             commit: true
         }),
-        ImeTransition::Commit,
-        "the result string already contains the provisional text"
+        ImeTransition::CommitAndUpdate,
+        "commit first, then show any nonempty provisional string"
     );
 }
 

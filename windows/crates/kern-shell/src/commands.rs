@@ -57,6 +57,8 @@ pub enum Action {
     QuickOpen,
     /// Open the outline.
     Outline,
+    /// Toggle Markdown source view for this window.
+    ToggleSource,
     /// Open the settings sheet.
     Settings,
     /// Forget every recent file.
@@ -73,7 +75,7 @@ impl Action {
     /// A new variant is a compile error in [`id`](Self::id) and in the app's
     /// dispatch; its membership here, and the order against `COMMANDS`, are
     /// kept honest by the registry test rather than by the compiler.
-    pub const ALL: [Action; 12] = [
+    pub const ALL: [Action; 13] = [
         Action::New,
         Action::OpenFile,
         Action::Save,
@@ -82,6 +84,7 @@ impl Action {
         Action::Replace,
         Action::QuickOpen,
         Action::Outline,
+        Action::ToggleSource,
         Action::Settings,
         Action::ClearRecents,
         Action::ClosePicker,
@@ -103,6 +106,7 @@ impl Action {
             Action::Replace => "edit.replace",
             Action::QuickOpen => "app.quick-open",
             Action::Outline => "app.outline",
+            Action::ToggleSource => "view.source",
             Action::Settings => "app.settings",
             Action::ClearRecents => "app.clear-recents",
             Action::ClosePicker => "app.close-picker",
@@ -207,6 +211,12 @@ pub const COMMANDS: &[Command] = &[
         action: Action::Outline,
         label: "Outline",
         detail: Some("Ctrl+Shift+O"),
+        when: |context| context.has_document,
+    },
+    Command {
+        action: Action::ToggleSource,
+        label: "Toggle Markdown source",
+        detail: Some("Ctrl+Shift+M"),
         when: |context| context.has_document,
     },
     Command {
@@ -368,6 +378,7 @@ mod tests {
             Action::Find,
             Action::Replace,
             Action::Outline,
+            Action::ToggleSource,
         ] {
             assert!(actions(all).contains(&action), "{action:?}");
             assert!(!actions(no_document).contains(&action), "{action:?}");
@@ -473,6 +484,7 @@ mod tests {
                 (Action::Replace, context.has_document),
                 (Action::QuickOpen, true),
                 (Action::Outline, context.has_document),
+                (Action::ToggleSource, context.has_document),
                 (Action::Settings, true),
                 (
                     Action::ClearRecents,

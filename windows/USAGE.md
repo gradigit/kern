@@ -1,41 +1,36 @@
-# Kern on Windows - usage
+# Kern on Windows
 
-Kern is a native Windows Markdown editor: you edit the rendered document
-directly and save deterministic Markdown back. This file describes the
-Windows build (`kern-shell.exe`) as it behaves today.
+Edit a rendered Markdown document and save the source back to a local file.
+Use the **File**, **Edit**, **Format**, **View** and **Go** menus or the shortcuts below.
 
 ## Running
 
-```
-kern-shell.exe [path\to\document.md]
+```powershell
+.\kern-shell.exe "C:\Notes\My document.md"
 ```
 
-- With a path, Kern opens that file at startup.
-- With no path, Kern starts with an empty **untitled** document. It does not
-  ask for a file to open; use `Ctrl+O` when you want one.
-- A second instance is just another window; there is no single-instance
-  hand-off.
+With no path, Kern starts with an empty **untitled** document. It does not
+ask for a file to open. Use `Ctrl+O` or drop a single file onto the window.
+Each launch opens a separate window.
 
 ### Installing
 
-There are two ways to install Kern for the current user (no administrator
-rights needed):
+- **Setup** installs `Kern.exe` for your account, adds a Start menu shortcut
+  and offers Kern in **Open with** for Markdown. The desktop shortcut is
+  optional. Remove Kern through Windows Settings.
+- **Portable ZIP** users can extract the folder and run `kern-shell.exe`.
+- **Source checkout** users can run `.\scripts\install-windows.ps1` from
+  `windows\` after a release build. This adds a Start menu shortcut and
+  user PATH entry by default. `-NoShortcut -NoPath` skips both.
+  `.\scripts\uninstall-windows.ps1` removes files recorded by the script
+  and preserves edited files. Use the same `-Destination` on both commands
+  for a custom directory.
 
-- **Portable zip:** unpack it anywhere and run `Kern.exe` (or
-  `kern-shell.exe`).
-- **Install script** (from a source checkout or the repo):
-
-  ```powershell
-  powershell -ExecutionPolicy Bypass -File windows\scripts\install-windows.ps1
-  ```
-
-  It copies `Kern.exe` and the docs into `%LOCALAPPDATA%\Programs\Kern`,
-  creates a Start Menu shortcut, and adds the directory to your user `PATH`.
-  Pass `-NoShortcut -NoPath` for a minimal copy, or `-Destination <dir>` to
-  choose the location. `uninstall-windows.ps1` removes exactly what it made.
-
-There is no compiled installer (MSI/MSIX) and the binaries are unsigned, so
-SmartScreen may warn on first run.
+Setup and the install script default to `%LOCALAPPDATA%\Programs\Kern`.
+Upgrade using the same method. To switch methods, remove the previous
+copy first or choose a separate folder. Setup will leave a script
+installation and any conflicting personal files alone. The binaries are
+unsigned and Windows may ask for confirmation on first run.
 
 ## Files
 
@@ -46,20 +41,31 @@ SmartScreen may warn on first run.
 | `Ctrl+S` | Save (asks for a path when the document is untitled) |
 | `Ctrl+Shift+S` | Save as |
 
-Saving is atomic: the new content is written and synced before it replaces the
-old file, so a failed save leaves the original intact. Closing a dirty document
-asks Save / Discard / Cancel. Encodings are detected on open and preserved on
-save where possible: UTF-8 (with or without BOM), UTF-16 LE/BE, and Latin-1 as a
-fallback (a Latin-1 file can be upgraded to UTF-8 on save if its text needs it).
-LF, CRLF and CR line endings are preserved.
+Kern checks the current file against its last saved contents. If another
+program changed or deleted it, the overwrite prompt defaults to **No**.
+Decline to keep editing, then use **Save as** to write a separate copy.
+Kern writes and syncs a temporary sibling file before replacing the original.
+Opening another file, creating a document or closing a window with unsaved
+changes prompts you to save, discard or cancel.
 
-Recently opened files are remembered in `%APPDATA%\Kern\config.json` and shown
-by quick open. `Clear recent files` in the command palette forgets them.
+Kern recognizes UTF-8 with or without a BOM, UTF-16 LE/BE with a BOM, and
+Latin-1 as a fallback. Text outside Latin-1 upgrades that file to UTF-8.
+Clean saves retain the original bytes. Edited files use the detected LF,
+CRLF or CR line ending, so editing a mixed-ending file can normalize it.
+
+Quick Open remembers full paths in `%APPDATA%\Kern\config.json`, including
+files opened from a terminal with a relative path. Choose **Clear recent
+files** from the command palette to forget them.
 
 ## Editing and navigation
 
 | Shortcut | Action |
 |---|---|
+| `Ctrl+B` / `Ctrl+I` | Toggle bold / italic |
+| `Ctrl+Shift+X` / `Ctrl+E` | Toggle strikethrough / inline code |
+| `Ctrl+Shift+C` | Copy as Markdown, including hidden markers |
+| `Ctrl+Shift+M` | Toggle Markdown source view |
+| `Shift+Enter` | Insert one newline |
 | `Ctrl+Z` | Undo |
 | `Ctrl+Y` / `Ctrl+Shift+Z` | Redo |
 | `Ctrl+A` | Select all |
@@ -75,11 +81,37 @@ by quick open. `Clear recent files` in the command palette forgets them.
 | `Tab` / `Shift+Tab` | Indent / outdent |
 | `Enter`, `Backspace`, `Delete` | Insert a line break, delete before / after the caret |
 
-Markdown markers (`#`, `**`, backticks, ...) on the caret's line are revealed
-for editing and hidden again when the caret leaves.
+Move into styled text to reveal its Markdown. Select part of a single line
+and choose **Format** to wrap it in markers, or use the same command inside
+an existing style to remove its markers. The shortcuts leave code blocks alone.
 
-Paste normalizes CRLF and CR to LF, so mixed clipboard content cannot smuggle
-carriage returns into the document.
+Choose **View → Markdown Source** to see and edit every marker, link
+destination and blank line in a monospaced font. In this view, Enter inserts
+one newline, lists do not continue automatically and Copy includes the
+selected Markdown. Switch back with the same shortcut. Both views share
+one document and undo history. The view applies to this window until you
+switch again or close it.
+
+`Enter` starts a paragraph. The arrow keys cross each paragraph break in a
+single step. Backspace at the start of a paragraph joins it to the preceding
+one. In a list or quote, Enter continues the marker,
+increments ordered numbers and starts new tasks unchecked. Press it on an
+empty item to exit. In a code block it inserts one line break. Use
+`Shift+Enter` for a single line break anywhere. `Tab` and `Shift+Tab` also
+work across selected lines.
+
+Copy and Cut use the displayed text. Use **Copy as Markdown** to include
+selected hidden source. If Windows refuses the clipboard transfer, the
+selection stays in the document. Paste normalizes line endings.
+
+Click a rendered task box to toggle it. Kern recognizes standalone tasks
+(`[ ] Pack`), list tasks (`- [x] Book` or `1. [ ] Call`) and heading tasks
+(`## [ ] Trip`). A checked task appears dimmed and struck through. You can
+start with `[] Pack`. The first check expands the shortcut to `[x] Pack`.
+Move the caret away from the line to show its checkbox.
+
+Use **Copy** in a top-level fenced code block's header to copy only its body.
+Move into the block to edit the Markdown.
 
 ## Find and replace
 
@@ -93,9 +125,15 @@ carriage returns into the document.
 | `Alt+R` | Replace the current match |
 | `Alt+A` | Replace all (one undo step) |
 
-Smart case: a query with an uppercase letter is case-sensitive, an all
-lowercase one is not. `Escape` closes the strip and restores the selection and
-the viewport from before it opened (when the document did not change).
+The native Find and Replace fields support mouse selection, clipboard,
+undo and IME input. Type a query with an uppercase letter for a case-sensitive
+search. Lowercase queries ignore case. Use **Previous** and **Next** to visit
+matches. **Replace** changes one match and **Replace all** changes all
+matches in a single undo step. Narrow windows hide the buttons to keep
+the text fields usable. The shortcuts still work.
+
+Press `Escape` to close the strip and restore the earlier selection when
+the document is unchanged.
 
 ## Pickers: quick open, outline, command palette
 
@@ -112,11 +150,9 @@ The three pages share one overlay: opening another replaces the current one.
 
 ## Command palette
 
-The palette is the menu: it lists the command registry - file, edit,
-navigation, view and window commands, including ones with no shortcut
-(`Quit`, `Clear recent files`). `Close picker` has `Esc`. Undo, redo, cut,
-copy, paste and select all are keyboard-only: they are not in the palette.
-Running a command is exactly the same as pressing its shortcut.
+Use the palette for file, navigation, view and window commands, including
+`Quit` and `Clear recent files`. Clipboard and formatting actions are available
+through the **Edit** and **Format** menus and their shortcuts.
 
 ## Settings
 
@@ -139,16 +175,22 @@ the **Dark** fallback and the sheet says
 
 ## Links
 
-`Ctrl+click` a link to open it. Only `http`, `https` and `mailto` are allowed;
-`file:`, `javascript:` and other schemes are refused with a status message.
-A plain click just places the caret.
+`Ctrl+click` a table-of-contents link such as `[Plans](#travel-plans)` to jump
+to the **Travel plans** heading. Duplicate headings use suffixes such as
+`-1` and `-2`. A link to `#` jumps to the top. A missing heading leaves the
+caret in place and shows a message.
+
+External links open only for `http`, `https` and `mailto`. Kern refuses
+`file:`, `javascript:` and relative file links. A plain click places the caret.
 
 ## Mouse
 
 Click to place the caret, drag to select, `Shift+click` to extend,
-double-click to select a word, triple-click to select a line. The wheel
-scrolls, and the scrollbar thumb can be dragged. Picker rows take clicks;
-the find fields do not (see the limitations).
+double-click to select a word, triple-click to select a line. Right-click
+for editing and formatting commands. Right-clicking inside selected text
+keeps the selection. The wheel
+scrolls, and the scrollbar thumb can be dragged. Click a picker row to
+select it. Click inside either search field to edit at that position.
 
 ## When something goes wrong
 
@@ -165,19 +207,9 @@ box. Include the log file (and what you did) in a bug report.
 
 ## Known limitations
 
-This is the short version; `windows/LIMITATIONS.md` is the authoritative v1
-scope, and anything not on it that fails is a bug.
-
-- Rendering is DirectWrite (Segoe UI / Consolas) with a GDI fallback; no font
-  picker.
-- Images, math and Mermaid are not rendered (a placeholder is painted), and
-  some inline chrome (e.g. strikethrough) is not painted.
-- One document per window: no tabs, no split view, no drag-and-drop open.
-- The find query and replacement fields are keyboard-only (no caret
-  placement in them); the picker rows do take the mouse.
-- Custom palettes are not persisted; a stored `Custom` theme without an
-  installed palette paints the Dark fallback.
-- Bidi/RTL text is logical order only; there is no accessibility tree.
-- No installer or code signing: the portable zip is the artifact and
-  SmartScreen warns on first run.
-- No Windows performance numbers yet: headless benchmarks are not claims.
+Kern opens one document per window. It uses DirectWrite with a GDI fallback
+and supports local PNG images, Unicode math and a Mermaid flowchart subset.
+Other image formats use placeholders. Unsupported diagrams remain editable
+code. The read-only accessibility provider exposes document text, selection
+and caret. For rendering limits, keyboard layouts and testing scope, see
+[Windows limitations](LIMITATIONS.md).

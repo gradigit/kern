@@ -5,24 +5,12 @@
 //! recurse. This is a separate integration binary because the hook is
 //! process-global and installs once.
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kern_shell::install_panic_hook;
-
-/// A fresh directory under the unit's repo scratch root (never `/tmp`).
-fn scratch_dir(name: &str) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.swarm/scratch/KU-win-037");
-    let dir = root.join(format!(
-        "{name}-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("create scratch dir");
-    dir
-}
+mod common;
+use common::scratch_dir;
 
 #[test]
 fn a_panicking_display_callback_is_contained() {

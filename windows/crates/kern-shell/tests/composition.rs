@@ -230,3 +230,56 @@ fn find_focus_cancels_the_editor_composition_with_a_repaint() {
         .iter()
         .all(|line| line.composition.is_none()));
 }
+
+#[test]
+fn composing_in_find_or_replace_only_commits_to_the_original_field() {
+    let mut app = app_with("한글 example 한글", 520.0, 260.0);
+    app.handle(Event::FindOpen);
+    for (commit, update) in [("한", "하"), ("글", "ㄱ")] {
+        app.handle(composition_event(CompositionEvent::Start));
+        let before = app.find().unwrap().query().to_owned();
+        app.handle(composition_event(CompositionEvent::Update(update.into())));
+        assert_eq!(
+            app.paint_plan().find.unwrap().query,
+            format!("{before}{update}")
+        );
+        assert_eq!(app.find().unwrap().query(), before);
+        app.handle(composition_event(CompositionEvent::Commit(commit.into())));
+    }
+    assert_eq!(app.find().unwrap().query(), "한글");
+    assert_eq!(app.find().unwrap().state().match_count(), 2);
+    app.handle(Event::FindToggleReplace);
+    app.handle(composition_event(CompositionEvent::Update("替".into())));
+    assert_eq!(app.paint_plan().find.unwrap().replace, "替");
+    app.handle(composition_event(CompositionEvent::Commit("替え".into())));
+    assert_eq!(app.paint_plan().find.unwrap().replace, "替え");
+    app.handle(composition_event(CompositionEvent::Update("取消".into())));
+    app.handle(Event::FindClose);
+    app.handle(composition_event(CompositionEvent::Commit("取消".into())));
+    assert_eq!(app.text(), "한글 example 한글");
+    assert!(!app.is_dirty());
+}
+
+#[test]
+fn pasting_into_a_focused_find_field_leaves_the_document_alone() {
+    let mut app = app_with("hello 한글", 480.0, 200.0);
+    app.handle(Event::FindOpen);
+    let paste =
+        kern_view::KeyEvent::new(kern_view::Key::Char('v')).with(kern_view::Modifiers::CTRL);
+    let effects = app.handle(Event::Key(paste));
+    assert!(effects.contains(&Effect::RequestClipboard));
+    app.handle(Event::Clipboard(Some("한글\n".into())));
+    assert_eq!(app.find().unwrap().query(), "한글");
+    assert_eq!(app.text(), "hello 한글");
+    assert!(!app.is_dirty());
+}
+
+#[test]
+fn a_commit_without_text_or_start_cannot_erase_a_selection() {
+    let mut app = app_with("한글 text", 480.0, 200.0);
+    app.state_mut()
+        .set_selection(Selection::new(Caret::before(0), Caret::after(6)));
+    app.handle(composition_event(CompositionEvent::Commit(String::new())));
+    assert_eq!(app.text(), "한글 text");
+    assert_eq!(app.state().selected_source(), "한글");
+}

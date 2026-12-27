@@ -568,6 +568,7 @@ fn packaging_script_verifies_the_version_resource() {
     assert!(script.contains("$versionInfo = (Get-Item -LiteralPath $exe).VersionInfo"));
     assert!(script.contains("$versionInfo.ProductName -ne 'Kern'"));
     assert!(script.contains("$versionInfo.FileVersion"));
+    assert!(script.contains("$versionInfo.ProductVersion"));
     assert!(
         script.contains("throw"),
         "a missing resource must fail the package step"
@@ -575,11 +576,37 @@ fn packaging_script_verifies_the_version_resource() {
 }
 
 #[test]
+fn x64_package_checks_the_machine_and_visual_cpp_runtime_before_staging() {
+    let config = read(".cargo/config.toml");
+    assert!(config.contains("[target.x86_64-pc-windows-msvc]"));
+    assert!(config.contains("target-feature=+crt-static"));
+    let script = read("scripts/package-windows.ps1");
+    let before_stage = script.split_once("$stageDir = ").unwrap().0;
+    assert!(before_stage.contains("[IO.File]::ReadAllBytes($exe)"));
+    assert!(before_stage.contains("x64 = 0x8664"));
+    assert!(before_stage.contains("$machine -ne $machines[$arch]"));
+    assert!(before_stage.contains("VCRUNTIME|MSVCP|CONCRT"));
+    assert!(before_stage.contains("throw \"Unexpected Visual C++ runtime"));
+
+    #[cfg(all(target_arch = "x86_64", target_env = "msvc"))]
+    {
+        let image = fs::read(env!("CARGO_BIN_EXE_kern-shell")).unwrap();
+        assert!(
+            !image
+                .split(|&byte| byte == 0)
+                .any(|s| s.eq_ignore_ascii_case(b"VCRUNTIME140.dll")),
+            "the packaged executable must run without a separate Visual C++ redistributable"
+        );
+    }
+}
+
+#[test]
 fn packaging_script_honours_configuration_and_cleans_its_stage() {
     let script = read("scripts/package-windows.ps1");
     assert!(script.contains("[ValidateSet('release', 'debug')]"));
     assert!(script.contains("--profile $profile"));
-    assert!(script.contains("target\\$Configuration\\kern-shell.exe"));
+    assert!(script.contains("$metadata.target_directory"));
+    assert!(script.contains("$Configuration\\kern-shell.exe"));
     // The one destructive line is guarded to target\package.
     assert!(script.contains("refusing to clean"));
     assert!(script.contains("Remove-Item -LiteralPath $stageFull -Recurse -Force"));
@@ -615,9 +642,29 @@ fn packaging_script_stages_the_windows_docs_and_license() {
     assert!(script.contains("Join-Path $stageFull 'USAGE.md'"));
     assert!(script.contains("Join-Path $stageFull 'LICENSE'"));
     // The docs the script copies exist.
-    for doc in ["README.windows.md", "USAGE.md"] {
+    for doc in ["README.windows.md", "USAGE.md", "LIMITATIONS.md"] {
         assert!(windows_dir().join(doc).is_file(), "{doc} is missing");
     }
+}
+
+#[test]
+fn portable_package_verifies_the_final_entries_before_emitting_the_checksum() {
+    let script = read("scripts/package-windows.ps1");
+    let compress = script.find("Compress-Archive -LiteralPath").unwrap();
+    let verify = script
+        .find("[IO.Compression.ZipFile]::OpenRead($zip)")
+        .unwrap();
+    let checksum = script
+        .find("Set-Content -LiteralPath \"$zip.sha256\"")
+        .unwrap();
+    assert!(compress < verify && verify < checksum);
+    let verification = &script[verify..checksum];
+    assert!(verification.contains("@($exe, $license, $readme, $usage, $limitations)"));
+    assert!(verification.contains("$matchesInZip.Count -ne 1"));
+    assert!(verification.contains("Get-FileHash -Algorithm SHA256 -InputStream"));
+    assert!(verification.contains("Get-FileHash -Algorithm SHA256 -LiteralPath $file"));
+    assert!(read("scripts/test-installer-windows.ps1")
+        .contains("Get-FileHash -LiteralPath (Join-Path $source $name)"));
 }
 
 #[test]
@@ -629,10 +676,33 @@ fn ci_checks_the_icon_and_uploads_the_package() {
     assert!(workflow.contains("package-windows.ps1"));
     assert!(workflow.contains("upload-artifact"));
     assert!(workflow.contains("windows/target/package/*.zip"));
+    assert!(workflow.contains("windows/target/package/*-setup.exe"));
+    assert!(workflow.contains("test-install-windows.ps1"));
+    assert!(workflow.contains("test-installer-windows.ps1"));
+    assert!(!workflow.contains("--exclude kern-bench"));
     assert!(workflow.contains("windows/target/package/*.sha256"));
     assert!(workflow.contains("if-no-files-found: error"));
     // The package step must run after the release build it packages.
     let release = workflow.find("Release build").expect("release build step");
     let package = workflow.find("package-windows.ps1").expect("package step");
     assert!(release < package, "package before release build");
+}
+
+#[test]
+fn installer_and_zip_ship_the_same_version_and_scope() {
+    let package = read("scripts/package-windows.ps1");
+    let installer = read("packaging/kern.iss");
+    assert!(installer.contains(r#"GetStringFileInfo(KernBinary, "ProductVersion")"#));
+    assert!(installer.contains("Source: \"{#KernBinary}\""));
+    assert!(package.contains("/DKernBinary=$exe"));
+    assert!(package.contains("$installer.sha256"));
+    assert!(!installer.contains("[UninstallDelete]"));
+    assert!(!installer.contains(".swarm"));
+    assert!(installer.contains("PrivilegesRequired=lowest"));
+    assert!(installer.contains("SupportedTypes"));
+    assert!(!installer.contains("Root: HKLM"));
+    for name in ["README.windows.md", "USAGE.md", "LIMITATIONS.md", "LICENSE"] {
+        assert!(package.contains(&format!("Join-Path $stageFull '{name}'")));
+        assert!(installer.contains(name));
+    }
 }

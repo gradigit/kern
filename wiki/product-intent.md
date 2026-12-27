@@ -3,18 +3,18 @@ type: concept
 title: Kern Product Intent
 description: Kern is a local-file, true-WYSIWYG Markdown editor that stays native and WebView-free, with deterministic round-trip and honest releases.
 tags: [product, intent, wysiwyg, markdown]
-timestamp: 2026-12-07
+timestamp: 2026-12-27
 status: verified
 ---
 # Kern Product Intent
 
-Kern is a macOS-native WYSIWYG Markdown editor built on Swift, AppKit, and TextKit. You open a local `.md` file, edit rendered content directly, and save back to deterministic Markdown. The product and app name are `Kern`; the Xcode project/module is still `KernTextKit`. [S1]
+Kern is a native WYSIWYG Markdown editor for macOS and Windows. Both apps open local Markdown files and let you edit the rendered document directly. The macOS app uses Swift, AppKit and TextKit. The Xcode project is still `KernTextKit`. The [Windows app](../windows/README.windows.md) uses Rust, Win32 and DirectWrite. See [Windows v1 scope](v1-scope.md) for the separate release criteria. [S1]
 
 ## What it is for
 - Local files only, no project/workspace model. [S1]
-- True WYSIWYG as the default editing mode, with a hybrid syntax-reveal mode and a full source mode. [S2]
+- macOS defaults to WYSIWYG and offers hybrid syntax reveal and full source modes. [S2] [Windows](../windows/USAGE.md) defaults to syntax reveal at the caret and offers literal Markdown source in the same window.
 - GFM-first Markdown with optional Kern extensions. [S3]
-- Deterministic import/export through a native codec. [S1]
+- The native macOS codec handles import and export. [S1] Windows keeps Markdown in a [source buffer](../windows/crates/kern-core/src/buffer.rs) and preserves [original file bytes on a clean save](../windows/crates/kern-shell/tests/file_lifecycle.rs).
 
 ## Identity and anti-goals
 - **No WebView, Electron, or Tauri.** The README, CONTRIBUTING, AGENTS.md, and dependency policy all state the native-only identity. Git history shows a deliberate pivot: commit `4f223c7` removed WebKit/CoreEditor. [S4]
@@ -31,7 +31,7 @@ Kern is a macOS-native WYSIWYG Markdown editor built on Swift, AppKit, and TextK
 "Fast" is defined by measurements, not slogans: staged open at 250K UTF-16 chars, a 4.0 ms frame budget for background promotion, in-app stage instrumentation, and claim-safe cross-editor benchmarks. See [Kern Benchmark Pipeline](benchmarks.md) and [Kern Architecture](architecture.md).
 
 ## Sources
-[S1] Local: README.md:7-21, 52-62
+[S1] Local: [Kern overview and platform guides](../README.md)
 [S2] Local: docs/plans/native-editor-test-suite.md:18-22; KernApp/Sources/Editor/NativeEditorSyntaxVisibilityMode.swift
 [S3] Local: KERN-MARKDOWN.md
 [S4] Local: git log commit 4f223c7; CONTRIBUTING.md; AGENTS.md; docs/dependencies.md

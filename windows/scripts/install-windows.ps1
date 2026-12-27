@@ -21,38 +21,102 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot   # windows/
 if (-not $Source) { $Source = Join-Path $root 'target\release' }
 $exe = Join-Path $Source 'kern-shell.exe'
-if (-not (Test-Path $exe)) { throw "kern-shell.exe not found in $Source - build it first (cargo build --release -p kern-shell)" }
+if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "kern-shell.exe not found in $Source - build it first (cargo build --release -p kern-shell)" }
 
-New-Item -ItemType Directory -Force -Path $Destination | Out-Null
-Copy-Item $exe (Join-Path $Destination 'Kern.exe') -Force
-foreach ($doc in 'USAGE.md', 'README.windows.md', 'LIMITATIONS.md') {
-    $src = Join-Path $root $doc
-    if (Test-Path $src) { Copy-Item $src (Join-Path $Destination $doc) -Force }
+$Destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
+if ($Destination.Contains(';') -and !$NoPath) { throw 'A PATH entry cannot contain a semicolon' }
+$receipt = Join-Path $Destination 'kern-install.json'
+$files = [ordered]@{
+    'Kern.exe' = $exe
+    'USAGE.md' = Join-Path $root 'USAGE.md'
+    'README.windows.md' = Join-Path $root 'README.windows.md'
+    'LIMITATIONS.md' = Join-Path $root 'LIMITATIONS.md'
+    'LICENSE' = Join-Path (Split-Path -Parent $root) 'LICENSE'
 }
-$license = Join-Path (Split-Path -Parent $root) 'LICENSE'
-if (Test-Path $license) { Copy-Item $license (Join-Path $Destination 'LICENSE') -Force }
-Write-Host "installed to $Destination"
-
-if (-not $NoShortcut) {
-    $startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
-    New-Item -ItemType Directory -Force -Path $startMenu | Out-Null
-    $lnk = Join-Path $startMenu 'Kern.lnk'
+$previous = $null
+if (Test-Path -LiteralPath (Join-Path $Destination 'unins000.exe')) {
+    throw 'This folder is managed by Setup. Upgrade with Setup or choose another destination.'
+}
+if (Test-Path -LiteralPath $receipt) {
+    $item = Get-Item -LiteralPath $receipt -Force
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Invalid install receipt at $receipt"
+    }
+    $previous = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json
+    if ($previous.destination -ne $Destination) { throw "Unexpected install receipt in $Destination" }
+}
+$installed = Join-Path $Destination 'Kern.exe'
+$legacy = (Test-Path -LiteralPath $installed -PathType Leaf) -and
+    (Get-Item -LiteralPath $installed).VersionInfo.ProductName -eq 'Kern'
+$preserve = @()
+$hashes = [ordered]@{}
+foreach ($name in $files.Keys) {
+    $hashes[$name] = (Get-FileHash -LiteralPath $files[$name] -Algorithm SHA256).Hash
+    $target = Join-Path $Destination $name
+    if (Test-Path -LiteralPath $target) {
+        $item = Get-Item -LiteralPath $target -Force
+        if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Refusing to replace a directory or link at $target"
+        }
+        $actual = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash
+        if ($actual -ne $hashes[$name] -and $actual -ne $previous.files.$name) {
+            if ($previous -or !$legacy) {
+                throw "Refusing to overwrite a modified or unrelated file at $target"
+            }
+            # Earlier scripts wrote no receipt. Preserve any differing
+            # documents since we cannot know which ones the user edited.
+            if ($name -ne 'Kern.exe') { $preserve += $name }
+        }
+    }
+}
+$startMenu = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+$lnk = Join-Path $startMenu 'Kern.lnk'
+if (!$NoShortcut) {
     $ws = New-Object -ComObject WScript.Shell
+    if ((Test-Path -LiteralPath $lnk) -and $ws.CreateShortcut($lnk).TargetPath -ne $installed) {
+        throw "A shortcut for another installation already exists at $lnk"
+    }
+}
+[IO.Directory]::CreateDirectory($Destination) | Out-Null
+if ($preserve.Count) {
+    $backup = Join-Path $Destination ("Kern-backup-" + [guid]::NewGuid())
+    [IO.Directory]::CreateDirectory($backup) | Out-Null
+    foreach ($name in $preserve) {
+        Copy-Item -LiteralPath (Join-Path $Destination $name) -Destination (Join-Path $backup $name)
+    }
+    Write-Host "Previous documents kept at $backup"
+}
+foreach ($name in $files.Keys) {
+    Copy-Item -LiteralPath $files[$name] -Destination (Join-Path $Destination $name) -Force
+}
+
+$record = [ordered]@{
+    destination = $Destination
+    files = $hashes
+    shortcut = [bool]$previous.shortcut
+    pathAdded = [bool]$previous.pathAdded
+}
+function Write-InstallReceipt {
+    $record | ConvertTo-Json | Set-Content -LiteralPath $receipt -Encoding UTF8
+}
+Write-InstallReceipt
+if (!$NoShortcut) {
+    [IO.Directory]::CreateDirectory($startMenu) | Out-Null
     $shortcut = $ws.CreateShortcut($lnk)
-    $shortcut.TargetPath = Join-Path $Destination 'Kern.exe'
+    $shortcut.TargetPath = $installed
     $shortcut.WorkingDirectory = $Destination
     $shortcut.Description = 'Kern - native WYSIWYG Markdown editor'
     $shortcut.Save()
-    Write-Host "shortcut: $lnk"
+    $record.shortcut = $true
+    Write-InstallReceipt
 }
-
-if (-not $NoPath) {
+if (!$NoPath) {
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-    if (-not $userPath) { $userPath = '' }
     if (($userPath -split ';') -notcontains $Destination) {
         $newPath = if ($userPath) { "$userPath;$Destination" } else { $Destination }
         [Environment]::SetEnvironmentVariable('Path', $newPath, 'User')
-        Write-Host "added to user PATH (open a new terminal to use it)"
+        $record.pathAdded = $true
+        Write-InstallReceipt
     }
 }
-Write-Host 'done - run Kern.exe from the Start Menu or the install directory'
+Write-Host "Installed $installed"

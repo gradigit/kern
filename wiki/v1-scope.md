@@ -1,44 +1,42 @@
 ---
 type: decision
 title: Windows v1 Scope
-description: Definition of done for the Windows app - feature-complete, evidence-complete, consistent contract - with the shipped, open and declared-limitation table.
+description: Windows v1 acceptance criteria, tested capabilities, declared limits and release checks.
 tags: [windows, v1, scope, qa, claims]
-timestamp: 2026-12-17
-status: verified
+timestamp: 2026-12-27
+status: stable
 ---
-# Windows v1 Scope
+# Windows v1 scope
 
 ## Definition of done
-The Windows app is **v1-complete** when all three hold:
-1. **Feature-complete** for the agreed v1 surface (below).
-2. **Evidence-complete**: every shipped capability has either a native Windows observation or an explicit "headless/type-checked only" label; no claim without evidence.
-3. **Consistent contract**: `windows/LIMITATIONS.md`, `windows/BRING-UP.md`, `windows/USAGE.md`, the claims log and the actual build agree.
 
-## Shipped and observed on Windows
-- Window, paint, typing, backspace, dirty title, clean exit; find, quick open, outline, palette, settings sheet, theme change (persisted), replace-all, New-document prompt, close prompt; mouse click, wheel; Save, Save As dialog; Open dialog; DirectWrite text with a byte-identical GDI fallback; UIA document provider (native client probe: text, caret, selection, undo); local PNG image rendering (pixel evidence).
-- Math rendering approximation: inline/block LaTeX normalized to Unicode and revealed per line; Windows capture shows 556 math-hue pixels vs 0 in the escaped control (KU-win-045).
-- Native Mermaid flowchart subset: parser + deterministic layered layout + GDI/DirectWrite painting; Windows capture shows 1,306 node-border and 482 edge pixels for a valid flowchart vs 1/21 artifact pixels for the code-block fallback (KU-win-046).
-- Per-user install/uninstall PowerShell scripts verified on the Windows host; Inno Setup installer definition committed (compilation needs Inno Setup installed).
+1. The editor supports the agreed local-file, single-window editing surface below.
+2. Every shipped capability is covered by a native observation or is explicitly labeled as tested below the window layer.
+3. The [user guide](../windows/USAGE.md), [limits](../windows/LIMITATIONS.md), [validation steps](../windows/BRING-UP.md), [claims policy](../windows/benchmarks/CLAIMS-TEMPLATE.md) and actual packages agree.
 
-## Shipped, headless/type-checked only
-- IME composition policy and the IME message state machine (a real CJK session was not driven).
-- DPI-change path (`WM_DPICHANGED`), multi-monitor nuances.
-- Win32 clipboard/cursor/scrollbar details beyond what the scripts drove.
-- Accessibility events (the provider itself was probed natively).
-- Math typography/TeX layout and Mermaid shape/edge drawing beyond what the pixel captures attribute (GDI geometry is pixels; DirectWrite label drawing rests on the Windows test suite).
+## Native observations
 
-## Declared v1 limitations
-Images other than local PNG (JPEG/GIF/WebP/SVG), remote images, Mermaid diagram kinds beyond the flowchart subset (sequence/pie/gantt/class/state/etc.) and unsupported Mermaid features (subgraphs, styling, other shapes, `A -- text --> B`), full TeX math layout (stacked fractions/math fonts), syntax highlighting, bidi/RTL, tabs, a persistent outline sidebar, editable UIA ranges, bounding rectangles/RangeFromPoint, compiled installer and code signing, dark OS chrome, `Custom` palette editing.
+- [Source view](../windows/USAGE.md) uses the same document as the rendered view. The [window test](../windows/scripts/test-ui-windows.ps1) inserts a literal line break, saves, switches back, undoes and compares the original text. [Generated edits](../windows/crates/kern-core/tests/block_differential.rs) compare the literal line index with independently split strings.
+- The [Windows record](windows-bring-up.md) covers creation, paint, editing, dialogs, navigation, settings, save prompts and shutdown. The [repeatable window test](../windows/scripts/test-ui-windows.ps1) drives menus, a checkbox by its painted position, task continuation, Unicode text, bold formatting, undo, redo, external-save refusal and a native UI Automation probe. DirectWrite is the default and GDI the fallback.
+- The document supports local PNGs, Unicode math approximations and a native Mermaid flowchart subset. The earlier image and renderer captures and current window test are described in [Windows evidence](windows-bring-up.md).
+- [Native host tests](../windows/crates/kern-shell/src/win32/tests.rs) cover Korean preedit and commit through IMM, cancellation and DPI messages on an editor window. They complement the synthetic input in the UI test.
+- The [portable package and Setup](../windows/packaging/README.md) derive from the same versioned binary. The [script installation test](../windows/scripts/test-install-windows.ps1) and [isolated Setup test](../windows/scripts/test-installer-windows.ps1) cover upgrade and removal while keeping a personal file.
 
-## Evidence status
-- **Tests**: 1,366 Linux tests (KU-win-046 builder run), 184 native Windows shell tests, the UIA probe, and the Windows E2E captures (see [Windows Bring-Up Evidence](windows-bring-up.md)).
-- **Performance**: figures recorded in [Windows Bring-Up Evidence](windows-bring-up.md); the strict-policy 50-run packet is claim-safe (PASS, worst CV 5.76%, median CIs <= 0.97%) with a provenance caveat: its snapshot had no commit id (`git_commit: null`), so re-pin to a clean commit before external publication. The opt-in median-policy run failed only on `edit_rope_ms` (CI +/-19.7%) because the machine got noisier between sequential runs.
-- **Claims log**: `windows/benchmarks/CLAIMS-TEMPLATE.md`; no row is `verified` without a host run.
+## Tested below the window layer
 
-## Open blockers
-1. Real IME session and a DPI change on the host (two IME attempts produced Latin text; display scaling changes are manual).
-2. Compiled installer and code signing: Inno Setup is not installed and an Authenticode certificate is a credential only the release owner has.
-3. Re-pin the claim-safe benchmark packet's provenance to a clean commit before publishing numbers externally.
+- [Editor commands](../windows/crates/kern-view/tests/commands.rs) cover delimiter edits, structured Enter, indentation, selection and undo. [Document layout](../windows/crates/kern-shell/tests/document_layout.rs) checks paragraph gaps, Unicode, heading metrics, aligned tables, code copy and task hit testing against fresh layouts.
+- A [history entry](../windows/crates/kern-view/src/state.rs) uses source coordinates. A restored selection can begin inside a now-rendered image, formula or diagram. Only its anchor needs to move to the outside edge. Undo in source view still restores the original range. See [both selection directions](../windows/crates/kern-shell/tests/document_layout.rs) and [generated editing programs](../windows/crates/kern-shell/tests/randomized.rs).
+- [Clipboard regressions](../windows/crates/kern-shell/tests/editing.rs) simulate ownership failure and reentrant changes. [File tests](../windows/crates/kern-shell/tests/file_lifecycle.rs) cover encoding, byte comparisons and canceled writes. The [pinned corpus](../windows/crates/kern-core/tests/spec_conformance.rs) checks Windows source and decoration invariants.
+- UI Automation clients can read document text and the caret or selection. Screen-reader interaction, overlay accessibility and editable ranges remain outside this validation. See [platform limits](../windows/LIMITATIONS.md).
+
+## Release boundaries
+
+The [declared limitations](../windows/LIMITATIONS.md) include unsupported image and diagram formats, full TeX layout, code highlighting, bidirectional editing, tabs and splits. Windows v1 is an unsigned build. Release signing needs the owner's signing identity. Manual checks remain for physical IME candidates and switching, mixed-scale monitors, assistive technology and shell registration on a clean profile. The [checklist](../windows/BRING-UP.md) records how to test them.
+
+The [benchmark rules](../windows/benchmarks/CLAIMS-TEMPLATE.md) require reproducible provenance, a controlled host and enough measurements before publishing performance numbers. Earlier packets with missing commit identifiers cannot establish a performance claim for this build.
 
 ## Sources
-[S1] Local: windows/LIMITATIONS.md; windows/BRING-UP.md; windows/benchmarks; windows/packaging; .swarm/units/KU-win-*/reconciliation.md
+
+- [Windows validation and commands](../windows/BRING-UP.md)
+- [Dated observations](windows-bring-up.md)
+- [Packaging and verification](../windows/packaging/README.md)

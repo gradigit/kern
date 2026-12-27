@@ -472,7 +472,7 @@ fn check_display_map(
                     ));
                 }
             }
-            DisplayKind::Hidden => {
+            DisplayKind::Hidden(_) => {
                 stats.hidden_entries += 1;
                 if width != 0 {
                     return Err(format!("hidden entry {:?} has width {width}", entry.source));

@@ -1,0 +1,16 @@
+running 1 test
+text: "Hello, world" family: "Segoe UI"
+clusters: &[(1, 11.359375), (1, 8.3671875), (1, 3.875), (1, 3.875), (1, 9.375), (1, 3.46875), (1, 4.3828125), (1, 11.5625), (1, 9.375), (1, 5.5625), (1, 3.875), (1, 9.421875)]
+cluster-sum: 84.5 layout-width: 84.5 trailing: 84.5
+text: "e\u{301}x" family: "Segoe UI"
+clusters: &[(2, 8.3671875), (1, 7.34375)]
+cluster-sum: 15.7109375 layout-width: 15.7109375 trailing: 15.7109375
+text: "a🙂b" family: "Segoe UI"
+clusters: &[(1, 8.140625), (2, 21.96875), (1, 9.40625)]
+cluster-sum: 39.515625 layout-width: 39.515625 trailing: 39.515625
+text: "fi fl AV" family: "Consolas"
+clusters: &[(1, 8.796875), (1, 8.796875), (1, 8.796875), (1, 8.796875), (1, 8.796875), (1, 8.796875), (1, 8.796875), (1, 8.796875)]
+cluster-sum: 70.375 layout-width: 70.375 trailing: 70.375
+test dwrite_com::tests::record_cluster_maps ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 201 filtered out; finished in 0.01s

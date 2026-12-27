@@ -4,11 +4,27 @@
 
 # Kern
 
-Kern is a fully native macOS WYSIWYG Markdown editor. You open a local `.md` file and edit rendered content directly, without living in raw markdown syntax.
+Kern is a native WYSIWYG Markdown editor for macOS and Windows. Open a local `.md` file, edit the rendered text directly, and save Markdown. Both apps run without a browser runtime.
 
-This repository is the Kern codebase. The editor is built with Swift, AppKit, and TextKit. It does not use Electron, Tauri, or any WebView/browser runtime.
+The macOS app uses Swift, AppKit and TextKit. The Windows app uses Rust, Win32 and DirectWrite. They share the Kern name and Markdown files. See the [Windows guide](windows/README.windows.md) for the Windows feature set, packages and build instructions. The screenshots and commands below cover macOS unless labeled otherwise.
 
-The product and app name are **Kern**.
+## Windows quick start
+
+Extract the portable ZIP and run `kern-shell.exe`, or run the per-user setup executable. To build from a source checkout with stable Rust for MSVC and the Windows SDK, run these commands in PowerShell.
+
+```powershell
+cd windows
+cargo build --release --locked -p kern-shell --bin kern-shell
+.\target\release\kern-shell.exe ..\test-fixtures\stress-test.md
+```
+
+[Windows shortcuts](windows/USAGE.md) · [Windows limitations](windows/LIMITATIONS.md) · [Validation](windows/BRING-UP.md) · [Packaging](windows/packaging/README.md)
+
+The Windows editor reveals Markdown at the caret. Use **View → Markdown Source** (`Ctrl+Shift+M`) to edit [the same document as plain Markdown](wiki/raw/windows-2026-12-27-source.png). Both views share the selection and undo history.
+
+<p align="center">
+  <img src="wiki/raw/windows-2026-12-27-document.png" width="800" alt="Kern for Windows editing a local Markdown document with tasks, a flowchart, math, a table and fenced code">
+</p>
 
 ## Why Kern Exists
 

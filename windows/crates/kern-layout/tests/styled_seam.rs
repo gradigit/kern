@@ -161,6 +161,7 @@ fn the_styled_seam_is_byte_identical() {
         ShapeStyle::BOLD,
         ShapeStyle::ITALIC,
         ShapeStyle::MONOSPACE,
+        ShapeStyle::from_set(kern_core::StyleSet::MATH),
         ShapeStyle {
             underline: true,
             ..ShapeStyle::REGULAR
@@ -170,6 +171,7 @@ fn the_styled_seam_is_byte_identical() {
             italic: true,
             underline: true,
             monospace: true,
+            ..ShapeStyle::REGULAR
         },
     ];
     for document in documents() {

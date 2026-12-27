@@ -40,11 +40,13 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      # kern-bench's variance-gate tests are timing sensitive and flake on
-      # shared runners (observed in review); the benchmark gate belongs on a
-      # dedicated machine. Everything else in the workspace runs here.
+      # The CLI tests validate the verdict against the measured values.
+      # Performance claims still require a dedicated, controlled run.
       - name: Test
-        run: cargo test --workspace --exclude kern-bench --locked
+        run: cargo test --workspace --locked --no-fail-fast
+
+      - name: Check the shell without UI Automation
+        run: cargo check -p kern-shell --locked --no-default-features --all-targets
 
       - name: Check the GNU target
         run: cargo check --workspace --target x86_64-pc-windows-gnu --locked
@@ -52,17 +54,27 @@ jobs:
       - name: Release build
         run: cargo build --release --locked
 
-      # The release exe from the step above becomes a portable zip with
-      # LICENSE, README.windows.md and USAGE.md. The manifest, icon and version
-      # resource are embedded by kern-shell's build.rs when a resource
-      # compiler is available on this host (rc.exe from the Windows SDK);
-      # the script verifies the exe's version resource and fails instead of
-      # uploading a resource-less package.
-      - name: Package the portable zip
+      - name: Check per-user installation and upgrade
         shell: pwsh
-        run: ./scripts/package-windows.ps1 -SkipBuild
+        run: ./scripts/test-install-windows.ps1
 
-      - name: Upload the portable zip
+      - name: Package and verify the Windows build
+        shell: pwsh
+        run: |
+          $compiler = @(
+            "$env:ProgramFiles\Inno Setup 7\ISCC.exe"
+            "${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe"
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+          if ($compiler) {
+            ./scripts/package-windows.ps1 -SkipBuild -InstallerCompiler $compiler
+            ./scripts/test-installer-windows.ps1 -InstallerCompiler $compiler
+          } else {
+            Write-Warning 'ISCC not found. Packaging the portable zip only.'
+            ./scripts/package-windows.ps1 -SkipBuild
+          }
+
+      - name: Upload Windows packages and checksums
         uses: actions/upload-artifact@v7
         with:
           name: Kern-windows-x64
@@ -70,5 +82,6 @@ jobs:
           # of the steps above does not apply to action inputs.
           path: |
             windows/target/package/*.zip
+            windows/target/package/*-setup.exe
             windows/target/package/*.sha256
           if-no-files-found: error

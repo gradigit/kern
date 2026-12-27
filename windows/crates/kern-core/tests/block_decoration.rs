@@ -311,20 +311,19 @@ fn assert_implied_markers(index: &BlockIndex, block_index: usize, pieces: &[Deco
             roles.contains(&BlockMarkerRole::ThematicBreak),
             "thematic break without a rule claim: {block:?}"
         ),
-        BlockKind::ReferenceDefinition => {
-            // The scanner can over-classify a line pulldown does not treat as
-            // a definition; only assert hiding when a real span exists.
+        // The scanner may classify a line that pulldown treats as plain text.
+        // Check hiding only for a confirmed definition.
+        BlockKind::ReferenceDefinition
             if index
                 .definitions()
                 .spans()
                 .iter()
-                .any(|span| span.start < range.end && range.start < span.end)
-            {
-                assert!(
-                    roles.contains(&BlockMarkerRole::Definition),
-                    "definition block without a definition claim: {block:?}"
-                );
-            }
+                .any(|span| span.start < range.end && range.start < span.end) =>
+        {
+            assert!(
+                roles.contains(&BlockMarkerRole::Definition),
+                "definition block without a definition claim: {block:?}"
+            );
         }
         _ => {}
     }

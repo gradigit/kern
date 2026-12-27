@@ -351,6 +351,7 @@ fn action_keyword(action: ShellAction) -> &'static str {
         ShellAction::Save => "save",
         ShellAction::SaveAs => "save as",
         ShellAction::Copy => "copy",
+        ShellAction::CopyMarkdown => "markdown",
         ShellAction::Cut => "cut",
         ShellAction::Paste => "paste",
         ShellAction::Find => "find",
@@ -358,6 +359,7 @@ fn action_keyword(action: ShellAction) -> &'static str {
         ShellAction::Settings => "settings",
         ShellAction::QuickOpen => "quick open",
         ShellAction::Outline => "outline",
+        ShellAction::ToggleSource => "source",
         ShellAction::Commands => "command palette",
     }
 }
@@ -374,6 +376,7 @@ const SHELL_ACTIONS: &[&str] = &[
     "Save",
     "SaveAs",
     "Copy",
+    "CopyMarkdown",
     "Cut",
     "Paste",
     "Find",
@@ -381,6 +384,7 @@ const SHELL_ACTIONS: &[&str] = &[
     "Settings",
     "QuickOpen",
     "Outline",
+    "ToggleSource",
     "Commands",
 ];
 
@@ -459,14 +463,52 @@ const SHIPPED_CAPABILITIES: &[(&str, &[&str])] = &[
         ],
     ),
     ("panic reporting", &["panics are not recorded"]),
+    (
+        "find controls",
+        &["find fields are keyboard-only", "find fields do not"],
+    ),
+    (
+        "rendered widgets",
+        &["images, math and mermaid are not rendered"],
+    ),
+    ("menus and drop", &["no menu bar", "no drag-and-drop open"]),
+    (
+        "accessibility",
+        &[
+            "there is no accessibility tree",
+            "no accessibility tree (uia)",
+        ],
+    ),
+    (
+        "installer",
+        &[
+            "no compiled installer",
+            "no installer",
+            "there is no installer",
+        ],
+    ),
+    (
+        "native host",
+        &["has not yet been validated on a real windows machine"],
+    ),
 ];
 
 #[test]
 fn docs_do_not_contradict_shipped_capabilities() {
     // Both shipped docs, not only BRING-UP: USAGE's limitation list carried
     // the same stale "no new document command" sentence as BRING-UP's.
-    for doc in ["BRING-UP.md", "USAGE.md"] {
-        let text = read(doc).to_lowercase();
+    for doc in [
+        "BRING-UP.md",
+        "USAGE.md",
+        "LIMITATIONS.md",
+        "README.windows.md",
+        "packaging/README.md",
+    ] {
+        let text = read(doc)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
         for (capability, forbidden) in SHIPPED_CAPABILITIES {
             for stale in *forbidden {
                 assert!(
@@ -479,7 +521,7 @@ fn docs_do_not_contradict_shipped_capabilities() {
     let bring_up = read("BRING-UP.md").to_lowercase();
     // The limitations that are real stay named: cleaning the list must not
     // turn into deleting it.
-    assert!(bring_up.contains("find fields are keyboard-only"));
+    assert!(bring_up.contains("native find and replace fields"));
     assert!(bring_up.contains("%localappdata%\\kern\\panic.log"));
     // The packaging checklist ships the Windows README, not the macOS one.
     assert!(bring_up.contains("readme.windows.md"));
@@ -513,13 +555,13 @@ fn link_targets(markdown: &str) -> Vec<String> {
 #[test]
 fn packaged_docs_link_only_to_packaged_files() {
     let staged = staged_names(&read("scripts/package-windows.ps1"));
-    for required in ["README.windows.md", "USAGE.md"] {
+    for required in ["README.windows.md", "USAGE.md", "LIMITATIONS.md", "LICENSE"] {
         assert!(
             staged.contains(required),
             "{required} not staged: {staged:?}"
         );
     }
-    for doc in ["README.windows.md", "USAGE.md"] {
+    for doc in ["README.windows.md", "USAGE.md", "LIMITATIONS.md"] {
         for target in link_targets(&read(doc)) {
             if target.starts_with("http://")
                 || target.starts_with("https://")

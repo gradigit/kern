@@ -1,0 +1,446 @@
+//! Native tests use a private window on the test thread, with no system
+//! keystrokes, display setting changes, clipboard access or user files.
+use super::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, UnregisterClassW};
+
+unsafe extern "system" fn test_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_CREATE {
+        if attach_host(hwnd, Default::default()) {
+            0
+        } else {
+            -1
+        }
+    } else {
+        wndproc(hwnd, msg, wp, lp)
+    }
+}
+
+struct Window(HWND, Vec<u16>);
+
+impl Window {
+    fn new(name: &str) -> Self {
+        // SAFETY: registering and owning a private class on this thread. Its
+        // null-terminated name outlives the window, which Drop destroys.
+        unsafe {
+            let class = wide(name);
+            let instance = GetModuleHandleW(ptr::null());
+            let descriptor = WNDCLASSW {
+                hInstance: instance,
+                lpfnWndProc: Some(test_proc),
+                lpszClassName: class.as_ptr(),
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&descriptor), 0);
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                WS_OVERLAPPEDWINDOW | WS_VSCROLL,
+                10,
+                10,
+                840,
+                680,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                instance,
+                ptr::null(),
+            );
+            assert!(!hwnd.is_null(), "create native test editor");
+            Self(hwnd, class)
+        }
+    }
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        // SAFETY: this test is the sole owner and runs on the creating thread.
+        unsafe {
+            DestroyWindow(self.0);
+            UnregisterClassW(self.1.as_ptr(), GetModuleHandleW(ptr::null()));
+        }
+    }
+}
+
+#[test]
+fn changing_the_scroll_range_keeps_the_editor_width_stable() {
+    let window = Window::new("KernTestScrollRange");
+    let hwnd = window.0;
+    // SAFETY: the test owns the window and the output rect.
+    unsafe {
+        let width = || {
+            let mut rect = RECT::default();
+            assert_ne!(GetClientRect(hwnd, &mut rect), 0);
+            rect.right - rect.left
+        };
+        let initial = width();
+        for max in [200.0, 2400.0, 200.0] {
+            apply_scroll_info(
+                hwnd,
+                ScrollMetrics {
+                    max,
+                    page: 200.0,
+                    position: 0.0,
+                },
+            );
+            assert_eq!(width(), initial);
+        }
+    }
+}
+
+#[test]
+fn dpi_messages_rebuild_the_native_fonts_and_keep_the_selection() {
+    let window = Window::new("KernTestDpi");
+    let hwnd = window.0;
+    // SAFETY: synchronous messages to the private test window. The supplied
+    // suggested rectangle remains alive throughout SendMessageW.
+    unsafe {
+        dispatch(hwnd, Event::Text("# Header\n\nSome 한글 text.".into()));
+        let original = with_host(hwnd, |h| (h.app.text(), h.app.state().selection())).unwrap();
+        let mut heights = Vec::new();
+        for dpi in [96usize, 144, 192, 96] {
+            let suggested = RECT {
+                left: 10,
+                top: 10,
+                right: 850,
+                bottom: 690,
+            };
+            SendMessageW(
+                hwnd,
+                WM_DPICHANGED,
+                dpi | (dpi << 16),
+                (&suggested as *const RECT) as isize,
+            );
+            with_host(hwnd, |h| {
+                assert_eq!(h.app.dpi(), dpi as u32);
+                let metrics = h.app.state().metrics();
+                let native = metrics.base().base().inner();
+                assert_eq!(native.gdi_font().dpi(), dpi as u32);
+                if let Some(dwrite) = native.dwrite() {
+                    assert_eq!(dwrite.dpi(), dpi as u32);
+                }
+                assert_eq!((h.app.text(), h.app.state().selection()), original);
+                heights.push(metrics.line_height());
+            })
+            .unwrap();
+        }
+        assert!(
+            heights[0] < heights[1] && heights[1] < heights[2],
+            "{heights:?}"
+        );
+        assert_eq!(heights[0], heights[3]);
+    }
+}
+
+#[test]
+fn native_composition_commits_then_updates_and_recovers_from_cancellation() {
+    let window = Window::new("KernTestIme");
+    let hwnd = window.0;
+    // SAFETY: synchronous input only to our own window. This supplies the
+    // strings at the IMM boundary and does not depend on an installed IME.
+    unsafe {
+        SendMessageW(hwnd, WM_IME_STARTCOMPOSITION, 0, 0);
+        deliver_composition(hwnd, None, Some("하".into()));
+        deliver_composition(hwnd, Some("한".into()), Some("ㄱ".into()));
+        with_host(hwnd, |h| {
+            assert_eq!(h.app.text(), "한");
+            assert_eq!(h.app.state().composition().unwrap().text, "ㄱ");
+        })
+        .unwrap();
+        SendMessageW(hwnd, WM_IME_CHAR, '한' as usize, 0);
+        SendMessageW(hwnd, WM_CHAR, '한' as usize, 0);
+        deliver_composition(hwnd, Some("글".into()), Some(String::new()));
+        SendMessageW(hwnd, WM_IME_ENDCOMPOSITION, 0, 0);
+        SendMessageW(hwnd, WM_IME_STARTCOMPOSITION, 0, 0);
+        deliver_composition(hwnd, None, Some("cancel".into()));
+        SendMessageW(hwnd, WM_IME_COMPOSITION, 0, 0);
+        with_host(hwnd, |h| {
+            assert_eq!(h.app.text(), "한글");
+            assert!(h.app.state().composition().is_none());
+            assert!(!h.ime.is_composing());
+        })
+        .unwrap();
+        SendMessageW(hwnd, WM_IME_STARTCOMPOSITION, 0, 0);
+        SendMessageW(hwnd, WM_KILLFOCUS, 0, 0);
+        SendMessageW(hwnd, WM_SETFOCUS, 0, 0);
+        with_host(hwnd, |h| {
+            assert_eq!(h.ime.handle(ImeMessage::Char), ImeTransition::Pass)
+        })
+        .unwrap();
+    }
+}
+
+/// Exercise the installed input method using a private context. No messages
+/// are manufactured for this test and no global keystrokes are generated.
+#[test]
+#[ignore = "requires the Korean IME and a desktop with working IMM composition"]
+fn korean_imm_round_trip() {
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::UI::Input::Ime::{
+        ImmAssociateContext, ImmCreateContext, ImmDestroyContext, ImmIsIME,
+        ImmSetCompositionStringW, CPS_COMPLETE, SCS_SETSTR,
+    };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PeekMessageW, PM_REMOVE};
+
+    fn pump() {
+        let until = Instant::now() + Duration::from_millis(250);
+        let mut msg = MSG::default();
+        while Instant::now() < until {
+            // SAFETY: consume only the messages queued to this test thread.
+            unsafe {
+                if PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+    }
+
+    let window = Window::new("KernTestKorean");
+    let hwnd = window.0;
+    // SAFETY: all handles are owned by this thread and the input method
+    // only sees the private input context during the test. Restore the
+    // default context before destroying the private one.
+    unsafe {
+        let keyboard = GetKeyboardLayout(0);
+        assert_eq!(
+            keyboard as usize & 0xffff,
+            0x0412,
+            "select Korean before running this probe"
+        );
+        assert_ne!(ImmIsIME(keyboard), 0);
+        let context = ImmCreateContext();
+        assert!(!context.is_null());
+        let old = ImmAssociateContext(hwnd, context);
+        SetFocus(hwnd);
+        pump();
+        let input: Vec<u16> = "한글".encode_utf16().collect();
+        let accepted = ImmSetCompositionStringW(
+            context,
+            SCS_SETSTR,
+            input.as_ptr().cast(),
+            (input.len() * 2) as u32,
+            ptr::null(),
+            0,
+        );
+        pump();
+        let composing = with_host(hwnd, |h| h.app.state().composition().cloned()).flatten();
+        let active = read_composition_string(context, GCS_COMPSTR);
+        let completed = ImmNotifyIME(context, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
+        pump();
+        let text = with_host(hwnd, |h| h.app.text()).unwrap();
+        ImmAssociateContext(hwnd, old);
+        ImmDestroyContext(context);
+        eprintln!("SCS_SETSTR={accepted} active={active:?} preedit={composing:?} CPS_COMPLETE={completed} document={text:?}");
+        assert_eq!(text, "한글");
+        assert_eq!(composing.unwrap().text, "한글");
+    }
+}
+
+#[test]
+fn find_native_controls_keep_selection_and_edit_the_document_only_on_replace() {
+    use windows_sys::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetDlgItem;
+    let window = Window::new("KernTestFindControls");
+    let hwnd = window.0;
+    // SAFETY: the control handles belong to this thread's private editor,
+    // all messages are synchronous and use value arguments.
+    unsafe {
+        dispatch(hwnd, Event::Text("first 한글 next".into()));
+        dispatch(hwnd, Event::FindOpen);
+        let query = GetDlgItem(hwnd, find::QUERY);
+        assert!(!query.is_null());
+        dispatch(hwnd, Event::FindQueryChanged("first 🙂한 last".into()));
+        SendMessageW(query, EM_SETSEL, 9, 9);
+        find::delete_word(query, true);
+        assert_eq!(
+            with_host(hwnd, |h| h.app.find().unwrap().query().to_owned()).unwrap(),
+            "first  last"
+        );
+        SendMessageW(query, EM_SETSEL, 6, 6);
+        find::delete_word(query, false);
+        assert_eq!(
+            with_host(hwnd, |h| h.app.find().unwrap().query().to_owned()).unwrap(),
+            "first "
+        );
+        dispatch(hwnd, Event::FindQueryChanged(String::new()));
+        for unit in "한x".encode_utf16() {
+            SendMessageW(query, WM_CHAR, unit as usize, 0);
+        }
+        SendMessageW(query, EM_SETSEL, 1, 2);
+        SendMessageW(query, WM_CHAR, '글' as usize, 0);
+        SendMessageW(query, EM_SETSEL, 0, 1);
+        dispatch(
+            hwnd,
+            Event::Resize {
+                width: 520.0,
+                height: 440.0,
+            },
+        );
+        assert_eq!(SendMessageW(query, EM_GETSEL, 0, 0), 1 << 16);
+        with_host(hwnd, |h| {
+            let bar = h.app.find().unwrap();
+            assert_eq!(bar.query(), "한글");
+            assert_eq!(bar.match_count(), 1);
+            assert_eq!(h.app.text(), "first 한글 next");
+        })
+        .unwrap();
+        SendMessageW(query, WM_KEYDOWN, VK_TAB.into(), 0);
+        let replace = GetDlgItem(hwnd, find::REPLACE);
+        assert!(!replace.is_null());
+        SendMessageW(replace, WM_CHAR, 'K' as usize, 0);
+        SendMessageW(replace, WM_KEYDOWN, VK_RETURN.into(), 0);
+        SendMessageW(replace, WM_KEYDOWN, VK_ESCAPE.into(), 0);
+        assert!(GetDlgItem(hwnd, find::QUERY).is_null());
+        assert!(GetDlgItem(hwnd, find::REPLACE).is_null());
+        assert_eq!(with_host(hwnd, |h| h.app.text()).unwrap(), "first K next");
+        SendMessageW(hwnd, WM_COMMAND, 201, 0);
+        assert_eq!(
+            with_host(hwnd, |h| h.app.text()).unwrap(),
+            "first 한글 next"
+        );
+    }
+}
+
+#[test]
+fn context_menu_follows_selection_and_the_third_windows_press_selects_the_line() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetMenuState, MF_BYCOMMAND, MF_GRAYED};
+    let window = Window::new("KernTestContext");
+    let hwnd = window.0;
+    // SAFETY: the menu and the private editor belong to this test thread.
+    unsafe {
+        let popup = context::build().unwrap();
+        let enabled = |id| {
+            let flags = GetMenuState(popup, id, MF_BYCOMMAND);
+            assert_ne!(flags, u32::MAX, "missing menu id {id}");
+            flags & MF_GRAYED == 0
+        };
+        context::refresh(hwnd, popup);
+        assert!(!enabled(201) && !enabled(203) && !enabled(204));
+        assert!(enabled(206) && enabled(301));
+        dispatch(hwnd, Event::Text("alpha beta".into()));
+        let xy = with_host(hwnd, |host| {
+            let plan = host.app.paint_plan();
+            let line = plan.lines.first().unwrap();
+            let x = (line.x + 3.0) as isize;
+            let y = (line.y + line.height * 0.5) as isize;
+            x | (y << 16)
+        })
+        .unwrap();
+        for message in [WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN] {
+            SendMessageW(hwnd, message, 1, xy);
+            SendMessageW(hwnd, WM_LBUTTONUP, 0, xy);
+            if message == WM_LBUTTONDBLCLK {
+                assert_eq!(
+                    with_host(hwnd, |h| h.app.state().selected_source()).unwrap(),
+                    "alpha"
+                );
+            }
+        }
+        assert_eq!(
+            with_host(hwnd, |h| h.app.state().selected_source()).unwrap(),
+            "alpha beta"
+        );
+        context::refresh(hwnd, popup);
+        assert!(enabled(201) && enabled(203) && enabled(204) && enabled(205));
+        assert!(!enabled(202));
+        DestroyMenu(popup);
+        SendMessageW(hwnd, WM_COMMAND, 301, 0);
+        assert_eq!(with_host(hwnd, |h| h.app.text()).unwrap(), "**alpha beta**");
+    }
+}
+
+#[test]
+fn native_view_menu_tracks_the_active_projection_without_dirtying_the_file() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetMenu, GetMenuState, GetSubMenu, MF_BYCOMMAND, MF_CHECKED,
+    };
+    let window = Window::new("KernTestSource");
+    let hwnd = window.0;
+    // SAFETY: the menu belongs to the private window on this thread.
+    unsafe {
+        install_menu(hwnd);
+        let view = GetSubMenu(GetMenu(hwnd), 3);
+        assert!(!view.is_null());
+        for expected in [false, true, false] {
+            SendMessageW(hwnd, WM_INITMENUPOPUP, view as usize, 3);
+            let flags = GetMenuState(view, 501, MF_BYCOMMAND);
+            assert_ne!(flags, u32::MAX);
+            assert_eq!(flags & MF_CHECKED != 0, expected);
+            assert_eq!(
+                with_host(hwnd, |h| (
+                    h.app.state().index().is_source(),
+                    h.app.is_dirty()
+                )),
+                Some((expected, false))
+            );
+            SendMessageW(hwnd, WM_COMMAND, 501, 0);
+        }
+    }
+}
+
+#[test]
+fn all_menu_chords_reach_the_same_key_from_windows_without_eating_altgr() {
+    for item in crate::menu::MENUS.iter().flat_map(|(_, items)| *items) {
+        let event = crate::menu::shortcut(item.id).unwrap();
+        let vk = match event.key {
+            Key::Char(',') => VK_OEM_COMMA,
+            Key::Char(c) if c.is_ascii_alphabetic() => c.to_ascii_uppercase() as u16,
+            other => panic!("missing virtual key for {other:?}"),
+        };
+        assert_eq!(
+            key_from_vk(vk, event.modifiers),
+            Some(event.key),
+            "{}",
+            item.label()
+        );
+        assert_eq!(key_from_vk(vk, Modifiers::NONE), None);
+        assert_eq!(
+            key_from_vk(
+                vk,
+                Modifiers {
+                    ctrl: true,
+                    alt: true,
+                    shift: false
+                }
+            ),
+            None
+        );
+    }
+}
+
+#[test]
+fn drop_handles_one_long_unicode_path_and_rejects_a_multi_file_drop() {
+    use windows_sys::Win32::UI::Shell::DROPFILES;
+
+    let filename = format!("C:\\{}한글🙂 note.md", "nested\\".repeat(40));
+    for many in [false, true] {
+        let mut paths = wide(&filename);
+        if many {
+            paths.extend(wide("C:\\second.md"));
+        }
+        paths.push(0);
+        let header = std::mem::size_of::<DROPFILES>();
+        // SAFETY: this test allocates the entire DROPFILES plus the
+        // double-NUL-terminated UTF-16 list, then transfers it to DragFinish.
+        let result = unsafe {
+            let handle = GlobalAlloc(GMEM_MOVEABLE, header + paths.len() * 2);
+            assert!(!handle.is_null());
+            let data = GlobalLock(handle) as *mut u8;
+            assert!(!data.is_null());
+            data.cast::<DROPFILES>().write(DROPFILES {
+                pFiles: header as u32,
+                fWide: 1,
+                ..DROPFILES::default()
+            });
+            ptr::copy_nonoverlapping(paths.as_ptr(), data.add(header).cast::<u16>(), paths.len());
+            GlobalUnlock(handle);
+            let result = dropped_file(handle);
+            DragFinish(handle);
+            result
+        };
+        assert_eq!(result, (!many).then(|| PathBuf::from(&filename)));
+    }
+}

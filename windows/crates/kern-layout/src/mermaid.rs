@@ -17,15 +17,16 @@
 //!    bounded by the node count.
 //! 3. **Placement.** One rank is one row (TD/BT) or column (LR/RL); nodes in
 //!    a rank are stacked in declaration order, centered across ranks. BT and
-//!    RL mirror the rank axis of TD and LR.
+//!    RL mirror the rank axis of TD and LR. A labelled branch reserves space
+//!    between the ranks and keeps its text by the split or join's outer node.
 //! 4. **Routing.** Forward edges leave one box border and enter the next with
 //!    an orthogonal three-segment route; backward (cycle) edges route on the
 //!    other side; same-rank edges route sideways; a self-loop is a small hook
 //!    on the right border. Every endpoint is exactly on a box border.
 //! 5. **Bounding.** The extent is capped at [`MAX_DIAGRAM_WIDTH`] x
 //!    [`MAX_DIAGRAM_HEIGHT`]: a pathological diagram is uniformly scaled down
-//!    (labels are elided when painted), so no input can reserve an unbounded
-//!    widget.
+//!    after wrapping wide columns. The painter elides text that no longer
+//!    fits inside a scaled node or the space beside a connector.
 //!
 //! The layout is pure: same diagram, same metrics, same width cap - same
 //! output. No hashing order, clock or environment is consulted.
@@ -62,6 +63,8 @@ const MIN_NODE_HEIGHT: f32 = 24.0;
 const LOOP_REACH: f32 = 12.0;
 /// Distance an edge label sits from its edge.
 const LABEL_OFFSET: f32 = 3.0;
+/// Keep the turn clear of the arrowhead and leave the long leg for the label.
+const BRANCH_TURN: f32 = 8.0;
 
 /// One painted line of a node or edge label: its text and top-left position in
 /// diagram coordinates.
@@ -73,6 +76,9 @@ pub struct LabelLine {
     pub x: f32,
     /// Top edge in diagram pixels (the text cell's top).
     pub y: f32,
+    /// Available width after fitting the diagram. Text stays at the editor's
+    /// font size, so the painter elides the label to this budget.
+    pub max_width: f32,
 }
 
 /// One node placed by the layout.
@@ -166,6 +172,77 @@ pub fn layout_diagram<M: TextMetrics + ?Sized>(
         layers[rank].push(node);
     }
 
+    // At a split each destination gets a separate label, and at a join
+    // each source does. Keep all connectors crossing that gap on the same
+    // side of the text, including siblings with no label.
+    let mut gaps = vec![RANK_GAP; layers.len()];
+    let mut labelled = vec![false; layers.len()];
+    let mut slot_widths: Vec<_> = sizes.iter().map(|&(width, _)| width).collect();
+    let mut top_inset = 0.0;
+    for edge in &diagram.edges {
+        let (Some(text), Some(&a), Some(&b)) =
+            (&edge.label, ranks.get(edge.from), ranks.get(edge.to))
+        else {
+            continue;
+        };
+        if a.abs_diff(b) != 1 {
+            continue;
+        }
+        let gap = a.min(b);
+        labelled[gap] = true;
+        let label_width = text_advance(metrics, text).min(MAX_NODE_WIDTH);
+        if vertical {
+            // The label goes beside the long vertical leg. Widen its slot,
+            // leaving the node box and its text at their measured size.
+            let branch = if layers[a].len() > layers[b].len() {
+                edge.from
+            } else {
+                edge.to
+            };
+            let min_width = 2.0 * (label_width + LABEL_OFFSET + 2.0);
+            slot_widths[branch] = slot_widths[branch].max(min_width);
+            gaps[gap] = gaps[gap].max(line_height + BRANCH_TURN + 2.0);
+        } else {
+            // A label above a horizontal leg must fit before the arrow and
+            // above the center of even the topmost node.
+            gaps[gap] = gaps[gap].max(label_width + RANK_GAP);
+            top_inset = (line_height * 0.5 + LABEL_OFFSET - NODE_PAD_Y).max(0.0);
+        }
+    }
+
+    if !vertical {
+        if let Some(widths) = column_limits(
+            diagram,
+            metrics,
+            &layers,
+            &sizes,
+            &mut gaps[..max_rank],
+            max_width,
+        ) {
+            for (i, node) in diagram.nodes.iter().enumerate() {
+                let cap = widths[ranks[i]];
+                if sizes[i].0 <= cap {
+                    continue;
+                }
+                let lines = wrap_label(
+                    metrics,
+                    &node.label,
+                    cap - 2.0 * compact_padding(node.shape),
+                );
+                // A diamond narrows above and below its center. Its outer
+                // lines need more space than the same text in a rectangle.
+                let factor = if node.shape == NodeShape::Diamond {
+                    2.5
+                } else {
+                    1.0
+                };
+                let height = lines.len() as f32 * line_height * factor + 2.0 * NODE_PAD_Y;
+                sizes[i] = (cap, height.max(MIN_NODE_HEIGHT));
+                label_lines[i] = lines;
+            }
+        }
+    }
+
     // 3. Placement: rank extent along the flow axis, node stack across it.
     let mut rank_extent = vec![0.0f32; layers.len()];
     let mut cross_extent = vec![0.0f32; layers.len()];
@@ -174,7 +251,7 @@ pub fn layout_diagram<M: TextMetrics + ?Sized>(
             let (width, height) = sizes[node];
             if vertical {
                 rank_extent[index] = rank_extent[index].max(height);
-                cross_extent[index] += width;
+                cross_extent[index] += slot_widths[node];
             } else {
                 rank_extent[index] = rank_extent[index].max(width);
                 cross_extent[index] += height;
@@ -187,7 +264,7 @@ pub fn layout_diagram<M: TextMetrics + ?Sized>(
     let cross_total = cross_extent.iter().copied().fold(0.0f32, f32::max);
     let mut rank_offset = vec![0.0f32; layers.len()];
     for index in 1..layers.len() {
-        rank_offset[index] = rank_offset[index - 1] + rank_extent[index - 1] + RANK_GAP;
+        rank_offset[index] = rank_offset[index - 1] + rank_extent[index - 1] + gaps[index - 1];
     }
     let rank_total =
         rank_offset.last().copied().unwrap_or(0.0) + rank_extent.last().copied().unwrap_or(0.0);
@@ -198,12 +275,15 @@ pub fn layout_diagram<M: TextMetrics + ?Sized>(
         for &node in layer {
             let (width, height) = sizes[node];
             let (x, y) = if vertical {
-                (cross, MARGIN + rank_offset[index])
+                (
+                    cross + (slot_widths[node] - width) * 0.5,
+                    MARGIN + rank_offset[index],
+                )
             } else {
-                (MARGIN + rank_offset[index], cross)
+                (MARGIN + rank_offset[index], top_inset + cross)
             };
             rects[node] = Rect::new(x, y, width, height);
-            cross += if vertical { width } else { height } + NODE_GAP;
+            cross += if vertical { slot_widths[node] } else { height } + NODE_GAP;
         }
     }
     // BT and RL mirror the rank axis inside the content box.
@@ -218,7 +298,12 @@ pub fn layout_diagram<M: TextMetrics + ?Sized>(
     }
 
     let mut width = 2.0 * MARGIN + if vertical { cross_total } else { rank_total };
-    let mut height = 2.0 * MARGIN + if vertical { rank_total } else { cross_total };
+    let mut height = 2.0 * MARGIN
+        + if vertical {
+            rank_total
+        } else {
+            top_inset + cross_total
+        };
 
     // 4. Routing: edges between the placed boxes.
     let mut edges: Vec<LaidOutEdge> = Vec::with_capacity(diagram.edges.len());
@@ -233,10 +318,24 @@ pub fn layout_diagram<M: TextMetrics + ?Sized>(
         ) else {
             continue;
         };
-        let points = route(from, to, from_rank, to_rank, vertical, edge.from == edge.to);
+        let mut points = route(from, to, from_rank, to_rank, vertical, edge.from == edge.to);
+        let branch = from_rank.abs_diff(to_rank) == 1 && labelled[from_rank.min(to_rank)];
+        let join = layers[from_rank].len() > layers[to_rank].len();
+        if branch {
+            move_branch_turn(&mut points, vertical, join);
+        }
         let label = edge.label.as_ref().and_then(|text| {
-            let anchor = label_anchor(&points)?;
-            let text_width = text_advance(metrics, text);
+            let anchor = if branch {
+                let leg = if join {
+                    &points[..2]
+                } else {
+                    &points[points.len() - 2..]
+                };
+                label_anchor(leg)?
+            } else {
+                label_anchor(&points)?
+            };
+            let text_width = text_advance(metrics, text).min(MAX_NODE_WIDTH);
             let (x, y) = if anchor.horizontal {
                 (
                     anchor.point.x - text_width / 2.0,
@@ -252,6 +351,7 @@ pub fn layout_diagram<M: TextMetrics + ?Sized>(
                 text: text.clone(),
                 x,
                 y,
+                max_width: text_width + 2.0,
             })
         });
         for point in &points {
@@ -285,7 +385,8 @@ pub fn layout_diagram<M: TextMetrics + ?Sized>(
             }
             if let Some(label) = &mut edge.label {
                 label.x *= scale;
-                label.y *= scale;
+                label.y = (label.y + line_height * 0.5) * scale - line_height * 0.5;
+                label.max_width *= scale;
             }
         }
         width *= scale;
@@ -296,13 +397,24 @@ pub fn layout_diagram<M: TextMetrics + ?Sized>(
         .iter()
         .enumerate()
         .map(|(node, rect)| {
-            let labels = label_lines[node]
+            let lines = &label_lines[node];
+            let visible = if line_height > 0.0 {
+                lines
+                    .len()
+                    .min(((rect.height - 2.0) / line_height) as usize)
+            } else {
+                lines.len()
+            };
+            let top = rect.y + (rect.height - visible as f32 * line_height) * 0.5;
+            let labels = lines
                 .iter()
+                .take(visible)
                 .enumerate()
                 .map(|(index, text)| LabelLine {
                     text: text.clone(),
-                    x: rect.x + (rect.width - text_advance(metrics, text)).max(0.0) / 2.0,
-                    y: rect.y + NODE_PAD_Y + index as f32 * line_height,
+                    x: rect.x + ((rect.width - text_advance(metrics, text)) * 0.5).max(2.0),
+                    y: top + index as f32 * line_height,
+                    max_width: (rect.width - 4.0).max(0.0),
                 })
                 .collect();
             LaidOutNode {
@@ -347,6 +459,71 @@ fn text_advance<M: TextMetrics + ?Sized>(metrics: &M, text: &str) -> f32 {
         .fold(0.0f32, |sum, advance| sum + advance)
 }
 
+fn compact_padding(shape: NodeShape) -> f32 {
+    if shape == NodeShape::Diamond {
+        NODE_PAD_X
+    } else {
+        6.0
+    }
+}
+
+/// Reflow a wide horizontal graph before scaling. Keep words intact when
+/// possible by budgeting each column for its widest unbreakable part.
+fn column_limits<M: TextMetrics + ?Sized>(
+    diagram: &Diagram,
+    metrics: &M,
+    layers: &[Vec<usize>],
+    sizes: &[(f32, f32)],
+    gaps: &mut [f32],
+    max_width: f32,
+) -> Option<Vec<f32>> {
+    let natural: f32 = layers
+        .iter()
+        .map(|layer| layer.iter().map(|&i| sizes[i].0).fold(0.0, f32::max))
+        .sum();
+    let available = max_width - 2.0 * MARGIN - gaps.iter().sum::<f32>();
+    if natural <= available {
+        return None;
+    }
+    // Keep at least 24 pixels for an elbow, an arrowhead and clearance.
+    let saving = RANK_GAP - 24.0;
+    let available = available + saving * gaps.len() as f32;
+    let count = layers.len() as f32;
+    if available < MIN_NODE_WIDTH * count {
+        return None;
+    }
+    for gap in gaps {
+        *gap -= saving;
+    }
+    let mut widths: Vec<_> = layers
+        .iter()
+        .map(|layer| {
+            layer
+                .iter()
+                .map(|&i| {
+                    let node = &diagram.nodes[i];
+                    let widest = node
+                        .label
+                        .split_whitespace()
+                        .flat_map(|word| word.split_inclusive('-'))
+                        .map(|part| text_advance(metrics, part))
+                        .fold(0.0, f32::max);
+                    widest + 2.0 * compact_padding(node.shape)
+                })
+                .fold(MIN_NODE_WIDTH, f32::max)
+        })
+        .collect();
+    let spare = available - widths.iter().sum::<f32>();
+    for width in &mut widths {
+        *width = if spare >= 0.0 {
+            *width + spare / count
+        } else {
+            available / count
+        };
+    }
+    Some(widths)
+}
+
 /// Greedy word wrap of `label` to `max_width` pixels.
 ///
 /// A word wider than the limit is hard-broken at char boundaries, so the
@@ -372,15 +549,21 @@ fn wrap_label<M: TextMetrics + ?Sized>(metrics: &M, label: &str, max_width: f32)
             current_width = 0.0;
         }
         if word_width > max_width && current.is_empty() {
-            // Hard break an over-long word.
-            for ch in word.chars() {
-                let advance = sanitized(metrics.advance(ch), 0.0);
-                if !current.is_empty() && current_width + advance > max_width {
+            // Break compounds at their hyphens before splitting a word.
+            for part in word.split_inclusive('-') {
+                if !current.is_empty() && current_width + text_advance(metrics, part) > max_width {
                     lines.push(std::mem::take(&mut current));
                     current_width = 0.0;
                 }
-                current.push(ch);
-                current_width += advance;
+                for ch in part.chars() {
+                    let advance = sanitized(metrics.advance(ch), 0.0);
+                    if !current.is_empty() && current_width + advance > max_width {
+                        lines.push(std::mem::take(&mut current));
+                        current_width = 0.0;
+                    }
+                    current.push(ch);
+                    current_width += advance;
+                }
             }
             continue;
         }
@@ -590,6 +773,29 @@ fn route(
     }
 }
 
+/// Place a split close to the source and a join close to the destination.
+/// A straight edge has no bend and already has the whole gap for its label.
+fn move_branch_turn(points: &mut [Point], vertical: bool, join: bool) {
+    let [start, first, second, end] = points else {
+        return;
+    };
+    let bend = |a: f32, b: f32| {
+        let step = (b - a).signum() * BRANCH_TURN;
+        if join {
+            b - step
+        } else {
+            a + step
+        }
+    };
+    if vertical {
+        first.y = bend(start.y, end.y);
+        second.y = first.y;
+    } else {
+        first.x = bend(start.x, end.x);
+        second.x = first.x;
+    }
+}
+
 /// Where an edge label sits: the midpoint of the longest segment, and whether
 /// that segment is horizontal.
 struct LabelAnchor {
@@ -710,6 +916,89 @@ mod tests {
         let first = layout_diagram(&diagram(source), &metrics, MAX_DIAGRAM_WIDTH);
         let second = layout_diagram(&diagram(source), &metrics, MAX_DIAGRAM_WIDTH);
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn wide_flowcharts_wrap_each_column_before_shrinking_the_text_cells() {
+        let fixture =
+            include_str!("../../../../test-fixtures/readme-showcase.md").replace("\r\n", "\n");
+        let body = fixture
+            .split_once("```mermaid\n")
+            .unwrap()
+            .1
+            .split_once("```")
+            .unwrap()
+            .0;
+        for direction in ["LR", "RL"] {
+            let graph = diagram(&body.replace("flowchart LR", &format!("flowchart {direction}")));
+            for metrics in [MockMetrics::monospace(), MockMetrics::proportional()] {
+                let layout = layout_diagram(&graph, &metrics, MAX_DIAGRAM_WIDTH);
+                assert!(layout.width <= MAX_DIAGRAM_WIDTH + 0.01);
+                for node in &layout.nodes {
+                    let actual = node
+                        .labels
+                        .iter()
+                        .map(|label| label.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let original = &graph.nodes[node.node].label;
+                    assert_eq!(&actual.replace("- ", "-"), original, "{direction} {node:?}");
+                    for label in &node.labels {
+                        assert!(text_advance(&metrics, &label.text) <= label.max_width);
+                        assert!(label.y >= node.rect.y);
+                        assert!(label.y + metrics.line_height() <= node.rect.bottom());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn branch_labels_fit_between_nodes_in_both_flow_axes() {
+        for direction in ["LR", "RL", "TD", "BT"] {
+            for links in [
+                "A -->|Rich| B\nA -->|ASCII| C\nA -->|Official| D",
+                "B -->|Rich| A\nC -->|ASCII| A\nD -->|Official| A",
+            ] {
+                let input = diagram(&format!("flowchart {direction}\n{links}"));
+                for metrics in [MockMetrics::monospace(), MockMetrics::proportional()] {
+                    let layout = layout_diagram(&input, &metrics, MAX_DIAGRAM_WIDTH);
+                    let mut seen = Vec::new();
+                    for edge in &layout.edges {
+                        let label = edge.label.as_ref().expect("room for the full label");
+                        assert_eq!(Some(&label.text), input.edges[edge.edge].label.as_ref());
+                        let rect = Rect::new(
+                            label.x,
+                            label.y,
+                            text_advance(&metrics, &label.text),
+                            metrics.line_height(),
+                        );
+                        let separate = |r: Rect| {
+                            r.x >= rect.right()
+                                || rect.x >= r.right()
+                                || r.y >= rect.bottom()
+                                || rect.y >= r.bottom()
+                        };
+                        assert!(
+                            rect.x >= 0.0
+                                && rect.y >= 0.0
+                                && rect.right() <= layout.width
+                                && rect.bottom() <= layout.height,
+                            "{direction} {label:?}"
+                        );
+                        assert!(
+                            layout.nodes.iter().all(|node| separate(node.rect)),
+                            "{direction} {label:?} intersects a node"
+                        );
+                        assert!(
+                            seen.iter().copied().all(separate),
+                            "{direction} {label:?} intersects an edge label"
+                        );
+                        seen.push(rect);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

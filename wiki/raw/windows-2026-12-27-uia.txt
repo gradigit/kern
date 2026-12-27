@@ -1,0 +1,18 @@
+Name=Kern document
+ControlType=UIA_CONTROLTYPE_ID(50030)
+IsKeyboardFocusable=BOOL(1)
+HasKeyboardFocus=BOOL(1)
+Value=**한글🙂** ReadOnly=BOOL(1)
+TextPattern2=OK Caret.Active=BOOL(1) Caret.Text= Caret.Offset=6
+DocumentText.len=8 "**한글🙂**"
+Document.Length=1
+Selection.Length=1
+Selection.Text=한글🙂
+Selection.Offset=2
+Selection.EndOffset=6
+Selection.Start.Cmp=1
+Selection.End.Cmp=1
+Clone.Compare=0
+Selection.Move(3)=3
+Selection.Moved.Text=*
+Probe=OK

@@ -1,13 +1,12 @@
 //! Settings and theme tests: config persistence, palette resolution and the
 //! metrics seam.
 //!
-//! Files go under `.swarm/scratch/KU-win-027/` inside the repo (never `/tmp`),
-//! one directory per test invocation so runs never share state.
+//! Tests use isolated directories in the Cargo target tree.
 
 mod common;
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
+use std::path::Path;
 
 use common::{app_with, key_with, markdown_document};
 use kern_core::rng::SplitMix64;
@@ -19,21 +18,7 @@ use kern_shell::{
 };
 use kern_view::{Caret, Composition, Key, MockMetrics, Modifiers, Selection, TextMetrics};
 
-/// Distinguishes scratch directories within one test process.
-static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);
-
-/// A fresh scratch directory under the unit's repo scratch root.
-fn scratch_dir(name: &str) -> PathBuf {
-    // kern-shell -> crates -> windows -> repo root.
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.swarm/scratch/KU-win-027");
-    let dir = root.join(format!(
-        "{name}-{}-{}",
-        std::process::id(),
-        NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("create scratch dir");
-    dir
-}
+use common::scratch_dir;
 
 /// The settings the last `SaveConfig` effect carried.
 fn saved_config(effects: &[Effect]) -> Option<&Config> {

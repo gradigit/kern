@@ -28,6 +28,7 @@
 //!   pass them on.
 
 use crate::command::{Command, Motion};
+use crate::InlineFormat;
 
 /// A platform-independent key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -146,6 +147,7 @@ pub fn keymap(event: KeyEvent) -> Option<Command> {
         Key::PageDown => motion(Motion::PageDown, extend),
         Key::Backspace => Command::Backspace,
         Key::Delete => Command::Delete,
+        Key::Enter if extend => Command::InsertPaste("\n".into()),
         Key::Enter => Command::Enter,
         Key::Tab if extend => Command::Outdent,
         Key::Tab => Command::Indent,
@@ -164,6 +166,10 @@ pub fn keymap(event: KeyEvent) -> Option<Command> {
 fn ctrl(key: Key, shift: bool) -> Option<Command> {
     Some(match key {
         Key::Char('a' | 'A') => Command::SelectAll,
+        Key::Char('b' | 'B') if !shift => Command::ToggleFormat(InlineFormat::Bold),
+        Key::Char('i' | 'I') if !shift => Command::ToggleFormat(InlineFormat::Italic),
+        Key::Char('x' | 'X') if shift => Command::ToggleFormat(InlineFormat::Strike),
+        Key::Char('e' | 'E') if !shift => Command::ToggleFormat(InlineFormat::Code),
         Key::Char('z' | 'Z') => {
             if shift {
                 Command::Redo

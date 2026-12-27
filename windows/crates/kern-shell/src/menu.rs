@@ -1,0 +1,123 @@
+//! Native menu entries dispatch through the same editor and modal key routing
+//! as the keyboard. The IDs are also used by the Windows GUI smoke test.
+
+use kern_view::{Key, KeyEvent, Modifiers};
+
+pub(crate) struct Item {
+    pub id: usize,
+    pub name: &'static str,
+    key: char,
+    shift: bool,
+}
+
+const fn ctrl(id: usize, name: &'static str, key: char) -> Item {
+    Item {
+        id,
+        name,
+        key,
+        shift: false,
+    }
+}
+
+const fn shifted(id: usize, name: &'static str, key: char) -> Item {
+    Item {
+        shift: true,
+        ..ctrl(id, name, key)
+    }
+}
+
+pub(crate) const MENUS: &[(&str, &[Item])] = &[
+    (
+        "&File",
+        &[
+            ctrl(101, "&New", 'n'),
+            ctrl(102, "&Open...", 'o'),
+            ctrl(103, "&Save", 's'),
+            shifted(104, "Save &As...", 's'),
+            ctrl(105, "Se&ttings...", ','),
+        ],
+    ),
+    (
+        "&Edit",
+        &[
+            ctrl(201, "&Undo", 'z'),
+            ctrl(202, "&Redo", 'y'),
+            ctrl(203, "Cu&t", 'x'),
+            ctrl(204, "&Copy", 'c'),
+            shifted(205, "Copy as &Markdown", 'c'),
+            ctrl(206, "&Paste", 'v'),
+            ctrl(207, "Select &All", 'a'),
+            ctrl(208, "&Find...", 'f'),
+            ctrl(209, "Rep&lace...", 'h'),
+        ],
+    ),
+    (
+        "F&ormat",
+        &[
+            ctrl(301, "&Bold", 'b'),
+            ctrl(302, "&Italic", 'i'),
+            shifted(303, "&Strikethrough", 'x'),
+            ctrl(304, "Inline &Code", 'e'),
+        ],
+    ),
+    ("&View", &[shifted(501, "Markdown &Source", 'm')]),
+    (
+        "&Go",
+        &[
+            ctrl(401, "&Quick Open...", 'p'),
+            shifted(402, "&Outline...", 'o'),
+            shifted(403, "Command &Palette...", 'p'),
+        ],
+    ),
+];
+
+impl Item {
+    pub fn label(&self) -> String {
+        let shift = if self.shift { "Shift+" } else { "" };
+        format!(
+            "{}\tCtrl+{shift}{}",
+            self.name,
+            self.key.to_ascii_uppercase()
+        )
+    }
+
+    fn event(&self) -> KeyEvent {
+        KeyEvent::new(Key::Char(self.key)).with(if self.shift {
+            Modifiers::CTRL_SHIFT
+        } else {
+            Modifiers::CTRL
+        })
+    }
+}
+
+pub(crate) fn shortcut(id: usize) -> Option<KeyEvent> {
+    MENUS
+        .iter()
+        .flat_map(|(_, items)| *items)
+        .find(|item| item.id == id)
+        .map(Item::event)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn each_menu_entry_dispatches_one_real_shortcut() {
+        let mut seen = HashSet::new();
+        for (_, items) in MENUS {
+            for item in *items {
+                assert!(seen.insert(item.id));
+                let key = shortcut(item.id).unwrap();
+                assert_ne!(
+                    crate::shell_shortcut(key).is_some(),
+                    kern_view::keymap(key).is_some(),
+                    "{}",
+                    item.label()
+                );
+            }
+        }
+        assert!(shortcut(0).is_none());
+    }
+}

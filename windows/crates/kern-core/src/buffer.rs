@@ -251,8 +251,8 @@ impl TextBuffer {
     /// Content of `line`, excluding its line break (and a trailing `\r` for
     /// CRLF), or `None` if out of range.
     pub fn line(&self, line: usize) -> Option<String> {
-        let range = self.line_range(line)?;
-        Some(self.slice(range))
+        let mut text = String::new();
+        self.line_into(line, &mut text).then_some(text)
     }
 
     /// Write the content of `line` (same bytes as [`line`](Self::line)) into
@@ -262,15 +262,21 @@ impl TextBuffer {
     /// one scratch `String` so scanning a document allocates no per-line
     /// text.
     pub fn line_into(&self, line: usize, out: &mut String) -> bool {
-        let Some(range) = self.line_range(line) else {
+        // Read the rope's line directly. Computing a character range first
+        // would traverse the tree again for the trailing CR and the slice.
+        let Some(slice) = self.rope.get_line(line) else {
             return false;
         };
         out.clear();
-        if range.start >= range.end {
-            return true;
-        }
-        for chunk in self.rope.slice(range).chunks() {
+        out.reserve(slice.len_bytes());
+        for chunk in slice.chunks() {
             out.push_str(chunk);
+        }
+        if out.ends_with('\n') {
+            out.pop();
+        }
+        if out.ends_with('\r') {
+            out.pop();
         }
         true
     }
@@ -640,6 +646,28 @@ mod tests {
             let _ = buffer.line(line);
             let _ = buffer.line_range(line);
             let _ = buffer.line_to_char(line);
+        }
+    }
+
+    #[test]
+    fn direct_line_reads_agree_with_ranges_across_chunks_and_edits() {
+        let mut buffer = TextBuffer::from_text(&format!(
+            "{}\r\n\n{}\n\r\nlast\r",
+            "🙂한".repeat(350),
+            "a\rb".repeat(1100)
+        ));
+        let mut out = String::from("old scratch");
+        for edit in ["", "\n🙂", "\r\n", "\r\r\n"] {
+            buffer.insert(512, edit);
+            for n in 0..buffer.len_lines() {
+                let expected = buffer.slice(buffer.line_range(n).unwrap());
+                assert!(buffer.line_into(n, &mut out));
+                assert_eq!(out, expected);
+                assert_eq!(buffer.line(n).unwrap(), expected);
+            }
+            let saved = out.clone();
+            assert!(!buffer.line_into(buffer.len_lines(), &mut out));
+            assert_eq!(out, saved);
         }
     }
 

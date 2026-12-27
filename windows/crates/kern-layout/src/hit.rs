@@ -15,13 +15,33 @@ use crate::layout::{AtomCache, Layout, LineBox, CARET_WIDTH};
 use crate::metrics::{ShapeStyle, TextMetrics};
 use crate::stops::LineStops;
 
+/// Rich document line boxes include paragraph spacing. Keep the caret on
+/// the actual text, also when drawing the IME candidate window near it.
+pub(crate) fn text_caret<M: TextMetrics>(
+    line: &LineBox,
+    x: f32,
+    metrics: &M,
+    style: ShapeStyle,
+) -> Rect {
+    let (y, height) = if metrics.document_layout() {
+        let scale = style.scale();
+        let top = (line.baseline - metrics.ascent() * scale).clamp(0.0, line.height);
+        (
+            line.y + top,
+            (metrics.line_height() * scale).min(line.height - top),
+        )
+    } else {
+        (line.y, line.height)
+    };
+    Rect::new(line.x + x, y, CARET_WIDTH, height)
+}
+
 impl<M: TextMetrics> Layout<M> {
     /// Caret rectangle for source `source` (Before affinity).
     ///
     /// `source` is clamped to the document's block span; an offset in a gap
     /// between blocks clamps to the end of the previous block. The rectangle
-    /// is one caret width wide at the caret's x, on the owning line's top with
-    /// that line's height.
+    /// spans the text height at the caret's x, excluding paragraph spacing.
     pub fn caret_rect(&self, source: usize) -> Option<Rect> {
         self.caret_rect_with(source, Affinity::Before)
     }
@@ -58,7 +78,7 @@ impl<M: TextMetrics> Layout<M> {
             data.base,
         )?;
         let x = stops.x_at_with(display, affinity);
-        Some(Rect::new(line.x + x, line.y, CARET_WIDTH, line.height))
+        Some(text_caret(line, x, &self.metrics, data.base))
     }
 
     /// Source offset of the caret nearest to `point` (Before affinity).

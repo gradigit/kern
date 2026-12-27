@@ -273,3 +273,161 @@ fn a_gap_caret_acts_on_the_line_it_is_painted_on() {
     code.apply(Command::Enter);
     assert_eq!(code.text(), "```\nx\n```\n\n\npara\n");
 }
+
+#[test]
+fn inline_formatting_preserves_direction_unicode_and_history() {
+    use kern_view::InlineFormat::*;
+    for (format, marker) in [(Bold, "**"), (Italic, "*"), (Strike, "~~"), (Code, "`")] {
+        for backwards in [false, true] {
+            let mut editor = state("a 한🙂 b");
+            let start = Caret::before(2);
+            let end = Caret::before(2 + "한🙂".len());
+            if backwards {
+                editor.set_selection_ends(end, start);
+            } else {
+                editor.set_selection_ends(start, end);
+            }
+            let initial = editor.selection();
+            editor.apply(Command::ToggleFormat(format));
+            assert_eq!(editor.text(), format!("a {marker}한🙂{marker} b"));
+            assert_eq!(editor.selected_source(), "한🙂");
+            let formatted = editor.selection();
+            assert_eq!(formatted.head.offset < formatted.anchor.offset, backwards);
+            editor.apply(Command::Undo);
+            assert_eq!(editor.text(), "a 한🙂 b");
+            assert_eq!(editor.selection(), initial);
+            editor.apply(Command::Redo);
+            assert_eq!(editor.selection(), formatted);
+            editor.apply(Command::ToggleFormat(format));
+            assert_eq!(editor.text(), "a 한🙂 b");
+            assert_valid(&editor);
+        }
+    }
+}
+
+#[test]
+fn formatting_at_the_caret_and_literal_backticks_round_trip() {
+    use kern_view::InlineFormat::*;
+    let mut editor = state("");
+    editor.apply(Command::ToggleFormat(Bold));
+    assert_eq!(editor.caret().offset, 2);
+    editor.apply(Command::Insert("hello".into()));
+    assert_eq!(editor.text(), "**hello**");
+    editor.apply(Command::ToggleFormat(Bold));
+    assert_eq!(editor.text(), "hello");
+    assert_eq!(editor.caret().offset, 5);
+
+    let mut editor = state("`x`");
+    editor.apply(Command::SelectAll);
+    editor.apply(Command::ToggleFormat(Code));
+    assert_eq!(editor.text(), "x");
+    let mut editor = state("x`y`");
+    editor.apply(Command::SelectAll);
+    editor.apply(Command::ToggleFormat(Code));
+    assert_eq!(editor.text(), "`` x`y` ``");
+    editor.apply(Command::ToggleFormat(Code));
+    assert_eq!(editor.text(), "x`y`");
+}
+
+#[test]
+fn enter_continues_real_list_and_quote_prefixes_without_copying_checked_state() {
+    for (source, expected) in [
+        ("- alpha", "- alpha\n- "),
+        ("+ [x] 한글🙂", "+ [x] 한글🙂\n+ [ ] "),
+        ("* [X] done", "* [X] done\n* [ ] "),
+        ("09) plan", "09) plan\n10) "),
+        ("2. [X] check", "2. [X] check\n3. [ ] "),
+        ("> quote", "> quote\n> "),
+        ("> > deep", "> > deep\n> > "),
+        ("> - [x] done", "> - [x] done\n> - [ ] "),
+        ("- parent\n  + nested", "- parent\n  + nested\n  + "),
+        ("- - nested", "- - nested\n  - "),
+        ("- ", ""),
+        ("- [ ] ", ""),
+        ("> - [ ] ", "> "),
+        ("> ", ""),
+        ("- item\n- ", "- item\n"),
+        ("plain - text", "plain - text\n\n"),
+        ("1.2 decimal", "1.2 decimal\n\n"),
+        ("---", "---\n\n"),
+        ("    - code", "    - code\n"),
+        ("~~~\n- [x] code", "~~~\n- [x] code\n"),
+    ] {
+        let mut editor = state(source);
+        editor.apply(Command::Move(Motion::DocumentEnd));
+        let before = editor.selection();
+        editor.apply(Command::Enter);
+        assert_eq!(editor.text(), expected, "{source:?}");
+        assert_eq!(editor.caret().offset, expected.len(), "{source:?}");
+        assert_valid(&editor);
+        editor.apply(Command::Undo);
+        assert_eq!(editor.text(), source);
+        assert_eq!(editor.selection(), before);
+        editor.apply(Command::Redo);
+        assert_eq!(editor.text(), expected);
+        assert_valid(&editor);
+    }
+}
+
+#[test]
+fn enter_splits_the_item_body_and_can_exit_the_new_empty_marker() {
+    let mut editor = state("1. beforeafter");
+    editor.set_caret(Caret::before("1. before".len()));
+    editor.apply(Command::Enter);
+    assert_eq!(editor.text(), "1. before\n2. after");
+    assert_eq!(editor.caret().offset, "1. before\n2. ".len());
+    editor.apply(Command::Move(Motion::DocumentEnd));
+    editor.apply(Command::Enter);
+    assert_eq!(editor.text(), "1. before\n2. after\n3. ");
+    editor.apply(Command::Enter);
+    assert_eq!(editor.text(), "1. before\n2. after\n");
+}
+
+#[test]
+fn indent_respects_selected_lines_unicode_endpoints_and_history() {
+    let source = "intro\n한글\r\n🙂ab\nend";
+    for reverse in [true, false] {
+        let mut editor = state(source);
+        let start = Caret::before("intro\n".len());
+        let end = Caret::after(source.find("end").unwrap());
+        editor.set_selection(if reverse {
+            Selection::new(end, start)
+        } else {
+            Selection::new(start, end)
+        });
+        let before = editor.selection();
+        editor.apply(Command::Indent);
+        assert_eq!(editor.text(), "intro\n    한글\r\n    🙂ab\nend");
+        assert_eq!(editor.selection().range(), start.offset + 4..end.offset + 8);
+        assert_eq!(
+            editor.selection().anchor.offset > editor.selection().head.offset,
+            reverse
+        );
+        assert_valid(&editor);
+        let indented = editor.selection();
+        editor.apply(Command::Undo);
+        assert_eq!(editor.text(), source);
+        assert_eq!(editor.selection(), before);
+        editor.apply(Command::Redo);
+        assert_eq!(editor.selection(), indented);
+        editor.apply(Command::Outdent);
+        assert_eq!(editor.text(), source);
+        assert_eq!(editor.selection(), before);
+        assert_valid(&editor);
+    }
+    let mut editor = state("\tfirst\n  second\nthird");
+    editor.apply(Command::SelectAll);
+    editor.apply(Command::Outdent);
+    assert_eq!(editor.text(), "first\nsecond\nthird");
+    assert_eq!(editor.selection().range(), 0..editor.byte_len());
+}
+
+#[test]
+fn arbitrary_source_bytes_cannot_be_toggled_as_tasks() {
+    let mut editor = state("not [x] a task\n\n- [ ] real\n");
+    let original = editor.text();
+    for offset in [0, 5, original.find("[ ]").unwrap(), usize::MAX] {
+        editor.apply(Command::ToggleTask(offset));
+        assert_eq!(editor.text(), original);
+    }
+}

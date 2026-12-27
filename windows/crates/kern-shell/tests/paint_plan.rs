@@ -163,7 +163,7 @@ fn math_paints_normalized_text_with_the_math_style() {
 
     // The caret starts on the last line, so the formula's line stays
     // unrevealed and renders normalized.
-    let text = "before $\\frac{a}{b}$ after\n\nsecond line\n";
+    let text = "before *a/b* $\\frac{a}{b}$ after\n\nsecond line\n";
     let mut app = app_with(text, 800.0, 300.0);
     let end = app.state().byte_len();
     app.state_mut()
@@ -184,6 +184,21 @@ fn math_paints_normalized_text_with_the_math_style() {
         .expect("an inline math run");
     assert!(math.text.contains("a/b"), "{math:?}");
     assert!(math.shape.italic, "math shapes italic: {:?}", math.shape);
+    assert!(math.shape.math);
+    assert!(plan
+        .lines
+        .iter()
+        .flat_map(|line| &line.runs)
+        .filter(|run| !matches!(run.style, Style::Math { .. }))
+        .all(|run| !run.shape.math));
+    app.state_mut()
+        .set_selection(Selection::caret(Caret::before(text.find("frac").unwrap())));
+    let source = app.paint_plan();
+    assert!(source
+        .lines
+        .iter()
+        .flat_map(|line| &line.runs)
+        .all(|run| !run.shape.math));
 
     // Block math: the `$$` fences are hidden and the formula paints with the
     // display flag.
@@ -203,9 +218,35 @@ fn math_paints_normalized_text_with_the_math_style() {
         plan.lines
             .iter()
             .flat_map(|line| &line.runs)
-            .any(|run| matches!(run.style, Style::Math { display: true })),
+            .any(|run| run.shape.math && matches!(run.style, Style::Math { display: true })),
         "the block formula carries the display math style"
     );
+}
+
+#[test]
+fn math_segments_rebase_after_unicode_edits_to_an_earlier_block() {
+    let mut app = app_with(
+        "intro\n\ninline $\\frac{a}{b}$\n\n$$\n\\sqrt{x}\n$$",
+        550.0,
+        350.0,
+    );
+    for prefix in ["", "한글🙂 ", "longer **markdown**\n\n"] {
+        app.handle(kern_shell::Event::Text(prefix.into()));
+        let plan = app.paint_plan();
+        let formulas: Vec<_> = plan
+            .lines
+            .iter()
+            .flat_map(|l| &l.runs)
+            .filter_map(|r| {
+                if let Style::Math { display } = r.style {
+                    Some((display, r.text.trim()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(formulas, [(false, "a/b"), (true, "√x")]);
+    }
 }
 
 #[test]
@@ -470,6 +511,46 @@ fn mermaid_paints_as_one_diagram_widget() {
         assert!(node.rect.y >= diagram.rect.y - 0.01);
         assert!(node.rect.x + node.rect.width <= diagram.rect.x + diagram.rect.width + 0.01);
         assert!(node.rect.y + node.rect.height <= diagram.rect.y + diagram.rect.height + 0.01);
+    }
+}
+
+#[test]
+fn mermaid_long_labels_are_clipped_to_their_own_space() {
+    use kern_view::{MockMetrics, TextMetrics};
+    let line_height = MockMetrics::monospace().line_height();
+    for direction in ["TD", "BT", "LR", "RL"] {
+        let text = format!(
+            "before\n\n```mermaid\nflowchart {direction}\n A -->|{}| B\n A -->|ok| C\n```\n",
+            "large ".repeat(28)
+        );
+        let plan = app_with(&text, 800.0, 500.0).paint_plan();
+        let diagram = plan
+            .lines
+            .iter()
+            .flat_map(|line| &line.diagrams)
+            .next()
+            .unwrap();
+        let labels: Vec<_> = diagram.labels.iter().filter(|label| label.edge).collect();
+        assert_eq!(labels.len(), 2, "{direction}");
+        assert!(labels[0].text.ends_with('…'));
+        assert_eq!(labels[1].text, "ok");
+        for label in &diagram.labels {
+            let bounds = Rect::new(label.x, label.y, label.width, line_height);
+            assert!(bounds.x >= diagram.rect.x && bounds.right() <= diagram.rect.right());
+            assert!(bounds.y >= diagram.rect.y && bounds.bottom() <= diagram.rect.bottom());
+            if label.edge {
+                for node in &diagram.nodes {
+                    let rect = node.rect;
+                    assert!(
+                        bounds.right() <= rect.x
+                            || bounds.x >= rect.right()
+                            || bounds.bottom() <= rect.y
+                            || bounds.y >= rect.bottom(),
+                        "{direction} {label:?} intersects {rect:?}"
+                    );
+                }
+            }
+        }
     }
 }
 

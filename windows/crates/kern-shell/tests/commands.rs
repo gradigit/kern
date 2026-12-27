@@ -61,6 +61,7 @@ fn action_of(id: &str) -> Option<Action> {
         "edit.replace" => Action::Replace,
         "app.quick-open" => Action::QuickOpen,
         "app.outline" => Action::Outline,
+        "view.source" => Action::ToggleSource,
         "app.settings" => Action::Settings,
         "app.clear-recents" => Action::ClearRecents,
         "app.close-picker" => Action::ClosePicker,
@@ -186,6 +187,7 @@ fn shortcut_details_agree_with_the_key_table() {
         (Action::Replace, ShellAction::Replace),
         (Action::QuickOpen, ShellAction::QuickOpen),
         (Action::Outline, ShellAction::Outline),
+        (Action::ToggleSource, ShellAction::ToggleSource),
         (Action::Settings, ShellAction::Settings),
     ];
     for (action, shell) in pairs {
@@ -340,6 +342,7 @@ fn query_for(action: Action) -> &'static str {
         Action::Replace => "replace",
         Action::QuickOpen => "quick open",
         Action::Outline => "outline",
+        Action::ToggleSource => "markdown source",
         Action::Settings => "settings",
         Action::ClearRecents => "clear",
         Action::ClosePicker => "close",
@@ -408,6 +411,7 @@ fn every_action_dispatches_to_its_entry_point() {
             Action::Replace => assert!(app.find().is_some_and(|find| find.replace_visible())),
             Action::QuickOpen => assert!(app.quick_open().is_some(), "the files page opened"),
             Action::Outline => assert!(app.outline().is_some(), "the outline page opened"),
+            Action::ToggleSource => assert!(app.state().index().is_source()),
             Action::Settings => assert!(app.settings_open(), "the sheet opened"),
             Action::ClearRecents => {
                 assert!(app.config().recent_files.is_empty());
@@ -936,6 +940,9 @@ fn seeded_randomized_palette_events_keep_invariants() {
                     ),
                     Action::QuickOpen => assert!(app.quick_open().is_some(), "{context}"),
                     Action::Outline => assert!(app.outline().is_some(), "{context}"),
+                    Action::ToggleSource => {
+                        assert!(effects.contains(&Effect::Repaint), "{context}")
+                    }
                     Action::Settings => assert!(app.settings_open(), "{context}"),
                     Action::Quit => assert!(
                         effects

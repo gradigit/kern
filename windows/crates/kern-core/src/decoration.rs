@@ -110,6 +110,9 @@ use crate::buffer::TextBuffer;
 use crate::cache::InlineCache;
 use crate::inline::{parse_inline_tree_with, InlineKind, InlineNode, InlineParse, LinkTarget};
 
+mod tasks;
+pub use tasks::{apply_document_tasks, document_task_prefix};
+
 /// Bit set of inline styles that apply to one text piece.
 ///
 /// One bit per style-producing construct; [`StyleSet::MARKER`] marks revealed
@@ -1027,6 +1030,24 @@ fn definition_line_range(buffer: &TextBuffer, span: &Range<usize>) -> Range<usiz
         .line_to_char(line + 1)
         .unwrap_or_else(|| buffer.len_chars());
     span.start..buffer.char_to_byte(end)
+}
+
+/// Marker spans in one physical line, in byte offsets relative to that line.
+/// Editing uses the same prefix rules as decoration, even while the caret
+/// reveals the syntax as ordinary text.
+pub fn container_markers(
+    content: &str,
+    containers: &[Container],
+) -> Vec<(Range<usize>, BlockMarkerRole)> {
+    let mut claims = Vec::new();
+    container_prefix_claims(content, 0, containers, 0, &mut claims);
+    claims
+        .into_iter()
+        .filter_map(|claim| match claim.role {
+            ClaimRole::Marker(role) => Some((claim.range, role)),
+            ClaimRole::TablePipe => None,
+        })
+        .collect()
 }
 
 /// Claim the open-container prefix of one line; returns where content starts.

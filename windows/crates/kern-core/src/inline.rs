@@ -421,6 +421,9 @@ pub fn parse_inline_tree_with(
     block_index: usize,
     definitions: &DefinitionMap,
 ) -> InlineParse {
+    if index.is_source() {
+        return InlineParse::default();
+    }
     let Some(block) = index.blocks().get(block_index) else {
         return InlineParse::default();
     };
@@ -514,6 +517,9 @@ pub fn parse_inlines_with(
     block_index: usize,
     definitions: &DefinitionMap,
 ) -> Vec<InlineSpan> {
+    if index.is_source() {
+        return Vec::new();
+    }
     let Some(block) = index.blocks().get(block_index) else {
         return Vec::new();
     };

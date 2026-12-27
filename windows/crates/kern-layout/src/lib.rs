@@ -54,6 +54,7 @@ mod hit;
 mod layout;
 mod mermaid;
 mod metrics;
+mod table;
 // Test-support replay of shaped metrics: compiled for this crate's own tests
 // and (through the `testkit` feature) for test harnesses of consumers; never
 // part of a default library build.

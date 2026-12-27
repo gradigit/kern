@@ -600,7 +600,7 @@ fn oracle_stops(
                 pen += text.chars().map(|ch| metrics.advance(ch)).sum::<f32>();
                 out.push((end, pen));
             }
-            kern_core::DisplayKind::Hidden | kern_core::DisplayKind::LineBreak => {}
+            kern_core::DisplayKind::Hidden(_) | kern_core::DisplayKind::LineBreak => {}
         }
     }
     out

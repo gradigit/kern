@@ -3,6 +3,9 @@
 #![allow(dead_code)]
 
 use std::path::PathBuf;
+use std::sync::OnceLock;
+
+mod dirs;
 
 use kern_shell::{App, Effect, Event};
 use kern_view::{Key, KeyEvent, MockMetrics, Modifiers};
@@ -42,17 +45,15 @@ pub fn repaints(effects: &[Effect]) -> bool {
     effects.contains(&Effect::Repaint)
 }
 
-/// A path in cargo's target tmp directory (inside the repo, never `/tmp`).
+/// Related files have a common parent for the lifetime of this test binary.
 pub fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::var_os("CARGO_TARGET_TMPDIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("target")
-                .join("tmp")
-        });
-    std::fs::create_dir_all(&dir).expect("create target tmp dir");
-    dir.join(name)
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    ROOT.get_or_init(|| scratch_dir("fixtures")).join(name)
+}
+
+/// A separate directory for tests that need more than a shared parent.
+pub fn scratch_dir(name: &str) -> PathBuf {
+    dirs::scratch_dir(name)
 }
 
 /// `count` numbered plain-text lines separated by single newlines (no blank

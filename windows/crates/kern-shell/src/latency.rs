@@ -372,15 +372,7 @@ mod tests {
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::var_os("CARGO_TARGET_TMPDIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("target")
-                    .join("tmp")
-            });
-        std::fs::create_dir_all(&dir).expect("create scratch dir");
-        dir.join(name)
+        crate::test_dirs::scratch_dir("latency").join(name)
     }
 
     fn read(path: &Path) -> String {
@@ -409,7 +401,6 @@ mod tests {
     #[test]
     fn open_writes_the_header_columns_and_nesting_note() {
         let path = scratch("latency-open.csv");
-        let _ = std::fs::remove_file(&path);
         let log = LatencyLog::open(&path).expect("open");
         assert_eq!(log.path(), path);
         assert_eq!(log.cap(), DEFAULT_SIZE_CAP);
@@ -424,7 +415,6 @@ mod tests {
     #[test]
     fn reopen_appends_without_a_second_header_and_continues_the_timeline() {
         let path = scratch("latency-reopen.csv");
-        let _ = std::fs::remove_file(&path);
         let first = LatencyLog::open(&path).expect("open");
         assert!(first.record("key", Phase::Event, Duration::from_micros(7)));
         drop(first);
@@ -469,7 +459,6 @@ mod tests {
     #[test]
     fn rows_are_exactly_four_fields_with_monotonic_timestamps() {
         let path = scratch("latency-format.csv");
-        let _ = std::fs::remove_file(&path);
         let log = LatencyLog::open(&path).expect("open");
         for (index, phase) in Phase::ALL.into_iter().enumerate() {
             assert!(log.record("probe", phase, Duration::from_micros(index as u64)));
@@ -496,7 +485,6 @@ mod tests {
     #[test]
     fn event_names_cannot_break_the_csv() {
         let path = scratch("latency-csv.csv");
-        let _ = std::fs::remove_file(&path);
         let log = LatencyLog::open(&path).expect("open");
         assert!(log.record("a,b\nc\rd", Phase::Edit, Duration::from_micros(3)));
         let text = read(&path);
@@ -509,7 +497,6 @@ mod tests {
     #[test]
     fn the_cap_is_a_hard_bound_with_one_marker() {
         let path = scratch("latency-cap.csv");
-        let _ = std::fs::remove_file(&path);
         let log = LatencyLog::open_with_cap(&path, header_len() + 40).expect("open");
         let cap = log.cap();
         let mut written = 0;
@@ -532,7 +519,6 @@ mod tests {
     #[test]
     fn a_cap_below_the_header_still_keeps_the_header_and_drops_rows() {
         let path = scratch("latency-tiny.csv");
-        let _ = std::fs::remove_file(&path);
         let log = LatencyLog::open_with_cap(&path, 10).expect("open");
         assert!(
             log.cap() >= header_len(),
@@ -588,7 +574,6 @@ mod tests {
             assert!(setup.error.is_none());
         }
         let path = scratch("latency-setup.csv");
-        let _ = std::fs::remove_file(&path);
         let setup = setup(Some(path.as_os_str()));
         assert!(setup.log.is_some());
         assert!(setup.error.is_none());

@@ -1,20 +1,22 @@
 //! GDI text metrics and painting: the frame renderer, with a hook for a
 //! shaping backend's text.
 //!
-//! One monospace font family (Consolas, scaled by the window DPI) backs both
+//! The same DPI-scaled font family backs both
 //! measurement ([`GdiMetrics`] implements [`TextMetrics`]) and drawing
 //! ([`GdiPainter`] consumes a [`PaintPlan`]). The family owns one `HFONT` per
 //! style variant (regular, bold, italic, bold-italic) and a private memory DC
 //! with the regular one selected for measurement; painting selects the same
 //! `HFONT`s into the paint DC the host provides, so a run is measured and
-//! drawn with one font object per variant. Measurement is regular-only (the
-//! [`TextMetrics`] seam carries no style): the variants are assumed
-//! cell-compatible in the monospace family until a Windows probe says
-//! otherwise.
+//! drawn with one font object per variant. Heading sizes each use a lazily
+//! created family shared by measurement and paint. Ordinary text uses
+//! Consolas. Formulas use a proportional face with subscript coverage and
+//! are measured as a whole with their actual weight and slant.
 //!
 //! Everything here is Win32 glue: the layout, wrapping and paint plan it
 //! draws are decided by the platform-neutral layers and tested there.
 
+use kern_layout::{Cluster, ShapeStyle, ShapedRun};
+use std::cell::OnceCell;
 use std::rc::Rc;
 
 use kern_core::WidgetKind;
@@ -26,9 +28,9 @@ use windows_sys::Win32::Graphics::Gdi::{
     GetDC, GetTextExtentPoint32W, GetTextMetricsW, IntersectClipRect, LineTo, MoveToEx, Polygon,
     Rectangle, ReleaseDC, RestoreDC, RoundRect, SaveDC, SelectObject, SetBkMode, SetBrushOrgEx,
     SetStretchBltMode, SetTextColor, StretchDIBits, TextOutW, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    CLEARTYPE_QUALITY, DEFAULT_CHARSET, DIB_RGB_COLORS, FF_MODERN, FW_BOLD, FW_NORMAL, HALFTONE,
-    HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, PS_DOT, PS_SOLID, SRCCOPY, TEXTMETRICW, TMPF_FIXED_PITCH,
-    TRANSPARENT,
+    CLEARTYPE_QUALITY, DEFAULT_CHARSET, DIB_RGB_COLORS, FF_MODERN, FF_ROMAN, FW_BOLD, FW_NORMAL,
+    HALFTONE, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, PS_DOT, PS_SOLID, SRCCOPY, TEXTMETRICW,
+    TMPF_FIXED_PITCH, TRANSPARENT,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 
@@ -36,10 +38,13 @@ use crate::app::FindField;
 use crate::config::{Config, DEFAULT_FONT_SIZE};
 use crate::metrics::ConfigMetrics;
 use crate::paint::{
-    baseline_top, guarded_height, scale_for_dpi, Color, DiagramPaint, DiagramShape, ImagePaint,
-    LinePaint, PaintPlan, Painter, Style, OVERLAY_TEXT_MARGIN,
+    baseline_top, guarded_height, scale_for_dpi, BlockPaint, Color, DiagramPaint, DiagramShape,
+    ImagePaint, LinePaint, PaintPlan, Painter, Style, OVERLAY_TEXT_MARGIN,
 };
 use crate::theme::Palette;
+
+const TEXT_FACE: &str = "Consolas";
+const FORMULA_FACE: &str = "Times New Roman";
 
 /// One font variant a run style can select.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +71,15 @@ impl Variant {
             Variant::Bold => 1,
             Variant::Italic => 2,
             Variant::BoldItalic => 3,
+        }
+    }
+
+    fn for_run(shape: ShapeStyle, style: Style) -> Self {
+        match (shape.bold, shape.italic) {
+            (true, true) => Self::BoldItalic,
+            (true, false) => Self::Bold,
+            (false, true) => Self::Italic,
+            (false, false) => Self::from_style(style),
         }
     }
 
@@ -99,6 +113,8 @@ struct FontInner {
     dc: HDC,
     previous: HGDIOBJ,
     variants: [HFONT; 4],
+    headings: [OnceCell<Option<Rc<FontInner>>>; 4],
+    formula: OnceCell<Option<Rc<FontInner>>>,
     /// `TEXTMETRICW` of each variant, measured once at creation (indexed by
     /// [`Variant::index`]).
     text_metrics: [TEXTMETRICW; 4],
@@ -134,6 +150,38 @@ impl Drop for FontInner {
 }
 
 impl FontInner {
+    fn for_shape(self: &Rc<Self>, style: ShapeStyle) -> &Rc<Self> {
+        let scaled = self.for_heading(style);
+        if !style.math {
+            return scaled;
+        }
+        scaled
+            .formula
+            .get_or_init(|| {
+                // SAFETY: this family owns its own DC and all font handles.
+                unsafe { Self::create(scaled.dpi, scaled.font_size, FORMULA_FACE) }.map(Rc::new)
+            })
+            .as_ref()
+            .unwrap_or(scaled)
+    }
+
+    fn for_heading(self: &Rc<Self>, style: ShapeStyle) -> &Rc<Self> {
+        let Some(level) = style.heading.checked_sub(1) else {
+            return self;
+        };
+        let Some(family) = self.headings.get(level as usize) else {
+            return self;
+        };
+        family
+            .get_or_init(|| {
+                // SAFETY: the new family owns its own DC and font handles.
+                unsafe { Self::create(self.dpi, self.font_size * style.scale(), TEXT_FACE) }
+                    .map(Rc::new)
+            })
+            .as_ref()
+            .unwrap_or(self)
+    }
+
     /// Create the family at `font_size` logical pixels for `dpi`.
     ///
     /// The screen DC only supplies a device for the memory DC: the fonts
@@ -144,7 +192,7 @@ impl FontInner {
     ///
     /// Calls GDI. Every object created is owned by the result or deleted
     /// before returning `None`.
-    unsafe fn create(dpi: u32, font_size: f32) -> Option<Self> {
+    unsafe fn create(dpi: u32, font_size: f32, face: &str) -> Option<Self> {
         // SAFETY: the caller accepts GDI calls; handles are checked and the
         // screen DC is released on every path.
         unsafe {
@@ -167,7 +215,7 @@ impl FontInner {
                     Variant::Italic => (FW_NORMAL as i32, 1),
                     Variant::BoldItalic => (FW_BOLD as i32, 1),
                 };
-                let font = create_font(height, weight, italic);
+                let font = create_font(face, height, weight, italic);
                 if font.is_null() {
                     for font in variants {
                         if !font.is_null() {
@@ -202,6 +250,8 @@ impl FontInner {
                 dc,
                 previous,
                 variants,
+                headings: Default::default(),
+                formula: OnceCell::new(),
                 text_metrics,
                 dpi,
                 font_size,
@@ -211,6 +261,7 @@ impl FontInner {
 }
 
 /// The monospace font family and the memory DC it is measured on.
+#[derive(Clone)]
 pub struct GdiFont {
     inner: Rc<FontInner>,
 }
@@ -237,11 +288,7 @@ impl GdiFont {
     ///
     /// `window` must be a live window handle.
     pub unsafe fn new_at(window: HWND, font_size: f32) -> Option<Self> {
-        let dpi = unsafe { GetDpiForWindow(window) }.max(96);
-        // SAFETY: GDI object creation; the result owns every object.
-        unsafe { FontInner::create(dpi, font_size) }.map(|inner| Self {
-            inner: Rc::new(inner),
-        })
+        Self::new_for_dpi(unsafe { GetDpiForWindow(window) }, font_size)
     }
 
     /// The metrics measured with this font.
@@ -264,12 +311,11 @@ impl GdiFont {
         self.inner.font_size
     }
 
-    /// The font family for `dpi` without a window: tests that measure with
-    /// the real GDI fonts but have no window to ask for its DPI.
-    #[cfg(test)]
+    /// Use the scale delivered by WM_DPICHANGED without re-querying the
+    /// window while it is still moving between monitors.
     pub(crate) fn new_for_dpi(dpi: u32, font_size: f32) -> Option<Self> {
         // SAFETY: GDI object creation; the result owns every object.
-        unsafe { FontInner::create(dpi.max(96), font_size) }.map(|inner| Self {
+        unsafe { FontInner::create(dpi.max(96), font_size, TEXT_FACE) }.map(|inner| Self {
             inner: Rc::new(inner),
         })
     }
@@ -292,8 +338,13 @@ impl GdiFont {
 /// # Safety
 ///
 /// Calls GDI; no Rust-side preconditions.
-unsafe fn create_font(height: i32, weight: i32, italic: u32) -> HFONT {
-    let face = wide("Consolas");
+unsafe fn create_font(face: &str, height: i32, weight: i32, italic: u32) -> HFONT {
+    let family = if face == FORMULA_FACE {
+        FF_ROMAN
+    } else {
+        FF_MODERN
+    };
+    let face = wide(face);
     // SAFETY: `face` is a valid NUL-terminated wide string for the call.
     unsafe {
         CreateFontW(
@@ -309,7 +360,7 @@ unsafe fn create_font(height: i32, weight: i32, italic: u32) -> HFONT {
             0,
             0,
             u32::from(CLEARTYPE_QUALITY),
-            u32::from(FF_MODERN),
+            u32::from(family),
             face.as_ptr(),
         )
     }
@@ -363,8 +414,29 @@ impl GdiMetrics {
     /// re-measure through the metrics seam.
     pub fn with_font_size(&self, font_size: f32) -> Option<Self> {
         // SAFETY: GDI object creation; FontInner owns or deletes everything.
-        let inner = unsafe { FontInner::create(self.font.dpi, font_size) }?;
+        let inner = unsafe { FontInner::create(self.font.dpi, font_size, TEXT_FACE) }?;
         Some(Self::from_inner(Rc::new(inner)))
+    }
+
+    /// A formula is one atom. Measure it with the same HFONT that will be
+    /// used by TextOutW, including the scaled variant inside a heading.
+    fn formula_width(&self, text: &str, style: ShapeStyle) -> Option<f32> {
+        let family = self.font.for_shape(style);
+        let variant = Variant::for_run(style, Style::Math { display: false });
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let mut size = SIZE::default();
+        // SAFETY: the measurement DC is private to this thread. Restore
+        // its regular font before returning, including on a failed call.
+        unsafe {
+            let old = SelectObject(family.dc, family.variants[variant.index()]);
+            if old.is_null() {
+                return None;
+            }
+            let ok =
+                GetTextExtentPoint32W(family.dc, units.as_ptr(), units.len() as i32, &mut size);
+            SelectObject(family.dc, old);
+            (ok != 0 && size.cx >= 0).then_some(size.cx as f32)
+        }
     }
 
     /// The font family these metrics measure with.
@@ -379,6 +451,36 @@ impl GdiMetrics {
 }
 
 impl TextMetrics for GdiMetrics {
+    fn advance_styled(&self, ch: char, style: ShapeStyle) -> f32 {
+        if style.math && !ch.is_control() {
+            if let Some(width) = self.formula_width(ch.encode_utf8(&mut [0; 4]), style) {
+                return width;
+            }
+        }
+        if style.heading == 0 {
+            return self.advance(ch);
+        }
+        Self::from_inner(Rc::clone(self.font.for_shape(style))).advance(ch)
+    }
+
+    fn shape_styled(&self, text: &str, style: ShapeStyle) -> ShapedRun {
+        if style.math && !text.is_empty() && !text.contains('\t') {
+            if let Some(advance) = self.formula_width(text, style) {
+                return ShapedRun {
+                    advance,
+                    clusters: vec![Cluster {
+                        range: 0..text.len(),
+                        advance,
+                    }],
+                };
+            }
+        }
+        if style.heading == 0 {
+            return self.shape(text);
+        }
+        Self::from_inner(Rc::clone(self.font.for_shape(style))).shape(text)
+    }
+
     fn advance(&self, ch: char) -> f32 {
         if ch.is_control() {
             // Layout handles tabs and controls itself, exactly like the mock.
@@ -460,6 +562,7 @@ pub struct GdiBrushes {
     caret: HBRUSH,
     marker: HBRUSH,
     diagram_node_fill: HBRUSH,
+    task_fill: HBRUSH,
     diagram_node_border: HPEN,
     diagram_edge: HPEN,
     diagram_edge_dotted: HPEN,
@@ -499,6 +602,7 @@ impl GdiBrushes {
             colorref(palette.caret),
             colorref(palette.marker),
             colorref(palette.diagram_node_fill),
+            colorref(palette.link),
         ];
         // (width, style, color) of every pen.
         let pen_specs = [
@@ -509,7 +613,7 @@ impl GdiBrushes {
         ];
         // SAFETY: plain GDI object creation/deletion on owned handles.
         unsafe {
-            let mut brushes: [HBRUSH; 9] = [std::ptr::null_mut(); 9];
+            let mut brushes: [HBRUSH; 10] = [std::ptr::null_mut(); 10];
             for (brush, color) in brushes.iter_mut().zip(brush_colors) {
                 *brush = CreateSolidBrush(color);
                 if brush.is_null() {
@@ -548,6 +652,7 @@ impl GdiBrushes {
                 caret: brushes[6],
                 marker: brushes[7],
                 diagram_node_fill: brushes[8],
+                task_fill: brushes[9],
                 diagram_node_border: pens[0],
                 diagram_edge: pens[1],
                 diagram_edge_dotted: pens[2],
@@ -573,6 +678,7 @@ impl Drop for GdiBrushes {
                 self.caret,
                 self.marker,
                 self.diagram_node_fill,
+                self.task_fill,
             ] {
                 if !brush.is_null() {
                     DeleteObject(brush);
@@ -615,6 +721,7 @@ pub struct GdiPainter<'a> {
     brushes: &'a GdiBrushes,
     /// An optional shaping backend for the editor text; chrome stays GDI.
     text_sink: Option<&'a mut dyn LineTextSink>,
+    native_find: Option<i32>,
 }
 
 impl<'a> GdiPainter<'a> {
@@ -626,7 +733,14 @@ impl<'a> GdiPainter<'a> {
             font,
             brushes,
             text_sink: None,
+            native_find: None,
         }
+    }
+
+    /// Leave field contents to the EDIT child windows if the host has them.
+    pub(crate) fn with_native_find(mut self, native: Option<i32>) -> Self {
+        self.native_find = native;
+        self
     }
 
     /// This painter with `sink` drawing the editor text instead of GDI.
@@ -692,6 +806,62 @@ impl Painter for GdiPainter<'_> {
             SetBkMode(self.dc, TRANSPARENT as i32);
             for line in &plan.lines {
                 let y = line.y.round() as i32;
+                for marker in &line.markers {
+                    match marker {
+                        BlockPaint::Panel(rect) => {
+                            FillRect(self.dc, &pixel_rect(*rect), brushes.diagram_node_fill);
+                        }
+                        BlockPaint::CodeHeader { language, copy } => {
+                            let font = self.font.handle();
+                            if selected != font {
+                                SelectObject(self.dc, font);
+                                selected = font;
+                            }
+                            let top = (line.y + line.baseline - self.font.ascent_for(Style::PLAIN))
+                                .round() as i32;
+                            SetTextColor(self.dc, colorref(plan.palette.marker));
+                            draw_text(self.dc, line.x.round() as i32, top, language);
+                            SetTextColor(self.dc, colorref(plan.palette.link));
+                            draw_right(self.dc, copy.right().round() as i32, top, "Copy");
+                        }
+                        BlockPaint::List { label, right } => {
+                            let font = self.font.handle();
+                            if selected != font {
+                                SelectObject(self.dc, font);
+                                selected = font;
+                            }
+                            SetTextColor(self.dc, colorref(plan.palette.marker));
+                            draw_right(
+                                self.dc,
+                                right.round() as i32,
+                                (line.y + line.baseline - self.font.ascent_for(Style::PLAIN))
+                                    .round() as i32,
+                                label,
+                            );
+                        }
+                        BlockPaint::Task { rect, checked, .. } => {
+                            let bounds = pixel_rect(*rect);
+                            if *checked {
+                                FillRect(self.dc, &bounds, brushes.task_fill);
+                                // A two-segment tick, scaled with the box.
+                                let mut dot = RECT::default();
+                                let size = (bounds.right - bounds.left).max(1);
+                                for dx in size / 5..size * 4 / 5 {
+                                    dot.left = bounds.left + dx;
+                                    dot.top = bounds.top + size * 2 / 3 - (dx - size * 2 / 5).abs();
+                                    dot.right = dot.left + 1;
+                                    dot.bottom = dot.top + (size / 7).max(2);
+                                    FillRect(self.dc, &dot, brushes.background);
+                                }
+                            } else {
+                                frame_rect(self.dc, &bounds, brushes.marker);
+                            }
+                        }
+                        BlockPaint::Rule(rect) => {
+                            FillRect(self.dc, &pixel_rect(*rect), brushes.marker);
+                        }
+                    }
+                }
                 // Diagram geometry sits under its highlights and labels:
                 // boxes and edges first, then the fills, then the text pass.
                 for diagram in &line.diagrams {
@@ -746,15 +916,20 @@ impl Painter for GdiPainter<'_> {
                     for run in line.runs.iter().chain(line.composition.iter()) {
                         // One variant per run: the same HFONT measures (its
                         // ascent places the baseline) and draws the run.
-                        let font = self.font.handle_for(run.style);
+                        let family = self.font.inner.for_shape(run.shape);
+                        let variant = Variant::for_run(run.shape, run.style).index();
+                        let font = family.variants[variant];
                         if font != selected {
                             SelectObject(self.dc, font);
                             selected = font;
                         }
                         SetTextColor(self.dc, colorref(plan.palette.style_color(run.style)));
-                        let draw_y =
-                            baseline_top(line.y, line.baseline, self.font.ascent_for(run.style))
-                                .round() as i32;
+                        let draw_y = baseline_top(
+                            line.y,
+                            line.baseline,
+                            family.text_metrics[variant].tmAscent as f32,
+                        )
+                        .round() as i32;
                         let units: Vec<u16> = run.text.encode_utf16().collect();
                         TextOutW(
                             self.dc,
@@ -785,6 +960,28 @@ impl Painter for GdiPainter<'_> {
                             units.as_ptr(),
                             units.len() as i32,
                         );
+                    }
+                }
+                // Share strike geometry between the DirectWrite and GDI paths.
+                for run in &line.runs {
+                    if matches!(
+                        run.style,
+                        Style::Text {
+                            strikethrough: true,
+                            marker: false,
+                            ..
+                        }
+                    ) {
+                        let em = self.font.inner.font_size * self.font.inner.dpi as f32 / 96.0
+                            * run.shape.scale();
+                        let top = (line.y + line.baseline - em * 0.32).round() as i32;
+                        let rect = RECT {
+                            left: run.x.round() as i32,
+                            right: (run.x + run.width).round() as i32,
+                            top,
+                            bottom: top + (em / 16.0).round().max(1.0) as i32,
+                        };
+                        FillRect(self.dc, &rect, brushes.caret);
                     }
                 }
                 // Image widgets paint over their cell: the decoded pixels
@@ -828,8 +1025,13 @@ impl Painter for GdiPainter<'_> {
                 SetTextColor(self.dc, colorref(plan.palette.text));
                 let rows = if strip.replace_visible { 2.0 } else { 1.0 };
                 let row_height = ((strip.height - 8.0) / rows).max(1.0);
-                let top = strip.y.round() as i32 + 4;
-                let right = plan.width.ceil() as i32 - 8;
+                let top = strip.y.round() as i32
+                    + if self.native_find.is_some() {
+                        4 + (row_height * 0.1).round() as i32
+                    } else {
+                        4
+                    };
+                let right = self.native_find.unwrap_or(plan.width.ceil() as i32 - 8);
                 let marker = |field: FindField| {
                     if strip.field == Some(field) {
                         "> "
@@ -837,13 +1039,17 @@ impl Painter for GdiPainter<'_> {
                         "  "
                     }
                 };
-                let query: String = strip.query.chars().take(80).collect();
-                draw_text(
-                    self.dc,
-                    8,
-                    top,
-                    &format!("{}Find: {query}", marker(FindField::Query)),
-                );
+                if self.native_find.is_some() {
+                    draw_text(self.dc, 8, top, "Find");
+                } else {
+                    let query: String = strip.query.chars().take(80).collect();
+                    draw_text(
+                        self.dc,
+                        8,
+                        top,
+                        &format!("{}Find: {query}", marker(FindField::Query)),
+                    );
+                }
                 let count = if strip.truncated {
                     format!("{}+", strip.match_count)
                 } else {
@@ -857,6 +1063,7 @@ impl Painter for GdiPainter<'_> {
                     } else {
                         match strip.active {
                             Some(index) => format!("{}/{}", index + 1, count),
+                            None if count == "1" => "1 match".to_string(),
                             None => format!("{count} matches"),
                         }
                     }
@@ -866,14 +1073,20 @@ impl Painter for GdiPainter<'_> {
                 }
                 if strip.replace_visible {
                     let row = top + row_height.round() as i32;
-                    let replace: String = strip.replace.chars().take(80).collect();
-                    draw_text(
-                        self.dc,
-                        8,
-                        row,
-                        &format!("{}Replace: {replace}", marker(FindField::Replace)),
-                    );
-                    draw_right(self.dc, right, row, "Alt+R one  Alt+A all");
+                    if self.native_find.is_some() {
+                        draw_text(self.dc, 8, row, "Replace");
+                    } else {
+                        let replace: String = strip.replace.chars().take(80).collect();
+                        draw_text(
+                            self.dc,
+                            8,
+                            row,
+                            &format!("{}Replace: {replace}", marker(FindField::Replace)),
+                        );
+                    }
+                    if self.native_find.is_none() {
+                        draw_right(self.dc, right, row, "Alt+R one  Alt+A all");
+                    }
                 }
             }
             if let Some(status) = &plan.status {
@@ -1173,10 +1386,10 @@ fn draw_diagram(dc: HDC, diagram: &DiagramPaint, brushes: &GdiBrushes) {
                     LineTo(dc, point.x.round() as i32, point.y.round() as i32);
                 }
                 if edge.arrow {
-                    if let Some((tip, before)) = rest.split_last() {
-                        if let Some(previous) = before.last() {
-                            draw_arrowhead(dc, *tip, *previous);
-                        }
+                    // A straight connector has just two points. Its first
+                    // point is also the start of its final segment.
+                    if let Some([from, tip]) = edge.points.windows(2).next_back() {
+                        draw_arrowhead(dc, *tip, *from);
                     }
                 }
             }
@@ -1254,6 +1467,15 @@ fn draw_arrowhead(dc: HDC, tip: kern_layout::Point, from: kern_layout::Point) {
             );
             LineTo(dc, wing_x.round() as i32, wing_y.round() as i32);
         }
+    }
+}
+
+fn pixel_rect(rect: kern_view::Rect) -> RECT {
+    RECT {
+        left: rect.x.round() as i32,
+        top: rect.y.round() as i32,
+        right: rect.right().round() as i32,
+        bottom: rect.bottom().round() as i32,
     }
 }
 
@@ -1359,4 +1581,131 @@ fn elide_to_width(dc: HDC, text: &str, budget: i32) -> String {
 /// A NUL-terminated UTF-16 string for the Win32 `W` APIs.
 pub(crate) fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formula_font_covers_subscripts_and_matches_the_painted_advance() {
+        use windows_sys::Win32::Graphics::Gdi::{GetGlyphIndicesW, GGI_MARK_NONEXISTING_GLYPHS};
+
+        // Consolas on Windows 11 is missing several letters in the paths
+        // T_{open}, T_{parse} and T_{paint} in readme-showcase.md.
+        let text = "Tₒₚₑₙ + Tₚₐᵣₛₑ + Tₚₐᵢₙₜ  ₐₑₕᵢⱼₖₗₘₙₒₚᵣₛₜᵤᵥₓ  x² √π";
+        let units: Vec<_> = text.encode_utf16().collect();
+        let mut glyphs = vec![0; units.len()];
+        for dpi in [96, 144, 192] {
+            let family = GdiFont::new_for_dpi(dpi, 16.0).unwrap();
+            let metrics = family.metrics();
+            for heading in [0, 1] {
+                let style = ShapeStyle {
+                    heading,
+                    bold: heading != 0,
+                    ..ShapeStyle::from_set(kern_core::StyleSet::MATH)
+                };
+                let scaled = family.inner.for_shape(style);
+                let variant = if style.bold {
+                    Variant::BoldItalic
+                } else {
+                    Variant::Italic
+                };
+                let measured = metrics.shape_styled(text, style);
+                assert!(measured.is_valid_for(text));
+                // SAFETY: select the same font as the painter into a separate
+                // private DC and restore the original handle before deletion.
+                let (count, painted) = unsafe {
+                    let dc = CreateCompatibleDC(std::ptr::null_mut());
+                    assert!(!dc.is_null());
+                    let previous = SelectObject(dc, scaled.variants[variant.index()]);
+                    let count = GetGlyphIndicesW(
+                        dc,
+                        units.as_ptr(),
+                        units.len() as i32,
+                        glyphs.as_mut_ptr(),
+                        GGI_MARK_NONEXISTING_GLYPHS,
+                    );
+                    let painted = text_width(dc, text);
+                    SelectObject(dc, previous);
+                    DeleteDC(dc);
+                    (count, painted)
+                };
+                assert_eq!(count as usize, units.len());
+                let missing: String = text
+                    .chars()
+                    .zip(&glyphs)
+                    .filter_map(|(ch, &glyph)| (glyph == u16::MAX).then_some(ch))
+                    .collect();
+                assert!(missing.is_empty(), "missing GDI formula glyphs {missing}");
+                assert!(painted > 0);
+                assert_eq!(measured.advance, painted as f32);
+            }
+        }
+    }
+
+    #[test]
+    fn straight_connectors_paint_arrowheads_only_when_directed() {
+        use crate::DiagramEdgePaint;
+        use kern_layout::Point;
+        use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, GetPixel};
+
+        // Render two parallel strokes into a private bitmap. The ends of
+        // the two-point paths have identical geometry except for the arrow.
+        let brushes = GdiBrushes::new(&Palette::LIGHT).expect("diagram brushes");
+        let diagram = DiagramPaint {
+            rect: kern_view::Rect::new(0.0, 0.0, 48.0, 32.0),
+            nodes: vec![],
+            labels: vec![],
+            edges: [(8.0, true), (24.0, false)]
+                .into_iter()
+                .map(|(y, arrow)| DiagramEdgePaint {
+                    points: vec![Point::new(4.0, y), Point::new(44.0, y)],
+                    arrow,
+                    dotted: false,
+                    thick: false,
+                })
+                .collect(),
+        };
+        // SAFETY: this thread owns both handles. Restore the original
+        // selection before deleting the bitmap and checking the pixels.
+        let wings = unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            assert!(!dc.is_null());
+            let bitmap = CreateBitmap(48, 32, 1, 32, std::ptr::null());
+            assert!(!bitmap.is_null());
+            let previous = SelectObject(dc, bitmap);
+            FillRect(dc, &pixel_rect(diagram.rect), brushes.background);
+            draw_diagram(dc, &diagram, &brushes);
+            let ink =
+                |y| (36..44).any(|x| GetPixel(dc, x, y) == colorref(Palette::LIGHT.diagram_edge));
+            let wings = [ink(6), ink(8), ink(10), ink(22), ink(24), ink(26)];
+            SelectObject(dc, previous);
+            DeleteObject(bitmap);
+            DeleteDC(dc);
+            wings
+        };
+        assert_eq!(wings, [true, true, true, false, true, false]);
+    }
+
+    #[test]
+    fn fallback_measures_and_draws_with_the_same_scaled_heading_family() {
+        for dpi in [96, 144, 192] {
+            let family = GdiFont::new_for_dpi(dpi, 16.0).expect("create font");
+            let metrics = family.metrics();
+            let style = ShapeStyle {
+                heading: 1,
+                ..ShapeStyle::BOLD
+            };
+            let font = family.inner.for_shape(style);
+            assert!(Rc::ptr_eq(font, family.inner.for_shape(style)));
+            let width = metrics.shape_styled("Kern", style).advance;
+            assert_eq!(width, metrics.advance_styled('K', style) * 4.0);
+            assert!(width > metrics.shape("Kern").advance);
+            assert!(
+                font.text_metrics[Variant::Bold.index()].tmHeight
+                    > family.inner.text_metrics[Variant::Bold.index()].tmHeight
+            );
+        }
+    }
 }

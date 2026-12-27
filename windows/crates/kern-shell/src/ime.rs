@@ -46,6 +46,8 @@ pub enum ImeTransition {
     Update,
     /// Dispatch `CompositionEvent::Commit` with the `GCS_RESULTSTR` text.
     Commit,
+    /// Finalize the prior string, then display the next composition.
+    CommitAndUpdate,
     /// Dispatch `CompositionEvent::Cancel`.
     Cancel,
     /// Swallow the character message: the IME already delivered its text.
@@ -79,7 +81,11 @@ impl ImeState {
                 if commit {
                     self.composing = true;
                     self.result_pending = true;
-                    ImeTransition::Commit
+                    if update {
+                        ImeTransition::CommitAndUpdate
+                    } else {
+                        ImeTransition::Commit
+                    }
                 } else if update {
                     self.composing = true;
                     ImeTransition::Update

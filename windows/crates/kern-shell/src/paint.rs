@@ -154,6 +154,10 @@ impl Style {
             Style::Text { marker: true, .. } => Role::Marker,
             Style::Text { code: true, .. } => Role::Code,
             Style::Text { link: true, .. } => Role::Link,
+            Style::Text {
+                strikethrough: true,
+                ..
+            } => Role::Marker,
             Style::Text { .. } => Role::Text,
         }
     }
@@ -281,11 +285,46 @@ pub struct DiagramPaint {
     pub labels: Vec<DiagramLabelPaint>,
 }
 
+/// A visual replacement for hidden Markdown block syntax. Coordinates are
+/// shared by the painter and mouse handler. Source offsets are document bytes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BlockPaint {
+    /// An unordered bullet or an ordered list label.
+    List {
+        /// Right-aligned marker text.
+        label: String,
+        /// Right edge of the marker.
+        right: f32,
+    },
+    /// A clickable task box.
+    Task {
+        /// Box in client pixels.
+        rect: Rect,
+        /// Byte of the space or x in the source.
+        offset: usize,
+        /// Current checked state.
+        checked: bool,
+    },
+    /// A shaded background behind a code block or table header.
+    Panel(Rect),
+    /// Language label and the hit area for copying a fenced code block.
+    CodeHeader {
+        /// Short language name taken from the opening fence.
+        language: String,
+        /// Bounds of the Copy action.
+        copy: Rect,
+    },
+    /// A quote bar or thematic rule.
+    Rule(Rect),
+}
+
 /// One visible line of the plan.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LinePaint {
     /// Flat layout line index.
     pub line: usize,
+    /// Visible replacements for hidden block markers.
+    pub markers: Vec<BlockPaint>,
     /// Left edge in window pixels (the layout's content inset): the origin
     /// tab stops and line-relative geometry are measured from.
     pub x: f32,

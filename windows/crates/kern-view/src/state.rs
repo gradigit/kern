@@ -17,6 +17,7 @@ use crate::caret::{Caret, Selection};
 use crate::command::{Command, Composition, CopyFlavor, EditOutcome, Motion};
 use crate::find::FindQuery;
 use crate::history::{AppliedEdit, EditRecord, GroupKind, History};
+use crate::paragraphs::EmptyRows;
 
 /// The editor state machine: one document, one layout, one caret and
 /// selection, one scroll offset.
@@ -70,7 +71,8 @@ use crate::history::{AppliedEdit, EditRecord, GroupKind, History};
 ///
 /// # Block gaps
 ///
-/// Blank lines between blocks belong to no block. A caret in a gap is painted
+/// Native document layout keeps extra paragraph separators visible as
+/// empty rows. In fixed-grid layout a caret in a gap is painted
 /// at the end of the previous block's last line (the layout clamps it), and
 /// every command treats it as belonging to that line: `Join` deletes the break
 /// before it, `Enter` uses that block's code policy, `Indent` edits its first
@@ -91,6 +93,8 @@ pub struct EditorState<M: TextMetrics = MockMetrics> {
     selection: Selection,
     scroll: f32,
     viewport_height: f32,
+    empty_rows: EmptyRows,
+    blank: Option<BlankParagraph>,
     /// Column kept across a run of vertical motions.
     desired_x: Option<f32>,
     history: History,
@@ -167,6 +171,16 @@ pub struct CompositionPaint {
     pub text: String,
 }
 
+/// The active empty paragraph between layout lines. No synthetic
+/// characters enter the rope, parser, undo history or accessibility text.
+#[derive(Debug, Clone, Copy)]
+struct BlankParagraph {
+    /// Next real layout line, or one past the last.
+    next: usize,
+    top: f32,
+    caret: Rect,
+}
+
 impl EditorState<MockMetrics> {
     /// Editor over `text` with monospace mock metrics.
     pub fn from_text(text: &str, width: f32, viewport_height: f32) -> Self {
@@ -200,7 +214,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         readable: Option<f32>,
     ) -> Self {
         let readable = readable.filter(|width| width.is_finite() && *width > 0.0);
-        let inset = kern_layout::centered_inset(width, readable);
+        let inset = metrics.document_inset(width, readable);
         let caret = Caret::before(index.blocks().first().map_or(0, |block| {
             index.text_buffer().char_to_byte(block.range.start)
         }));
@@ -212,7 +226,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         // `LayoutEngine::new` lays out unrevealed; reveal the initial caret.
         engine.sync_with_definitions(&index, width, Reveal::caret(caret.offset), &definitions);
         let revealed_caret = caret.offset;
-        Self {
+        let mut state = Self {
             index,
             engine,
             width,
@@ -222,6 +236,8 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             selection: Selection::caret(caret),
             scroll: 0.0,
             viewport_height: viewport_height.max(0.0),
+            empty_rows: EmptyRows::default(),
+            blank: None,
             desired_x: None,
             history: History::new(),
             revealed_caret,
@@ -231,7 +247,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             last_edits: Vec::new(),
             composition: None,
             link_cache: RefCell::new(None),
-        }
+        };
+        state.sync_empty_rows();
+        state
     }
 
     // -- accessors ---------------------------------------------------------
@@ -336,20 +354,42 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// selected range only, never of where the caret happens to reveal
     /// Markdown or of the selection direction (F-TR-004).
     pub fn selected_display_text(&self) -> String {
+        if self.index.is_source() {
+            return self.selected_source();
+        }
         let range = self.selection.range();
         if range.is_empty() {
             return String::new();
         }
         let mut out = String::new();
         let layout = self.engine.layout();
-        for block in layout.blocks() {
-            let clipped = block.source.start.max(range.start)..block.source.end.min(range.end);
+        let first = layout.block_at_source(range.start).unwrap_or(0);
+        let mut cursor = range.start;
+        let preserve_gap = |out: &mut String, cursor: usize, end: usize| {
+            if self.metrics().document_layout() && end > cursor {
+                // The block parser skips paragraph separators. Plain text
+                // pasted into a new document must retain those breaks too.
+                if let Some(gap) = self.index.text_buffer().slice_bytes(cursor..end) {
+                    out.extend(gap.chars().filter(|ch| matches!(ch, '\n' | '\r')));
+                }
+            }
+        };
+        for block in first..self.index.blocks().len() {
+            let Some(source) = layout.block_source_range(block) else {
+                break;
+            };
+            if source.start >= range.end {
+                break;
+            }
+            let clipped = source.start.max(range.start)..source.end.min(range.end);
             if clipped.start >= clipped.end {
                 continue;
             }
-            let Some(map) = self.block_map(block.block, Reveal::NONE) else {
+            let Some(map) = self.block_map(block, Reveal::NONE) else {
                 continue;
             };
+            preserve_gap(&mut out, cursor, clipped.start);
+            cursor = clipped.end;
             let display = map.source_range_to_display(clipped, Affinity::After);
             out.push_str(&utf16_slice(
                 &map.display_text(),
@@ -357,6 +397,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 display.end - map.display().start,
             ));
         }
+        preserve_gap(&mut out, cursor, range.end);
         out
     }
 
@@ -409,7 +450,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         }
         let anchor = composition.range.start.min(self.doc_end());
         let layout = self.engine.layout();
-        let (line, x) = if layout.line_count() == 0 {
+        let (line, x) = if self.blank.is_some() && anchor == self.caret.offset {
+            (layout.line_count(), self.inset)
+        } else if layout.line_count() == 0 {
             // Empty document: the shell paints one synthetic caret line at
             // the content inset.
             (0, self.inset)
@@ -494,16 +537,87 @@ impl<M: TextMetrics + Clone> EditorState<M> {
 
     /// The caret rectangle in the current layout.
     pub fn caret_rect(&self) -> Option<Rect> {
-        self.engine
-            .layout()
-            .caret_rect_with(self.caret.offset, self.caret.affinity)
+        self.rect_of(self.caret)
+    }
+
+    fn sync_empty_rows(&mut self) {
+        self.empty_rows
+            .sync(&self.index, self.engine.metrics().document_layout());
+        self.blank = self.blank_paragraph();
+    }
+
+    fn paragraph_geometry(&self) -> (f32, f32) {
+        let metrics = self.metrics();
+        metrics.line_geometry(
+            metrics.line_height(),
+            kern_layout::ShapeStyle::REGULAR,
+            !self.index.is_source(),
+            0,
+        )
+    }
+
+    fn blank_paragraph(&self) -> Option<BlankParagraph> {
+        let (row, block) = self.empty_rows.at_source(&self.index, self.caret.offset)?;
+        let (step, baseline) = self.paragraph_geometry();
+        let (origin, next) = self.engine.layout().block_origin(block);
+        let top = origin + step * row as f32;
+        let y = top + baseline - self.metrics().ascent();
+        Some(BlankParagraph {
+            next,
+            top,
+            caret: Rect::new(self.inset, y, 1.0, self.metrics().line_height()),
+        })
+    }
+
+    /// The caret of an empty paragraph which has no layout line of its own.
+    pub fn blank_caret(&self) -> Option<Rect> {
+        self.blank.map(|blank| blank.caret)
+    }
+
+    /// Document origin of a real layout line, including empty paragraphs.
+    pub fn line_y(&self, y: f32) -> f32 {
+        let rows = self.empty_rows.before_y(&self.engine.layout(), y);
+        y + rows as f32 * self.paragraph_geometry().0
+    }
+
+    fn project_y(&self, y: f32) -> (f32, Option<usize>) {
+        self.empty_rows.at_y(
+            &self.index,
+            &self.engine.layout(),
+            self.paragraph_geometry().0,
+            y,
+        )
+    }
+
+    /// Document y to layout y, or None inside an empty paragraph.
+    pub fn layout_y(&self, y: f32) -> Option<f32> {
+        let (y, offset) = self.project_y(y);
+        offset.is_none().then_some(y)
+    }
+
+    /// Insertion position of an empty paragraph at this document y.
+    pub fn blank_offset_at(&self, y: f32) -> Option<usize> {
+        self.project_y(y).1
+    }
+
+    /// Scrollable document height, including empty paragraphs.
+    pub fn document_height(&self) -> f32 {
+        self.engine.total_height() + self.empty_rows.count() as f32 * self.paragraph_geometry().0
     }
 
     /// The visible viewport at the current scroll offset.
     pub fn viewport(&self) -> Viewport {
-        self.engine
-            .layout()
-            .viewport(self.scroll, self.viewport_height)
+        let layout = self.engine.layout();
+        if self.empty_rows.count() == 0 {
+            return layout.viewport(self.scroll, self.viewport_height);
+        }
+        let top = self.project_y(self.scroll).0;
+        let bottom = self.project_y(self.scroll + self.viewport_height).0;
+        Viewport {
+            top: self.scroll,
+            height: self.viewport_height,
+            ..layout.viewport(top, bottom - top)
+        }
     }
 
     /// The caret stops of visual line `line` in the current layout.
@@ -607,6 +721,61 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         self.set_selection(Selection::new(anchor, head));
     }
 
+    /// Switch the projection of the same document. The history and IME
+    /// composition refer to source offsets so both survive re-indexing.
+    pub fn set_source_mode(&mut self, source: bool) -> EditOutcome {
+        if self.index.is_source() == source {
+            return EditOutcome::default();
+        }
+        let selection = self.selection;
+        let scroll = self.scroll;
+        // A reader may have scrolled far away from the insertion point.
+        // Re-anchor by source position because line numbers, heights and
+        // wrapping all change when the markers appear or disappear.
+        let follow = self
+            .caret_rect()
+            .is_some_and(|r| r.bottom() > scroll && r.y < scroll + self.viewport_height);
+        let layout = self.layout();
+        let (top, blank) = self.project_y(scroll);
+        let anchor = blank.map(|offset| (offset, 0.0)).or_else(|| {
+            let line = layout.line(layout.line_at_y(top)?)?;
+            Some((line.source.start, top - line.y))
+        });
+        self.index = self.index.reindexed(source);
+        self.engine = LayoutEngine::new_with_inset(
+            &self.index,
+            self.width,
+            self.metrics().clone(),
+            self.inset,
+        );
+        self.definitions = self.index.cached_definitions().cloned().unwrap_or_default();
+        self.definitions_valid = true;
+        self.link_cache.get_mut().take();
+        self.empty_rows = EmptyRows::default();
+        self.last_edits.clear();
+        // Reveal at the old head *before* normalizing. A caret inside
+        // image or math syntax must not jump out of its widget.
+        self.layout_dirty = true;
+        self.rebuild_layout(&mut EditOutcome::default());
+        self.set_selection(self.selection_with_atomic_anchor(selection));
+        if let Some((offset, dy)) = anchor {
+            let layout = self.layout();
+            if let Some(line) = layout.line_at_source(offset).and_then(|i| layout.line(i)) {
+                self.scroll = self.line_y(line.y) + dy.min(line.height);
+                self.clamp_scroll();
+                if follow {
+                    self.follow_caret();
+                }
+            }
+        }
+        EditOutcome {
+            layout_rebuilt: true,
+            viewport_changed: scroll != self.scroll,
+            selection_changed: selection != self.selection,
+            ..EditOutcome::default()
+        }
+    }
+
     /// Scroll to `scroll_y`, clamped to the document.
     ///
     /// Equivalent to [`Command::ScrollTo`]; the caret does not follow (an
@@ -671,7 +840,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         if let Some(metrics) = metrics {
             self.engine.set_metrics(metrics);
         }
-        if readable_changed {
+        if readable_changed || metrics_changed {
             self.readable_width = readable;
             self.refresh_inset();
         }
@@ -719,14 +888,15 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     pub fn apply(&mut self, command: Command) -> EditOutcome {
         let mut outcome = EditOutcome::default();
         self.last_edits.clear();
-        // Undo restores a recorded selection verbatim: it was legal in the
-        // document being restored, and re-normalizing its anchor here would
-        // drift it (F-AR-002).
+        // Preserve legal undo positions verbatim. Normalizing an anchor
+        // again at hidden syntax can drift it (F-AR-002).
         let restoring = matches!(command, Command::Undo);
         let edit = matches!(
             command,
             Command::Insert(_)
                 | Command::InsertPaste(_)
+                | Command::ToggleFormat(_)
+                | Command::ToggleTask(_)
                 | Command::Backspace
                 | Command::Delete
                 | Command::DeleteSelection
@@ -746,6 +916,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 | Command::SelectAll
                 | Command::Insert(_)
                 | Command::InsertPaste(_)
+                | Command::ToggleFormat(_)
                 | Command::Backspace
                 | Command::Delete
                 | Command::DeleteSelection
@@ -773,6 +944,61 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 self.desired_x = None;
                 outcome.selection_changed = true;
             }
+            Command::ToggleTask(offset) => {
+                let layout = self.layout();
+                let task = layout
+                    .block_at_source(offset)
+                    .and_then(|block| layout.block_display_map(block))
+                    .and_then(|map| {
+                        let entry = map.entries().get(map.entry_at_source(offset)?)?;
+                        if map.block().start + entry.source.start + 1 != offset {
+                            return None;
+                        }
+                        match entry.kind.block_marker() {
+                            Some(kern_core::BlockMarkerRole::TaskBox { checked }) => Some(checked),
+                            _ => None,
+                        }
+                    });
+                if let Some(checked) = task {
+                    let buffer = self.index.text_buffer();
+                    let compact = buffer.char_at(buffer.byte_to_char(offset)) == Some(']');
+                    let mut selection = self.selection;
+                    if compact {
+                        // Expanding [] to [x] inserts one byte before the
+                        // closing bracket. Keep both endpoints on their text.
+                        for endpoint in [&mut selection.anchor, &mut selection.head] {
+                            if endpoint.offset >= offset {
+                                endpoint.offset += 1;
+                            }
+                        }
+                    }
+                    self.replace_source_parked(
+                        offset..offset + usize::from(!compact),
+                        if checked { " " } else { "x" },
+                        GroupKind::None,
+                        Some(selection),
+                        &mut outcome,
+                    );
+                }
+            }
+            Command::ToggleFormat(format) => {
+                // Source lines have no semantic blocks. Only parse Markdown
+                // on demand for a formatting command, never as we type.
+                let parsed = self.index.is_source().then(|| self.index.reindexed(false));
+                let index = parsed.as_ref().unwrap_or(&self.index);
+                let block = Self::block_in(index, self.selection.range().start);
+                if !Self::code_at(index, self.caret.offset) {
+                    if let Some(edit) = format.edit(index, block, self.selection) {
+                        self.replace_source_parked(
+                            edit.range,
+                            &edit.replacement,
+                            GroupKind::None,
+                            Some(edit.selection),
+                            &mut outcome,
+                        );
+                    }
+                }
+            }
             Command::Insert(text) => self.insert_text(&text, &mut outcome),
             Command::InsertPaste(text) => self.insert_paste(&text, &mut outcome),
             Command::Backspace => self.backspace(&mut outcome),
@@ -782,8 +1008,8 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             Command::DeleteWordForward => self.delete_word(true, &mut outcome),
             Command::Enter => self.enter(&mut outcome),
             Command::Join => self.join(&mut outcome),
-            Command::Indent => self.indent(&mut outcome),
-            Command::Outdent => self.outdent(&mut outcome),
+            Command::Indent => self.indent(false, &mut outcome),
+            Command::Outdent => self.indent(true, &mut outcome),
             Command::ReplaceRange { range, text } => {
                 self.replace_source(range, &text, GroupKind::None, &mut outcome);
             }
@@ -842,12 +1068,11 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             self.history.seal();
         }
         self.sync_layout(&mut outcome);
-        // The reveal moved with the caret: re-check the selection ends against
-        // the final layout before anything else can act on them. An undo
-        // restores a recorded selection that was legal in the restored
-        // document, and a command that changed nothing must not touch the
-        // selection either, so both keep it verbatim.
-        if !restoring && outcome.needs_repaint() {
+        // Undo can restore an anchor recorded in the other view. The head
+        // already controls the reveal, but the anchor might now be hidden.
+        if restoring && outcome.document_changed {
+            self.selection = self.selection_with_atomic_anchor(self.selection);
+        } else if outcome.needs_repaint() {
             self.settle_selection();
         }
         if follow && self.follow_caret() {
@@ -866,7 +1091,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// opener, or restructures lines) it is marked invalid and the next use
     /// rebuilds it from the index.
     fn note_edit(&mut self) {
-        if !self.definitions_valid {
+        if self.index.is_source() || !self.definitions_valid {
             return;
         }
         let Some(edit) = self.index.last_edit() else {
@@ -909,6 +1134,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         }
         self.revealed_caret = self.caret.offset;
         self.layout_dirty = false;
+        self.sync_empty_rows();
         self.clamp_scroll();
         if self.scroll != scroll_before {
             outcome.viewport_changed = true;
@@ -932,7 +1158,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// re-wraps every block (like a width change) on the next sync. A readable
     /// width that does not fit the window is no margin, never a negative one.
     fn refresh_inset(&mut self) {
-        let inset = kern_layout::centered_inset(self.width, self.readable_width);
+        let inset = self
+            .metrics()
+            .document_inset(self.width, self.readable_width);
         if inset != self.inset {
             self.inset = inset;
             self.engine.set_inset(inset);
@@ -951,6 +1179,47 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let mut outcome = EditOutcome::default();
         self.sync_layout(&mut outcome);
         self.follow_caret();
+    }
+
+    /// A selection made in source view can start inside an image, formula
+    /// or diagram that the rendered view now shows as one object. Include
+    /// the entire object, matching selection extension. All other source
+    /// positions and affinities stay exact, including adjacent hidden runs.
+    fn selection_with_atomic_anchor(&self, selection: Selection) -> Selection {
+        let at = selection.anchor.offset;
+        if selection.is_collapsed() || self.index.is_source() {
+            return selection;
+        }
+        let layout = self.layout();
+        let Some(map) = self
+            .block_containing(at)
+            .and_then(|block| layout.block_display_map(block))
+        else {
+            return selection;
+        };
+        let Some(entry) = map.entry_at_source(at).map(|i| &map.entries()[i]) else {
+            return selection;
+        };
+        // Entry lookup clamps to the nearest block, even in paragraph
+        // gaps. Require a position strictly inside the object.
+        let offset = at.saturating_sub(map.block().start);
+        if !matches!(
+            entry.kind,
+            DisplayKind::Widget { .. } | DisplayKind::Math { .. }
+        ) || offset <= entry.source.start
+            || offset >= entry.source.end
+        {
+            return selection;
+        }
+        let affinity = if at < selection.head.offset {
+            Affinity::Before
+        } else {
+            Affinity::After
+        };
+        Selection::new(
+            Self::normalize_in_block_map(&map, at, affinity),
+            selection.head,
+        )
     }
 
     /// Re-normalize the selection anchor against the current layout.
@@ -1014,11 +1283,15 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// Used right after an edit, when the layout's block table is stale and
     /// only the index is authoritative.
     fn index_block_at(&self, source: usize) -> Option<usize> {
-        let blocks = self.index.blocks();
+        Self::block_in(&self.index, source)
+    }
+
+    fn block_in(index: &BlockIndex, source: usize) -> Option<usize> {
+        let blocks = index.blocks();
         if blocks.is_empty() {
             return None;
         }
-        let char_offset = self.index.text_buffer().byte_to_char(source);
+        let char_offset = index.text_buffer().byte_to_char(source);
         Some(
             blocks
                 .partition_point(|block| block.range.start <= char_offset)
@@ -1069,9 +1342,15 @@ impl<M: TextMetrics + Clone> EditorState<M> {
 
     /// The caret rectangle for a position in the current layout.
     fn rect_of(&self, caret: Caret) -> Option<Rect> {
-        self.engine
+        if let Some(blank) = self.blank.filter(|_| self.caret.offset == caret.offset) {
+            return Some(blank.caret);
+        }
+        let mut rect = self
+            .engine
             .layout()
-            .caret_rect_with(caret.offset, caret.affinity)
+            .caret_rect_with(caret.offset, caret.affinity)?;
+        rect.y = self.line_y(rect.y);
+        Some(rect)
     }
 
     /// The visual line the caret is painted on.
@@ -1082,7 +1361,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// from [`LayoutView::caret_rect_with`].
     fn painted_line(&self, caret: Caret) -> Option<usize> {
         let rect = self.rect_of(caret)?;
-        self.engine.layout().line_at_y(rect.y)
+        self.engine.layout().line_at_y(self.layout_y(rect.y)?)
     }
 
     /// The caret at `source` with the affinity that paints on `line`,
@@ -1139,7 +1418,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             .index
             .text_buffer()
             .slice(self.index.blocks()[block].range.clone());
-        let pieces = if self.definitions_valid {
+        let mut pieces = if self.definitions_valid {
             let mut cache = InlineCache::with_capacity(1);
             kern_core::decorate_block_with_definitions(
                 &mut cache,
@@ -1152,7 +1431,21 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         } else {
             kern_core::decorate_block(&self.index, block, reveal)
         };
-        Some(DisplayMap::from_pieces(&source, block_range, &pieces, 0))
+        if self.metrics().document_layout() {
+            kern_core::decoration::apply_document_tasks(
+                &self.index.blocks()[block],
+                &source,
+                block_range.start,
+                reveal,
+                &mut pieces,
+            );
+        }
+        Some(DisplayMap::from_pieces_owned(
+            source,
+            block_range,
+            &pieces,
+            0,
+        ))
     }
 
     /// Snap a caret to a legal position: char boundary, outside widgets, never
@@ -1221,7 +1514,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
 
     /// Largest scroll offset: the document minus one viewport.
     fn max_scroll(&self) -> f32 {
-        (self.engine.total_height() - self.viewport_height).max(0.0)
+        (self.document_height() - self.viewport_height).max(0.0)
     }
 
     /// Clamp the scroll offset into `[0, total - viewport]`.
@@ -1249,6 +1542,64 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     }
 
     // -- motions -----------------------------------------------------------
+
+    /// A document paragraph separator is one horizontal step. The parser
+    /// leaves the second newline and extra empty paragraphs out of its block
+    /// maps, so use the same row offsets as vertical motion and mouse hits.
+    fn horizontal_step(&self, caret: Caret, forward: bool) -> Caret {
+        let normal = || {
+            if forward {
+                self.step_right(caret)
+            } else {
+                self.step_left(caret)
+            }
+        };
+        if !self.metrics().document_layout() {
+            return normal();
+        }
+        let layout = self.layout();
+        if let Some(blank) = self.blank {
+            let adjacent =
+                blank.top + self.paragraph_geometry().0 * if forward { 1.5 } else { -0.5 };
+            if let Some(offset) = self.blank_offset_at(adjacent) {
+                return Caret::before(offset);
+            }
+            return if forward {
+                Caret::before(
+                    layout
+                        .line(blank.next)
+                        .map_or(self.doc_end(), |line| line.source.start),
+                )
+            } else {
+                blank
+                    .next
+                    .checked_sub(1)
+                    .and_then(|line| layout.line(line))
+                    .map_or(Caret::before(0), |line| self.last_stop_before(line.block))
+            };
+        }
+        let Some(block) = layout.block_at_source(caret.offset) else {
+            return normal();
+        };
+        let Some(range) = layout.block_source_range(block) else {
+            return normal();
+        };
+        if !forward && caret.offset == range.start {
+            if let Some(offset) = self.empty_rows.boundary(&self.index, block, false) {
+                return Caret::before(offset);
+            }
+        }
+        let target = normal();
+        if forward && target.offset >= range.end && caret.offset < range.end {
+            if let Some(offset) = self.empty_rows.boundary(&self.index, block + 1, true) {
+                return Caret::before(offset);
+            }
+            if let Some(offset) = self.next_block_start(block) {
+                return Caret::before(offset);
+            }
+        }
+        target
+    }
 
     /// The next caret stop to the right of `caret`.
     fn step_right(&self, caret: Caret) -> Caret {
@@ -1370,20 +1721,45 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// chosen so it paints on the target line.
     fn move_line(&self, caret: Caret, down: bool) -> Caret {
         let desired = self.desired_x.unwrap_or_else(|| self.caret_x(caret));
-        let Some(line_index) = self.painted_line(caret) else {
-            return Caret::before(if down { self.doc_end() } else { 0 });
-        };
-        let target = if down {
-            if line_index + 1 >= self.engine.line_count() {
-                return Caret::after(self.doc_end());
+        let target = if let Some(blank) = self.blank {
+            let adjacent = blank.top + self.paragraph_geometry().0 * if down { 1.5 } else { -0.5 };
+            if let Some(offset) = self.blank_offset_at(adjacent) {
+                return Caret::before(offset);
             }
-            line_index + 1
-        } else {
-            if line_index == 0 {
+            if down {
+                blank.next
+            } else if let Some(prev) = blank.next.checked_sub(1) {
+                prev
+            } else {
                 return Caret::before(0);
             }
-            line_index - 1
+        } else {
+            let Some(line_index) = self.painted_line(caret) else {
+                return Caret::before(if down { self.doc_end() } else { 0 });
+            };
+            if self.empty_rows.count() > 0 {
+                let layout = self.engine.layout();
+                let top = self.line_y(layout.y_for_line(line_index));
+                let adjacent = if down {
+                    top + (layout.y_for_line(line_index + 1) - layout.y_for_line(line_index)) + 0.5
+                } else {
+                    top - 0.5
+                };
+                if let Some(offset) = self.blank_offset_at(adjacent) {
+                    return Caret::before(offset);
+                }
+            }
+            if down {
+                line_index + 1
+            } else if line_index == 0 {
+                return Caret::before(0);
+            } else {
+                line_index - 1
+            }
         };
+        if target >= self.engine.line_count() {
+            return Caret::after(self.doc_end());
+        }
         let line = self
             .engine
             .layout()
@@ -1421,6 +1797,10 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         } else {
             (rect.y - page).max(0.0)
         };
+        let (y, blank) = self.project_y(y);
+        if let Some(offset) = blank {
+            return Caret::before(offset);
+        }
         let point = Point::new(desired, y + line_height / 2.0);
         let Some(source) = self
             .engine
@@ -1493,6 +1873,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// opposite affinity exactly there. Hidden-marker edges keep
     /// `Before`/`After`.
     fn line_edge(&self, caret: Caret, hard: bool, end: bool) -> Caret {
+        if self.blank.is_some() && self.caret.offset == caret.offset {
+            return caret;
+        }
         let fallback = if end { self.doc_end() } else { 0 };
         let preferred = if end {
             Affinity::After
@@ -1577,8 +1960,8 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         }
 
         let target = match motion {
-            Motion::Left => self.step_left(previous),
-            Motion::Right => self.step_right(previous),
+            Motion::Left => self.horizontal_step(previous, false),
+            Motion::Right => self.horizontal_step(previous, true),
             Motion::Up => self.move_line(previous, false),
             Motion::Down => self.move_line(previous, true),
             Motion::WordLeft => self.caret_at_source(self.word_left(previous.offset)),
@@ -1983,7 +2366,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         range: Range<usize>,
         replacement: &str,
         group: GroupKind,
-        park: Option<usize>,
+        park: Option<Selection>,
         outcome: &mut EditOutcome,
     ) -> Option<Range<usize>> {
         let end = self.doc_end();
@@ -2025,7 +2408,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
 
         let inserted = replacement.chars().count();
         let raw_caret = match park {
-            Some(offset) => Caret::before(offset.min(self.doc_end())),
+            Some(selection) => selection.head,
             None => Caret::before(
                 self.index
                     .text_buffer()
@@ -2037,7 +2420,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         // stale anyway.
         let caret = self.normalize_caret_fresh(raw_caret);
         self.caret = caret;
-        self.selection = Selection::caret(caret);
+        self.selection = Selection::new(park.map_or(caret, |s| s.anchor), caret);
         self.desired_x = None;
 
         let record = EditRecord {
@@ -2114,7 +2497,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let map = self.block_map(block, Reveal::NONE)?;
         let entry = &map.entries()[map.entry_at_source(probe)?];
         match &entry.kind {
-            DisplayKind::Hidden | DisplayKind::Widget { .. } => {
+            DisplayKind::Hidden(_) | DisplayKind::Widget { .. } => {
                 if entry.source.end == offset {
                     Some(entry.source.clone())
                 } else {
@@ -2139,7 +2522,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let map = self.block_map(block, Reveal::NONE)?;
         let entry = &map.entries()[map.entry_at_source(offset)?];
         match &entry.kind {
-            DisplayKind::Hidden | DisplayKind::Widget { .. } => {
+            DisplayKind::Hidden(_) | DisplayKind::Widget { .. } => {
                 if offset <= entry.source.start {
                     Some(entry.source.clone())
                 } else if offset < entry.source.end {
@@ -2181,6 +2564,40 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         offset..stop
     }
 
+    /// Enter creates a two-LF paragraph boundary. Delete it in one press
+    /// only when a horizontal step crosses precisely those two LFs. In
+    /// fenced code and at hard line breaks, each newline is its own step.
+    fn deletion_range(&self, forward: bool) -> Range<usize> {
+        let offset = self.caret.offset;
+        let unit = if forward {
+            self.unit_after(offset)
+                .unwrap_or_else(|| self.next_char_range(offset))
+        } else {
+            self.unit_before(offset)
+                .unwrap_or_else(|| self.prev_char_range(offset))
+        };
+        if self.metrics().document_layout()
+            && !self.index.is_source()
+            && unit.len() == 1
+            && self.char_at(unit.start) == Some('\n')
+        {
+            let target = self.horizontal_step(self.caret, forward).offset;
+            if target.abs_diff(offset) == 2 {
+                let range = target.min(offset)..target.max(offset);
+                if self
+                    .index
+                    .text_buffer()
+                    .slice_bytes(range.clone())
+                    .as_deref()
+                    == Some("\n\n")
+                {
+                    return range;
+                }
+            }
+        }
+        unit
+    }
+
     /// Delete the selection or the unit before the caret.
     fn backspace(&mut self, outcome: &mut EditOutcome) {
         if !self.selection.is_collapsed() {
@@ -2191,9 +2608,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         if self.caret.offset == 0 {
             return;
         }
-        let range = self
-            .unit_before(self.caret.offset)
-            .unwrap_or_else(|| self.prev_char_range(self.caret.offset));
+        let range = self.deletion_range(false);
         self.replace_source(range, "", GroupKind::Backspace, outcome);
     }
 
@@ -2204,9 +2619,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             self.replace_source(range, "", GroupKind::None, outcome);
             return;
         }
-        let range = self
-            .unit_after(self.caret.offset)
-            .unwrap_or_else(|| self.next_char_range(self.caret.offset));
+        let range = self.deletion_range(true);
         if range.is_empty() {
             return;
         }
@@ -2225,25 +2638,46 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     }
 
     /// Whether the caret is inside a code block.
-    fn in_code_block(&self) -> bool {
-        self.block_containing(self.caret.offset)
-            .is_some_and(|block| {
-                matches!(
-                    self.index.blocks()[block].leaf,
-                    BlockKind::FencedCode | BlockKind::IndentedCode
-                )
-            })
+    fn code_at(index: &BlockIndex, offset: usize) -> bool {
+        Self::block_in(index, offset).is_some_and(|block| {
+            matches!(
+                index.blocks()[block].leaf,
+                BlockKind::FencedCode | BlockKind::IndentedCode
+            )
+        })
     }
 
     /// Split at the caret: a blank line between paragraphs, a plain break in
     /// code.
     fn enter(&mut self, outcome: &mut EditOutcome) {
-        let range = if self.selection.is_collapsed() {
-            self.caret.offset..self.caret.offset
+        let range = self.selection.range();
+        if self.index.is_source() {
+            self.replace_source(range, "\n", GroupKind::None, outcome);
+            return;
+        }
+        if range.is_empty() {
+            if let Some((prefix, replacement)) = self.block_containing(range.start).and_then(|i| {
+                let layout = self.layout();
+                crate::line_edit::continuation(
+                    self.index.text_buffer(),
+                    &self.index.blocks()[i],
+                    range.start,
+                    if self.metrics().document_layout() {
+                        layout.block_display_map(i)
+                    } else {
+                        None
+                    },
+                )
+            }) {
+                self.replace_source(prefix, &replacement, GroupKind::None, outcome);
+                return;
+            }
+        }
+        let text = if Self::code_at(&self.index, self.caret.offset) {
+            "\n"
         } else {
-            self.selection.range()
+            "\n\n"
         };
-        let text = if self.in_code_block() { "\n" } else { "\n\n" };
         self.replace_source(range, text, GroupKind::None, outcome);
     }
 
@@ -2308,29 +2742,24 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             .first()
             .map_or(0, |range| range.start);
         let end = self.doc_end();
-        self.replace_source_parked(0..end, &result.text, GroupKind::None, Some(first), outcome);
+        self.replace_source_parked(
+            0..end,
+            &result.text,
+            GroupKind::None,
+            Some(Selection::caret(Caret::before(first))),
+            outcome,
+        );
     }
 
-    /// Insert four spaces at the start of the caret's source line.
-    ///
-    /// Only the caret's line is indented (a multi-line selection is a later
-    /// unit); the caret ends after the inserted indent.
-    fn indent(&mut self, outcome: &mut EditOutcome) {
-        let at = self.line_edge(self.caret, true, false).offset;
-        self.replace_source(at..at, "    ", GroupKind::None, outcome);
-    }
-
-    /// Remove up to four leading spaces from the caret's source line.
-    ///
-    /// The caret ends at the line's content start.
-    fn outdent(&mut self, outcome: &mut EditOutcome) {
-        let at = self.line_edge(self.caret, true, false).offset;
-        let mut count = 0;
-        while count < 4 && self.char_at(at + count) == Some(' ') {
-            count += 1;
-        }
-        if count > 0 {
-            self.replace_source(at..at + count, "", GroupKind::None, outcome);
+    /// Change indentation for every selected source line as one undo step.
+    fn indent(&mut self, remove: bool, outcome: &mut EditOutcome) {
+        if let Some((range, text, after)) = crate::line_edit::indentation(
+            self.index.text_buffer(),
+            self.selection,
+            self.metrics().indent_columns(),
+            remove,
+        ) {
+            self.replace_source_parked(range, &text, GroupKind::None, Some(after), outcome);
         }
     }
 
@@ -2492,7 +2921,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         // of the current width, and the synced layout must carry it. (While
         // the layout is dirty the engine may still hold the previous inset:
         // the contract is about the synced state.)
-        let expected_inset = kern_layout::centered_inset(self.width, self.readable_width);
+        let expected_inset = self
+            .metrics()
+            .document_inset(self.width, self.readable_width);
         if self.inset != expected_inset {
             out.push(format!(
                 "inset {} is not centered_inset({}, {:?}) = {expected_inset}",

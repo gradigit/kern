@@ -5,7 +5,7 @@
 
 .DESCRIPTION
     Produces target\package\Kern-<version>-windows-<arch>.zip containing the
-    release executable, LICENSE, README.windows.md and USAGE.md, plus a
+    release executable, LICENSE, README.windows.md, LIMITATIONS.md and USAGE.md, plus a
     .sha256 file next to the zip, and prints the artifact path.
 
     The docs are the tracked Windows files (windows\README.windows.md and
@@ -17,9 +17,9 @@
     manifest, icon and version info must fail the step instead of being
     uploaded silently.
 
-    This is the honest first artifact: portable zip, no installer and no code
-    signing yet. SmartScreen warns on an unsigned download until a certificate
-    exists.
+.PARAMETER InstallerCompiler
+    Optional path to Inno Setup ISCC.exe. Also build a per-user x64 installer
+    from the same validated release binary and write its SHA-256 file.
 
 .PARAMETER SkipBuild
     Reuse an existing target\<Configuration>\kern-shell.exe (CI builds it in
@@ -37,6 +37,7 @@
 [CmdletBinding()]
 param(
     [switch]$SkipBuild,
+    [string]$InstallerCompiler,
     [ValidateSet('release', 'debug')]
     [string]$Configuration = 'release'
 )
@@ -49,7 +50,7 @@ $packageDir = Join-Path $windowsDir 'target\package'
 
 # The crate version is the single source of truth: ask cargo, do not regex
 # Cargo.toml. Out-String keeps the JSON one string even if it ever spans lines.
-$metadataJson = & cargo metadata --no-deps --format-version 1 --manifest-path (Join-Path $windowsDir 'Cargo.toml') | Out-String
+$metadataJson = & cargo metadata --locked --no-deps --format-version 1 --manifest-path (Join-Path $windowsDir 'Cargo.toml') | Out-String
 if ($LASTEXITCODE -ne 0) { throw "cargo metadata failed with exit code $LASTEXITCODE" }
 $metadata = $metadataJson | ConvertFrom-Json
 $shell = $metadata.packages | Where-Object { $_.name -eq 'kern-shell' } | Select-Object -First 1
@@ -85,13 +86,16 @@ if (-not $SkipBuild) {
     }
 }
 
-$exe = Join-Path $windowsDir "target\$Configuration\kern-shell.exe"
+$binaryDir = $metadata.target_directory
+if ($env:CARGO_BUILD_TARGET) { $binaryDir = Join-Path $binaryDir $targetTriple }
+$exe = Join-Path $binaryDir "$Configuration\kern-shell.exe"
 $license = Join-Path $repoDir 'LICENSE'
 # The Windows docs, not the repository's macOS README.
 $readme = Join-Path $windowsDir 'README.windows.md'
+$limitations = Join-Path $windowsDir 'LIMITATIONS.md'
 $usage = Join-Path $windowsDir 'USAGE.md'
-foreach ($required in @($exe, $license, $readme, $usage)) {
-    if (-not (Test-Path $required)) { throw "missing $required" }
+foreach ($required in @($exe, $license, $readme, $usage, $limitations)) {
+    if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "missing $required" }
 }
 
 # The version resource is the proof that kern.rc was actually embedded. It is
@@ -101,9 +105,29 @@ $versionInfo = (Get-Item -LiteralPath $exe).VersionInfo
 if ($versionInfo.ProductName -ne 'Kern') {
     throw "kern-shell.exe has no Kern version resource (ProductName '$($versionInfo.ProductName)'): it was built without a resource compiler"
 }
-if ($versionInfo.FileVersion -ne $version -and $versionInfo.FileVersion -ne "$version.0") {
-    throw "kern-shell.exe FileVersion '$($versionInfo.FileVersion)' does not match the crate version $version"
+if (($versionInfo.FileVersion -ne $version -and $versionInfo.FileVersion -ne "$version.0") -or
+    $versionInfo.ProductVersion -ne $version) {
+    throw "kern-shell.exe file/product version '$($versionInfo.FileVersion)' / '$($versionInfo.ProductVersion)' does not match the crate version $version"
 }
+
+# -SkipBuild can select an older executable or one built outside windows\.
+# Check the COFF machine field before assigning an architecture to the ZIP.
+$image = [IO.File]::ReadAllBytes($exe)
+$header = [BitConverter]::ToInt32($image, 0x3c)
+if ($header -lt 0 -or $header -gt ($image.Length - 6) -or
+    [BitConverter]::ToUInt32($image, $header) -ne 0x4550) {
+    throw 'Invalid Windows executable header'
+}
+$machine = [BitConverter]::ToUInt16($image, ($header + 4))
+$machines = @{ x64 = 0x8664; x86 = 0x014c; arm64 = 0xaa64 }
+if ($machine -ne $machines[$arch]) { throw "Executable architecture does not match $arch" }
+# PE import names are NUL-terminated ASCII. Conservatively reject a private
+# Visual C++ runtime name even when dumpbin is unavailable on this machine.
+if ($arch -eq 'x64' -and [Text.Encoding]::ASCII.GetString($image) -match
+    '((?:VCRUNTIME|MSVCP|CONCRT)[0-9][A-Z0-9_]*\.dll)\x00') {
+    throw "Unexpected Visual C++ runtime $($Matches[1]). Rebuild from windows with .cargo\config.toml and no overriding RUSTFLAGS."
+}
+$image = $null
 
 $stageDir = Join-Path $packageDir $artifactName
 # Recreate the stage so a file dropped from this script cannot linger in a
@@ -115,20 +139,59 @@ if (-not $stageFull.StartsWith($packageFull + [System.IO.Path]::DirectorySeparat
     throw "refusing to clean $stageFull outside $packageFull"
 }
 if (Test-Path -LiteralPath $stageFull) {
+    if ((Get-Item -LiteralPath $stageFull -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "refusing to clean linked staging directory $stageFull"
+    }
     Remove-Item -LiteralPath $stageFull -Recurse -Force
 }
 New-Item -ItemType Directory -Force -Path $stageFull | Out-Null
 
-Copy-Item -Path $exe -Destination (Join-Path $stageFull 'kern-shell.exe') -Force
-Copy-Item -Path $license -Destination (Join-Path $stageFull 'LICENSE') -Force
-Copy-Item -Path $readme -Destination (Join-Path $stageFull 'README.windows.md') -Force
-Copy-Item -Path $usage -Destination (Join-Path $stageFull 'USAGE.md') -Force
+Copy-Item -LiteralPath $exe -Destination (Join-Path $stageFull 'kern-shell.exe') -Force
+Copy-Item -LiteralPath $license -Destination (Join-Path $stageFull 'LICENSE') -Force
+Copy-Item -LiteralPath $readme -Destination (Join-Path $stageFull 'README.windows.md') -Force
+Copy-Item -LiteralPath $limitations -Destination (Join-Path $stageFull 'LIMITATIONS.md') -Force
+Copy-Item -LiteralPath $usage -Destination (Join-Path $stageFull 'USAGE.md') -Force
 
 $zip = Join-Path $packageDir "$artifactName.zip"
-Compress-Archive -Path $stageFull -DestinationPath $zip -Force
+Compress-Archive -LiteralPath $stageFull -DestinationPath $zip -Force
 
-$hash = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash
-"$hash  $(Split-Path -Leaf $zip)" | Set-Content -Path "$zip.sha256" -Encoding ASCII
+# Verify the actual archive against the build and the tracked documents.
+# Windows PowerShell and pwsh use different ZIP path separators.
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$archive = [IO.Compression.ZipFile]::OpenRead($zip)
+try {
+    $expected = @($exe, $license, $readme, $usage, $limitations)
+    if ($archive.Entries.Count -ne $expected.Count) { throw 'Unexpected portable package contents' }
+    foreach ($file in $expected) {
+        $entryName = "$artifactName/$(Split-Path -Leaf $file)"
+        $matchesInZip = @($archive.Entries | Where-Object { $_.FullName.Replace('\', '/') -ceq $entryName })
+        if ($matchesInZip.Count -ne 1) { throw "Missing or duplicate archive entry $entryName" }
+        $entryStream = $matchesInZip[0].Open()
+        try {
+            $actual = (Get-FileHash -Algorithm SHA256 -InputStream $entryStream).Hash
+        } finally { $entryStream.Dispose() }
+        if ($actual -ne (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash) {
+            throw "Archive entry differs from input $file"
+        }
+    }
+} finally { $archive.Dispose() }
+
+$hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash
+"$hash  $(Split-Path -Leaf $zip)" | Set-Content -LiteralPath "$zip.sha256" -Encoding ASCII
 
 Write-Host "artifact: $zip"
 Write-Host "sha256:   $hash"
+
+if ($InstallerCompiler) {
+    if ($arch -ne 'x64' -or $Configuration -ne 'release') {
+        throw 'The installer requires an x64 release build'
+    }
+    $definition = Join-Path $windowsDir 'packaging\kern.iss'
+    & $InstallerCompiler /Qp "/DKernBinary=$exe" "/O$packageDir" $definition
+    if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+    $installer = Join-Path $packageDir "$artifactName-setup.exe"
+    $installerHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash
+    "$installerHash  $(Split-Path -Leaf $installer)" | Set-Content -LiteralPath "$installer.sha256" -Encoding ASCII
+    Write-Host "installer: $installer"
+    Write-Host "sha256:    $installerHash"
+}

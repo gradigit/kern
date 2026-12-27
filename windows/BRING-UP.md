@@ -1,29 +1,32 @@
-# Windows bring-up
+# Kern for Windows validation
 
-Status: everything in `windows/` builds and is tested headlessly on Linux, and
-the whole workspace type-checks for `x86_64-pc-windows-gnu`. A first real
-Windows run happened on 2026-12-12 (see below); the remaining matrix still
-needs a Windows machine.
+## Native checks on 2026-12-27
 
-## Bring-up evidence (2026-12-12)
-- Environment: Windows-side Rust 1.96.0 MSVC + Visual Studio 2022 Community, workspace at `C:\kern-build`, driven through WSL interop.
-- `cargo build --release -p kern-shell` succeeded (15.5 s). The app launched a 900x700 window titled `fixture.md - Kern` and was responsive.
-- Typing `hello` (WM_CHAR) set the dirty title `*fixture.md - Kern` and changed 3,238 pixels; five backspaces restored the title and the frame pixel-for-pixel (0 differing pixels). Closing via WM_CLOSE exited 0 with no panic log.
-- The `kern-shell` test suites pass natively on Windows (the encoding suite needs the repo fixture copied into the Windows tree; 30/30 after).
-- Driven on Windows so far: launch/paint, typing, backspace, find, quick open, outline, command palette, settings sheet, mouse click, wheel scroll, and Ctrl+S save (verified in the file). Not yet driven: IME, DPI changes, native file dialogs, and packaging. Input was synthetic (posted messages and `keybd_event`), and no visual judgment was made; the checks were pixel-change and pixel-restore measurements.
-- Full record: `wiki/windows-bring-up.md` in the repository knowledge base.
+The x64 release application ran on Windows 11 with MSVC, DirectWrite and
+the GDI fallback. The window test checks menus, list and heading task clicks, Markdown
+formatting, switching between source and rendered views, Korean and
+supplementary-plane text, file bytes after save
+and undo, external-change protection, UI Automation and clean exit.
+The test creates its own app profile and file. Both connected monitors
+reported 96 DPI. Separate native tests delivered 96, 144 and 192 DPI
+messages to an editor, verified word and line selection, inspected the
+context menu and committed Korean text through a private IMM context.
+The installer and script upgrade tests use isolated directories.
 
-This document is the validation sequence for the next Windows session: what to
-run, what to expect, what is a known limitation instead of a bug, and how to
-capture evidence.
+The checks below are repeatable acceptance steps. The unchecked boxes
+are a manual checklist for a given machine. They do not record run
+results. See [Windows evidence](../wiki/windows-bring-up.md) for previous
+observations and [limitations](LIMITATIONS.md) for remaining manual work.
 
-Read `windows/benchmarks/README.md` before writing down any performance number:
-headless numbers are not Windows claims.
+Read [benchmark methodology](benchmarks/README.md) before reporting
+performance. Parser and layout measurements describe those layers only.
 
 ## What shipped (validate all of it)
 
-- Native Win32 host: one window, GDI painting, vertical scrollbar, keyboard and
-  mouse input, IME, per-monitor DPI.
+- Native Win32 window with DirectWrite text, GDI fallback, native menus,
+  a scrollbar, keyboard and mouse input, IME and per-monitor DPI handling.
+- The rendered document and literal Markdown view (Ctrl+Shift+M) share one
+  file, selection and undo history. A source-view Enter inserts one newline.
 - File lifecycle: open/save/save-as, new document (Ctrl+N, prompting to save,
   discard or cancel unsaved edits), atomic writes, save-point dirty flag,
   close prompts, recent files.
@@ -39,20 +42,23 @@ headless numbers are not Windows claims.
   command palette (Ctrl+Shift+P), all one overlay slot, all three
   mouse-interactive (click to select, click again/double-click to accept,
   click away to close, wheel to scroll).
-- Links and status line: Ctrl+click opens http/https/mailto; other schemes are
-  refused with a message; the status row shows path, dirty marker, line:column,
-  selection, encoding and line ending.
+- Ctrl+click follows same-document heading links and opens external
+  http/https/mailto links. The status row reports refusals, path, dirty
+  marker, line and column, selection, encoding and line ending.
 - Crash visibility: a panic hook records the message and location to
   `%LOCALAPPDATA%\Kern\panic.log` (`KERN_PANIC_LOG` overrides the path) and
   shows it in a message box - the release build is a GUI subsystem executable
   with no console to print to.
-- Docs: `README.windows.md` and `USAGE.md` are tracked files shipped in the zip
-  (not the repository's macOS README, not an inline heredoc).
-- Packaging: portable zip with icon, version resource and SHA-256.
+- Document rendering includes local PNGs, simple tables, code panels,
+  Unicode math, a Mermaid flowchart subset and task checkboxes.
+- The portable ZIP and per-user Setup include the icon and version resource,
+  `README.windows.md`, `USAGE.md`, `LIMITATIONS.md` and `LICENSE`. Each
+  package has its own SHA-256 file.
 
 ## 0. Prerequisites
 
 - Windows 10/11 x64.
+- Run Cargo from `windows\` to pick up the [static MSVC runtime setting](.cargo/config.toml).
 - Rust stable with the MSVC toolchain: `rustup default stable-msvc`.
 - Visual Studio Build Tools with "Desktop development with C++" (linker and
   `rc.exe`; without `rc.exe` the exe has no icon/version resource and packaging
@@ -68,35 +74,44 @@ headless numbers are not Windows claims.
 From `windows/`:
 
 ```powershell
-cargo build --release
-cargo test --workspace --no-fail-fast
-cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace --no-fail-fast
+cargo check --locked -p kern-shell --no-default-features --all-targets
+cargo build --locked --release -p kern-shell --bin kern-shell --example uia_probe
+python scripts/gen-icon.py --check
 ```
 
-Cross-check (any host with the GNU target installed):
+From a host with the GNU target installed, also run
+`cargo check --locked --workspace --target x86_64-pc-windows-gnu`.
+The benchmark CLI tests validate exit codes against observed values.
+A passing unit test run makes no performance claim.
+
+On a Windows desktop, exercise both text paths. The script reports the
+directory containing screenshots, probe output and the edited file.
+The probe is optional when testing a build without UI Automation.
 
 ```powershell
-cargo check --workspace --target x86_64-pc-windows-gnu
+$probe = '.\target\release\examples\uia_probe.exe'
+.\scripts\test-ui-windows.ps1 -UiaProbe $probe -IncludeFixtures
+$previous = $env:KERN_TEXT_BACKEND
+try {
+    $env:KERN_TEXT_BACKEND = 'gdi'
+    .\scripts\test-ui-windows.ps1 -UiaProbe $probe
+} finally {
+    $env:KERN_TEXT_BACKEND = $previous
+}
 ```
 
-Expected: build and tests pass, clippy and fmt are clean. One known flake
-under load, excluded from Windows CI and fixed by rerunning: `kern-bench
-cli_contract` (timing-sensitive). The old pid-dependent quick-open test was
-fixed in KU-win-032; the `shell_bench` fixture race was fixed in KU-win-034's
-fix round - if either fails now, it is a bug: capture it (section 12) before
-retrying.
-
-The packaged smoke script runs the same sequence plus a launch check (from
-`windows/`):
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\smoke-windows.ps1
-```
-
-It builds, tests, launches `kern-shell.exe` with `stress-test.md`, expects the
-window to stay up for 3 s, closes it through `WM_CLOSE` and expects exit code 0
-(`-SkipLaunch` for a headless session). It ends with `SMOKE OK`.
+For a single command, run `.\scripts\smoke-windows.ps1`. It runs the Rust
+checks and the desktop test with `-IncludeFixtures`. This opens copies of
+eight Markdown documents, including `stress-test.md` and the 3.8 MB
+`native-editor-benchmark.md`. It captures both ends, edits and undoes
+in rendered view, then saves an edit in source view, undoes in rendered
+view and checks the original bytes after a second save. Use
+`-SkipLaunch` in headless sessions.
+When using a custom Cargo output directory, pass the explicit path via
+`-Executable` and `-UiaProbe` to the window test.
 
 ## 2. Launch
 
@@ -109,11 +124,9 @@ From `windows/` (as in section 1):
 
 (No argument starts an untitled document.)
 
-Expected: a window opens, the Markdown is painted WYSIWYG-style (GDI
-monospace for now; hidden Markdown markers revealed at the caret line), the
-caret is visible, the status line is at the bottom, and the title is
-`stress-test.md - Kern`. The 3.8 MB fixture must open without a visible stall
-and scroll smoothly.
+Check the title (`stress-test.md - Kern`), menus, styled text, visible caret
+and status line. Move the caret into formatted text to reveal its Markdown
+and away to hide it. Scroll through both fixtures.
 
 If the process exits without a window, read
 `%LOCALAPPDATA%\Kern\panic.log` (or the `KERN_PANIC_LOG` path): a startup panic
@@ -133,6 +146,13 @@ In a scratch document:
 - [ ] Edit a heading line: the markers (`#`, `**`, `` ` ``) appear on the caret
       line and hide again when it moves.
 - [ ] Task list, table, quote and fenced code render as their block forms.
+- [ ] Apply bold, italic, strike and code with the Format menu. Toggle each
+      off, undo and redo. Verify the saved Markdown.
+- [ ] Enter continues tasks, ordered lists and quotes. Enter again on an
+      empty item to exit. Shift+Enter inserts one line break.
+- [ ] Insert three empty paragraphs. Navigate through them with all four
+      arrows, type into the middle one and undo. Check the caret and scroll
+      offset. Backspace removes one paragraph break.
 
 ## 4. Mouse
 
@@ -144,12 +164,18 @@ In a scratch document:
       the scrollbar match the keyboard.
 - [ ] Drag past the viewport edge scrolls while selecting.
 
+- [ ] Right-click a selection and apply bold. Undo and confirm the selection.
+- [ ] Click standalone, list and heading task boxes. Undo each and save.
+- [ ] Drop a file into a dirty window. Cancel opening it and verify the edits.
+
 ## 5. Clipboard
 
 - [ ] Ctrl+C/Ctrl+X put plain text on the clipboard (paste into Notepad to
       verify); Ctrl+V inserts, with CRLF and CR normalized to LF.
 - [ ] Copy with a collapsed selection does not wipe the clipboard.
-- [ ] Paste a large block; undo is one step.
+- [ ] Paste a large block and undo it in one step.
+- [ ] Ctrl+Shift+C copies selected Markdown. A code header copies only the body.
+- [ ] With the clipboard unavailable, Cut leaves the selected text intact.
 
 ## 6. Find / replace
 
@@ -188,8 +214,9 @@ In a scratch document:
       selected row again (or double-clicking) accepts; clicking outside the
       list closes it; the wheel scrolls and clamps at both ends; a drag does
       nothing. The same for all three pages.
-- [ ] The find fields are still keyboard-only (no caret placement in them,
-      by mouse or keyboard) - that is a known limitation, not a regression.
+- [ ] In the native Find and Replace fields, select and edit a substring.
+      Verify Tab, Shift+Tab, mouse focus, clipboard and undo stay in the field.
+      Make the window narrow, widen it again and verify the query survives.
 
 ## 8. Settings sheet
 
@@ -210,6 +237,8 @@ In a scratch document:
 
 ## 9. Links and status line
 
+- [ ] Ctrl+click the contents links in `stress-test.md`. Verify that each
+      scrolls to its heading without opening an external app.
 - [ ] Ctrl+click an `https://` link opens the default browser; `mailto:` opens
       the mail client.
 - [ ] Ctrl+click a `file:` or `javascript:` link: refused, with a status
@@ -221,6 +250,15 @@ In a scratch document:
 
 ## 10. IME (CJK keyboard)
 
+With the Korean IME active, exercise an isolated native window. This uses
+the installed input method without sending keystrokes to other applications.
+
+```powershell
+cargo test --locked -p kern-shell --lib win32::tests::korean_imm_round_trip -- --ignored --nocapture
+```
+
+Also exercise the actual keyboard and candidate UI.
+
 - [ ] Composition shows the provisional string (underline) and commits once -
       no doubled text.
 - [ ] Escape cancels a composition; Enter commits it.
@@ -229,7 +267,8 @@ In a scratch document:
 - [ ] Switch IME in the middle of a composition.
 - [ ] Composition while the settings sheet or a picker is open is dropped, not
       inserted into the document after the overlay closes.
-- [ ] IME text in the find query field behaves (the fields are app-drawn).
+- [ ] Compose in the native query and replacement fields and check that
+      the document stays unchanged until a replacement command.
 
 ## 11. DPI
 
@@ -267,21 +306,30 @@ CRLF, CR, mixed endings, and a malformed/binary file.
 - [ ] Open a path that does not exist / is unreadable: an error box, the
       previous document stays.
 
+- [ ] Change or delete a file externally, then save from Kern. Decline the
+      overwrite and verify the external file and unsaved editor text survive.
+
 ## 13. Packaging
 
-From `windows/`:
+From `windows\`, set `$iscc` to the installed compiler path.
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\package-windows.ps1
+.\scripts\package-windows.ps1 -SkipBuild -InstallerCompiler $iscc
+.\scripts\test-install-windows.ps1
+.\scripts\test-installer-windows.ps1 -InstallerCompiler $iscc
 ```
 
-- [ ] `target\package\Kern-<version>-windows-x64.zip` and its `.sha256` exist.
-- [ ] The zip contains `kern-shell.exe`, `LICENSE`, `README.windows.md`,
-      `USAGE.md` - and not the repository's macOS `README.md`.
-- [ ] Explorer properties of the exe show the Kern icon and version info.
-- [ ] Extract to a clean folder and run: the app starts, opens a file from the
-      command line, and saves.
-- [ ] SmartScreen warns on first run (unsigned - expected).
+- [ ] Verify the SHA-256 companion for the ZIP and Setup in `target\package`.
+- [ ] Extract and launch the portable `kern-shell.exe` with a scratch file.
+- [ ] Verify Explorer shows Kern's product name, version and icon.
+- [ ] From a Visual Studio developer prompt, run `dumpbin /dependents` on
+      the extracted `kern-shell.exe` and verify that no `VCRUNTIME140.dll`
+      dependency appears. Open the ZIP copy on a clean Windows profile.
+- [ ] On a test profile, verify **Open with**, optional shortcuts and
+      uninstall. Confirm setup leaves the existing default editor unchanged.
+
+See [packaging instructions](packaging/README.md) for the ZIP-only build
+and the isolated install test's scope.
 
 ## 14. Benchmarks and the latency log
 
@@ -329,32 +377,11 @@ of each step in a scratch file, close the app, and copy the CSV next to your
 notes. Rows are diagnostic unless the machine is quiet (see the packet's claim
 rules).
 
-## Known limitations (NOT regressions)
+## Known limitations
 
-The authoritative v1 scope is `windows/LIMITATIONS.md`. Highlights:
-
-- Renderer is DirectWrite (Segoe UI / Consolas) with a coherent GDI fallback;
-  there is no font picker yet.
-- Images, math and Mermaid are not rendered (widgets paint as a placeholder);
-  some inline chrome (e.g. strikethrough) is not painted yet.
-- One document per window: no tabs, no split view, no drag-and-drop open.
-- The find fields are keyboard-only: the find strip is app-drawn (no native
-  EDIT control) and has no caret placement or selection of its own. The
-  picker rows are mouse-interactive.
-- No menu bar; the command palette is the command surface.
-- Custom palettes are not persisted (built-in themes are). A stored `custom`
-  theme with no host-installed palette paints the Dark fallback, and the
-  settings sheet labels it `Custom (not installed, using Dark)`.
-- The panic log is append-only with no rotation: it grows by one record per
-  crash.
-- Bidi/RTL text is logical order only: no visual RTL caret movement.
-- No accessibility tree (UIA) or screen-reader support.
-- Portable zip only: no installer, no code signing.
-- Latin-1 is a fallback decode: a save can upgrade it to UTF-8.
-- Cross-editor numbers exist only for open-to-window on this machine (Kern 37 ms vs VS Code 315 ms / Notepad++ 337 ms, p50 of 5); the recorded benchmark packet is diagnostic because the variance gate fails on a busy desktop. Zed and Sublime are not installed here.
-
-Anything outside this list that fails is a bring-up bug: capture it, do not
-explain it away as "known".
+[Windows limitations](LIMITATIONS.md) lists rendering, file handling and
+platform constraints. The panic log is append-only. Report any
+unexpected behavior with the evidence below.
 
 ## Capturing probe data
 

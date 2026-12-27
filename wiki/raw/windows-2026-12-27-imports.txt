@@ -1,0 +1,17 @@
+kern-shell.exe: PE32+ executable (GUI) x86-64, for MS Windows, 6 sections
+9dfe0344a7080df89d78c23a652d68ce53d4145b911fe7ae94d4c56af45326ca  kern-shell.exe
+	DLL Name: user32.dll
+	DLL Name: kernel32.dll
+	DLL Name: ole32.dll
+	DLL Name: uiautomationcore.dll
+	DLL Name: gdi32.dll
+	DLL Name: dwrite.dll
+	DLL Name: oleaut32.dll
+	DLL Name: comdlg32.dll
+	DLL Name: shell32.dll
+	DLL Name: imm32.dll
+	DLL Name: comctl32.dll
+	DLL Name: api-ms-win-core-synch-l1-2-0.dll
+	DLL Name: bcryptprimitives.dll
+	DLL Name: KERNEL32.dll
+	DLL Name: ntdll.dll

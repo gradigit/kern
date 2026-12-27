@@ -4,8 +4,8 @@
 //! This module is deliberately thin. It owns no editing policy: every message
 //! becomes an [`Event`] for the platform-neutral [`App`], and every [`Effect`]
 //! is executed here (repaint, title, save, error, discard confirmation, quit).
-//! The VK -> key table and the `WM_*` map are the only untestable part of the
-//! shell, so they stay small and dumb.
+//! Private-window tests cover the message translation and native controls
+//! without sending keystrokes to the user's desktop.
 
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -16,8 +16,8 @@ use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-    EndPaint, FillRect, InvalidateRect, ScreenToClient, SelectObject, UpdateWindow, HBITMAP, HDC,
-    HGDIOBJ, PAINTSTRUCT, SRCCOPY,
+    EndPaint, FillRect, InvalidateRect, ScreenToClient, SelectObject, SetBkColor, SetTextColor,
+    UpdateWindow, HBITMAP, HDC, HGDIOBJ, PAINTSTRUCT, SRCCOPY,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
@@ -37,31 +37,38 @@ use windows_sys::Win32::UI::HiDpi::{
 };
 use windows_sys::Win32::UI::Input::Ime::{
     ImmGetCompositionStringW, ImmGetContext, ImmNotifyIME, ImmReleaseContext,
-    ImmSetCompositionWindow, CFS_POINT, COMPOSITIONFORM, CPS_CANCEL, GCS_COMPSTR, GCS_RESULTSTR,
-    HIMC, NI_COMPOSITIONSTR,
+    ImmSetCandidateWindow, ImmSetCompositionWindow, CANDIDATEFORM, CFS_EXCLUDE, CFS_POINT,
+    COMPOSITIONFORM, CPS_CANCEL, GCS_COMPSTR, GCS_RESULTSTR, HIMC, ISC_SHOWUICOMPOSITIONWINDOW,
+    NI_COMPOSITIONSTR,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_A, VK_BACK, VK_C, VK_CONTROL,
-    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F, VK_H, VK_HOME, VK_LEFT, VK_MENU, VK_N, VK_NEXT,
-    VK_O, VK_OEM_COMMA, VK_P, VK_PRIOR, VK_R, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_TAB, VK_UP,
-    VK_V, VK_X, VK_Y, VK_Z,
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_A, VK_BACK, VK_CONTROL,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_OEM_COMMA,
+    VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP, VK_Z,
 };
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::Shell::{
+    DragAcceptFiles, DragFinish, DragQueryFileW, ShellExecuteW, HDROP,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreateMenu, CreatePopupMenu, DestroyMenu, SetMenu, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_DROPFILES, WM_INITMENUPOPUP,
+    WS_CLIPCHILDREN,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
     GetMessageW, GetScrollInfo, GetWindowLongPtrW, IsWindow, LoadCursorW, LoadIconW, MessageBoxW,
     PostQuitMessage, RegisterClassW, SetCursor, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
     ShowWindow, TranslateMessage, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA,
-    HTCLIENT, IDC_HAND, IDC_IBEAM, IDNO, IDYES, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO,
-    MB_YESNOCANCEL, MSG, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP,
-    SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE,
-    SIF_TRACKPOS, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW, SW_SHOWNORMAL,
-    WHEEL_DELTA, WM_CHAR, WM_CLOSE, WM_COPY, WM_CREATE, WM_CUT, WM_DESTROY, WM_DPICHANGED,
-    WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETOBJECT, WM_IME_CHAR,
-    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_PASTE, WM_QUERYENDSESSION, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_VSCROLL,
-    WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VSCROLL,
+    HTCLIENT, IDC_HAND, IDC_IBEAM, IDNO, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONWARNING, MB_OK,
+    MB_YESNO, MB_YESNOCANCEL, MSG, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP,
+    SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SCROLLINFO, SIF_DISABLENOSCROLL, SIF_PAGE,
+    SIF_POS, SIF_RANGE, SIF_TRACKPOS, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOW,
+    SW_SHOWNORMAL, WHEEL_DELTA, WM_CHAR, WM_CLOSE, WM_COPY, WM_CREATE, WM_CUT, WM_DESTROY,
+    WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETOBJECT, WM_IME_CHAR,
+    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION,
+    WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_PASTE, WM_QUERYENDSESSION, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE,
+    WM_SYSKEYDOWN, WM_VSCROLL, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VSCROLL,
 };
 
 use crate::app::{
@@ -78,6 +85,9 @@ use crate::paint::Painter;
 use crate::theme::Palette;
 use crate::PlatformMetrics;
 
+mod context;
+mod find;
+
 /// Everything the window procedure owns.
 struct Host {
     /// The app measures through a cache: a caret query or repaint of an
@@ -85,6 +95,8 @@ struct Host {
     /// the painter draws with is the one inside these metrics - one family
     /// for measuring and painting, replaced only by `set_metrics`.
     app: App<PlatformMetrics>,
+    find_fields: Option<find::Fields>,
+    updating_find: bool,
     /// The image store shared by the app's paint plan and its layout metrics:
     /// one decode serves both, so a widget reserves exactly the pixels that
     /// are painted.
@@ -106,10 +118,8 @@ struct Host {
     in_size_move: bool,
     /// Latest size seen during the loop.
     pending_resize: Option<(f32, f32)>,
-    /// Click counter for double/triple click: 1 on a fresh press, incremented
-    /// by each `WM_LBUTTONDBLCLK` (Windows itself applies the double-click
-    /// time and distance thresholds).
-    clicks: u8,
+    /// Time and client point of a potential triple click's second press.
+    last_double: Option<(std::time::Instant, f32, f32)>,
     /// The UI Automation bridge: empty (and free) until a client asks for the
     /// provider, then kept current after every event.
     #[cfg(feature = "uia")]
@@ -175,7 +185,7 @@ pub fn run() {
             0,
             class_name.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPEDWINDOW | WS_VSCROLL,
+            WS_OVERLAPPEDWINDOW | WS_VSCROLL | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             900,
@@ -189,6 +199,8 @@ pub fn run() {
             message_box(ptr::null_mut(), "Kern could not create its window.");
             return;
         }
+        install_menu(hwnd);
+        DragAcceptFiles(hwnd, 1);
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
         // Open after the window is visible so an error box has a parent.
@@ -201,6 +213,64 @@ pub fn run() {
             DispatchMessageW(&message);
         }
     }
+}
+
+/// The window owns the menu after SetMenu succeeds. A partial tree must
+/// be destroyed on failure, including any popup not attached yet.
+unsafe fn install_menu(hwnd: HWND) {
+    let bar = CreateMenu();
+    if bar.is_null() {
+        return;
+    }
+    for (name, items) in crate::menu::MENUS {
+        let popup = CreatePopupMenu();
+        if popup.is_null() {
+            DestroyMenu(bar);
+            return;
+        }
+        if AppendMenuW(bar, MF_POPUP, popup as usize, wide(name).as_ptr()) == 0 {
+            DestroyMenu(popup);
+            DestroyMenu(bar);
+            return;
+        }
+        for item in *items {
+            if AppendMenuW(popup, MF_STRING, item.id, wide(&item.label()).as_ptr()) == 0 {
+                DestroyMenu(bar);
+                return;
+            }
+        }
+        if *name == "&File"
+            && (AppendMenuW(popup, MF_SEPARATOR, 0, ptr::null()) == 0
+                || AppendMenuW(
+                    popup,
+                    MF_STRING,
+                    context::EXIT,
+                    wide("E&xit\tAlt+F4").as_ptr(),
+                ) == 0)
+        {
+            DestroyMenu(bar);
+            return;
+        }
+    }
+    if SetMenu(hwnd, bar) == 0 {
+        DestroyMenu(bar);
+    }
+}
+
+/// Read a single dropped path, including paths longer than MAX_PATH.
+unsafe fn dropped_file(drop: HDROP) -> Option<PathBuf> {
+    if DragQueryFileW(drop, u32::MAX, ptr::null_mut(), 0) != 1 {
+        return None;
+    }
+    let len = DragQueryFileW(drop, 0, ptr::null_mut(), 0);
+    if !(1..=32767).contains(&len) {
+        return None;
+    }
+    let mut path = vec![0; len as usize + 1];
+    if DragQueryFileW(drop, 0, path.as_mut_ptr(), len + 1) != len {
+        return None;
+    }
+    path_from_buffer(&path)
 }
 
 /// The window procedure: one arm per message, everything else default.
@@ -221,6 +291,52 @@ unsafe extern "system" fn wndproc(
             } else {
                 -1
             }
+        }
+        WM_CONTEXTMENU if wparam == hwnd as usize => {
+            context::show(hwnd, lparam);
+            0
+        }
+        WM_INITMENUPOPUP if lparam >> 16 == 0 => {
+            context::refresh(hwnd, wparam as _);
+            0
+        }
+        WM_COMMAND if lparam == 0 && wparam == context::EXIT => {
+            dispatch(hwnd, Event::Close);
+            0
+        }
+        WM_COMMAND if lparam == 0 && wparam <= 0xffff => {
+            if find::menu(hwnd, wparam) {
+                return 0;
+            }
+            if let Some(shortcut) = crate::menu::shortcut(wparam) {
+                dispatch(hwnd, Event::Key(shortcut));
+                return 0;
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
+        WM_COMMAND if lparam != 0 => {
+            find::notification(hwnd, wparam, lparam as HWND);
+            0
+        }
+        WM_CTLCOLOREDIT => {
+            let dc = wparam as HDC;
+            with_host(hwnd, |host| {
+                SetTextColor(dc, crate::gdi::colorref(host.palette.text));
+                SetBkColor(dc, crate::gdi::colorref(host.palette.background));
+                host.brushes.background() as LRESULT
+            })
+            .unwrap_or(0)
+        }
+        WM_DROPFILES => {
+            let drop = wparam as HDROP;
+            let path = dropped_file(drop);
+            DragFinish(drop);
+            if let Some(path) = path {
+                dispatch(hwnd, Event::Open(path));
+            } else {
+                warning_box(hwnd, "Drop one document at a time.");
+            }
+            0
         }
         WM_SIZE => {
             let width = (lparam & 0xFFFF) as u16 as f32;
@@ -336,6 +452,16 @@ unsafe extern "system" fn wndproc(
             }
             0
         }
+        WM_IME_SETCONTEXT => {
+            // Kern already paints the underlined preedit. Keep the candidate
+            // list under IME control without creating a second text window.
+            DefWindowProcW(
+                hwnd,
+                message,
+                wparam,
+                lparam & !(ISC_SHOWUICOMPOSITIONWINDOW as isize),
+            )
+        }
         WM_IME_STARTCOMPOSITION => {
             with_host(hwnd, |host| host.ime.handle(ImeMessage::StartComposition));
             if modal_open(hwnd) {
@@ -349,9 +475,13 @@ unsafe extern "system" fn wndproc(
             0
         }
         WM_IME_COMPOSITION => {
-            // lparam carries the GCS_* flags; the message state decides which
-            // one is acted on (the result string wins over the provisional).
             let flags = lparam as u32;
+            if flags == 0 {
+                // Explicit cancellation, even if no END message follows.
+                with_host(hwnd, |host| host.ime.handle(ImeMessage::EndComposition));
+                dispatch(hwnd, Event::Composition(CompositionEvent::Cancel));
+                return 0;
+            }
             let transition = with_host(hwnd, |host| {
                 host.ime.handle(ImeMessage::Composition {
                     update: flags & GCS_COMPSTR != 0,
@@ -364,18 +494,25 @@ unsafe extern "system" fn wndproc(
                 cancel_ime_composition(hwnd);
                 return 0;
             }
-            match transition {
-                Some(ImeTransition::Commit) => {
-                    if let Some(text) = ime_composition_string(hwnd, GCS_RESULTSTR) {
-                        dispatch(hwnd, Event::Composition(CompositionEvent::Commit(text)));
-                    }
-                }
-                Some(ImeTransition::Update) => {
-                    if let Some(text) = ime_composition_string(hwnd, GCS_COMPSTR) {
-                        dispatch(hwnd, Event::Composition(CompositionEvent::Update(text)));
-                    }
-                }
-                _ => {}
+            if let Some(action) = transition {
+                // Read both strings before a dispatch can re-enter the host.
+                let result = if matches!(
+                    action,
+                    ImeTransition::Commit | ImeTransition::CommitAndUpdate
+                ) {
+                    ime_composition_string(hwnd, GCS_RESULTSTR)
+                } else {
+                    None
+                };
+                let update = if matches!(
+                    action,
+                    ImeTransition::Update | ImeTransition::CommitAndUpdate
+                ) {
+                    ime_composition_string(hwnd, GCS_COMPSTR)
+                } else {
+                    None
+                };
+                deliver_composition(hwnd, result, update);
             }
             position_composition_window(hwnd);
             0
@@ -407,6 +544,9 @@ unsafe extern "system" fn wndproc(
             // lparam: the suggested window rectangle at the new scale, owned
             // by the message.
             let dpi = (wparam & 0xFFFF) as u32;
+            if dpi == 0 || lparam == 0 {
+                return 0;
+            }
             let suggested = &*(lparam as *const RECT);
             SetWindowPos(
                 hwnd,
@@ -429,7 +569,7 @@ unsafe extern "system" fn wndproc(
                 crate::config::DEFAULT_FONT_SIZE,
                 crate::config::DEFAULT_TAB_WIDTH,
             ));
-            if let Some(font) = GdiFont::new_at(hwnd, font_size) {
+            if let Some(font) = GdiFont::new_for_dpi(dpi, font_size) {
                 let inner = crate::dwrite_com::platform_metrics(&font, tab_width);
                 crate::dwrite_com::report_backend(inner.base().inner());
                 // The app owns the metrics (and through them the font family
@@ -460,43 +600,37 @@ unsafe extern "system" fn wndproc(
             }
             0
         }
-        WM_LBUTTONDOWN => {
-            // Every press is forwarded: the app routes it by modal layer (a
-            // list-overlay row selects, a click away cancels, otherwise the
-            // editor places the caret).
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let (x, y) = mouse_position(lparam);
             SetFocus(hwnd);
             SetCapture(hwnd);
-            with_host(hwnd, |host| host.clicks = 1);
-            dispatch(
-                hwnd,
-                Event::Mouse(MouseEvent {
-                    kind: MouseKind::Down,
-                    x,
-                    y,
-                    modifiers: modifiers(),
-                }),
-            );
-            0
-        }
-        WM_LBUTTONDBLCLK => {
-            // Windows sends this message for the second click and again for
-            // the third: the counter distinguishes a double from a triple.
-            // Forwarded like a press: a double click accepts the list-overlay
-            // row under it (or selects a word in the editor).
-            let (x, y) = mouse_position(lparam);
-            // The first click's button-up released the capture; take it again
-            // so a double-click drag extends the word selection.
-            SetCapture(hwnd);
-            let clicks = with_host(hwnd, |host| {
-                host.clicks = host.clicks.saturating_add(1);
-                host.clicks
+            // CS_DBLCLKS replaces the second button-down with DBLCLK. The
+            // third press is a normal DOWN, so remember the double click's
+            // time and position until the next press.
+            let now = std::time::Instant::now();
+            let previous = with_host(hwnd, |host| {
+                std::mem::replace(
+                    &mut host.last_double,
+                    (message == WM_LBUTTONDBLCLK).then_some((now, x, y)),
+                )
             })
-            .unwrap_or(2);
-            let kind = if clicks >= 3 {
+            .flatten();
+            let kind = if message == WM_LBUTTONDBLCLK {
+                MouseKind::DoubleClick
+            } else if previous.is_some_and(|(time, old_x, old_y)| {
+                use windows_sys::Win32::UI::{
+                    HiDpi::GetSystemMetricsForDpi,
+                    Input::KeyboardAndMouse::GetDoubleClickTime,
+                    WindowsAndMessaging::{SM_CXDOUBLECLK, SM_CYDOUBLECLK},
+                };
+                let dpi = GetDpiForWindow(hwnd);
+                now.duration_since(time).as_millis() <= u128::from(GetDoubleClickTime())
+                    && 2.0 * (x - old_x).abs() <= GetSystemMetricsForDpi(SM_CXDOUBLECLK, dpi) as f32
+                    && 2.0 * (y - old_y).abs() <= GetSystemMetricsForDpi(SM_CYDOUBLECLK, dpi) as f32
+            }) {
                 MouseKind::TripleClick
             } else {
-                MouseKind::DoubleClick
+                MouseKind::Down
             };
             dispatch(
                 hwnd,
@@ -541,18 +675,13 @@ unsafe extern "system" fn wndproc(
             0
         }
         WM_SETCURSOR => {
-            // Over the client area a link shows the hand cursor; everything
+            // Links, checkboxes and Copy show a hand cursor. Everything
             // else keeps the class cursor (the I-beam). The cursor position is
             // queried now, not cached from the last mouse move: a wheel scroll
             // or a resize moves the document under a still pointer.
             let hit_test = (lparam & 0xFFFF) as u16;
             if hit_test == HTCLIENT as u16 {
-                let over_link = with_host(hwnd, |host| {
-                    // Modal overlays capture the keyboard and the mouse:
-                    // links under them are not clickable.
-                    if host.app.modal_open() {
-                        return false;
-                    }
+                let over_action = with_host(hwnd, |host| {
                     let mut point = POINT::default();
                     // SAFETY: `point` is a valid out pointer.
                     if unsafe { GetCursorPos(&mut point) } == 0 {
@@ -561,14 +690,10 @@ unsafe extern "system" fn wndproc(
                     // SAFETY: `hwnd` is live and `point` is a valid in/out point.
                     unsafe { ScreenToClient(hwnd, &mut point) };
                     let (x, y) = (point.x as f32, point.y as f32);
-                    // The strips below the editor are chrome, not links.
-                    if y >= host.app.state().viewport_height() {
-                        return false;
-                    }
-                    host.app.link_at_point(x, y).is_some()
+                    host.app.has_action_at_point(x, y)
                 })
                 .unwrap_or(false);
-                if over_link {
+                if over_action {
                     SetCursor(LoadCursorW(ptr::null_mut(), IDC_HAND));
                     return 1;
                 }
@@ -583,6 +708,13 @@ unsafe extern "system" fn wndproc(
             if GetCapture() == hwnd {
                 ReleaseCapture();
             }
+            // Some IMEs skip ENDCOMPOSITION on a focus transfer. Neither
+            // echo suppression nor half a surrogate may outlive the focus.
+            with_host(hwnd, |host| {
+                host.last_double = None;
+                host.ime = ImeState::default();
+                host.surrogate = None;
+            });
             dispatch(hwnd, Event::Focus(false));
             0
         }
@@ -812,6 +944,7 @@ unsafe fn paint_frame(hwnd: HWND, dc: HDC, host: &mut Host) {
                     tab_width,
                 );
                 GdiPainter::new(memory, &font, &host.brushes)
+                    .with_native_find(host.find_fields.as_ref().map(|fields| fields.status_right))
                     .with_text_sink(&mut sink)
                     .paint(&plan);
             }
@@ -819,7 +952,9 @@ unsafe fn paint_frame(hwnd: HWND, dc: HDC, host: &mut Host) {
                 // No shaping backend: release its cached paint target, the
                 // frame is drawn entirely by GDI.
                 host.text_target = None;
-                GdiPainter::new(memory, &font, &host.brushes).paint(&plan);
+                GdiPainter::new(memory, &font, &host.brushes)
+                    .with_native_find(host.find_fields.as_ref().map(|fields| fields.status_right))
+                    .paint(&plan);
             }
         }
         BitBlt(dc, 0, 0, width, height, memory, 0, 0, SRCCOPY);
@@ -837,6 +972,12 @@ unsafe fn create_host(hwnd: HWND) -> bool {
     let loaded = config_path()
         .map(|path| Config::load(&path))
         .unwrap_or_default();
+    attach_host(hwnd, loaded)
+}
+
+/// Attach the editor with the supplied settings. The isolated native tests
+/// use defaults and never load the user's profile.
+unsafe fn attach_host(hwnd: HWND, loaded: crate::config::LoadedConfig) -> bool {
     let config = loaded.config.clone();
     let load_warnings = loaded.warnings.clone();
     let Some(font) = GdiFont::new_at(hwnd, config.font_size) else {
@@ -877,6 +1018,8 @@ unsafe fn create_host(hwnd: HWND) -> bool {
     };
     let host = Box::new(Host {
         app,
+        find_fields: None,
+        updating_find: false,
         images,
         palette,
         brushes,
@@ -886,7 +1029,7 @@ unsafe fn create_host(hwnd: HWND) -> bool {
         surrogate: None,
         in_size_move: false,
         pending_resize: None,
-        clicks: 0,
+        last_double: None,
         #[cfg(feature = "uia")]
         a11y: crate::uia::A11yHost::default(),
     });
@@ -932,6 +1075,18 @@ unsafe fn with_host<T>(hwnd: HWND, f: impl FnOnce(&mut Host) -> T) -> Option<T> 
 ///
 /// `hwnd` must be a live window.
 unsafe fn dispatch(hwnd: HWND, event: Event) {
+    let activate_find = match &event {
+        Event::FindOpen | Event::FindToggleReplace => true,
+        Event::Key(key) => {
+            key.key == Key::Tab
+                || matches!(
+                    shell_shortcut(*key),
+                    Some(crate::ShellAction::Find | crate::ShellAction::Replace)
+                )
+        }
+        Event::Mouse(mouse) => mouse.kind == MouseKind::Down,
+        _ => false,
+    };
     // The accessibility notification is collected under the host borrow and
     // delivered after it: UIA event delivery can pump the STA and re-enter
     // this window procedure, and a second `&mut Host` must never alias the
@@ -956,6 +1111,9 @@ unsafe fn dispatch(hwnd: HWND, event: Event) {
         notification.raise();
     }
     apply_effects(hwnd, effects);
+    if IsWindow(hwnd) != 0 {
+        find::sync(hwnd, activate_find);
+    }
 }
 
 /// Execute the effects of one event.
@@ -984,7 +1142,21 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
                 // the open/closed state this effect reports.
                 InvalidateRect(hwnd, ptr::null(), 0);
             }
-            Effect::SetClipboard(text) => set_clipboard(hwnd, &text),
+            Effect::SetClipboard(text) => {
+                if !set_clipboard(hwnd, &text) {
+                    warning_box(hwnd, "Kern couldn't copy this text to the clipboard.");
+                }
+            }
+            Effect::CutToClipboard { text, target } => {
+                if set_clipboard(hwnd, &text) {
+                    dispatch(hwnd, Event::CutCopied(target));
+                } else {
+                    warning_box(
+                        hwnd,
+                        "Kern couldn't copy this text to the clipboard. The selection was kept.",
+                    );
+                }
+            }
             Effect::OpenUrl(url) => {
                 // The app already checked the scheme allowlist; this is only
                 // the OS hand-off. A result <= 32 is a ShellExecuteW failure
@@ -1016,15 +1188,38 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
                 let title = wide(&title);
                 SetWindowTextW(hwnd, title.as_ptr());
             }
-            Effect::Save { path, contents } => match write_atomic_bytes(&path, &contents) {
-                Ok(()) => dispatch(hwnd, Event::Saved),
-                Err(error) => {
-                    dispatch(
-                        hwnd,
-                        Event::SaveFailed(format!("Could not save {}: {error}", path.display())),
-                    );
+            Effect::Save { path, contents } => {
+                // Ask outside the Host borrow: MessageBoxW runs a nested message loop.
+                let Some(check) = with_host(hwnd, |host| host.app.save_conflicts_with(&path))
+                else {
+                    return;
+                };
+                let result = check.and_then(|changed| {
+                    if changed {
+                        let question = wide(&format!(
+                            "{} changed on disk or was deleted.\n\nOverwrite it with your edits? Choose No to keep editing or save a copy with Save As.",
+                            path.display()
+                        ));
+                        if MessageBoxW(hwnd, question.as_ptr(), wide("Kern").as_ptr(),
+                            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES {
+                            return Ok(Event::SaveCancelled);
+                        }
+                    }
+                    write_atomic_bytes(&path, &contents).map(|()| Event::Saved)
+                });
+                match result {
+                    Ok(event) => dispatch(hwnd, event),
+                    Err(error) => {
+                        dispatch(
+                            hwnd,
+                            Event::SaveFailed(format!(
+                                "Could not save {}: {error}",
+                                path.display()
+                            )),
+                        );
+                    }
                 }
-            },
+            }
             Effect::OpenDialog => match open_file_dialog(hwnd) {
                 Ok(path) => dispatch(hwnd, Event::OpenPath(path)),
                 Err(message) => {
@@ -1358,6 +1553,18 @@ unsafe fn ime_composition_string(hwnd: HWND, kind: u32) -> Option<String> {
     text
 }
 
+/// A single input message may finalize one syllable and begin another.
+/// A zero-length next string is a cleared preedit, not a new composition.
+unsafe fn deliver_composition(hwnd: HWND, result: Option<String>, update: Option<String>) {
+    let committed = result.is_some();
+    if let Some(text) = result {
+        dispatch(hwnd, Event::Composition(CompositionEvent::Commit(text)));
+    }
+    if let Some(text) = update.filter(|s| !committed || !s.is_empty()) {
+        dispatch(hwnd, Event::Composition(CompositionEvent::Update(text)));
+    }
+}
+
 /// [`ime_composition_string`] on an already-acquired context.
 ///
 /// # Safety
@@ -1366,14 +1573,14 @@ unsafe fn ime_composition_string(hwnd: HWND, kind: u32) -> Option<String> {
 unsafe fn read_composition_string(context: HIMC, kind: u32) -> Option<String> {
     // A NULL buffer asks for the byte length only.
     let bytes = ImmGetCompositionStringW(context, kind, ptr::null_mut(), 0);
-    if bytes < 0 {
+    if bytes < 0 || bytes % 2 != 0 {
         return None;
     }
     let mut units = vec![0u16; bytes as usize / std::mem::size_of::<u16>()];
     if bytes > 0 {
         let copied =
             ImmGetCompositionStringW(context, kind, units.as_mut_ptr().cast(), bytes as u32);
-        if copied < 0 {
+        if copied < 0 || copied > bytes || copied % 2 != 0 {
             return None;
         }
         units.truncate(copied as usize / std::mem::size_of::<u16>());
@@ -1391,20 +1598,22 @@ unsafe fn position_composition_window(hwnd: HWND) {
     if context.is_null() {
         return;
     }
-    let caret = with_host(hwnd, |host| host.app.state().caret_rect()).flatten();
-    let (x, y) = match caret {
-        Some(rect) => {
-            // Client coordinates: the layout is in document space.
-            let scroll = with_host(hwnd, |host| host.app.state().scroll()).unwrap_or(0.0);
-            (rect.x, rect.y - scroll)
+    let (x, y, height) = with_host(hwnd, |host| {
+        let app = &host.app;
+        let state = app.state();
+        let height = state.metrics().line_height();
+        if app.find_focused() {
+            let replace = app.find_field() == Some(crate::FindField::Replace);
+            let y = state.viewport_height() + 4.0 + if replace { height } else { 0.0 };
+            return ((height * 4.0).min(state.width()), y, height);
         }
-        // Empty document: no line box exists, but the synthetic caret line
-        // starts at the content inset, not the origin.
-        None => (
-            with_host(hwnd, |host| host.app.state().inset()).unwrap_or(0.0),
-            0.0,
-        ),
-    };
+        state
+            .caret_rect()
+            .map_or((state.inset(), 0.0, height), |rect| {
+                (rect.x, rect.y - state.scroll(), rect.height)
+            })
+    })
+    .unwrap_or((0.0, 0.0, 1.0));
     let form = COMPOSITIONFORM {
         dwStyle: CFS_POINT,
         ptCurrentPos: POINT {
@@ -1414,6 +1623,18 @@ unsafe fn position_composition_window(hwnd: HWND) {
         rcArea: RECT::default(),
     };
     ImmSetCompositionWindow(context, &form);
+    let candidate = CANDIDATEFORM {
+        dwIndex: 0,
+        dwStyle: CFS_EXCLUDE,
+        ptCurrentPos: form.ptCurrentPos,
+        rcArea: RECT {
+            left: x.floor() as i32,
+            right: x.ceil() as i32 + 1,
+            top: y.floor() as i32,
+            bottom: (y + height).ceil() as i32,
+        },
+    };
+    ImmSetCandidateWindow(context, &candidate);
     ImmReleaseContext(hwnd, context);
 }
 
@@ -1464,20 +1685,10 @@ fn key_from_vk(vk: u16, modifiers: Modifiers) -> Option<Key> {
         VK_RETURN => Key::Enter,
         VK_TAB => Key::Tab,
         VK_ESCAPE => Key::Escape,
-        VK_A if shortcut => Key::Char('a'),
-        VK_C if shortcut => Key::Char('c'),
-        VK_F if shortcut => Key::Char('f'),
-        VK_H if shortcut => Key::Char('h'),
-        VK_N if shortcut => Key::Char('n'),
-        VK_O if shortcut => Key::Char('o'),
+        // VK_A..VK_Z are ASCII capitals. The keymap and the shell decide
+        // what is bound, so adding a command needs no second allowlist.
+        VK_A..=VK_Z if shortcut => Key::Char((vk as u8).to_ascii_lowercase() as char),
         VK_OEM_COMMA if shortcut => Key::Char(','),
-        VK_P if shortcut => Key::Char('p'),
-        VK_R if shortcut => Key::Char('r'),
-        VK_S if shortcut => Key::Char('s'),
-        VK_V if shortcut => Key::Char('v'),
-        VK_X if shortcut => Key::Char('x'),
-        VK_Y if shortcut => Key::Char('y'),
-        VK_Z if shortcut => Key::Char('z'),
         _ => return None,
     })
 }
@@ -1514,39 +1725,50 @@ unsafe fn open_clipboard(hwnd: HWND) -> bool {
 /// Put `text` on the clipboard as `CF_UNICODETEXT`.
 ///
 /// The global memory is allocated and filled **before** the clipboard is
-/// opened and emptied, so a failed copy leaves the previous clipboard content
-/// intact (F-AR-011/F-TR-005).
+/// opened and emptied, so allocation failure or contention leaves the previous
+/// clipboard content intact. The system takes ownership only on success.
 ///
 /// # Safety
 ///
 /// `hwnd` must be a live window or null.
-unsafe fn set_clipboard(hwnd: HWND, text: &str) {
+unsafe fn set_clipboard(hwnd: HWND, text: &str) -> bool {
+    // CF_UNICODETEXT cannot represent an embedded terminator. In particular,
+    // never acknowledge a Cut if another app would only receive its prefix.
+    if text.contains('\0') {
+        return false;
+    }
     // SAFETY: the caller guarantees the handle; the global memory is either
     // handed to the system or freed exactly once.
     unsafe {
-        let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let units: Vec<u16> = text
+            .replace('\n', "\r\n")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         let handle = GlobalAlloc(GMEM_MOVEABLE, units.len() * std::mem::size_of::<u16>());
         if handle.is_null() {
-            return;
+            return false;
         }
         let pointer = GlobalLock(handle) as *mut u16;
         if pointer.is_null() {
             GlobalFree(handle);
-            return;
+            return false;
         }
         std::ptr::copy_nonoverlapping(units.as_ptr(), pointer, units.len());
         GlobalUnlock(handle);
         if !open_clipboard(hwnd) {
             // Contention: keep the old clipboard rather than emptying it.
             GlobalFree(handle);
-            return;
+            return false;
         }
-        EmptyClipboard();
         // On success the system owns the memory; on failure it is ours.
-        if SetClipboardData(u32::from(CF_UNICODETEXT), handle).is_null() {
+        let transferred =
+            EmptyClipboard() != 0 && !SetClipboardData(u32::from(CF_UNICODETEXT), handle).is_null();
+        if !transferred {
             GlobalFree(handle);
         }
         CloseClipboard();
+        transferred
     }
 }
 
@@ -1642,7 +1864,9 @@ unsafe fn apply_scroll_info(hwnd: HWND, metrics: ScrollMetrics) {
     let max_scroll = (metrics.max - metrics.page).max(0.0);
     let info = SCROLLINFO {
         cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
-        fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+        // Reserve the gutter even for an empty document. Hiding the bar
+        // changes the client width and makes opening a long file wrap twice.
+        fMask: SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL,
         nMin: 0,
         nMax: (max_scroll.round() as i32).saturating_add(page - 1).max(0),
         nPage: page.max(0) as u32,
@@ -1652,3 +1876,6 @@ unsafe fn apply_scroll_info(hwnd: HWND, metrics: ScrollMetrics) {
     // SAFETY: `info` is a valid SCROLLINFO for the call and the window is live.
     unsafe { SetScrollInfo(hwnd, SB_VERT, &info, 1) };
 }
+
+#[cfg(test)]
+mod tests;

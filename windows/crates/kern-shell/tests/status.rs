@@ -77,7 +77,8 @@ fn path_and_dirty_follow_open_edit_and_save() {
 
     // A long path is middle-elided: the file name survives, the head is
     // kept, and the budget is never exceeded.
-    let path = scratch("status-doc.md");
+    let dir = common::scratch_dir(&"long".repeat(kern_shell::STATUS_PATH_BUDGET / 4 + 1));
+    let path = dir.join("status-doc.md");
     std::fs::write(&path, "alpha\n").expect("write fixture");
     let mut app = App::open(MockMetrics::monospace(), &path, 400.0, 200.0).expect("open");
     let info = app.status_info();
@@ -85,7 +86,11 @@ fn path_and_dirty_follow_open_edit_and_save() {
     assert!(!info.dirty);
     let label = info.file_label();
     assert!(label.ends_with("status-doc.md"), "{label:?}");
-    assert!(label.starts_with('/'), "{label:?}");
+    let (prefix, _) = label.split_once('…').expect("long path elided");
+    assert!(
+        !prefix.is_empty() && path.to_string_lossy().starts_with(prefix),
+        "{label:?}"
+    );
     assert!(label.contains('…'), "{label:?}");
     assert!(
         label.chars().count() <= kern_shell::STATUS_PATH_BUDGET,

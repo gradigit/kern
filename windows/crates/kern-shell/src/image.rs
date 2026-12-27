@@ -50,6 +50,9 @@ pub const MAX_IMAGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// entries.
 pub const MAX_CACHE_BYTES: usize = 128 * 1024 * 1024;
 
+/// Failed decodes and tiny rasters retain path keys even without many pixels.
+const MAX_CACHE_ENTRIES: usize = 1024;
+
 /// The longest alt text a placeholder shows, in chars.
 const PLACEHOLDER_ALT_MAX: usize = 40;
 
@@ -234,7 +237,7 @@ struct CacheKey {
     modified: Option<SystemTime>,
     len: u64,
     /// Extra identity beyond mtime+len (a restored file can keep both):
-    /// inode and ctime on unix, creation time on Windows.
+    /// inode and ctime on Unix, file index and change time on Windows.
     identity: (u64, u64),
 }
 
@@ -501,7 +504,9 @@ fn insert(inner: &mut StoreInner, key: CacheKey, entry: CacheEntry) {
         inner.order.push_back(key);
     }
     inner.cache_bytes += cost;
-    while inner.cache_bytes > MAX_CACHE_BYTES && inner.cache.len() > 1 {
+    while (inner.cache_bytes > MAX_CACHE_BYTES || inner.cache.len() > MAX_CACHE_ENTRIES)
+        && inner.cache.len() > 1
+    {
         let Some(oldest) = inner.order.pop_front() else {
             break;
         };
@@ -515,22 +520,23 @@ fn insert(inner: &mut StoreInner, key: CacheKey, entry: CacheEntry) {
 }
 
 /// The cache key of `path`: canonical path, mtime, length and platform
-/// identity (inode+ctime on unix, creation time on Windows).
+/// identity (file index and change time where supported).
 fn cache_key(path: &Path) -> Result<CacheKey, ImageError> {
     let canonical = std::fs::canonicalize(path)
         .map_err(|error| ImageError::Unreadable(format!("{}: {error}", path.display())))?;
     let metadata = std::fs::metadata(&canonical)
         .map_err(|error| ImageError::Unreadable(format!("{}: {error}", path.display())))?;
+    let identity = file_identity(&canonical, &metadata);
     Ok(CacheKey {
         path: canonical,
         modified: metadata.modified().ok(),
         len: metadata.len(),
-        identity: file_identity(&metadata),
+        identity,
     })
 }
 
 /// A cheap identity beyond mtime+len, which a restored file can preserve.
-fn file_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
+fn file_identity(_path: &Path, metadata: &std::fs::Metadata) -> (u64, u64) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -540,10 +546,50 @@ fn file_identity(metadata: &std::fs::Metadata) -> (u64, u64) {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::MetadataExt;
-        // Creation time changes when a file is replaced; an in-place rewrite
-        // keeping mtime and length is the remaining (documented) blind spot.
-        (metadata.creation_time(), 0)
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+            BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_READ_ATTRIBUTES,
+        };
+
+        // Some redirected drives synthesize CreationTime from a timestamp
+        // updated by reads. Prefer the actual file index and change time.
+        // Filesystems which don't implement these queries still get the
+        // path, modification time and length checks.
+        let fallback = (metadata.creation_time(), 0);
+        if !metadata.is_file() {
+            return fallback;
+        }
+        let Ok(file) = std::fs::File::options()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .open(_path)
+        else {
+            return fallback;
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let mut basic = FILE_BASIC_INFO::default();
+        let handle = file.as_raw_handle();
+        // SAFETY: the file lives through both calls, and each writable
+        // output has the exact type and size required by its query.
+        unsafe {
+            if GetFileInformationByHandle(handle, &mut info) == 0 {
+                return fallback;
+            }
+            let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+            let changed = if GetFileInformationByHandleEx(
+                handle,
+                FileBasicInfo,
+                (&mut basic as *mut FILE_BASIC_INFO).cast(),
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            ) != 0
+            {
+                basic.ChangeTime as u64
+            } else {
+                0
+            };
+            (index, changed)
+        }
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -586,7 +632,7 @@ fn remote_scheme(destination: &str) -> Option<String> {
 /// with a double separator, as does the POSIX `//host` form; all are refused
 /// under the local-only policy.
 fn is_network_path(destination: &str) -> bool {
-    destination.starts_with("\\\\") || destination.starts_with("//")
+    matches!(destination.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..])
 }
 
 /// Whether `destination` starts with a Windows drive prefix (`C:`).
@@ -661,10 +707,10 @@ pub fn resolve_image_path(
     if destination.is_empty() {
         return Err(ImageError::EmptyDestination);
     }
+    let destination = percent_decode(destination);
     if destination.contains('\0') {
         return Err(ImageError::Unreadable("NUL in the path".into()));
     }
-    let destination = percent_decode(destination);
     if let Some(scheme) = remote_scheme(&destination) {
         return Err(ImageError::RemoteScheme(scheme));
     }
@@ -903,11 +949,8 @@ fn scale_rgba(src: &[u8], width: u32, height: u32, dst_width: u32, dst_height: u
             let offset = (y as usize * dst_width as usize + x as usize) * 4;
             out[offset + 3] = ((alpha_sum + count / 2) / count) as u8;
             for (channel, total) in color_sum.iter().enumerate() {
-                out[offset + channel] = if alpha_sum == 0 {
-                    0
-                } else {
-                    ((total + alpha_sum / 2) / alpha_sum) as u8
-                };
+                out[offset + channel] =
+                    (total + alpha_sum / 2).checked_div(alpha_sum).unwrap_or(0) as u8;
             }
         }
     }
@@ -956,6 +999,14 @@ impl<M> ImageMetrics<M> {
 }
 
 impl<M: TextMetrics + Clone> TextMetrics for ImageMetrics<M> {
+    fn document_layout(&self) -> bool {
+        self.base.document_layout()
+    }
+
+    fn indent_columns(&self) -> usize {
+        self.base.indent_columns()
+    }
+
     fn advance(&self, ch: char) -> f32 {
         self.base.advance(ch)
     }
@@ -1108,15 +1159,7 @@ mod tests {
     }
 
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::var_os("CARGO_TARGET_TMPDIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("target")
-                    .join("tmp")
-            });
-        std::fs::create_dir_all(&dir).expect("create scratch dir");
-        dir.join(name)
+        crate::test_dirs::scratch_dir("image").join(name)
     }
 
     fn image_widget(destination: &str, alt: &str) -> WidgetKind {
@@ -1229,10 +1272,11 @@ mod tests {
 
     #[test]
     fn absolute_paths_are_used_as_written() {
-        let absolute = std::env::current_dir()
-            .expect("current dir")
-            .join("pictures")
-            .join("a.png");
+        // A workspace on a share has a UNC current_dir, rejected by design.
+        #[cfg(windows)]
+        let absolute = PathBuf::from(r"C:\pictures\a.png");
+        #[cfg(not(windows))]
+        let absolute = PathBuf::from("/pictures/a.png");
         assert_eq!(
             resolve_image_path(None, absolute.to_str().expect("utf-8")).unwrap(),
             absolute
@@ -1296,6 +1340,9 @@ mod tests {
         for destination in [
             "\\\\server\\share\\a.png",
             "//server/share/a.png",
+            "/\\server/share/a.png",
+            "%5C/server/share/a.png",
+            "%2F%5Cserver/share/a.png",
             "\\\\.\\pipe\\kern",
             "\\\\?\\UNC\\server\\share\\a.png",
         ] {
@@ -1318,6 +1365,10 @@ mod tests {
 
     #[test]
     fn percent_encoded_destinations_decode() {
+        assert!(matches!(
+            resolve_image_path(Some(Path::new("docs")), "a%00.png"),
+            Err(ImageError::Unreadable(_))
+        ));
         assert_eq!(percent_decode("my%20file.png"), "my file.png");
         // Invalid escapes stay literal.
         assert_eq!(percent_decode("100%.png"), "100%.png");
@@ -1344,7 +1395,12 @@ mod tests {
         assert_eq!(store.stats().decodes, 1);
         let second = store.lookup(&widget);
         assert!(second.image.is_some());
-        assert_eq!(store.stats().hits, 1, "same file identity: a hit");
+        assert_eq!(
+            store.stats().hits,
+            1,
+            "same file identity: a hit, keys: {:?}",
+            store.inner.borrow().order
+        );
         assert_eq!(store.stats().decodes, 1);
         // A changed mtime is a different key: the next lookup decodes again.
         let file = std::fs::File::options()
@@ -1360,11 +1416,7 @@ mod tests {
 
     /// A rewrite that keeps mtime and length is still a miss through the
     /// platform identity (inode+ctime).
-    ///
-    /// Unix only: Windows' stable metadata exposes no file index, and an
-    /// in-place rewrite keeps the creation time, so that case stays a
-    /// documented blind spot there.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn a_rewritten_file_with_the_same_mtime_and_len_still_misses() {
         let path = scratch("identity-cache.png");
@@ -1393,8 +1445,7 @@ mod tests {
             .expect("open");
         file.set_modified(mtime).expect("restore mtime");
         drop(file);
-        // Same mtime and length, but the platform identity (ctime/inode on
-        // unix, creation time on Windows) changed with the rewrite.
+        // Same mtime and length, but a different platform change time.
         let key_after = cache_key(&path).expect("key");
         assert_ne!(key_before, key_after, "the rewrite is a different identity");
         let second = store.lookup(&widget);
@@ -1469,6 +1520,27 @@ mod tests {
         assert_eq!(store.stats().decodes, 40, "the second pass is all hits");
         assert_eq!(store.stats().hits, 40);
         assert!(store.cache_bytes() <= MAX_CACHE_BYTES);
+    }
+
+    #[test]
+    fn failed_decodes_have_a_bounded_lru_even_when_the_pixel_cost_is_zero() {
+        let store = ImageStore::new();
+        let mut inner = store.inner.borrow_mut();
+        let key = |idx: usize| CacheKey {
+            path: PathBuf::from(format!("{idx}.png")),
+            modified: None,
+            len: 0,
+            identity: (0, 0),
+        };
+        for i in 0..MAX_CACHE_ENTRIES {
+            insert(&mut inner, key(i), None);
+        }
+        touch(&mut inner, &key(0));
+        insert(&mut inner, key(MAX_CACHE_ENTRIES), None);
+        assert_eq!(inner.cache.len(), MAX_CACHE_ENTRIES);
+        assert_eq!(inner.order.len(), MAX_CACHE_ENTRIES);
+        assert!(inner.cache.contains_key(&key(0)));
+        assert!(!inner.cache.contains_key(&key(1)));
     }
 
     #[test]

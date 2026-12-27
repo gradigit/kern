@@ -7,6 +7,10 @@ rust-version = "1.85"
 license.workspace = true
 description = "Windows application shell for the Kern editor: headless app state machine, keymap dispatch, paint plan and a thin Win32/GDI host"
 
+[[example]]
+name = "uia_probe"
+required-features = ["uia"]
+
 [features]
 default = ["uia"]
 # The UI Automation provider (a11y.rs + uia.rs). With it off, WM_GETOBJECT is

@@ -21,16 +21,51 @@
 //!   (`.kern-save-<pid>-<counter>.tmp`), independent of the target name, so a
 //!   saveable name stays saveable. A write that fails removes its temp: retries
 //!   never accumulate copies of the document. A crash can still leave one.
-//! - **External changes** are not detected: the last writer wins. That is a
-//!   later unit (watching/reload), not hidden here.
+//! - **External changes** are checked by the shell before a document save.
+//!   This low-level primitive replaces the destination unconditionally.
 
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Distinguishes temp files of concurrent writes within one process.
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Compare an open document's last save point with the current file. A
+/// replacement file can be arbitrarily large. Never allocate based on its
+/// size, and keep the common UTF-8 case in the existing rope chunks.
+pub(crate) fn file_matches<'a>(
+    path: &Path,
+    size: usize,
+    expected: impl IntoIterator<Item = &'a [u8]>,
+) -> io::Result<bool> {
+    let meta = match path.metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_file() || meta.len() != size as u64 {
+        return Ok(false);
+    }
+    let mut reader = match File::open(path) {
+        Ok(file) => BufReader::new(file),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    for mut chunk in expected {
+        while !chunk.is_empty() {
+            let actual = reader.fill_buf()?;
+            let count = actual.len().min(chunk.len());
+            if count == 0 || actual[..count] != chunk[..count] {
+                return Ok(false);
+            }
+            reader.consume(count);
+            chunk = &chunk[count..];
+        }
+    }
+    Ok(reader.fill_buf()?.is_empty())
+}
 
 /// Write `contents` to `path` atomically: a sibling temp file is written and
 /// synced, then installed over the target.
@@ -48,8 +83,18 @@ pub fn write_atomic(path: &Path, contents: &str) -> io::Result<()> {
 /// removes its temp.
 pub fn write_atomic_bytes(path: &Path, contents: &[u8]) -> io::Result<()> {
     let target = resolve(path);
-    let temp = temp_path(&target)?;
-    write_atomic_via(&target, &temp, contents)
+    for _ in 0..32 {
+        let temp = temp_path(&target)?;
+        match create_temp(&temp) {
+            Ok(file) => return finish_write(&target, &temp, file, contents),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no unused save temporary filename",
+    ))
 }
 
 /// Resolve the final path so a save writes through symlinks.
@@ -101,9 +146,26 @@ fn temp_path(path: &Path) -> io::Result<PathBuf> {
 
 /// The write itself, with the temp path explicit so tests can force failures
 /// at each stage.
+#[cfg(test)]
 fn write_atomic_via(path: &Path, temp: &Path, contents: &[u8]) -> io::Result<()> {
-    let write = || -> io::Result<()> {
-        let mut file = File::create(temp)?;
+    finish_write(path, temp, create_temp(temp)?, contents)
+}
+
+// Never truncate or clean up a pre-existing file, even a stale temp from
+// a previous run with the same PID. Only a successful create grants ownership.
+fn create_temp(temp: &Path) -> io::Result<File> {
+    let mut options = File::options();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.write(true).create_new(true).open(temp)
+}
+
+fn finish_write(path: &Path, temp: &Path, file: File, contents: &[u8]) -> io::Result<()> {
+    let write = move || -> io::Result<()> {
+        let mut file = file;
         // Protect the content like the file it will replace, before writing
         // it: on Unix a 0600 document must not spend a moment at 0664.
         #[cfg(unix)]
@@ -185,20 +247,7 @@ fn replace_file(temp: &Path, path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A scratch directory for one test (never `/tmp`, never shared).
-    ///
-    /// Keyed by process id so a rerun starts fresh (the symlink test cannot
-    /// create a link over a previous run's).
-    fn scratch_dir(name: &str) -> PathBuf {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("tmp")
-            .join("file-tests")
-            .join(format!("{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("create scratch dir");
-        dir
-    }
+    use crate::test_dirs::scratch_dir;
 
     /// The temp files left in `dir` by this helper.
     fn temp_files_in(dir: &Path) -> Vec<String> {
@@ -208,6 +257,19 @@ mod tests {
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .filter(|name| name.starts_with(".kern-save-"))
             .collect()
+    }
+
+    #[test]
+    fn a_reused_process_id_cannot_reuse_a_file_fixture() {
+        let first = scratch_dir("recycled");
+        std::fs::write(first.join("document.md"), "existing").unwrap();
+        let second = scratch_dir("recycled");
+        assert_ne!(first, second);
+        assert!(!second.join("document.md").exists());
+        assert_eq!(
+            std::fs::read(first.join("document.md")).unwrap(),
+            b"existing"
+        );
     }
 
     #[test]
@@ -250,6 +312,19 @@ mod tests {
         let contents = [0xFF, 0xFE, b'h', 0x00, b'i', 0x00];
         write_atomic_bytes(&path, &contents).expect("atomic write");
         assert_eq!(std::fs::read(&path).unwrap(), contents);
+    }
+
+    #[test]
+    fn a_temp_collision_never_overwrites_or_removes_another_file() {
+        let dir = scratch_dir("collision");
+        let path = dir.join("document.md");
+        let temp = dir.join("occupied.tmp");
+        std::fs::write(&path, "original").unwrap();
+        std::fs::write(&temp, "unrelated").unwrap();
+        let error = write_atomic_via(&path, &temp, b"replacement").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        assert_eq!(std::fs::read(&temp).unwrap(), b"unrelated");
     }
 
     #[test]

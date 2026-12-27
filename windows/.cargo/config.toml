@@ -1,0 +1,5 @@
+# The portable archive and Setup ship one application executable. Keep the
+# MSVC runtime in that executable on machines without Visual Studio or the
+# Visual C++ Redistributable. Other targets use their own linker defaults.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

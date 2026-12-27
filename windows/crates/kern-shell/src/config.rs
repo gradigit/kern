@@ -393,6 +393,19 @@ impl Config {
         json
     }
 
+    /// Record an opened or saved document relative to the launching directory.
+    /// A later process can have a different working directory. Keep the
+    /// spelling of symlinks and avoid filesystem access for absolute paths.
+    pub(crate) fn remember_document(&mut self, path: &Path) {
+        if path.is_relative() && !path.as_os_str().is_empty() {
+            if let Ok(dir) = std::env::current_dir() {
+                self.remember_recent(&dir.join(path));
+                return;
+            }
+        }
+        self.remember_recent(path);
+    }
+
     /// Record `path` as the most recent file: it moves to the front (deduped
     /// by [`recent_key`], so a different case or separator spelling of the
     /// same file is not a second entry) and the list is capped at

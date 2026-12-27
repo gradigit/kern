@@ -1,14 +1,29 @@
 ---
 type: decision
 title: Windows Rewrite Stack Decision
-description: Rust with Win32, DirectWrite shaping, Direct2D rendering, a rope buffer, and MD4C is the recommended stack for the fastest WYSIWYG Markdown editor on Windows.
+description: The shipped Rust, Win32, DirectWrite, GDI and pulldown-cmark stack and the original Windows design proposal.
 tags: [windows, rust, directwrite, architecture, decision]
-timestamp: 2026-12-07
+timestamp: 2026-12-27
 status: verified
 ---
 # Windows Rewrite Stack Decision
 
-## Decision
+## Shipped implementation
+
+The [Windows workspace](../windows/Cargo.toml) uses Rust, Ropey and the [vendored pulldown-cmark parser](../windows/vendor/pulldown-cmark/PATCHES.md). The [Win32 host](../windows/crates/kern-shell/src/win32.rs) draws text through [DirectWrite bitmap targets](../windows/crates/kern-shell/src/dwrite_com.rs) in a [GDI frame](../windows/crates/kern-shell/src/gdi.rs). GDI can also measure and draw text on its own. Input uses [IMM composition](../windows/crates/kern-shell/src/ime.rs).
+
+The [block index](../windows/crates/kern-core/src/block_index.rs) and [layout engine](../windows/crates/kern-layout/src/engine.rs) update incrementally. [Switching to source view](../windows/crates/kern-view/src/state.rs) re-indexes the same rope by literal lines and rebuilds the layout, preserving the document revision and history. See [editing regressions](../windows/crates/kern-shell/tests/document_layout.rs) and the [Windows evidence](windows-bring-up.md).
+
+## Review notes for the Windows editor
+
+- For an edit that works in a command test but fails at the keyboard, trace the [native virtual keys and message routing](../windows/crates/kern-shell/src/win32.rs), [menu shortcuts](../windows/crates/kern-shell/src/menu.rs) and [native search fields](../windows/crates/kern-shell/src/win32/find.rs). A focused search field owns its selection and undo. The [host regressions](../windows/crates/kern-shell/src/win32/tests.rs) exercise that distinction.
+- For a discrepancy between the corpus and editor rendering, check [document layout](../windows/crates/kern-shell/src/metrics.rs). [Task extensions](../windows/crates/kern-core/src/decoration/tasks.rs), [table fitting](../windows/crates/kern-layout/src/table.rs) and [extra paragraph rows](../windows/crates/kern-view/src/paragraphs.rs) operate on the editor presentation. The [pinned corpus](../windows/crates/kern-core/tests/spec_conformance.rs) checks the core path separately.
+- For file or clipboard failures, check the [application effects](../windows/crates/kern-shell/src/app.rs) as well as the [host](../windows/crates/kern-shell/src/win32.rs). Cut waits for a successful transfer and rechecks document identity, revision and selection. Save compares the last saved bytes before [atomic replacement](../windows/crates/kern-shell/src/file.rs). Declining an overwrite cancels the pending close. See the [file lifecycle](../windows/crates/kern-shell/tests/file_lifecycle.rs) and [clipboard tests](../windows/crates/kern-shell/tests/editing.rs).
+
+## Original proposal
+
+The following records the initial design and its experiments. Direct2D, a DXGI swap chain, MD4C and the background worker plan remained proposals. The historical timing targets below have no bearing on current performance claims. See the [claims policy](../windows/benchmarks/CLAIMS-TEMPLATE.md).
+
 Build the Windows Kern as a native Rust application:
 - **Window/UI:** Win32 via `windows-rs` (no XAML shell).
 - **Text shaping:** DirectWrite (`IDWriteTextAnalyzer`, per-block `IDWriteTextLayout`).

@@ -79,8 +79,8 @@ use std::ops::Range;
 use crate::block_index::BlockIndex;
 use crate::cache::InlineCache;
 use crate::decoration::{
-    decorate_block, decorate_block_with_source, DecorationPiece, PieceKind, Reveal, StyleSet,
-    WidgetKind,
+    decorate_block, decorate_block_with_source, BlockMarkerRole, DecorationPiece, PieceKind,
+    Reveal, StyleSet, WidgetKind,
 };
 use crate::math::normalize_latex;
 
@@ -103,8 +103,9 @@ pub enum Affinity {
 pub enum DisplayKind {
     /// Visible source text, with every style that applies to it.
     Text { styles: StyleSet },
-    /// Markdown syntax with zero display width (inline or block markers).
-    Hidden,
+    /// Zero-width syntax. The block role lets the host paint a replacement
+    /// (e.g. a checkbox) without adding caret stops or enlarging text entries.
+    Hidden(Option<BlockMarkerRole>),
     /// Atomic object: exactly one display unit (the `U+FFFC` placeholder).
     ///
     /// The widget payload is boxed: it carries owned strings, while the
@@ -139,6 +140,16 @@ pub struct DisplayEntry {
     /// Absolute display range in UTF-16 code units (empty for hidden source).
     pub display: Range<usize>,
     pub kind: DisplayKind,
+}
+
+impl DisplayKind {
+    /// Marker to paint for a hidden block decoration.
+    pub fn block_marker(&self) -> Option<BlockMarkerRole> {
+        match self {
+            Self::Hidden(role) => *role,
+            _ => None,
+        }
+    }
 }
 
 /// The source line break a [`DisplayLine`] ends with.
@@ -260,6 +271,19 @@ impl DisplayMap {
         reveal: Reveal,
         display_base: usize,
     ) -> Self {
+        Self::build_cached_with_tasks(cache, index, block_index, reveal, display_base, false)
+    }
+
+    /// A cached map with optional Kern task presentation. The ordinary
+    /// constructor keeps the strict block and inline decoration.
+    pub fn build_cached_with_tasks(
+        cache: &mut InlineCache,
+        index: &BlockIndex,
+        block_index: usize,
+        reveal: Reveal,
+        display_base: usize,
+        document_tasks: bool,
+    ) -> Self {
         let Some(block) = index.blocks().get(block_index) else {
             return Self {
                 source: String::new(),
@@ -274,7 +298,7 @@ impl DisplayMap {
             .expect("a block that exists has a byte range");
         let source = index.text_buffer().slice(block.range.clone());
         let definitions = index.definitions();
-        let pieces = decorate_block_with_source(
+        let mut pieces = decorate_block_with_source(
             cache,
             index,
             block_index,
@@ -284,6 +308,15 @@ impl DisplayMap {
             definitions,
             definitions.spans(),
         );
+        if document_tasks {
+            crate::decoration::apply_document_tasks(
+                block,
+                &source,
+                block_range.start,
+                reveal,
+                &mut pieces,
+            );
+        }
         Self::from_pieces_owned(source, block_range, &pieces, display_base)
     }
 
@@ -384,7 +417,10 @@ impl DisplayMap {
                     text,
                     block_range.start,
                     local,
-                    SplitKind::Hidden,
+                    SplitKind::Hidden(match &piece.kind {
+                        PieceKind::HiddenBlock { role } => Some(*role),
+                        _ => None,
+                    }),
                 ),
                 PieceKind::Widget { node, widget } => {
                     let end = checked_end(display, 1);
@@ -531,7 +567,7 @@ impl DisplayMap {
         };
         let entry = &self.entries[idx];
         match &entry.kind {
-            DisplayKind::Hidden => entry.display.start,
+            DisplayKind::Hidden(_) => entry.display.start,
             DisplayKind::Text { .. } | DisplayKind::LineBreak => {
                 entry.display.start + self.utf16_prefix(entry, offset)
             }
@@ -718,7 +754,7 @@ impl DisplayMap {
                         out.push_str(self.source_slice(&entry.source));
                     }
                 }
-                DisplayKind::Hidden => {}
+                DisplayKind::Hidden(_) => {}
             }
         }
         out
@@ -814,7 +850,7 @@ impl DisplayMap {
 #[derive(Clone, Copy)]
 enum SplitKind {
     Text(StyleSet),
-    Hidden,
+    Hidden(Option<BlockMarkerRole>),
     /// Math content: rendered as normalized text, mapped atomically.
     Math(StyleSet),
 }
@@ -856,7 +892,7 @@ fn push_split(
         let break_end = at + 1;
         let width = match kind {
             SplitKind::Text(_) | SplitKind::Math(_) => utf16_len(&source[break_start..break_end]),
-            SplitKind::Hidden => 0,
+            SplitKind::Hidden(_) => 0,
         };
         let end = checked_end(*display, width);
         entries.push(DisplayEntry {
@@ -892,7 +928,7 @@ fn push_run(
     let slice = &source[local.clone()];
     let (width, kind) = match kind {
         SplitKind::Text(styles) => (utf16_len(slice), DisplayKind::Text { styles }),
-        SplitKind::Hidden => (0, DisplayKind::Hidden),
+        SplitKind::Hidden(role) => (0, DisplayKind::Hidden(role)),
         SplitKind::Math(styles) => {
             let text = normalize_latex(slice);
             let width = utf16_len(&text);
@@ -1006,7 +1042,7 @@ fn build_lines(
                 // Only a trailing ASCII `\r` is ever retracted, and it is one
                 // UTF-16 unit in visible text and zero in hidden text.
                 DisplayKind::Text { .. } => (1, true),
-                DisplayKind::Hidden => (0, true),
+                DisplayKind::Hidden(_) => (0, true),
                 // A math entry's display width is the normalized text's, not
                 // its last source byte's, so it never retracts a `\r`.
                 DisplayKind::Widget { .. } | DisplayKind::Math { .. } => (0, false),
@@ -1094,7 +1130,7 @@ mod tests {
                     "math entry {:?} width",
                     entry.source
                 ),
-                DisplayKind::Hidden => assert_eq!(width, 0, "hidden entry is not zero width"),
+                DisplayKind::Hidden(_) => assert_eq!(width, 0, "hidden entry is not zero width"),
                 DisplayKind::Widget { .. } => assert_eq!(width, 1, "widget is not one unit"),
                 DisplayKind::LineBreak => {
                     assert!(
@@ -1352,7 +1388,7 @@ mod tests {
         let source = "a *em* b";
         let map = map(source);
         assert_eq!(map.display_len(), 6, "display is \"a em b\"");
-        let hidden = entry_kinds(&map, |kind| matches!(kind, DisplayKind::Hidden));
+        let hidden = entry_kinds(&map, |kind| matches!(kind, DisplayKind::Hidden(_)));
         assert_eq!(hidden.len(), 2, "{:?}", map.entries());
         for entry in hidden {
             assert_eq!(entry.display.start, entry.display.end);

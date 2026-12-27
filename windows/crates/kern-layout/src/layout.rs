@@ -242,13 +242,21 @@ impl<M: TextMetrics> Layout<M> {
         let mut wrap_scratch = WrapScratch::default();
 
         for block_index in 0..block_count {
-            let map =
-                DisplayMap::build_cached(&mut cache, index, block_index, reveal, display_base);
+            let map = DisplayMap::build_cached_with_tasks(
+                &mut cache,
+                index,
+                block_index,
+                reveal,
+                display_base,
+                metrics.document_layout(),
+            );
             let block_range = map.block();
             let block_display = map.display();
             // The block base style has no display-map carrier: headings and
             // code blocks get theirs from the block kind.
-            let base = ShapeStyle::from_block(index.blocks()[block_index].leaf);
+            let base = metrics.block_style(index.blocks()[block_index].leaf);
+            let depth = index.blocks()[block_index].container_path().len();
+            let indent = metrics.block_indent(depth, wrap_width);
             let first_line = lines.len();
 
             if map.lines().is_empty() {
@@ -261,7 +269,7 @@ impl<M: TextMetrics> Layout<M> {
                     display: block_display.clone(),
                     content_source: block_range.clone(),
                     content_display: block_display.clone(),
-                    x: inset,
+                    x: inset + indent,
                     y: 0.0,
                     width: 0.0,
                     height: line_height,
@@ -272,8 +280,8 @@ impl<M: TextMetrics> Layout<M> {
                     map: &map,
                     source: map.source(),
                     metrics: &metrics,
-                    width: wrap_width,
-                    inset,
+                    width: wrap_width - indent,
+                    inset: inset + indent,
                     block: block_index,
                     base,
                     ascent,
@@ -288,6 +296,28 @@ impl<M: TextMetrics> Layout<M> {
                 }
             }
 
+            let atoms = AtomCache::default();
+            if index.blocks()[block_index].leaf == kern_core::BlockKind::Table {
+                atoms.align_table(
+                    &map,
+                    &metrics,
+                    wrap_width - indent,
+                    lines.len() - first_line,
+                    |i, width| lines[first_line + i].width = width,
+                );
+            }
+            for line in &mut lines[first_line..] {
+                let paragraph_start = line.line == 0 && !index.is_source();
+                (line.height, line.baseline) = if index.blocks()[block_index].leaf
+                    == kern_core::BlockKind::Table
+                    && metrics.document_layout()
+                    && line.content_display.is_empty()
+                {
+                    crate::table::divider_geometry(&metrics)
+                } else {
+                    metrics.line_geometry(line.height, base, paragraph_start, depth)
+                };
+            }
             let height: f32 = lines[first_line..].iter().map(|line| line.height).sum();
             blocks.push(BlockLayout {
                 block: block_index,
@@ -297,11 +327,7 @@ impl<M: TextMetrics> Layout<M> {
                 height,
             });
             display_base = block_display.end;
-            data.push(BlockData {
-                map,
-                base,
-                atoms: AtomCache::default(),
-            });
+            data.push(BlockData { map, base, atoms });
         }
 
         // One numeric model for heights: exact f64 prefixes, exposed as f32
@@ -795,9 +821,38 @@ pub(crate) enum AtomKind {
 pub(crate) struct AtomCache {
     lines: std::cell::RefCell<std::collections::HashMap<usize, std::rc::Rc<Vec<Atom>>>>,
     stops: std::cell::RefCell<std::collections::HashMap<usize, crate::LineStops>>,
+    /// Widest aligned row, in the same coordinates as the caret stops.
+    table_width: std::cell::Cell<Option<f32>>,
 }
 
 impl AtomCache {
+    /// Prime this block's atom cache only when the whole table fits.
+    /// Commit all row widths together to keep narrow resizes reversible.
+    pub(crate) fn align_table<M: TextMetrics>(
+        &self,
+        map: &DisplayMap,
+        metrics: &M,
+        width: f32,
+        visual_lines: usize,
+        mut set_width: impl FnMut(usize, f32),
+    ) {
+        if let Some(rows) = crate::table::aligned_rows(map, metrics, width, visual_lines) {
+            let mut cache = self.lines.borrow_mut();
+            let mut widest = 0.0_f32;
+            for (index, atoms) in rows.into_iter().enumerate() {
+                let row_width = atoms.iter().map(|a| a.advance).sum();
+                widest = widest.max(row_width);
+                set_width(index, row_width);
+                cache.insert(index, std::rc::Rc::new(atoms));
+            }
+            self.table_width.set(Some(widest));
+        }
+    }
+
+    pub(crate) fn table_width(&self) -> Option<f32> {
+        self.table_width.get()
+    }
+
     /// Atoms of display line `index`, computed once.
     pub(crate) fn atoms<M: TextMetrics>(
         &self,
@@ -851,6 +906,7 @@ impl AtomCache {
     pub(crate) fn clear(&mut self) {
         self.lines.borrow_mut().clear();
         self.stops.borrow_mut().clear();
+        self.table_width.set(None);
     }
 
     /// Diagnostic heap usage of the cached atoms and stops.
@@ -1065,7 +1121,7 @@ fn display_line_atoms_into<M: TextMetrics>(
                     break_after: false,
                 });
             }
-            DisplayKind::Hidden => {
+            DisplayKind::Hidden(_) => {
                 atoms.push(Atom {
                     source: start..end,
                     display: entry.display.clone(),

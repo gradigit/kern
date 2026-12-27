@@ -54,6 +54,7 @@ impl ConfigMetrics for MockMetrics {
 pub struct TabbedMetrics<M> {
     base: M,
     tab_width: usize,
+    document_layout: bool,
 }
 
 impl<M> TabbedMetrics<M> {
@@ -62,7 +63,14 @@ impl<M> TabbedMetrics<M> {
         Self {
             base,
             tab_width: tab_width.max(1),
+            document_layout: false,
         }
+    }
+
+    /// Apply the editor's heading scale, margins and container spacing.
+    pub fn with_document_layout(mut self) -> Self {
+        self.document_layout = true;
+        self
     }
 
     /// The wrapped metrics.
@@ -77,6 +85,14 @@ impl<M> TabbedMetrics<M> {
 }
 
 impl<M: TextMetrics> TextMetrics for TabbedMetrics<M> {
+    fn document_layout(&self) -> bool {
+        self.document_layout || self.base.document_layout()
+    }
+
+    fn indent_columns(&self) -> usize {
+        self.tab_width
+    }
+
     fn advance(&self, ch: char) -> f32 {
         self.base.advance(ch)
     }
@@ -147,6 +163,8 @@ impl<M: TextMetrics> TextMetrics for TabbedMetrics<M> {
         self.base.fingerprint().map(|hash| {
             hash.wrapping_mul(0x0000_0100_0000_01b3)
                 .wrapping_add(self.tab_width as u64)
+                .wrapping_mul(2)
+                .wrapping_add(self.document_layout as u64)
         })
     }
 }
@@ -156,6 +174,7 @@ impl<M: ConfigMetrics> ConfigMetrics for TabbedMetrics<M> {
         Some(Self {
             base: self.base.with_config(config)?,
             tab_width: config.tab_width.max(1),
+            document_layout: self.document_layout,
         })
     }
 }

@@ -81,7 +81,7 @@
 //!   `"recorded"` (an observation).
 //! - `font`: optional font identity `{ family, size, dpi }`.
 //! - `style`: optional shape style
-//!   `{ bold, italic, underline, monospace }`.
+//!   `{ bold, italic, underline, monospace, math, heading }`.
 //! - `run_advance`: optional exact run total as the shaper reported it
 //!   (defaults to the converted cluster sum).
 
@@ -211,6 +211,16 @@ pub struct FixtureStyle {
     /// Monospace (code) face.
     #[serde(default)]
     pub monospace: bool,
+    /// Formula face, absent in recordings predating formula shaping.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub math: bool,
+    /// Heading level, zero for the original body-text fixtures.
+    #[serde(default, skip_serializing_if = "body_style")]
+    pub heading: u8,
+}
+
+fn body_style(level: &u8) -> bool {
+    *level == 0
 }
 
 impl FixtureStyle {
@@ -221,6 +231,8 @@ impl FixtureStyle {
             italic: self.italic,
             underline: self.underline,
             monospace: self.monospace,
+            math: self.math,
+            heading: self.heading,
         }
     }
 
@@ -231,6 +243,8 @@ impl FixtureStyle {
             italic: style.italic,
             underline: style.underline,
             monospace: style.monospace,
+            math: style.math,
+            heading: style.heading,
         }
     }
 }
@@ -1406,6 +1420,17 @@ mod tests {
         let parsed: Utf16MetricsFixture = serde_json::from_str(&json).expect("parse");
         assert_eq!(parsed, fixture);
         assert_eq!(parsed.style.unwrap().shape_style(), ShapeStyle::BOLD);
+        let heading = ShapeStyle {
+            heading: 3,
+            ..ShapeStyle::BOLD.union(ShapeStyle::from_set(kern_core::StyleSet::MATH))
+        };
+        let json = serde_json::to_string(&FixtureStyle::of(heading)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<FixtureStyle>(&json)
+                .unwrap()
+                .shape_style(),
+            heading
+        );
         assert_eq!(parsed.font.as_ref().unwrap().dpi, 144.0);
         // The recorded total replays exactly (kerning across clusters).
         assert_eq!(parsed.shaped().expect("valid").advance, 33.0);

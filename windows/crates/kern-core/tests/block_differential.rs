@@ -103,6 +103,7 @@ fn index_roles(index: &BlockIndex) -> Vec<Option<Role>> {
     for block in index.blocks() {
         let line = buffer.char_to_line(block.range.start);
         roles[line] = Some(match block.kind {
+            BlockKind::SourceLine => unreachable!("Markdown scan emitted a source-view block"),
             BlockKind::BlockQuote => Role::Quote,
             BlockKind::UnorderedList | BlockKind::OrderedList | BlockKind::TaskList => Role::List,
             BlockKind::Paragraph => Role::Paragraph,
@@ -234,4 +235,56 @@ fn block_structure_matches_pulldown_cmark() {
         divergences, ALLOWED_DIVERGENCES,
         "differential divergences changed (actual, left; allowlist, right)"
     );
+}
+
+/// In source mode the independent model is split_inclusive, even on lines
+/// that Markdown would elide. Cross checkpoint boundaries in both directions.
+#[test]
+fn source_index_tracks_literal_lines_across_checkpoint_edits() {
+    use kern_core::rng::SplitMix64;
+    let mut rng = SplitMix64::new(0x613d_731a);
+    let mut model = "# Hello\n\n[y]: https://example.org\n\t\n한글\n\n~~~\n".repeat(20);
+    let mut index = BlockIndex::source(&model);
+    let edits = [
+        "",
+        " ",
+        "🙂",
+        "[]\n",
+        "\r\n",
+        "**",
+        "\n\n",
+        "a\nb\nc\nd\n",
+        "# \t",
+        "한",
+    ];
+    for step in 0..400 {
+        let at = rng.below(model.chars().count() + 1);
+        let end = (at + rng.below(5)).min(model.chars().count());
+        let offset = |n| model.char_indices().nth(n).map_or(model.len(), |(i, _)| i);
+        let inserted = edits[rng.below(edits.len())];
+        let bytes = offset(at)..offset(end);
+        model.replace_range(bytes, inserted);
+        index.apply_edit(at..end, inserted);
+        assert_eq!(index.revision(), step + 1);
+        let mut cursor = 0;
+        let mut lines = model.split_inclusive('\n');
+        for block in index.blocks() {
+            let expected = lines.next().expect("no extra blocks");
+            assert_eq!(block.kind, BlockKind::SourceLine);
+            assert_eq!(block.leaf, BlockKind::SourceLine);
+            assert_eq!(block.range.start, cursor, "step {step}");
+            cursor += expected.chars().count();
+            assert_eq!(block.range.end, cursor, "step {step}");
+            assert_eq!(index.text_buffer().slice(block.range.clone()), expected);
+        }
+        assert_eq!(lines.next(), None, "step {step}");
+        if step % 41 == 0 {
+            let markdown = index.reindexed(false);
+            assert_eq!(markdown.blocks(), BlockIndex::new(&model).blocks());
+            assert_eq!(markdown.revision(), index.revision());
+            let source = markdown.reindexed(true);
+            assert_eq!(source.blocks(), index.full_parse());
+            assert_eq!(source.revision(), index.revision());
+        }
+    }
 }

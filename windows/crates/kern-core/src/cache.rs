@@ -134,9 +134,10 @@ fn parse_block_tree(
     // pulldown parses as an email autolink, so its inline parse can
     // still produce a link.)
     Arc::new(match block.leaf {
-        BlockKind::FencedCode | BlockKind::IndentedCode | BlockKind::ThematicBreak => {
-            InlineParse::default()
-        }
+        BlockKind::SourceLine
+        | BlockKind::FencedCode
+        | BlockKind::IndentedCode
+        | BlockKind::ThematicBreak => InlineParse::default(),
         _ => parse_inline_tree_in_block_with_scratch(source, start_byte, definitions, frames),
     })
 }

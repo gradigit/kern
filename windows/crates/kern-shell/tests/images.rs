@@ -7,7 +7,7 @@ mod common;
 use std::path::Path;
 
 use common::scratch;
-use kern_shell::{App, ImageMetrics, ImageStore, LinePaint};
+use kern_shell::{App, Event, ImageMetrics, ImageStore, LinePaint};
 use kern_view::MockMetrics;
 
 /// Standard CRC-32 (PNG's chunk checksum).
@@ -97,6 +97,47 @@ fn image_dir(name: &str) -> std::path::PathBuf {
     let dir = scratch(name);
     std::fs::create_dir_all(&dir).expect("create image dir");
     dir
+}
+
+#[test]
+fn saving_after_scrolling_does_not_reflow_or_pull_the_page_back_to_the_caret() {
+    let dir = image_dir("images-save-scroll");
+    let (mut app, store) = app_with_images("", &dir);
+    app.open_text(dir.join("long.md"), &"paragraph\n\n".repeat(150));
+    app.handle(Event::Resize {
+        width: 320.0,
+        height: 200.0,
+    });
+    app.handle(Event::Wheel(800.0));
+    let scroll = app.state().scroll();
+    assert!(scroll > 200.0);
+    let generation = store.generation();
+    for request in [Event::Save, Event::SaveAsPath(Some(dir.join("copy.md")))] {
+        app.handle(request);
+        app.handle(Event::Saved);
+        assert_eq!(store.generation(), generation);
+        assert_eq!(app.state().scroll(), scroll);
+    }
+}
+
+#[test]
+fn save_as_in_a_different_directory_remeasures_relative_images() {
+    let dir = image_dir("images-save-move");
+    let other = image_dir("images-save-destination");
+    write_image(&dir, "local.png", 10, 20, [255; 4]);
+    write_image(&other, "local.png", 10, 75, [255; 4]);
+    let (mut app, _) = app_with_images("", &dir);
+    app.open_text(dir.join("doc.md"), "title\n\n![alt](local.png)");
+    assert_eq!(
+        line_with_image(&app.paint_plan()).images[0].rect.height,
+        20.0
+    );
+    app.handle(Event::SaveAsPath(Some(other.join("doc.md"))));
+    app.handle(Event::Saved);
+    assert_eq!(
+        line_with_image(&app.paint_plan()).images[0].rect.height,
+        75.0
+    );
 }
 
 #[test]

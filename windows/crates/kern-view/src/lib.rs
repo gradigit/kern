@@ -31,8 +31,11 @@
 mod caret;
 mod command;
 mod find;
+mod format;
 mod history;
 mod input;
+mod line_edit;
+mod paragraphs;
 mod state;
 
 pub use caret::{Caret, Selection};
@@ -41,6 +44,7 @@ pub use find::{
     find_matches, replace_all, replace_one, replace_one_in_buffer, FindQuery, FindState,
     ReplaceResult, Replacement, DEFAULT_MATCH_CAP,
 };
+pub use format::InlineFormat;
 pub use history::{AppliedEdit, History};
 pub use input::{keymap, Key, KeyEvent, Modifiers};
 pub use state::{link_url, CompositionPaint, EditorState, LineSelection};

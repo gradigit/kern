@@ -2,13 +2,11 @@
 //! movement, accept/cancel through the host round trip, recents bookkeeping,
 //! paint-plan geometry and seeded randomized invariants.
 //!
-//! Files go under `.swarm/scratch/KU-win-031/` inside the repo (never `/tmp`),
-//! one directory per test invocation so parallel runs never share state.
+//! Tests use isolated directories in the Cargo target tree.
 
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use common::app_with;
 use kern_core::rng::SplitMix64;
@@ -17,21 +15,7 @@ use kern_shell::{
 };
 use kern_view::{Key, KeyEvent, MockMetrics, Modifiers, TextMetrics};
 
-/// Distinguishes scratch directories within one test process.
-static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);
-
-/// A fresh scratch directory under the unit's repo scratch root.
-fn scratch_dir(name: &str) -> PathBuf {
-    // kern-shell -> crates -> windows -> repo root.
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.swarm/scratch/KU-win-031");
-    let dir = root.join(format!(
-        "{name}-{}-{}",
-        std::process::id(),
-        NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("create scratch dir");
-    dir
-}
+use common::scratch_dir;
 
 /// Write `text` to `dir/name` (creating parents) and return the path.
 fn file(dir: &Path, name: &str, text: &str) -> PathBuf {
@@ -268,7 +252,7 @@ fn opening_a_document_closes_quick_open() {
 fn query_editing_from_keys_text_and_events() {
     let dir = scratch_dir("query");
     let alpha = file(&dir, "alpha.md", "");
-    let beta = file(&dir, "beta.md", "");
+    let beta = file(&dir, "beta-Ω.md", "");
     let mut app = app_with_recents(&[alpha, beta]);
     app.handle(Event::QuickOpenRequested);
 
@@ -291,13 +275,13 @@ fn query_editing_from_keys_text_and_events() {
     assert_eq!(query(&app), "alpha beta");
 
     // The dedicated event replaces the whole query.
-    app.handle(Event::OverlayQueryChanged("BETA".into()));
-    assert_eq!(query(&app), "BETA");
+    app.handle(Event::OverlayQueryChanged("BETA-Ω".into()));
+    assert_eq!(query(&app), "BETA-Ω");
     assert_eq!(app.quick_open().unwrap().len(), 1);
 
     // AltGr is text (Ctrl+Alt), not a chord: it types like a plain key.
     press_with(&mut app, Key::Char('@'), Modifiers::ALT_GR);
-    assert_eq!(query(&app), "BETA@");
+    assert_eq!(query(&app), "BETA-Ω@");
 
     // A shell shortcut the overlay does not own is swallowed, not typed.
     let before_shortcut = query(&app);
@@ -585,7 +569,7 @@ fn duplicate_basenames_are_told_apart_by_their_directory() {
 #[test]
 fn unicode_names_and_case_insensitive_queries_filter() {
     let dir = scratch_dir("unicode");
-    let café = file(&dir, "Café-世界.md", "");
+    let café = file(&dir, "Notes/Été/Café-世界.md", "");
     let mut app = app_with_recents(&[café]);
     app.handle(Event::QuickOpenRequested);
 
@@ -593,12 +577,14 @@ fn unicode_names_and_case_insensitive_queries_filter() {
     assert_eq!(app.quick_open().unwrap().len(), 1);
     app.handle(Event::OverlayQueryChanged("世界".into()));
     assert_eq!(app.quick_open().unwrap().len(), 1);
-    app.handle(Event::OverlayQueryChanged("zzz".into()));
+    app.handle(Event::OverlayQueryChanged("不存在".into()));
     assert_eq!(app.quick_open().unwrap().len(), 0);
 
-    // A separator typed the other way still matches the directory.
-    app.handle(Event::OverlayQueryChanged(".swarm\\scratch".into()));
-    assert_eq!(app.quick_open().unwrap().len(), 1);
+    // Match the fixture's own directory, independent of Cargo's target path.
+    for query in ["notes\\été", "NOTES/ÉTÉ"] {
+        app.handle(Event::OverlayQueryChanged(query.into()));
+        assert_eq!(app.quick_open().unwrap().len(), 1, "{query}");
+    }
 }
 
 // -- paint plan -----------------------------------------------------------
@@ -1023,4 +1009,16 @@ fn seeded_randomized_overlay_events_keep_the_paint_and_config_invariants() {
             }
         }
     }
+}
+
+#[test]
+fn recent_files_keep_the_directory_when_started_with_a_relative_filename() {
+    let mut app = app_with_recents(&[]);
+    let relative = PathBuf::from("project").join("notes.md");
+    app.open_text(relative.clone(), "body");
+    let expected = std::env::current_dir().unwrap().join(&relative);
+    assert_eq!(app.config().recent_files, [expected.to_string_lossy()]);
+    app.handle(Event::Save);
+    app.handle(Event::Saved);
+    assert_eq!(app.config().recent_files, [expected.to_string_lossy()]);
 }

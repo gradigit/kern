@@ -3,33 +3,18 @@
 //! wheel scrolling with clamping, the shared behavior of the three picker
 //! pages, modal stacking and a seeded randomized mouse driver.
 //!
-//! Files go under `.swarm/scratch/KU-win-036/` inside the repo (never `/tmp`),
-//! one directory per test invocation so parallel runs never share state.
+//! Tests use isolated directories in the Cargo target tree.
 
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use common::app_with;
 use kern_core::rng::SplitMix64;
 use kern_shell::{App, Config, Effect, Event, MouseEvent, MouseKind, OverlayPaint};
 use kern_view::{Key, KeyEvent, MockMetrics, Modifiers, TextMetrics};
 
-/// Distinguishes scratch directories within one test process.
-static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);
-
-/// A fresh scratch directory under the unit's repo scratch root.
-fn scratch_dir(name: &str) -> PathBuf {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.swarm/scratch/KU-win-036");
-    let dir = root.join(format!(
-        "{name}-{}-{}",
-        std::process::id(),
-        NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("create scratch dir");
-    dir
-}
+use common::scratch_dir;
 
 /// Write `text` to `dir/name` and return the path.
 fn file(dir: &Path, name: &str, text: &str) -> PathBuf {
@@ -608,10 +593,10 @@ fn the_command_palette_takes_clicks_and_runs_on_the_second() {
 fn a_filtered_list_accepts_the_clicked_row() {
     let dir = scratch_dir("filtered");
     let alpha = file(&dir, "alpha.md", "");
-    let beta = file(&dir, "beta.md", "");
+    let beta = file(&dir, "beta-Ω.md", "");
     let mut app = app_with_recents(&[alpha, beta.clone()]);
     app.handle(Event::QuickOpenRequested);
-    app.handle(Event::OverlayQueryChanged("beta".into()));
+    app.handle(Event::OverlayQueryChanged("beta-Ω".into()));
     let paint = overlay_paint(&app);
     assert_eq!(paint.rows.len(), 1);
     let (x, y) = row_center(&paint, 0);
@@ -802,7 +787,7 @@ impl MouseModel {
                         }
                         Expected::None
                     }
-                    MouseKind::TripleClick => Expected::None,
+                    MouseKind::TripleClick | MouseKind::Context => Expected::None,
                 }
             }
             Event::Wheel(delta) => {

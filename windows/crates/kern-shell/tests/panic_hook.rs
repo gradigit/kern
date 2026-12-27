@@ -5,28 +5,11 @@
 //! test binary (each integration test file runs as its own process, separate
 //! from the unit tests and from the other integration tests).
 
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kern_shell::install_panic_hook;
-
-/// A fresh directory under the unit's repo scratch root (never `/tmp`).
-///
-/// The counter makes it unique per invocation: a pid-only name is reused
-/// after pid recycling and the append-mode log would carry old content into
-/// the exact-count assertions.
-fn scratch_dir(name: &str) -> PathBuf {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.swarm/scratch/KU-win-037");
-    let dir = root.join(format!(
-        "{name}-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("create scratch dir");
-    dir
-}
+mod common;
+use common::scratch_dir;
 
 #[test]
 fn the_hook_logs_shows_and_installs_once() {

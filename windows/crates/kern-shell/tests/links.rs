@@ -457,3 +457,67 @@ fn reference_and_autolink_targets_open() {
     let effects = click(&mut app, auto_offset, Modifiers::CTRL);
     assert!(effects.contains(&Effect::OpenUrl("https://auto.example".to_string())));
 }
+
+#[test]
+fn all_stress_fixture_contents_links_jump_to_the_heading_and_never_launch_a_program() {
+    let text = include_str!("../../../../test-fixtures/stress-test.md");
+    let mut app = app_with(text, 560.0, 120.0);
+    let mut count = 0;
+    for (offset, _) in text.match_indices("](#") {
+        let before = app.state().caret();
+        let effects = click(&mut app, offset - 1, Modifiers::CTRL);
+        assert!(effects.contains(&Effect::Repaint), "link at {offset}");
+        assert!(!effects.iter().any(|e| matches!(e, Effect::OpenUrl(_))));
+        assert_ne!(
+            app.state().caret(),
+            before,
+            "link at {offset} {:?}",
+            status_message(&app)
+        );
+        assert!(app.state().caret().offset > offset);
+        assert!(status_message(&app).is_none());
+        let rect = app.state().caret_rect().unwrap();
+        assert!(rect.y >= app.state().scroll());
+        assert!(rect.bottom() <= app.state().scroll() + app.state().viewport_height());
+        count += 1;
+    }
+    assert_eq!(count, 15);
+    assert!(!app.is_dirty());
+    assert_eq!(app.text(), text);
+}
+
+#[test]
+fn fragments_resolve_unicode_inline_styles_and_duplicate_names_after_edits() {
+    for (slug, expected) in [
+        ("%ED%95%9C%EA%B8%80%20plan", "한글"),
+        ("section", "Section!"),
+        ("section-1", "Section-1"),
+        ("section-2", "Section?"),
+        ("named_title", "Named_title"),
+    ] {
+        let text = format!("[jump](#{slug})\n\n## [ ] **한글** Plan\n\n# Section!\n\n## Section-1\n\n> ## Section?\n\nNamed_title\n===\n");
+        let mut app = app_with(&text, 400.0, 100.0);
+        app.handle(Event::Text("前言\n\n".into()));
+        let effects = click(&mut app, "前言\n\n[j".len(), Modifiers::CTRL);
+        assert!(!effects.iter().any(|e| matches!(e, Effect::OpenUrl(_))));
+        assert_eq!(
+            app.state().caret().offset,
+            app.text().rfind(expected).unwrap(),
+            "{slug}"
+        );
+        assert!(app.is_dirty());
+    }
+}
+
+#[test]
+fn a_stale_fragment_does_not_move_the_caret_and_a_top_link_clears_the_error() {
+    let text = "[gone](#does-not-exist) [top](#)\n\n# Heading";
+    let mut app = app_with(text, 400.0, 100.0);
+    app.state_mut().set_caret(Caret::after(text.len()));
+    click(&mut app, 2, Modifiers::CTRL);
+    assert_eq!(app.state().caret().offset, text.len());
+    assert!(status_message(&app).unwrap().contains("Heading not found"));
+    click(&mut app, text.find("top").unwrap(), Modifiers::CTRL);
+    assert_eq!(app.state().caret().offset, 0);
+    assert!(status_message(&app).is_none());
+}

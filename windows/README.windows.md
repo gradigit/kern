@@ -1,56 +1,58 @@
 # Kern for Windows
 
-Kern is a WYSIWYG Markdown editor for Windows: open a local `.md` file, edit
-the rendered document directly, and save deterministic Markdown back. It is
-written in Rust on a native Win32 text surface - no WebView, Electron or Tauri.
+Kern edits Markdown directly on a native Windows surface. Open a local file,
+move the caret into a heading or inline style to reveal its syntax, and save
+the result as Markdown. The Rust application uses Win32 and DirectWrite with
+a GDI fallback. It runs without a browser runtime.
 
-The Windows application lives in `windows/` of the Kern repository.
+Press `Ctrl+Shift+M` or choose **View → Markdown Source** to edit the raw
+Markdown. Use the same shortcut to return to the rendered document.
 
-## Status
+## Start editing
 
-The Windows app is in bring-up: every headless layer builds and is tested on
-any host, the whole workspace type-checks for `x86_64-pc-windows-gnu`, and the
-Win32 host has not yet been validated on a real Windows machine. Rendering is
-GDI monospace for now; DirectWrite/Direct2D shaping is planned quality work,
-not a bring-up gate. The repository's `windows/BRING-UP.md` is the current
-contract and the honest state of the port.
-
-## Build and run
-
-From `windows/`, with Rust stable and the MSVC toolchain:
+- **Installer** — Run `Kern-<version>-windows-x64-setup.exe` to install for
+  your account. Start **Kern** from the Start menu or choose **Open with**
+  on a Markdown file.
+- **Portable ZIP** — Extract the archive and run `kern-shell.exe`.
+- **From source** — On Windows x64, install stable Rust with the MSVC
+  toolchain and Visual Studio Desktop development with C++ including the
+  Windows SDK. In PowerShell, from the repository's `windows` directory, run
 
 ```powershell
-cargo build --release
+cargo build --locked --release -p kern-shell --bin kern-shell
 .\target\release\kern-shell.exe ..\test-fixtures\stress-test.md
 ```
 
-No argument starts an untitled document.
+With no argument, Kern opens an untitled document. Drop a file onto the
+window or press `Ctrl+O` to open it. Use `Ctrl+S` to save. The **Format**
+menu, clickable tasks, outline and command palette work on the same source.
 
-## Test
+The x64 packages include the C runtime in the executable. This build is
+unsigned. Windows may show a warning. Each package has a companion
+`.sha256` file for checking the download.
+
+## Guides
+
+- [Usage](USAGE.md) covers editing, navigation, shortcuts, settings and recovery.
+- [Limitations](LIMITATIONS.md) describes supported formats and what still
+  needs manual verification.
+- The source checkout includes `windows/BRING-UP.md` for the native test
+  matrix and `windows/packaging/README.md` for packaging.
+
+## Validate a checkout
 
 ```powershell
-cargo test --workspace --no-fail-fast
-cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
-cargo check --workspace --target x86_64-pc-windows-gnu
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace --no-fail-fast
+cargo build --locked --release -p kern-shell --bin kern-shell --example uia_probe
+.\scripts\test-ui-windows.ps1 -UiaProbe .\target\release\examples\uia_probe.exe
 ```
 
-## Documentation
-
-- [`USAGE.md`](USAGE.md) - how to use the app: files, shortcuts, find,
-  pickers, settings, links and where a panic is logged.
-- `windows/BRING-UP.md` (in the repository) - the validation sequence for the
-  first Windows machine and the authoritative known-limitations list.
-- `windows/benchmarks/README.md` (in the repository) - what a performance
-  number means here (headless numbers are not Windows claims).
-
-## Packaging
-
-`scripts/package-windows.ps1` builds the release binary and produces
-`target\package\Kern-<version>-windows-x64.zip` with the executable, the
-licence, `README.windows.md` and `USAGE.md`, plus a SHA-256 file. There is no
-installer and the build is unsigned, so SmartScreen warns on first run.
+The UI test needs an interactive Windows desktop. It creates a disposable
+profile and document under `target\ui-test` and captures its own window.
 
 ## License
 
-Apache-2.0. See the repository `LICENSE`.
+Kern is distributed under Apache-2.0. The `LICENSE` file is beside the
+executable in a Windows package and at the root of a source checkout.

@@ -217,7 +217,7 @@ fn one_press_crosses_a_hidden_marker_run() {
             continue;
         }
         for entry in map.entries() {
-            if matches!(entry.kind, kern_core::DisplayKind::Hidden) {
+            if matches!(entry.kind, kern_core::DisplayKind::Hidden(_)) {
                 assert!(
                     !(base + entry.source.start < caret.offset
                         && caret.offset < base + entry.source.end),

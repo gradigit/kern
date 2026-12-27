@@ -311,6 +311,7 @@ pub fn install_panic_hook(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dirs::scratch_dir;
     use std::ffi::OsString;
 
     #[test]
@@ -427,24 +428,6 @@ mod tests {
         assert_eq!(panic_message(owned), "owned 42");
         let other: &(dyn std::any::Any + Send) = &42u32;
         assert_eq!(panic_message(other), "<non-string panic payload>");
-    }
-
-    /// A fresh directory under the unit's repo scratch root (never `/tmp`).
-    ///
-    /// The counter makes it unique per invocation: a pid-only name is reused
-    /// after pid recycling and the append-mode log would carry old content
-    /// into the exact-content assertion.
-    fn scratch_dir(name: &str) -> PathBuf {
-        use std::sync::atomic::AtomicU64;
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.swarm/scratch/KU-win-037");
-        let dir = root.join(format!(
-            "{name}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).expect("create scratch dir");
-        dir
     }
 
     #[test]

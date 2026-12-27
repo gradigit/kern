@@ -68,6 +68,10 @@ impl ReplayHost {
                     self.apply(app, nested);
                 }
                 Effect::Close => self.closed = true,
+                Effect::CutToClipboard { target, .. } => {
+                    let nested = app.handle(Event::CutCopied(target));
+                    self.apply(app, nested);
+                }
                 Effect::OpenPath(path) => {
                     // Quick open's accept round trip, like the real host.
                     let nested = app.handle(Event::OpenPath(Some(path)));

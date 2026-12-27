@@ -1,6 +1,6 @@
 //! Seeded random event sequences.
 //!
-//! Two sequences, for the two things a random replay can prove:
+//! Complementary random replays:
 //!
 //! - a **reference-model** sequence over plain text and horizontal/edit keys,
 //!   where a naive `Vec<char>` editor must agree with the app after every
@@ -9,7 +9,9 @@
 //! - an **event soup** over every event kind (Markdown, wide chars, resize,
 //!   wheel, undo/redo, save) where the document is replayed from the app's own
 //!   primitive edit trace and the invariants plus the paint plan are checked
-//!   after every event.
+//!   after every event;
+//! - edits and history replay across rendered and literal source views,
+//!   including selections spanning objects and paragraph gaps.
 
 mod common;
 
@@ -48,6 +50,110 @@ fn replay(model: &mut String, edits: &[kern_view::AppliedEdit], context: &str) {
             edit.range
         );
         model.replace_range(range, &edit.inserted);
+    }
+}
+
+#[test]
+fn mixed_view_edits_and_history_preserve_markdown() {
+    use kern_shell::TabbedMetrics;
+    use kern_view::Caret;
+
+    let mut rng = SplitMix64::new(0x4B45_524E_0110);
+    let toggle = Event::Key(KeyEvent::new(Key::Char('m')).with(Modifiers::CTRL_SHIFT));
+    let undo = Event::Key(KeyEvent::new(Key::Char('z')).with(Modifiers::CTRL));
+    let redo = Event::Key(KeyEvent::new(Key::Char('y')).with(Modifiers::CTRL));
+    let fragments = [
+        "![image](file.png)",
+        "$x^2$",
+        "한글🙂",
+        " **bold** ",
+        "\n\n\n\n",
+        "- [x] item\n",
+        "~~~mermaid\nflowchart LR\nA-->B\n~~~\n",
+        "[ref]: /url\n",
+        "## [ ] 제목\n",
+    ];
+    for seed in 0..8 {
+        let initial = markdown_document(&mut rng).replace("\r\n", "\n");
+        let metrics = TabbedMetrics::new(MockMetrics::monospace(), 4).with_document_layout();
+        let mut app = App::from_text(metrics, &initial, 235.0, 112.0);
+        let mut model = initial.clone();
+        for step in 0..160 {
+            let old = app.state().index().revision();
+            let source = app.state().index().is_source();
+            if rng.below(5) == 0 {
+                let buffer = app.state().index().text_buffer();
+                let a = buffer.char_to_byte(rng.below(buffer.len_chars() + 1));
+                let b = if rng.below(2) == 0 {
+                    a
+                } else {
+                    buffer.char_to_byte(rng.below(buffer.len_chars() + 1))
+                };
+                app.state_mut()
+                    .set_selection_ends(Caret::after(a), Caret::before(b));
+            }
+            let event = match rng.below(18) {
+                0..=2 => toggle.clone(),
+                3..=4 => undo.clone(),
+                5 => redo.clone(),
+                6 => Event::Key(KeyEvent::new(Key::Enter)),
+                7 => Event::Key(KeyEvent::new(Key::Backspace)),
+                8 => Event::Key(KeyEvent::new(Key::Delete)),
+                9 => Event::Key(KeyEvent::new(Key::Char('b')).with(Modifiers::CTRL)),
+                10 => Event::Key(KeyEvent::new(Key::Tab)),
+                11 => Event::Key(KeyEvent::new(Key::Tab).with(Modifiers::SHIFT)),
+                12 => Event::Key(KeyEvent::new(Key::Left).with(Modifiers::SHIFT)),
+                13 => Event::Key(KeyEvent::new(Key::Down)),
+                _ => Event::Text(fragments[rng.below(fragments.len())].into()),
+            };
+            let context = format!("seed {seed} step {step}, source={source} {event:?}");
+            let switching = event == toggle;
+            app.handle(event);
+            assert_eq!(
+                app.state().index().is_source(),
+                source ^ switching,
+                "{context}"
+            );
+            if old != app.state().index().revision() {
+                assert!(!switching, "{context}");
+                replay(&mut model, app.state().last_edits(), &context);
+            }
+            assert_eq!(app.text(), model, "{context}");
+            assert_eq!(app.is_dirty(), model != initial, "{context}");
+            let errors = app.state().invariant_violations();
+            assert!(errors.is_empty(), "{context}: {errors:?} in {model:?}");
+            let plan = app.paint_plan();
+            assert!(
+                plan.lines
+                    .iter()
+                    .filter(|line| line.caret.is_some())
+                    .count()
+                    <= 1,
+                "{context}"
+            );
+        }
+        let mut undone = 0;
+        while app.state().can_undo() {
+            if rng.below(3) == 0 {
+                app.handle(toggle.clone());
+            }
+            app.handle(undo.clone());
+            app.state().assert_invariants();
+            undone += 1;
+        }
+        assert_eq!(app.text(), initial, "seed {seed} undo");
+        assert!(!app.is_dirty());
+        // If the generated program ended on Undo, a previous redo entry
+        // may sit below the ones we just created. Stop at the model state.
+        for _ in 0..undone {
+            assert!(app.state().can_redo(), "seed {seed} ended redo early");
+            if rng.below(3) == 0 {
+                app.handle(toggle.clone());
+            }
+            app.handle(redo.clone());
+            app.state().assert_invariants();
+        }
+        assert_eq!(app.text(), model, "seed {seed} redo");
     }
 }
 
@@ -326,7 +432,12 @@ fn seeded_event_soup_keeps_invariants_and_paint_plan() {
         for step in 0..200 {
             let event = random_event(&mut rng, &save_path);
             let had_selection = !app.state().selection().is_collapsed();
-            app.handle(event.clone());
+            let effects = app.handle(event.clone());
+            for effect in effects {
+                if let Effect::CutToClipboard { target, .. } = effect {
+                    app.handle(Event::CutCopied(target));
+                }
+            }
             // `last_edits` describes the last *command*: only replay it when
             // this event actually ran one (an unbound key leaves the previous
             // command's trace in place).
@@ -509,7 +620,7 @@ impl SelectionModel {
                         }
                     }
                     MouseKind::Up => self.dragging = false,
-                    MouseKind::DoubleClick | MouseKind::TripleClick => {}
+                    MouseKind::DoubleClick | MouseKind::TripleClick | MouseKind::Context => {}
                 }
             }
             _ => panic!("the model sequence never generates {event:?}"),
@@ -607,11 +718,15 @@ fn seeded_selection_reference_model() {
             };
             model.apply(&event, &mut clipboard);
             let effects = app.handle(event.clone());
-            if let Some(text) = effects.iter().find_map(|effect| match effect {
-                Effect::SetClipboard(text) => Some(text),
-                _ => None,
-            }) {
-                app_clipboard = text.clone();
+            for effect in effects {
+                match effect {
+                    Effect::SetClipboard(text) => app_clipboard = text,
+                    Effect::CutToClipboard { text, target } => {
+                        app_clipboard = text;
+                        app.handle(Event::CutCopied(target));
+                    }
+                    _ => {}
+                }
             }
             assert_eq!(
                 app_clipboard, clipboard,

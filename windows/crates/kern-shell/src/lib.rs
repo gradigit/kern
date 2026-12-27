@@ -25,6 +25,8 @@ pub mod file;
 pub mod image;
 pub mod ime;
 pub mod latency;
+#[cfg(any(windows, test))]
+mod menu;
 pub mod metrics;
 pub mod outline;
 pub mod overlay;
@@ -32,6 +34,9 @@ pub mod paint;
 pub mod panic_hook;
 pub mod settings_sheet;
 pub mod status;
+#[cfg(test)]
+#[path = "../tests/common/dirs.rs"]
+mod test_dirs;
 pub mod text_backend;
 pub mod theme;
 
@@ -50,8 +55,8 @@ pub use a11y::{
 };
 pub use app::{
     link_click_opens, link_policy, link_scheme, link_scheme_allowed, open_url_for, shell_shortcut,
-    App, CompositionEvent, ConfirmChoice, Discard, Effect, Event, FindBar, FindField, LinkPolicy,
-    MouseEvent, MouseKind, PickerPage, ScrollBarEvent, ScrollMetrics, ShellAction,
+    App, CompositionEvent, ConfirmChoice, CutTarget, Discard, Effect, Event, FindBar, FindField,
+    LinkPolicy, MouseEvent, MouseKind, PickerPage, ScrollBarEvent, ScrollMetrics, ShellAction,
     ALLOWED_LINK_SCHEMES,
 };
 pub use commands::{available, command_for, Action, Command, CommandContext, COMMANDS};
@@ -80,8 +85,8 @@ pub use metrics::{ConfigMetrics, TabbedMetrics};
 pub use outline::{outline_items, outline_rows, OutlineItem, EMPTY_HEADING};
 pub use overlay::{ListItem, ListOverlay};
 pub use paint::{
-    Color, DiagramEdgePaint, DiagramLabelPaint, DiagramNodePaint, DiagramPaint, DiagramShape,
-    FindStrip, HitSpan, LinePaint, OverlayPaint, OverlayRowPaint, PaintPlan, Painter,
+    BlockPaint, Color, DiagramEdgePaint, DiagramLabelPaint, DiagramNodePaint, DiagramPaint,
+    DiagramShape, FindStrip, HitSpan, LinePaint, OverlayPaint, OverlayRowPaint, PaintPlan, Painter,
     SelectionSpan, SheetPaint, SheetRowPaint, StatusPaint, Style, TextRun,
 };
 pub use panic_hook::{

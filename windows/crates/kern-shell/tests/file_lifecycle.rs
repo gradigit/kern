@@ -475,3 +475,72 @@ fn a_second_close_prompts_cancel_wins() {
     );
     assert!(!app.is_dirty());
 }
+
+#[test]
+fn external_changes_are_compared_with_saved_bytes_even_when_dirty() {
+    for (i, bytes) in [
+        b"plain\n".as_slice(),
+        b"a\r\nb\n",
+        b"\xff\xfeA\x00",
+        b"\xef\xbb\xbftext",
+        b"caf\xe9",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = scratch(&format!("disk-conflict-{i}.md"));
+        std::fs::write(&path, bytes).unwrap();
+        let mut editor = App::open(MockMetrics::monospace(), &path, 320.0, 120.0).unwrap();
+        type_text(&mut editor, "x");
+        assert!(!editor.save_conflicts_with(&path).unwrap());
+        let mut other = bytes.to_vec();
+        *other.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, other).unwrap();
+        assert!(editor.save_conflicts_with(&path).unwrap());
+        assert!(!editor
+            .save_conflicts_with(&path.with_extension("copy"))
+            .unwrap());
+        std::fs::remove_file(&path).unwrap();
+        assert!(editor.save_conflicts_with(&path).unwrap());
+    }
+}
+
+#[test]
+fn conflict_check_streams_across_rope_and_file_boundaries() {
+    let path = scratch("many-chunks.md");
+    let original = "é 한글 🙂\n".repeat(2800);
+    std::fs::write(&path, &original).unwrap();
+    let mut app = App::open(MockMetrics::monospace(), &path, 320.0, 120.0).unwrap();
+    type_text(&mut app, "new text");
+    assert!(!app.save_conflicts_with(&path).unwrap());
+    let mut changed = original.into_bytes();
+    let index = changed.len() - 1;
+    changed[index] = b'!';
+    std::fs::write(&path, changed).unwrap();
+    assert!(app.save_conflicts_with(&path).unwrap());
+    std::fs::write(&path, "short").unwrap();
+    assert!(app.save_conflicts_with(&path).unwrap());
+}
+
+#[test]
+fn declining_a_conflicting_save_abandons_close_and_allows_save_as() {
+    let (mut app, path) = opened("conflict.md", "start");
+    type_text(&mut app, "x");
+    std::fs::write(&path, "other").unwrap();
+    app.handle(Event::Close);
+    app.handle(Event::CloseConfirmed(ConfirmChoice::Save));
+    assert!(app.save_conflicts_with(&path).unwrap());
+    assert!(app.handle(Event::SaveCancelled).is_empty());
+    assert!(app.is_dirty());
+    assert_eq!(app.text(), "xstart");
+    let copy = scratch("conflict-copy.md");
+    let effects = app.handle(Event::SaveAsPath(Some(copy.clone())));
+    assert!(effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::Save { .. })));
+    std::fs::write(&copy, app.text()).unwrap();
+    assert!(!app.handle(Event::Saved).contains(&Effect::Close));
+    assert!(!app.is_dirty());
+    assert!(!app.save_conflicts_with(&copy).unwrap());
+    assert_eq!(std::fs::read(path).unwrap(), b"other");
+}

@@ -1,0 +1,368 @@
+# GUI regression gate. Targets only the window this script creates.
+# No foreground keystrokes, user settings, or system clipboard are needed.
+[CmdletBinding()]
+param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures)
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+if (!$Executable) { $Executable = Join-Path $root 'target\release\kern-shell.exe' }
+$artifacts = Join-Path $root ('target\ui-test\' + [guid]::NewGuid())
+[IO.Directory]::CreateDirectory($artifacts) | Out-Null
+Write-Host "UI artifacts $artifacts"
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Windows.Forms
+if (!('KernUi' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class KernUi {
+    [StructLayout(LayoutKind.Sequential)] public struct Point { public int x, y; }
+    [DllImport("user32.dll")] public static extern bool ScreenToClient(IntPtr h,ref Point pt);
+    [DllImport("user32.dll")] public static extern IntPtr GetMenu(IntPtr h);
+    [DllImport("user32.dll")] public static extern int GetMenuItemCount(IntPtr h);
+    [DllImport("user32.dll")] public static extern IntPtr GetLastActivePopup(IntPtr h);
+    [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr h,int id);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int w,int height,uint flags);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h,IntPtr dc,uint flags);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h,out Rect rect);
+    [StructLayout(LayoutKind.Sequential)] public struct Rect { public int left,top,right,bottom; }
+    [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h,uint msg,IntPtr wp,IntPtr lp);
+    [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeoutW(IntPtr h,uint msg,IntPtr wp,IntPtr lp,uint flags,uint wait,out IntPtr result);
+    public static void Send(IntPtr h,uint msg,int wp) { SendAt(h,msg,wp,0); }
+    public static void SendAt(IntPtr h,uint msg,int wp,int lp) {
+        IntPtr result;
+        if(SendMessageTimeoutW(h,msg,(IntPtr)wp,(IntPtr)lp,2,10000,out result)==IntPtr.Zero)
+            throw new Exception("Timed out sending message "+msg);
+    }
+}
+'@
+}
+function Save-Frame([string]$name) {
+    Start-Sleep -Milliseconds 180
+    $r = New-Object KernUi+Rect
+    if (![KernUi]::GetWindowRect($window,[ref]$r)) { throw 'Window lost' }
+    $bitmap = [Drawing.Bitmap]::new(($r.right-$r.left),($r.bottom-$r.top))
+    $graphics = [Drawing.Graphics]::FromImage($bitmap)
+    try {
+        $dc = $graphics.GetHdc()
+        try {
+            if (![KernUi]::PrintWindow($window,$dc,2)) { throw 'Capture failed' }
+        } finally { $graphics.ReleaseHdc($dc) }
+        $bitmap.Save((Join-Path $artifacts "$name.png"),[Drawing.Imaging.ImageFormat]::Png)
+    } finally { $graphics.Dispose(); $bitmap.Dispose() }
+}
+function Invoke-CheckedTask([string]$frame = 'document') {
+    # Locate the filled checkbox by its solid blue top and left edges.
+    # This checks actual pixels and does not assume a font or monitor DPI.
+    $r = New-Object KernUi+Rect
+    if (![KernUi]::GetWindowRect($window,[ref]$r)) { throw 'Window lost' }
+    $image = [Drawing.Bitmap]::new((Join-Path $artifacts "$frame.png"))
+    try {
+        $blue = [Drawing.Color]::FromArgb(0,102,204).ToArgb()
+        for ($y = 35; $y -lt $image.Height - 9; $y++) {
+            for ($x = 10; $x -lt [Math]::Min(300,$image.Width - 9); $x++) {
+                if ($image.GetPixel($x,$y).ToArgb() -ne $blue) { continue }
+                for ($i = 1; $i -lt 9; $i++) {
+                    if ($image.GetPixel(($x+$i),$y).ToArgb() -ne $blue -or
+                        $image.GetPixel($x,($y+$i)).ToArgb() -ne $blue) { break }
+                }
+                if ($i -ne 9) { continue }
+                $pt = New-Object KernUi+Point
+                $pt.x = $r.left + $x + 4
+                $pt.y = $r.top + $y + 4
+                if (![KernUi]::ScreenToClient($window,[ref]$pt)) { throw 'Cannot locate checkbox' }
+                $xy = ($pt.y -shl 16) -bor $pt.x
+                [KernUi]::SendAt($window,0x201,1,$xy)
+                [KernUi]::SendAt($window,0x202,0,$xy)
+                return
+            }
+        }
+        throw 'Checked task missing in the captured frame'
+    } finally { $image.Dispose() }
+}
+function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$selection = '', [int]$start = 0) {
+    if (!$UiaProbe) { return }
+    # Rust writes UTF-8 to redirected stdout. Windows PowerShell 5.1
+    # otherwise decodes native output through the current console code page.
+    $probeInfo = New-Object Diagnostics.ProcessStartInfo
+    $probeInfo.FileName = (Resolve-Path -LiteralPath $UiaProbe).ProviderPath
+    $probeInfo.Arguments = [string]$window.ToInt64()
+    $probeInfo.UseShellExecute = $false
+    $probeInfo.CreateNoWindow = $true
+    $probeInfo.RedirectStandardOutput = $true
+    $probeInfo.StandardOutputEncoding = [Text.UTF8Encoding]::new($false, $true)
+    $probe = [Diagnostics.Process]::Start($probeInfo)
+    try {
+        $read = $probe.StandardOutput.ReadToEndAsync()
+        if (!$probe.WaitForExit(15000)) {
+            $probe.Kill()
+            throw "UI Automation probe timed out at $name"
+        }
+        $result = $read.GetAwaiter().GetResult().Replace("`r","")
+        $exit = $probe.ExitCode
+    } finally { $probe.Dispose() }
+    [IO.File]::WriteAllText((Join-Path $artifacts "$name.txt"),$result)
+    $expected = $expected.Replace("`r","")
+    $end = $start + $selection.Length
+    if ($exit -or $result -notmatch 'Probe=OK' -or
+        $result -notmatch 'TextPattern2=OK' -or $result -match 'Pattern=ERR' -or
+        !$result.Contains("Value=$expected ReadOnly=BOOL(1)") -or
+        !$result.Contains("DocumentText.len=$($expected.Length) ") -or
+        !$result.Contains("Selection.Text=$selection`n") -or
+        !$result.Contains("Selection.Offset=$start`n") -or
+        !$result.Contains("Selection.EndOffset=$end`n") -or
+        !$result.Contains("Caret.Offset=$end`n")) { throw "UI Automation failure $result" }
+}
+function Invoke-MenuItem([int]$id) { [KernUi]::Send($window,0x111,$id) }
+function Enter-Text([string]$value) {
+    foreach ($c in $value.ToCharArray()) { [KernUi]::Send($window,0x102,[int]$c) }
+}
+function Assert-Document([string]$expected) {
+    $actual = [IO.File]::ReadAllText($path)
+    if ($actual -cne $expected) { throw "Unexpected bytes on disk. Expected '$expected', got '$actual'" }
+}
+$path = Join-Path $artifacts 'sample.md'
+$sample = @'
+# Field notes
+
+A **bold idea**, an *aside*, ~~old text~~ and `inline code`.
+
+- [x] Check the first draft
+- [ ] Review the changes
+
+## Relationships
+
+```mermaid
+flowchart LR
+    A[Read] --> B[Edit]
+    B --> C[Save]
+```
+
+A short formula $x^2 + y^2$ and a [link](https://example.com).
+
+## [ ] Checklist
+
+| Item | Owner | Status |
+| --- | --- | --- |
+| Notes | Alex | Done |
+| Review changes | Sam | Open |
+
+```rust
+fn main() {
+    println!("Hello, Kern!");
+}
+```
+
+> A local document, ready to share.
+'@
+[IO.File]::WriteAllText($path,$sample)
+$info = New-Object Diagnostics.ProcessStartInfo
+$info.FileName = (Resolve-Path -LiteralPath $Executable).ProviderPath
+$info.UseShellExecute = $false
+$info.WorkingDirectory = $artifacts
+$info.Arguments = 'sample.md'
+$info.EnvironmentVariables['APPDATA'] = $artifacts
+$info.EnvironmentVariables['KERN_PANIC_LOG'] = Join-Path $artifacts 'panic.log'
+$info.EnvironmentVariables['KERN_LATENCY_LOG'] = Join-Path $artifacts 'sample-latency.csv'
+$app = [Diagnostics.Process]::Start($info)
+try {
+    for ($i = 0; $i -lt 150; $i++) {
+        $app.Refresh()
+        if ($app.HasExited) { throw "Early exit $($app.ExitCode)" }
+        if ($app.MainWindowTitle -eq 'sample.md - Kern') { break }
+        Start-Sleep -Milliseconds 100
+    }
+    if ($app.MainWindowTitle -ne 'sample.md - Kern') { throw "Unexpected title $($app.MainWindowTitle)" }
+    $window = $app.MainWindowHandle
+    if ([KernUi]::GetMenuItemCount([KernUi]::GetMenu($window)) -ne 5) { throw 'Missing native menus' }
+    Save-Frame 'document'
+    Assert-AccessibleDocument 'uia-open' $sample
+    $nl = if ($sample.Contains("`r")) { "`r`n" } else { "`n" }
+    Invoke-MenuItem 501
+    $app.Refresh()
+    if ($app.MainWindowTitle -ne 'sample.md [Source] - Kern') { throw 'Source view did not open cleanly' }
+    Save-Frame 'source'
+    [KernUi]::Send($window,0x100,13)
+    Invoke-MenuItem 103
+    Assert-Document ($nl + $sample)
+    Invoke-MenuItem 501
+    Invoke-MenuItem 201
+    Invoke-MenuItem 103
+    Assert-Document $sample
+    $app.Refresh()
+    if ($app.MainWindowTitle -ne 'sample.md - Kern') { throw 'Rendered view did not recover after undo' }
+    Invoke-CheckedTask
+    Invoke-MenuItem 103
+    Assert-Document ($sample.Replace('[x]','[ ]'))
+    Invoke-MenuItem 201
+    Invoke-MenuItem 103
+    Assert-Document $sample
+    $prefs = Get-Content -LiteralPath (Join-Path $artifacts 'Kern\config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($prefs.recent_files[0] -ne $path) { throw 'Recent file did not preserve the launch directory' }
+    # Use the native EDIT selection and character messages. Middle-of-query
+    # edits and the Tab hand-off must not mutate the document behind the bar.
+    Invoke-MenuItem 208
+    $query = [KernUi]::GetDlgItem($window,1001)
+    if ($query -eq [IntPtr]::Zero) { throw 'Missing native Find field' }
+    foreach ($c in 'fXrst'.ToCharArray()) { [KernUi]::Send($query,0x102,[int]$c) }
+    [KernUi]::SendAt($query,0xB1,1,2)
+    [KernUi]::Send($query,0x102,[int][char]'i')
+    [KernUi]::Send($query,0x100,9)
+    $replacement = [KernUi]::GetDlgItem($window,1002)
+    if ($replacement -eq [IntPtr]::Zero) { throw 'Missing native Replace field' }
+    foreach ($c in 'next'.ToCharArray()) { [KernUi]::Send($replacement,0x102,[int]$c) }
+    Save-Frame 'find'
+    $rect = New-Object KernUi+Rect
+    if (![KernUi]::GetWindowRect($window,[ref]$rect)) { throw 'Window lost' }
+    $height = $rect.bottom - $rect.top
+    $width = $rect.right - $rect.left
+    if (![KernUi]::SetWindowPos($window,[IntPtr]::Zero,0,0,460,$height,22)) { throw 'Resize failed' }
+    Save-Frame 'find-narrow'
+    if (![KernUi]::IsWindowVisible($query) -or ![KernUi]::IsWindowVisible($replacement)) {
+        throw 'Resize hid the Find fields'
+    }
+    if (![KernUi]::SetWindowPos($window,[IntPtr]::Zero,0,0,$width,$height,22)) { throw 'Restore failed' }
+    # BM_CLICK on the native Replace and Close buttons.
+    foreach ($id in 1006,1005) {
+        $button = [KernUi]::GetDlgItem($window,$id)
+        if ($button -eq [IntPtr]::Zero) { throw "Missing search button $id" }
+        [KernUi]::Send($button,0xF5,0)
+    }
+    Invoke-MenuItem 103
+    Assert-Document ($sample.Replace('first draft','next draft'))
+    Invoke-MenuItem 201
+    Invoke-MenuItem 103
+    Assert-Document $sample
+    foreach ($screen in [Windows.Forms.Screen]::AllScreens) {
+        $area = $screen.WorkingArea
+        if (![KernUi]::SetWindowPos($window,[IntPtr]::Zero,$area.Left+20,$area.Top+20,900,700,20)) { throw 'Move failed' }
+        Start-Sleep -Milliseconds 250
+        Write-Host "Monitor $($screen.DeviceName) DPI $([KernUi]::GetDpiForWindow($window))"
+    }
+    Invoke-MenuItem 402
+    Save-Frame 'outline'
+    [KernUi]::Send($window,0x100,27)
+    Invoke-MenuItem 207
+    $text = [string][char]0xD55C + [char]0xAE00 + [char]::ConvertFromUtf32(0x1F642)
+    Enter-Text '- [x] first'
+    [KernUi]::Send($window,0x100,13)
+    Enter-Text 'second'
+    Invoke-MenuItem 103
+    Assert-Document ("- [x] first" + $nl + "- [ ] second")
+    Invoke-MenuItem 207
+    Enter-Text '## [x] Finished'
+    [KernUi]::Send($window,0x100,13)
+    Enter-Text '[] one'
+    [KernUi]::Send($window,0x100,13)
+    Enter-Text 'two'
+    Save-Frame 'tasks'
+    Invoke-CheckedTask 'tasks'
+    Invoke-MenuItem 103
+    Assert-Document ("## [ ] Finished" + $nl + $nl + "[] one" + $nl + "[] two")
+    Invoke-MenuItem 207
+    Enter-Text $text
+    Invoke-MenuItem 207
+    Invoke-MenuItem 301
+    Invoke-MenuItem 103
+    Assert-Document "**$text**"
+    Assert-AccessibleDocument 'uia-formatted' "**$text**" $text 2
+    Invoke-MenuItem 201
+    Invoke-MenuItem 103
+    Assert-Document $text
+    Invoke-MenuItem 202
+    [IO.File]::WriteAllText($path,'external')
+    if (![KernUi]::PostMessageW($window,0x111,[IntPtr]103,[IntPtr]::Zero)) { throw 'Save message failed' }
+    for ($i = 0; $i -lt 80; $i++) {
+        $popup = [KernUi]::GetLastActivePopup($window)
+        if ($popup -ne $window -and [KernUi]::GetDlgItem($popup,7) -ne [IntPtr]::Zero) { break }
+        Start-Sleep -Milliseconds 100
+    }
+    if ($i -eq 80) { throw 'Missing save conflict prompt' }
+    [KernUi]::Send($popup,0x111,7)
+    Assert-Document 'external'
+    $app.Refresh()
+    if (!$app.MainWindowTitle.StartsWith('*')) { throw 'Declined overwrite lost dirty state' }
+    [IO.File]::WriteAllText($path,$text)
+    Invoke-MenuItem 103
+    Assert-Document "**$text**"
+    if (!$app.CloseMainWindow() -or !$app.WaitForExit(8000) -or $app.ExitCode -ne 0) { throw 'Unclean exit' }
+    if (Test-Path (Join-Path $artifacts 'panic.log')) { throw 'Panic recorded' }
+} finally {
+    if (!$app.HasExited) { $app.Kill() }
+    $app.Dispose()
+}
+
+if ($IncludeFixtures) {
+    $fixtures = Join-Path (Split-Path -Parent $root) 'test-fixtures'
+    Copy-Item -LiteralPath (Join-Path $fixtures 'benchmark-test-image.png') -Destination $artifacts
+    $cases = @(
+        'native-editor-smoke.md', 'readme-showcase.md', 'readme-mermaid-modes.md',
+        'cross-editor-benchmark.md', 'stress-test.md', 'ultimate-stress-test.md',
+        'mega-stress-test.md', 'native-editor-benchmark.md'
+    )
+    foreach ($name in $cases) {
+        # Exercise only the copied file. Navigation uses scrollbar requests
+        # so no global keyboard state or physical mouse movement is needed.
+        $file = Join-Path $artifacts $name
+        Copy-Item -LiteralPath (Join-Path $fixtures $name) -Destination $file
+        $hash = (Get-FileHash -LiteralPath $file).Hash
+        $log = Join-Path $artifacts "$name-latency.csv"
+        $info.Arguments = $name
+        $info.EnvironmentVariables['KERN_LATENCY_LOG'] = $log
+        $app = [Diagnostics.Process]::Start($info)
+        try {
+            for ($i = 0; $i -lt 600; $i++) {
+                $app.Refresh()
+                if ($app.HasExited) { throw "Early exit while opening $name" }
+                if ($app.MainWindowTitle -eq "$name - Kern") { break }
+                Start-Sleep -Milliseconds 100
+            }
+            if ($i -eq 600) { throw "Window not ready for $name" }
+            $window = $app.MainWindowHandle
+            Save-Frame "$name-top"
+            [KernUi]::Send($window,0x115,7)
+            Save-Frame "$name-end"
+            [KernUi]::Send($window,0x115,6)
+            Enter-Text 'q'
+            $app.Refresh()
+            if (!$app.MainWindowTitle.StartsWith('*')) { throw "Missing dirty title for $name" }
+            Invoke-MenuItem 201
+            $app.Refresh()
+            if ($app.MainWindowTitle -ne "$name - Kern") { throw "Undo failed in $name" }
+            Invoke-MenuItem 103
+            if ((Get-FileHash -LiteralPath $file).Hash -ne $hash) { throw "Byte round trip failed in $name" }
+
+            # Save a real change, then undo across views. Select All and Left
+            # reach byte zero even if the first rendered block follows a blank line.
+            $original = [IO.File]::ReadAllText($file)
+            Invoke-MenuItem 501
+            $app.Refresh()
+            if ($app.MainWindowTitle -ne "$name [Source] - Kern") { throw "Missing source view in $name" }
+            Invoke-MenuItem 207
+            [KernUi]::Send($window,0x100,37)
+            Enter-Text 'q'
+            Invoke-MenuItem 103
+            if (![string]::Equals([IO.File]::ReadAllText($file), ('q' + $original), [StringComparison]::Ordinal)) {
+                throw "Edited source differs in $name"
+            }
+            Invoke-MenuItem 501
+            Invoke-MenuItem 201
+            $app.Refresh()
+            if ($app.MainWindowTitle -ne "*$name - Kern") { throw "Undo should be dirty after save in $name" }
+            Invoke-MenuItem 103
+            if ((Get-FileHash -LiteralPath $file).Hash -ne $hash) { throw "Source undo failed in $name" }
+            if (!$app.CloseMainWindow() -or !$app.WaitForExit(15000) -or $app.ExitCode -ne 0) {
+                throw "Unclean exit for $name"
+            }
+            if (!(Test-Path -LiteralPath $log) -or (Test-Path -LiteralPath (Join-Path $artifacts 'panic.log'))) {
+                throw "Check latency or panic log for $name"
+            }
+            Write-Host "Verified $name ($hash)"
+        } finally {
+            if (!$app.HasExited) { $app.Kill() }
+            $app.Dispose()
+        }
+    }
+}
+Write-Host 'UI TEST OK'

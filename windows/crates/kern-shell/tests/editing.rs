@@ -166,14 +166,52 @@ fn copy_and_cut_emit_the_selected_text() {
     let mut app = app_with("alpha beta", 400.0, 120.0);
     app.handle(Event::Key(ctrl(Key::Char('a'))));
     let effects = app.handle(Event::Cut);
-    assert!(
-        effects.contains(&Effect::SetClipboard("alpha beta".into())),
-        "cut puts the selection on the clipboard: {effects:?}"
-    );
+    let [Effect::CutToClipboard { text, target }] = effects.as_slice() else {
+        panic!("cut requests a clipboard transfer: {effects:?}");
+    };
+    assert_eq!(text, "alpha beta");
+    assert_eq!(app.text(), "alpha beta", "no deletion before success");
+    let effects = app.handle(Event::CutCopied(*target));
     assert!(repaints(&effects));
     assert_eq!(app.text(), "");
     app.handle(Event::Key(ctrl(Key::Char('z'))));
     assert_eq!(app.text(), "alpha beta", "cut is one undo step");
+}
+
+#[test]
+fn failed_or_reentrant_clipboard_operations_never_delete_other_text() {
+    for change in ["selection", "revision", "document", "find"] {
+        let mut app = app_with("alpha", 400.0, 120.0);
+        app.handle(Event::Key(ctrl(Key::Char('a'))));
+        let effects = app.handle(Event::Key(ctrl(Key::Char('x'))));
+        let [Effect::CutToClipboard { target, .. }] = effects.as_slice() else {
+            panic!("missing clipboard request");
+        };
+        // The host reports no success when the clipboard is busy.
+        assert_eq!(app.text(), "alpha");
+        assert_eq!(app.state().selection().range(), 0..5);
+        assert!(!app.is_dirty());
+        match change {
+            "selection" => {
+                app.handle(Event::Key(KeyEvent::new(Key::Left)));
+            }
+            "revision" => {
+                app.handle(Event::Text("bravo".into()));
+                app.handle(Event::Key(ctrl(Key::Char('a'))));
+            }
+            "document" => {
+                app.open_text(common::scratch("other.md"), "bravo");
+                app.handle(Event::Key(ctrl(Key::Char('a'))));
+            }
+            _ => {
+                app.handle(Event::FindOpen);
+                assert!(app.handle(Event::Cut).is_empty());
+            }
+        }
+        let before = app.text();
+        app.handle(Event::CutCopied(*target));
+        assert_eq!(app.text(), before, "{change} changed while copying");
+    }
 }
 
 #[test]
@@ -469,4 +507,64 @@ fn a_paste_is_not_grouped_with_typing() {
 
 fn key_with_undo(app: &mut kern_shell::App<MockMetrics>) {
     app.handle(Event::Key(ctrl(Key::Char('z'))));
+}
+
+#[test]
+fn formatting_shortcuts_compose_with_copy_and_undo() {
+    for (key, modifiers, marker) in [
+        ('b', Modifiers::CTRL, "**"),
+        ('i', Modifiers::CTRL, "*"),
+        ('e', Modifiers::CTRL, "`"),
+        ('x', Modifiers::CTRL_SHIFT, "~~"),
+    ] {
+        let mut app = app_with("한글", 400.0, 120.0);
+        app.handle(Event::Key(ctrl(Key::Char('a'))));
+        let effects = app.handle(Event::Key(KeyEvent::new(Key::Char(key)).with(modifiers)));
+        assert!(repaints(&effects));
+        assert!(!effects.iter().any(|e| matches!(e, Effect::SetClipboard(_))));
+        assert_eq!(app.text(), format!("{marker}한글{marker}"));
+        app.handle(Event::Key(ctrl(Key::Char('a'))));
+        let effects = app.handle(Event::Key(
+            KeyEvent::new(Key::Char('c')).with(Modifiers::CTRL_SHIFT),
+        ));
+        assert!(effects.contains(&Effect::SetClipboard(app.text())));
+        app.handle(Event::Key(ctrl(Key::Char('z'))));
+        assert_eq!(app.text(), "한글");
+        assert!(!app.is_dirty());
+    }
+}
+
+#[test]
+fn shift_enter_inserts_one_newline_as_a_separate_undo_step() {
+    let mut app = app_with("", 400.0, 120.0);
+    type_text(&mut app, "one");
+    app.handle(Event::Key(KeyEvent::new(Key::Enter).with(Modifiers::SHIFT)));
+    assert_eq!(app.text(), "one\n");
+    app.handle(Event::Key(ctrl(Key::Char('z'))));
+    assert_eq!(app.text(), "one");
+}
+
+#[test]
+fn context_press_keeps_selected_text_and_never_activates_the_link() {
+    let mut app = app_with("alpha beta gamma", 400.0, 200.0);
+    app.handle(mouse(MouseKind::DoubleClick, column(7), 5.0));
+    let before = app.state().selection();
+    assert_eq!(app.state().selected_source(), "beta");
+    app.handle(mouse(MouseKind::Context, column(9), 5.0));
+    assert_eq!(app.state().selection(), before);
+    app.handle(mouse(MouseKind::Context, column(2), 5.0));
+    assert!(app.state().selection().is_collapsed());
+    assert_eq!(app.state().caret().offset, 2);
+
+    let mut app = app_with("A [link](https://example.org)", 400.0, 200.0);
+    let effects = app.handle(Event::Mouse(MouseEvent {
+        kind: MouseKind::Context,
+        x: column(3),
+        y: 5.0,
+        modifiers: Modifiers::CTRL,
+    }));
+    assert!(!effects
+        .iter()
+        .any(|effect| matches!(effect, Effect::OpenUrl(_))));
+    assert!(!app.is_dirty());
 }

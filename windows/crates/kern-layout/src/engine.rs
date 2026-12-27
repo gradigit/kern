@@ -90,7 +90,7 @@ use kern_core::{
 use crate::geometry::{Point, Rect};
 use crate::layout::{
     content_width, sanitized_inset, wrap_display_line_into, AtomCache, BlockLayout, LineBox,
-    Viewport, WrapScratch, CARET_WIDTH,
+    Viewport, WrapScratch,
 };
 use crate::metrics::{MockMetrics, ShapeStyle, TextMetrics};
 
@@ -729,6 +729,8 @@ pub struct LayoutEngine<M: TextMetrics = MockMetrics> {
     /// The metrics changed after the last layout ([`set_metrics`](Self::set_metrics)):
     /// the next sync re-measures every block even when nothing else changed.
     metrics_dirty: bool,
+    /// A change of editor presentation also changes the task display map.
+    presentation_dirty: bool,
     width: f32,
     /// Horizontal inset of the content column *at the last sync*: every
     /// materialized line starts at this x and was wrapped at
@@ -829,6 +831,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
         let mut engine = Self {
             metrics,
             metrics_dirty: false,
+            presentation_dirty: false,
             width: f32::NAN,
             inset,
             requested_inset: inset,
@@ -868,7 +871,8 @@ impl<M: TextMetrics> LayoutEngine<M> {
 
     /// Replace the text metrics; the next sync re-measures every block.
     ///
-    /// The display maps are metric-independent, so the re-layout takes the
+    /// Within a presentation mode the maps are metric-independent. A change
+    /// of document mode also invalidates task decoration. Otherwise use the
     /// width-change path: every slot keeps its map and is re-wrapped and
     /// re-measured with the new metrics. When both metrics report the same
     /// [`fingerprint`](TextMetrics::fingerprint) the call is a cheap no-op:
@@ -878,8 +882,9 @@ impl<M: TextMetrics> LayoutEngine<M> {
             (Some(old), Some(new)) => old == new,
             _ => false,
         };
+        self.presentation_dirty |= self.metrics.document_layout() != metrics.document_layout();
         self.metrics = metrics;
-        if !identical {
+        if !identical || self.presentation_dirty {
             self.metrics_dirty = true;
         }
     }
@@ -1977,6 +1982,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
             ..SyncStats::default()
         };
         self.width = width;
+        let presentation_changed = std::mem::take(&mut self.presentation_dirty);
         // The staged inset becomes the synced one: every line the view
         // materializes from now on belongs to the new column.
         self.inset = self.requested_inset;
@@ -2292,7 +2298,8 @@ impl<M: TextMetrics> LayoutEngine<M> {
                 } else {
                     definition_overlap(definition_spans, &source)
                 };
-                let key_matches = same_content
+                let key_matches = !presentation_changed
+                    && same_content
                     && self.slots[position].reveal_key == key
                     && self.slots[position].definitions_stamp == definitions_stamp
                     && self.slots[position].definition_overlap == overlap
@@ -2316,20 +2323,20 @@ impl<M: TextMetrics> LayoutEngine<M> {
                     let lines_before = self.slots[position].lines.len();
                     stats.lines_removed += lines_before;
                     let lines = {
-                        let slot = &self.slots[position];
+                        let slot = &mut self.slots[position];
+                        slot.atoms.clear();
                         slot_lines(
                             &slot.map,
                             slot.map.source(),
                             &self.metrics,
                             wrap_width,
-                            self.metrics.line_height(),
-                            self.metrics.ascent(),
-                            ShapeStyle::from_block(slot.leaf),
+                            slot.containers.len(),
+                            slot.leaf,
+                            &slot.atoms,
                             &mut scratch,
                         )
                     };
                     let slot = &mut self.slots[position];
-                    slot.atoms.clear();
                     slot.lines = lines;
                     slot.height = slot_height(&slot.lines);
                     slot.generation = next_generation;
@@ -2536,7 +2543,8 @@ impl<M: TextMetrics> LayoutEngine<M> {
 
             let mut slot = match old {
                 Some(mut old_slot) => {
-                    let key_matches = old_slot.id == block.id
+                    let key_matches = !presentation_changed
+                        && old_slot.id == block.id
                         && old_slot.content_hash == block.content_hash
                         && old_slot.reveal_key == key
                         && old_slot.definitions_stamp == definitions_stamp
@@ -2565,9 +2573,9 @@ impl<M: TextMetrics> LayoutEngine<M> {
                             old_slot.map.source(),
                             &self.metrics,
                             wrap_width,
-                            self.metrics.line_height(),
-                            self.metrics.ascent(),
-                            ShapeStyle::from_block(old_slot.leaf),
+                            old_slot.containers.len(),
+                            old_slot.leaf,
+                            &old_slot.atoms,
                             &mut scratch,
                         );
                         stats.lines_inserted += old_slot.lines.len();
@@ -2751,11 +2759,13 @@ fn slot_lines<M: TextMetrics>(
     source: &str,
     metrics: &M,
     width: f32,
-    line_height: f32,
-    ascent: f32,
-    base: ShapeStyle,
+    depth: usize,
+    leaf: BlockKind,
+    atoms: &AtomCache,
     scratch: &mut WrapScratch,
 ) -> Vec<SlotLine> {
+    let base = metrics.block_style(leaf);
+    let width = width - metrics.block_indent(depth, width);
     let block_start = map.block().start;
     let mut lines = Vec::with_capacity(map.lines().len().max(1));
     let mut y = 0.0f64;
@@ -2763,6 +2773,7 @@ fn slot_lines<M: TextMetrics>(
         // Same synthetic line `Layout` pushes for a map with no lines: the
         // block still occupies vertical space.
         let len = map.block().len();
+        let (line_height, ascent) = metrics.line_geometry(metrics.line_height(), base, true, depth);
         lines.push(SlotLine {
             source: 0..len,
             display: 0..0,
@@ -2778,7 +2789,19 @@ fn slot_lines<M: TextMetrics>(
     for display_line in map.lines() {
         wrap_display_line_into(map, source, display_line, metrics, width, base, scratch);
         for wrapped in &scratch.wrapped {
-            let height = wrapped.height;
+            let (height, ascent) = if leaf == BlockKind::Table
+                && metrics.document_layout()
+                && wrapped.content_display.is_empty()
+            {
+                crate::table::divider_geometry(metrics)
+            } else {
+                metrics.line_geometry(
+                    wrapped.height,
+                    base,
+                    lines.is_empty() && leaf != BlockKind::SourceLine,
+                    depth,
+                )
+            };
             lines.push(SlotLine {
                 source: wrapped.source.start - block_start..wrapped.source.end - block_start,
                 display: wrapped.display.clone(),
@@ -2792,6 +2815,9 @@ fn slot_lines<M: TextMetrics>(
             });
             y += f64::from(height);
         }
+    }
+    if leaf == BlockKind::Table {
+        atoms.align_table(map, metrics, width, lines.len(), |i, w| lines[i].width = w);
     }
     lines
 }
@@ -2858,16 +2884,18 @@ fn build_slot<M: TextMetrics>(
         source,
         definitions,
         reveal,
+        metrics.document_layout(),
         &mut scratch.pieces,
     );
+    let atoms = AtomCache::default();
     let lines = slot_lines(
         &map,
         map.source(),
         metrics,
         width,
-        metrics.line_height(),
-        metrics.ascent(),
-        ShapeStyle::from_block(block.leaf),
+        block.container_path().len(),
+        block.leaf,
+        &atoms,
         scratch,
     );
     stats.lines_inserted += lines.len();
@@ -2884,7 +2912,7 @@ fn build_slot<M: TextMetrics>(
         source: source.clone(),
         char_range: block.range.clone(),
         map,
-        atoms: AtomCache::default(),
+        atoms,
         height: slot_height(&lines),
         affects_definitions,
         lines,
@@ -2908,6 +2936,7 @@ fn block_map(
     block_range: &Range<usize>,
     definitions: &DefinitionMap,
     reveal: Reveal,
+    document_tasks: bool,
     pieces: &mut Vec<DecorationPiece>,
 ) -> DisplayMap {
     let block_start = block_range.start;
@@ -2930,6 +2959,15 @@ fn block_map(
             reveal,
             definitions,
             definitions.spans(),
+            pieces,
+        );
+    }
+    if document_tasks {
+        kern_core::decoration::apply_document_tasks(
+            &index.blocks()[position],
+            &text,
+            block_start,
+            reveal,
             pieces,
         );
     }
@@ -3016,7 +3054,11 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
                 ..source_base + slot_line.content_source.end,
             content_display: display_base + slot_line.content_display.start
                 ..display_base + slot_line.content_display.end,
-            x: self.engine.inset,
+            x: self.engine.inset
+                + self
+                    .engine
+                    .metrics
+                    .block_indent(slot.containers.len(), self.content_width()),
             y: top,
             width: slot_line.width,
             height: end - top,
@@ -3057,6 +3099,17 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
             Some((block, local)) => self.line_top(block, local),
             None => self.total_height(),
         }
+    }
+
+    /// Top and first line of a block, or the document end. This avoids
+    /// constructing a BlockLayout and walking a long block's wrapped lines
+    /// just to locate a gap before it.
+    pub fn block_origin(&self, block: usize) -> (f32, usize) {
+        let block = block.min(self.block_count());
+        (
+            self.engine.heights.prefix(block) as f32,
+            self.engine.line_counts.prefix(block),
+        )
     }
 
     /// Line containing `y`, with [`HeightSummary::line_at_y`](crate::HeightSummary::line_at_y)'s clamping
@@ -3132,7 +3185,13 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         self.engine
             .slots
             .get(block)
-            .map(|slot| ShapeStyle::from_block(slot.leaf))
+            .map(|slot| self.engine.metrics.block_style(slot.leaf))
+    }
+
+    /// Width shared by a fitted table's header and delimiter. Wrapped
+    /// or irregular tables have ordinary Markdown rows and no shared width.
+    pub fn table_width(&self, block: usize) -> Option<f32> {
+        self.engine.slots.get(block)?.atoms.table_width()
     }
 
     /// Block containing `source`, with the offset clamped into that block.
@@ -3179,7 +3238,7 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
                 slot.map.source(),
                 display_line,
                 &self.engine.metrics,
-                ShapeStyle::from_block(slot.leaf),
+                self.engine.metrics.block_style(slot.leaf),
             ),
             None => std::rc::Rc::new(Vec::new()),
         };
@@ -3290,10 +3349,15 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
             key,
             &line,
             &self.engine.metrics,
-            ShapeStyle::from_block(slot.leaf),
+            self.engine.metrics.block_style(slot.leaf),
         )?;
         let x = stops.x_at_with(display, affinity);
-        Some(Rect::new(line.x + x, line.y, CARET_WIDTH, line.height))
+        Some(crate::hit::text_caret(
+            &line,
+            x,
+            &self.engine.metrics,
+            self.engine.metrics.block_style(slot.leaf),
+        ))
     }
 
     /// Source offset of the caret nearest to `point` (Before affinity), like
@@ -3329,7 +3393,7 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
             key,
             &line,
             &self.engine.metrics,
-            ShapeStyle::from_block(slot.leaf),
+            self.engine.metrics.block_style(slot.leaf),
         )?;
         let display = stops.nearest_display(x, affinity)?;
         let source = slot.map.display_to_source_with(display, affinity);

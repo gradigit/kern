@@ -1,0 +1,989 @@
+//! Exercise the document geometry used by the native window with deterministic
+//! metrics, including paint/hit testing and incremental reflow.
+use kern_layout::{Layout, Rect};
+use kern_shell::{
+    App, BlockPaint, Event, ImageMetrics, ImageStore, MouseEvent, MouseKind, TabbedMetrics,
+};
+use kern_view::{Key, KeyEvent, MockMetrics, Modifiers, Reveal, TextMetrics};
+
+type Editor = App<ImageMetrics<TabbedMetrics<MockMetrics>>>;
+
+fn editor(text: &str) -> Editor {
+    let metrics = ImageMetrics::new(
+        TabbedMetrics::new(MockMetrics::monospace(), 4).with_document_layout(),
+        ImageStore::new(),
+    );
+    App::from_text(metrics, text, 520.0, 1000.0)
+}
+
+fn check_layout(app: &Editor) {
+    let state = app.state();
+    let fresh = Layout::build_with_inset(
+        state.index(),
+        state.width(),
+        state.metrics().clone(),
+        Reveal::caret(state.caret().offset),
+        state.inset(),
+    );
+    let layout = state.layout();
+    assert_eq!(layout.lines().collect::<Vec<_>>(), fresh.lines());
+    for i in 0..fresh.lines().len() {
+        assert_eq!(layout.line_stops(i), fresh.line_stops(i), "line {i}");
+    }
+}
+
+fn tasks(app: &Editor) -> Vec<(Rect, usize, bool)> {
+    app.paint_plan()
+        .lines
+        .iter()
+        .flat_map(|line| &line.markers)
+        .filter_map(|marker| {
+            if let BlockPaint::Task {
+                rect,
+                offset,
+                checked,
+            } = *marker
+            {
+                Some((rect, offset, checked))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn click(app: &mut Editor, rect: Rect) {
+    for kind in [MouseKind::Down, MouseKind::Up] {
+        app.handle(Event::Mouse(MouseEvent {
+            kind,
+            x: rect.x + rect.width / 2.0,
+            y: rect.y + rect.height / 2.0,
+            modifiers: Modifiers::NONE,
+        }));
+    }
+}
+
+fn shortcut(app: &mut Editor, key: char) {
+    app.handle(Event::Key(
+        KeyEvent::new(Key::Char(key)).with(Modifiers::CTRL),
+    ));
+}
+
+#[test]
+fn document_headings_lists_quotes_and_rules_use_the_same_geometry_on_reflow() {
+    let mut app = editor("# Title\n\n## Topic\n\nBody\n\n- item\n  - nested item with **long text**\n\n7. order\n\n> quote\n\n---\n");
+    let plan = app.paint_plan();
+    let lines = &plan.lines;
+    let find = |text: &str| {
+        lines
+            .iter()
+            .find(|l| l.runs.iter().any(|run| run.text.contains(text)))
+            .unwrap()
+    };
+    let title = find("Title");
+    let topic = find("Topic");
+    let body = find("Body");
+    assert!(title.x >= app.state().metrics().line_height());
+    assert_eq!(title.runs[0].shape.heading, 1);
+    assert_eq!(topic.runs[0].shape.heading, 2);
+    assert!(title.height > topic.height && topic.height > body.height);
+    let item = find("item");
+    assert!(item.x > title.x && find("nested").x > item.x);
+    assert!(matches!(&item.markers[..], [BlockPaint::List { label, .. }] if label == "•"));
+    assert!(
+        matches!(&find("order").markers[..], [BlockPaint::List { label, .. }] if label == "7.")
+    );
+    assert!(matches!(&find("quote").markers[..], [BlockPaint::Rule(r)] if r.height > r.width));
+    assert!(lines
+        .iter()
+        .any(|l| matches!(&l.markers[..], [BlockPaint::Rule(r)] if r.width > r.height)));
+    check_layout(&app);
+    for width in [155.0, 87.0, 480.0, 800.0] {
+        app.handle(Event::Resize {
+            width,
+            height: 1000.0,
+        });
+        check_layout(&app);
+    }
+}
+
+#[test]
+fn clicking_a_rebased_task_is_one_undoable_edit_and_preserves_selection() {
+    let mut app = editor("Intro\n\n- [X] done\n- [ ] second task\n");
+    app.handle(Event::Text("한글🙂 ".into()));
+    let before = app.text();
+    let selection = app.state().selection();
+    let boxes = tasks(&app);
+    assert_eq!(boxes.len(), 2);
+    assert!(boxes[0].2 && !boxes[1].2);
+    assert_eq!(boxes[1].1, before.find("[ ]").unwrap() + 1);
+    click(&mut app, boxes[1].0);
+    assert_eq!(app.text(), before.replace("[ ]", "[x]"));
+    assert_eq!(app.state().selection(), selection);
+    assert!(tasks(&app)[1].2);
+    check_layout(&app);
+    shortcut(&mut app, 'z');
+    assert_eq!(app.text(), before);
+    assert_eq!(tasks(&app), boxes);
+    shortcut(&mut app, 'y');
+    assert!(tasks(&app)[1].2);
+    click(&mut app, boxes[0].0);
+    assert_eq!(
+        app.text(),
+        before.replace("[ ]", "[x]").replace("[X]", "[ ]")
+    );
+    check_layout(&app);
+}
+
+#[test]
+fn clicking_a_task_off_the_carets_screen_keeps_the_page_in_place() {
+    let mut app = editor(&format!("Intro\n\n{}", "- [ ] task\n".repeat(60)));
+    app.handle(Event::Resize {
+        width: 240.0,
+        height: 200.0,
+    });
+    app.handle(Event::Wheel(400.0));
+    let scroll = app.state().scroll();
+    assert!(scroll > 200.0);
+    let (_, offset, _) = tasks(&app)[2];
+    let rect = tasks(&app)[2].0;
+    assert!(app.has_action_at_point(rect.x + 1.0, rect.y + 1.0));
+    assert!(!app.has_action_at_point(rect.x - 1.0, rect.y + 1.0));
+    assert!(!app.has_action_at_point(rect.x, app.state().viewport_height()));
+    click(&mut app, rect);
+    assert!(app.is_dirty());
+    assert_eq!(app.text().as_bytes()[offset], b'x');
+    assert_eq!(app.state().scroll(), scroll);
+}
+
+#[test]
+fn settings_rebuild_document_layout_and_apply_the_indent_width_to_multi_line_edits() {
+    let mut app = editor("Intro\n\n## Plan\n\n- [ ] Item\n");
+    let before = app.state().inset();
+    let mut config = app.config().clone();
+    config.tab_width = 2;
+    config.font_size = 24.0;
+    app.handle(Event::SettingsChanged(config));
+    assert!(app.state().inset() > before);
+    assert_eq!(tasks(&app).len(), 1);
+    check_layout(&app);
+    shortcut(&mut app, 'a');
+    app.handle(Event::Key(KeyEvent::new(Key::Tab)));
+    assert_eq!(app.text(), "  Intro\n  \n  ## Plan\n  \n  - [ ] Item\n");
+    app.handle(Event::Key(KeyEvent::new(Key::Tab).with(Modifiers::SHIFT)));
+    assert_eq!(app.text(), "Intro\n\n## Plan\n\n- [ ] Item\n");
+    check_layout(&app);
+}
+
+#[test]
+fn code_header_copies_only_the_body_and_leaves_the_document_and_caret_alone() {
+    for (fence, expected) in [
+        (
+            "~~~~rust extra\nfn main() {}\n~~~\n~~~~\n",
+            "fn main() {}\n~~~\n",
+        ),
+        ("~~~rust\n한글🙂\n  ~~~~~\n", "한글🙂\n"),
+        ("~~~rust\nopen", "open"),
+        ("~~~rust\n~~~", ""),
+    ] {
+        let text = format!("intro\n\n{fence}");
+        let mut app = editor(&text);
+        let selection = app.state().selection();
+        let plan = app.paint_plan();
+        let copy = plan
+            .lines
+            .iter()
+            .flat_map(|l| &l.markers)
+            .find_map(|m| match m {
+                BlockPaint::CodeHeader { language, copy } => {
+                    assert_eq!(language, "rust");
+                    Some(*copy)
+                }
+                _ => None,
+            })
+            .expect("code header");
+        assert!(app.has_action_at_point(copy.x + 1.0, copy.y + 1.0));
+        let effects = app.handle(Event::Mouse(MouseEvent {
+            kind: MouseKind::Down,
+            x: copy.x + copy.width * 0.75,
+            y: copy.y + copy.height / 2.0,
+            modifiers: Modifiers::NONE,
+        }));
+        let copied = effects.iter().find_map(|e| match e {
+            kern_shell::Effect::SetClipboard(body) => Some(body.as_str()),
+            _ => None,
+        });
+        assert_eq!(
+            copied,
+            (!expected.is_empty()).then_some(expected),
+            "{fence:?}"
+        );
+        assert_eq!(app.state().selection(), selection);
+        assert_eq!(app.text(), text);
+        assert!(!app.is_dirty());
+    }
+}
+
+#[test]
+fn table_columns_align_when_they_fit_and_recover_after_wrapping() {
+    let source =
+        "Intro\n\n| Item | Status |\n| --- | --- |\n| a | open |\n| longer label | done |\n";
+    let mut app = editor(source);
+    let check_columns = |app: &Editor| {
+        let plan = app.paint_plan();
+        let run_for = |text| {
+            plan.lines
+                .iter()
+                .flat_map(|l| &l.runs)
+                .find(|r| r.text.trim() == text)
+                .unwrap()
+        };
+        assert_eq!(run_for("Status").x, run_for("open").x);
+        assert_eq!(run_for("open").x, run_for("done").x);
+        for text in [" Status ", " open ", " done "] {
+            let start = app.text().find(text).unwrap();
+            let caret = app.state().layout().caret_rect(start).unwrap();
+            assert_eq!(caret.x, run_for(text.trim()).x, "{text:?}");
+            let point = kern_layout::Point::new(caret.x + 0.1, caret.y + caret.height / 2.0);
+            assert_eq!(app.state().layout().offset_at_point(point), Some(start));
+        }
+        check_layout(app);
+    };
+    check_columns(&app);
+    app.handle(Event::Text("한글🙂 ".into()));
+    check_columns(&app);
+    app.handle(Event::Resize {
+        width: 95.0,
+        height: 1000.0,
+    });
+    check_layout(&app);
+    app.handle(Event::Resize {
+        width: 490.0,
+        height: 1000.0,
+    });
+    check_columns(&app);
+}
+
+#[test]
+fn table_layout_respects_literal_pipes_and_never_changes_source() {
+    for cell in ["plain", "a\\|b", "`a|b`", "**한글**"] {
+        let source = format!("Intro\n\n| Item | Status |\n| --- | --- |\n| {cell} | open |\n| longer label | done |\n");
+        let app = editor(&source);
+        let plan = app.paint_plan();
+        let columns = plan
+            .lines
+            .iter()
+            .flat_map(|l| &l.runs)
+            .filter(|r| matches!(r.text.trim(), "open" | "done"))
+            .map(|r| r.x)
+            .collect::<Vec<_>>();
+        assert_eq!(columns.len(), 2);
+        assert_eq!(columns[0], columns[1], "{cell:?}");
+        assert_eq!(app.text(), source);
+        check_layout(&app);
+    }
+}
+
+fn visible_caret(app: &Editor) -> Rect {
+    let carets: Vec<_> = app
+        .paint_plan()
+        .lines
+        .iter()
+        .filter_map(|l| l.caret)
+        .collect();
+    assert_eq!(carets.len(), 1, "{:?}", app.text());
+    carets[0]
+}
+
+#[test]
+fn enter_moves_the_caret_immediately_and_composes_at_the_new_origin() {
+    for text in ["hello", "# Title", "한글🙂", ""] {
+        let mut app = editor(text);
+        app.handle(Event::Key(KeyEvent::new(Key::End).with(Modifiers::CTRL)));
+        let prev = visible_caret(&app);
+        app.handle(Event::Key(KeyEvent::new(Key::Enter)));
+        let next = visible_caret(&app);
+        assert!(next.y >= prev.bottom(), "{text:?} {prev:?} {next:?}");
+        assert_eq!(next.x, app.state().inset());
+        assert_eq!(
+            app.source_offset_at(next.x, next.y + 2.0),
+            Some(app.text().len())
+        );
+        app.handle(Event::Composition(kern_shell::CompositionEvent::Update(
+            "글".into(),
+        )));
+        let plan = app.paint_plan();
+        let row = plan.lines.iter().find(|l| l.composition.is_some()).unwrap();
+        assert_eq!(row.caret, Some(next));
+        assert_eq!(row.composition.as_ref().unwrap().x, next.x);
+        app.handle(Event::Composition(kern_shell::CompositionEvent::Commit(
+            "글".into(),
+        )));
+        assert_eq!(app.text(), format!("{text}\n\n글"));
+        assert!((visible_caret(&app).y - next.y).abs() < 0.01);
+        shortcut(&mut app, 'z');
+        assert_eq!(visible_caret(&app), next);
+        shortcut(&mut app, 'z');
+        assert_eq!(app.text(), text);
+        assert_eq!(visible_caret(&app), prev);
+    }
+}
+
+#[test]
+fn an_empty_paragraph_between_blocks_shifts_paint_and_hit_testing_together() {
+    let mut app = editor("top\n\n- [ ] task");
+    app.handle(Event::Key(KeyEvent::new(Key::End)));
+    let before = tasks(&app)[0].0;
+    app.handle(Event::Key(KeyEvent::new(Key::Enter)));
+    let rect = tasks(&app)[0].0;
+    assert!(rect.y > before.y);
+    assert!(visible_caret(&app).bottom() <= rect.y);
+    click(&mut app, rect);
+    assert_eq!(app.text(), "top\n\n\n\n- [x] task");
+    app.handle(Event::Text("middle".into()));
+    assert_eq!(app.text(), "top\n\nmiddle\n\n- [x] task");
+    assert!((tasks(&app)[0].0.y - rect.y).abs() < 0.01);
+}
+
+#[test]
+fn blank_paragraphs_stay_visible_at_the_viewport_edge() {
+    let mut app = editor(&"a\n\n".repeat(10));
+    app.handle(Event::Resize {
+        width: 150.0,
+        height: 95.0,
+    });
+    app.handle(Event::Key(KeyEvent::new(Key::End).with(Modifiers::CTRL)));
+    for _ in 0..8 {
+        let scroll = app.state().scroll();
+        app.handle(Event::Key(KeyEvent::new(Key::Enter)));
+        assert!(app.state().scroll() > scroll);
+        assert!(visible_caret(&app).bottom() <= app.state().viewport_height() + 0.01);
+        app.state().assert_invariants();
+        assert_eq!(app.scroll_metrics().max, app.document_height());
+    }
+    let tail = app.text().len();
+    app.handle(Event::Key(KeyEvent::new(Key::Home)));
+    assert_eq!(app.state().caret().offset, tail);
+    app.handle(Event::Key(KeyEvent::new(Key::Up)));
+    assert!(app.state().caret().offset < tail);
+    app.state().assert_invariants();
+}
+
+#[test]
+fn multiple_empty_paragraphs_keep_their_positions_across_navigation_and_reopening() {
+    for start in ["", "hello", "한글🙂", "# Title"] {
+        let mut app = editor(start);
+        app.handle(Event::Key(KeyEvent::new(Key::End).with(Modifiers::CTRL)));
+        let mut rows = Vec::new();
+        for _ in 0..4 {
+            app.handle(Event::Key(KeyEvent::new(Key::Enter)));
+            rows.push((app.text().len(), visible_caret(&app)));
+        }
+        app.handle(Event::Text("end".into()));
+        assert!((visible_caret(&app).y - rows.pop().unwrap().1.y).abs() < 0.01);
+        let height = app.document_height();
+        assert_eq!(editor(&app.text()).document_height(), height);
+        for &(offset, rect) in rows.iter().rev() {
+            app.handle(Event::Key(KeyEvent::new(Key::Up)));
+            assert_eq!(visible_caret(&app), rect);
+            assert_eq!(app.state().caret().offset, offset);
+            assert_eq!(app.document_height(), height);
+        }
+        for &(offset, rect) in rows.iter().skip(1) {
+            app.handle(Event::Key(KeyEvent::new(Key::Down)));
+            assert_eq!(app.state().caret().offset, offset);
+            assert_eq!(visible_caret(&app), rect);
+        }
+        for &(offset, rect) in &rows {
+            click(&mut app, rect);
+            assert_eq!(app.state().caret().offset, offset);
+            assert_eq!(visible_caret(&app), rect);
+            app.handle(Event::Text("中".into()));
+            assert!((visible_caret(&app).y - rect.y).abs() < 0.01);
+            shortcut(&mut app, 'z');
+            assert_eq!(app.document_height(), height);
+        }
+    }
+}
+
+#[test]
+fn incremental_paragraph_geometry_matches_a_reopen_after_local_and_bulk_edits() {
+    let mut app = editor(&"line\n\n\n\n한글\n\n".repeat(72));
+    let mut seed = 8123u64;
+    for step in 0..160 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let buffer = app.state().index().text_buffer();
+        let pos = buffer.char_to_byte((seed >> 16) as usize % (buffer.len_chars() + 1));
+        app.state_mut().set_caret(kern_view::Caret::before(pos));
+        match seed % 8 {
+            0 => shortcut(&mut app, 'z'),
+            1 => {
+                app.handle(Event::Key(KeyEvent::new(Key::Delete)));
+            }
+            2 => {
+                app.handle(Event::Key(KeyEvent::new(Key::Backspace)));
+            }
+            3 => {
+                app.handle(Event::Text("\n\nnew\n\n\n\nrow\n".into()));
+            }
+            4 => {
+                app.handle(Event::Text("한🙂".into()));
+            }
+            5 => {
+                app.handle(Event::Key(KeyEvent::new(Key::Enter).with(Modifiers::SHIFT)));
+            }
+            _ => {
+                app.handle(Event::Key(KeyEvent::new(Key::Enter)));
+            }
+        }
+        app.state().assert_invariants();
+        let mut fresh = editor(&app.text());
+        fresh.state_mut().set_caret(app.state().caret());
+        assert_eq!(
+            app.document_height(),
+            fresh.document_height(),
+            "step {step}"
+        );
+        assert_eq!(
+            app.state().caret_rect(),
+            fresh.state().caret_rect(),
+            "step {step}"
+        );
+        for n in 0..17 {
+            let y = app.document_height() * n as f32 / 17.0;
+            assert_eq!(
+                app.state().layout_y(y),
+                fresh.state().layout_y(y),
+                "step {step} at {y}"
+            );
+            assert_eq!(
+                app.state().blank_offset_at(y),
+                fresh.state().blank_offset_at(y),
+                "step {step} at {y}"
+            );
+        }
+    }
+}
+
+#[test]
+fn task_forms_render_and_toggle_at_the_same_source_locations() {
+    for prefix in [
+        "", "  ", "# ", "## ", "### ", "#### ", "##### ", "###### ", "- ", "+ ", "* ", "7. ",
+        "2) ", "> ", "> - ",
+    ] {
+        for marker in ["[]", "[ ]", "[X]", "[x]"] {
+            let source = format!("Intro\n\n{prefix}{marker} **한글** test\n\n끝");
+            let checked = matches!(marker, "[x]" | "[X]");
+            let mut app = editor(&source);
+            let boxes = tasks(&app);
+            assert_eq!(boxes.len(), 1, "{source:?}");
+            let (rect, pos, painted) = boxes[0];
+            assert_eq!(painted, checked);
+            assert_eq!(pos, source.find('[').unwrap() + 1);
+            let plan = app.paint_plan();
+            let row = plan
+                .lines
+                .iter()
+                .find(|l| l.runs.iter().any(|r| r.text.contains("한글")))
+                .unwrap();
+            let level = prefix.bytes().take_while(|&b| b == b'#').count();
+            assert_eq!(row.runs[0].shape.heading as usize, level);
+            assert!(rect.x >= 0.0 && rect.right() < row.x);
+            if matches!(prefix, "- " | "+ " | "* " | "7. " | "2) " | "> - ") {
+                assert!(row
+                    .markers
+                    .iter()
+                    .any(|m| matches!(m, BlockPaint::List { right, .. } if *right < rect.x)));
+            }
+            assert!(row.runs.iter().filter(|run| !run.text.trim().is_empty()).all(|run| matches!(run.style, kern_shell::Style::Text{ strikethrough, .. } if strikethrough == checked)), "{source:?} {:?}", row.runs);
+            check_layout(&app);
+            click(&mut app, rect);
+            let new = if checked { "[ ]" } else { "[x]" };
+            assert_eq!(app.text(), source.replacen(marker, new, 1));
+            assert_eq!(tasks(&app)[0].2, !checked);
+            check_layout(&app);
+            shortcut(&mut app, 'z');
+            assert_eq!(app.text(), source);
+            assert_eq!(tasks(&app), boxes);
+        }
+    }
+}
+
+#[test]
+fn consecutive_task_lines_reveal_independently_and_rebase_the_later_caret() {
+    let source = "Intro\n\n[] first\n[X] completed\nplain\n[ ] 한국어";
+    let mut app = editor(source);
+    assert_eq!(tasks(&app).len(), 3);
+    app.handle(Event::Key(KeyEvent::new(Key::End).with(Modifiers::CTRL)));
+    assert_eq!(tasks(&app).len(), 2);
+    assert_eq!(app.state().caret().offset, source.len());
+    let rect = tasks(&app)[0].0;
+    click(&mut app, rect);
+    assert_eq!(app.state().caret().offset, source.len() + 1);
+    let plan = app.paint_plan();
+    let plain = plan
+        .lines
+        .iter()
+        .flat_map(|row| &row.runs)
+        .find(|r| r.text.contains("plain"))
+        .unwrap();
+    assert_eq!(plain.style, kern_shell::Style::PLAIN);
+    check_layout(&app);
+    shortcut(&mut app, 'z');
+    assert_eq!(app.state().caret().offset, source.len());
+    assert_eq!(app.text(), source);
+}
+
+#[test]
+fn inline_links_reference_labels_code_and_tables_do_not_become_tasks() {
+    for source in [
+        "[x](target) description",
+        "[x] reference\n\n[x]: target",
+        "## [x](target) link",
+        "[x]: https://example.net",
+        "[x]word",
+        "[]word",
+        "\\[ ] literal",
+        "`[x] inline`",
+        "`before\n[x] inside code\nafter`",
+        "    [ ] code",
+        "~~~text\n[x] code\n~~~",
+        "L | R\n--- | ---\n[x] row | right",
+    ] {
+        let original = format!("Intro\n\n{source}");
+        let app = editor(&original);
+        assert!(tasks(&app).is_empty(), "{source:?}");
+        assert_eq!(app.text(), original);
+        check_layout(&app);
+    }
+}
+
+#[test]
+fn task_continuation_keeps_the_requested_syntax_or_exits_an_empty_item() {
+    for (source, expected) in [
+        ("[x] one", "[x] one\n[ ] "),
+        ("[] one", "[] one\n[] "),
+        ("  [X] 끝", "  [X] 끝\n  [ ] "),
+        ("- [] item", "- [] item\n- [] "),
+        ("2. [] item", "2. [] item\n3. [] "),
+        ("[ ] ", ""),
+        ("[]", ""),
+        ("## [x] done", "## [x] done\n\n"),
+        ("[x](url) link", "[x](url) link\n\n"),
+        ("[x]: target\n\n[x] ref", "[x]: target\n\n[x] ref\n\n"),
+    ] {
+        let mut app = editor(source);
+        app.handle(Event::Key(KeyEvent::new(Key::End).with(Modifiers::CTRL)));
+        app.handle(Event::Key(KeyEvent::new(Key::Enter)));
+        assert_eq!(app.text(), expected, "{source:?}");
+        check_layout(&app);
+        shortcut(&mut app, 'z');
+        assert_eq!(app.text(), source);
+    }
+}
+
+#[test]
+fn switching_document_mode_invalidates_cached_task_layout_only_in_the_editor() {
+    let source = "Intro\n\n[ ] task\n\n## [X] heading";
+    let mut app = editor(source);
+    assert_eq!(tasks(&app).len(), 2);
+    let old = app.state().metrics().clone();
+    let plain = ImageMetrics::new(
+        TabbedMetrics::new(MockMetrics::monospace(), 4),
+        ImageStore::new(),
+    );
+    app.state_mut().set_metrics(plain);
+    check_layout(&app);
+    assert!(tasks(&app).is_empty());
+    assert!(app
+        .paint_plan()
+        .lines
+        .iter()
+        .flat_map(|line| &line.runs)
+        .any(|r| r.text.contains("[ ] task")));
+    app.state_mut().set_metrics(old);
+    assert_eq!(tasks(&app).len(), 2);
+    check_layout(&app);
+}
+
+#[test]
+fn horizontal_steps_visit_each_rendered_paragraph_once_in_both_directions() {
+    for (source, offsets) in [
+        ("a\n\nb", vec![0, 1, 3, 4]),
+        ("\n\n한\n\n\n\n\n\n끝\n\n", vec![0, 2, 5, 7, 9, 11, 14, 16]),
+        ("\n\n\n\n\n\n", vec![0, 2, 4, 6]),
+        ("a\n\n\n\nb\n\n\n\n", vec![0, 1, 3, 5, 6, 8, 10]),
+        ("a\nb", vec![0, 1, 2, 3]),
+    ] {
+        let mut app = editor(source);
+        app.handle(Event::Key(KeyEvent::new(Key::Home).with(Modifiers::CTRL)));
+        for &pos in &offsets {
+            assert_eq!(app.state().caret().offset, pos, "right in {source:?}");
+            app.handle(Event::Key(KeyEvent::new(Key::Right)));
+        }
+        for &pos in offsets.iter().rev() {
+            assert_eq!(app.state().caret().offset, pos, "left in {source:?}");
+            app.handle(Event::Key(KeyEvent::new(Key::Left)));
+        }
+        app.state().assert_invariants();
+    }
+}
+
+#[test]
+fn deleting_one_paragraph_break_undoes_one_enter_and_leaves_literal_newlines_alone() {
+    for (source, start, stop, expected) in [
+        ("a\n\nb", 1, 3, "ab"),
+        ("한\n\n\n\n끝", 3, 5, "한\n\n끝"),
+        ("\n\nb", 0, 2, "b"),
+        ("a\n\n", 1, 3, "a"),
+        ("a\nb", 1, 2, "ab"),
+        ("~~~\na\n\nb\n~~~", 5, 6, "~~~\na\nb\n~~~"),
+    ] {
+        for (key, at) in [(Key::Backspace, stop), (Key::Delete, start)] {
+            let mut app = editor(source);
+            app.state_mut().set_caret(kern_view::Caret::before(at));
+            app.handle(Event::Key(KeyEvent::new(key)));
+            assert_eq!(app.text(), expected, "{source:?} {key:?}");
+            shortcut(&mut app, 'z');
+            assert_eq!(app.text(), source);
+            check_layout(&app);
+        }
+    }
+}
+
+#[test]
+fn plain_copy_strips_editor_task_markers_and_markdown_copy_keeps_them() {
+    let source = "[ ] one\n[x] two\n\n## [] Heading";
+    let mut app = editor(source);
+    shortcut(&mut app, 'a');
+    assert_eq!(app.state().selected_source(), source);
+    let effects = app.handle(Event::Copy);
+    let plain = effects
+        .iter()
+        .find_map(|e| match e {
+            kern_shell::Effect::SetClipboard(s) => Some(s),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(plain, "one\ntwo\n\nHeading");
+}
+
+fn toggle_source(app: &mut Editor) {
+    let before = app.state().index().is_source();
+    let revision = app.state().index().revision();
+    let text = app.text();
+    let dirty = app.is_dirty();
+    let effects = app.handle(Event::Key(
+        KeyEvent::new(Key::Char('m')).with(Modifiers::CTRL_SHIFT),
+    ));
+    assert!(effects.contains(&kern_shell::Effect::Repaint));
+    assert_eq!(app.state().index().is_source(), !before);
+    assert_eq!(app.title().contains("[Source]"), !before);
+    assert_eq!(app.state().index().revision(), revision);
+    assert_eq!(app.text(), text);
+    assert_eq!(app.is_dirty(), dirty);
+    app.state().assert_invariants();
+    check_layout(app);
+}
+
+#[test]
+fn source_view_is_literal_even_for_empty_lines_widgets_and_reference_definitions() {
+    for source in [
+        "",
+        "\n",
+        " \t\n  \n",
+        "\n\n# Title\n\n",
+        "## [x] Todo\n\n\nNext",
+        "A **bold** [link][x]\n[x]: https://example.org\n\n\n한글🙂",
+        "[a]: /dest\n\n![image](abc.png) and $x^2$\n",
+        "~~~mermaid\nflowchart LR\nA-->B\n~~~\n\n> - [ ] *one*",
+        "a | b\n---|---\n1 | 2\n\n'   '",
+    ] {
+        let mut app = editor(source);
+        toggle_source(&mut app);
+        assert_eq!(app.state().index().blocks().len(), source.lines().count());
+        let layout = app.state().layout();
+        let displayed = (0..layout.block_count())
+            .map(|i| layout.block_display_map(i).unwrap().display_text())
+            .collect::<String>();
+        assert_eq!(displayed, source, "{source:?}");
+        for line in &app.paint_plan().lines {
+            assert!(line.markers.is_empty(), "{source:?}");
+            assert!(line
+                .runs
+                .iter()
+                .all(|run| run.shape.monospace && !run.shape.bold));
+        }
+        shortcut(&mut app, 'a');
+        assert_eq!(app.state().selected_text(), source);
+        toggle_source(&mut app);
+        assert_eq!(app.state().selected_source(), source);
+        assert!(!app.state().can_undo());
+        assert!(!app.state().can_redo());
+    }
+}
+
+#[test]
+fn source_view_keeps_each_newline_a_separate_editable_position() {
+    for text in [
+        "\n\n",
+        "x\n\n\ny\n",
+        "a\n\n \n한🙂",
+        "[] task\n\n",
+        "\n# hello\n",
+    ] {
+        let mut app = editor(text);
+        toggle_source(&mut app);
+        app.handle(Event::Key(KeyEvent::new(Key::Home).with(Modifiers::CTRL)));
+        let positions: Vec<_> = text
+            .char_indices()
+            .map(|(i, _)| i)
+            .chain(std::iter::once(text.len()))
+            .collect();
+        for (key, indexes) in [
+            (Key::Right, positions.clone()),
+            (Key::Left, positions.iter().copied().rev().collect()),
+        ] {
+            for at in indexes {
+                assert_eq!(app.state().caret().offset, at, "{text:?} {key:?}");
+                let rect = visible_caret(&app);
+                assert_eq!(
+                    app.source_offset_at(rect.x, rect.y + 1.0),
+                    Some(at),
+                    "{text:?}, {at}"
+                );
+                app.handle(Event::Key(KeyEvent::new(key)));
+            }
+        }
+        for (i, _) in text.match_indices('\n') {
+            for (key, at) in [(Key::Delete, i), (Key::Backspace, i + 1)] {
+                app.state_mut().set_caret(kern_view::Caret::before(at));
+                app.handle(Event::Key(KeyEvent::new(key)));
+                let mut expected = text.to_string();
+                expected.remove(i);
+                assert_eq!(app.text(), expected, "{text:?} {at}");
+                check_layout(&app);
+                shortcut(&mut app, 'z');
+                assert_eq!(app.text(), text);
+                check_layout(&app);
+            }
+        }
+    }
+}
+
+#[test]
+fn source_view_crosses_the_history_boundary_without_mutating_the_buffer() {
+    for initial in ["- [x] task", "# 한글", "> quote", "1. item", ""] {
+        let mut app = editor(initial);
+        app.handle(Event::Key(KeyEvent::new(Key::End).with(Modifiers::CTRL)));
+        app.handle(Event::Text("!".into()));
+        let caret = app.state().caret();
+        toggle_source(&mut app);
+        assert_eq!(app.state().caret(), caret);
+        app.handle(Event::Key(KeyEvent::new(Key::Enter)));
+        assert_eq!(app.text(), format!("{initial}!\n"));
+        toggle_source(&mut app);
+        shortcut(&mut app, 'z');
+        assert_eq!(app.text(), format!("{initial}!"));
+        toggle_source(&mut app);
+        shortcut(&mut app, 'z');
+        assert_eq!(app.text(), initial);
+        assert!(!app.is_dirty());
+        toggle_source(&mut app);
+        shortcut(&mut app, 'y');
+        shortcut(&mut app, 'y');
+        assert_eq!(app.text(), format!("{initial}!\n"));
+        check_layout(&app);
+    }
+}
+
+#[test]
+fn switching_views_and_undo_never_leave_partial_object_selections() {
+    use kern_view::Caret;
+    for widget in [
+        "![alt](pic.png)",
+        "$x^2$",
+        "![한글🙂](photo.png)",
+        "~~~mermaid\nflowchart LR\nA-->B\n~~~",
+    ] {
+        let initial = format!("left\n\n{widget}\n\nright");
+        let start = "left\n\n".len();
+        // A diagram owns the LF after its closing fence.
+        let block = widget.starts_with("~~~");
+        let end = start + widget.len() + usize::from(block);
+        for forward in [false, true] {
+            let mut app = editor(&initial);
+            toggle_source(&mut app);
+            // The anchor is a valid text position only in source mode.
+            let inside = start + widget.find("flowchart").unwrap_or(2);
+            let (anchor, head, selected, after) = if forward {
+                (
+                    Caret::after(inside),
+                    Caret::after(initial.len()),
+                    start..initial.len(),
+                    "left\n\n!",
+                )
+            } else {
+                (
+                    Caret::before(inside),
+                    Caret::before(0),
+                    0..end,
+                    if block { "!\nright" } else { "!\n\nright" },
+                )
+            };
+            app.state_mut().set_selection_ends(anchor, head);
+            toggle_source(&mut app);
+            assert_eq!(app.state().selection().range(), selected, "{initial:?}");
+            toggle_source(&mut app);
+            app.state_mut().set_selection_ends(anchor, head);
+            assert_eq!(app.state().selection().anchor.offset, inside);
+            app.handle(Event::Text("!".into()));
+            let edited = app.text();
+            toggle_source(&mut app);
+            shortcut(&mut app, 'z');
+            assert_eq!(app.text(), initial);
+            app.state().assert_invariants();
+            assert_eq!(app.state().selection().range(), selected, "{initial:?}");
+            check_layout(&app);
+            shortcut(&mut app, 'y');
+            assert_eq!(app.text(), edited);
+            toggle_source(&mut app);
+            shortcut(&mut app, 'z');
+            assert_eq!(app.state().selection().anchor.offset, inside);
+            shortcut(&mut app, 'y');
+            toggle_source(&mut app);
+            shortcut(&mut app, 'z');
+            app.handle(Event::Text("!".into()));
+            assert_eq!(app.text(), after);
+            shortcut(&mut app, 'z');
+            assert_eq!(app.text(), initial);
+            app.state().assert_invariants();
+        }
+    }
+}
+
+#[test]
+fn source_view_shares_selection_ime_outline_and_formatting() {
+    use kern_view::Caret;
+    let text = "# Title\n\nBefore 한글 after\n\n~~~\n# skip\n~~~";
+    let mut app = editor(text);
+    let start = text.find("한글").unwrap();
+    let end = start + "한글".len();
+    app.state_mut()
+        .set_selection_ends(Caret::before(end), Caret::before(start));
+    let selection = app.state().selection();
+    toggle_source(&mut app);
+    assert_eq!(app.state().selection(), selection);
+    shortcut(&mut app, 'b');
+    assert_eq!(app.text(), text.replace("한글", "**한글**"));
+    shortcut(&mut app, 'b');
+    assert_eq!(app.text(), text);
+    app.handle(Event::OutlineRequested);
+    assert_eq!(app.outline().unwrap().items().len(), 1);
+    app.handle(Event::Key(KeyEvent::new(Key::Escape)));
+    app.handle(Event::Composition(kern_shell::CompositionEvent::Update(
+        "값".to_string(),
+    )));
+    toggle_source(&mut app);
+    assert!(app.state().composition().is_some());
+    app.handle(Event::Composition(kern_shell::CompositionEvent::Commit(
+        "값".to_string(),
+    )));
+    assert_eq!(app.text(), text.replace("한글", "값"));
+    shortcut(&mut app, 'z');
+    toggle_source(&mut app);
+    app.open_text("other.md".into(), "### [x] New");
+    assert!(app.state().index().is_source());
+    assert!(!app.state().can_undo());
+    shortcut(&mut app, 'n');
+    assert!(app.state().index().is_source());
+    assert_eq!(app.text(), "");
+    assert!(!app.is_dirty());
+}
+
+#[test]
+fn switching_views_keeps_the_readers_place_when_the_caret_is_off_screen() {
+    let mut app = editor(&format!("Intro\n\n{}", "- [ ] task\n".repeat(150)));
+    app.handle(Event::Resize {
+        width: 300.0,
+        height: 220.0,
+    });
+    app.handle(Event::Wheel(900.0));
+    let top = |app: &Editor| {
+        let state = app.state();
+        let layout = state.layout();
+        let index = layout
+            .line_at_y(state.layout_y(state.scroll()).unwrap())
+            .unwrap();
+        layout.line(index).unwrap().source.start
+    };
+    let before = top(&app);
+    assert!(before > 0);
+    for _ in 0..4 {
+        toggle_source(&mut app);
+        assert_eq!(app.state().caret().offset, 0);
+        assert_eq!(top(&app), before);
+    }
+}
+
+#[test]
+fn table_header_and_divider_follow_fitted_columns_and_click_reveals_the_source() {
+    for (header, divider, row) in [
+        ("| A | B |", "| --- | --- |", "| longer | end |"),
+        ("A | B", "---|:---:", "longer | final column"),
+    ] {
+        let text = format!("Intro\n\n{header}\n{divider}\n{row}\n");
+        let mut app = editor(&text);
+        let check = |app: &Editor| {
+            let layout = app.state().layout();
+            let width = layout.table_width(1).unwrap();
+            assert!(width > 0.0 && width < layout.content_width());
+            let widest = layout
+                .lines()
+                .filter(|line| line.block == 1)
+                .map(|line| line.width)
+                .fold(0.0, f32::max);
+            assert_eq!(width, widest);
+            let plan = app.paint_plan();
+            let mut entries = plan.lines.iter().flat_map(|line| &line.markers);
+            let Some(BlockPaint::Panel(panel)) = entries.next() else {
+                panic!("missing header for {text:?}");
+            };
+            let Some(BlockPaint::Rule(rule)) = entries.next() else {
+                panic!("missing divider for {text:?}");
+            };
+            assert_eq!(panel.width, width);
+            assert_eq!(rule.width, width);
+            assert_eq!(panel.x, rule.x);
+            let separator = layout.line(2).unwrap();
+            assert!(separator.height < app.state().metrics().line_height());
+            check_layout(app);
+            *rule
+        };
+        check(&app);
+        app.handle(Event::Resize {
+            width: 65.0,
+            height: 500.0,
+        });
+        assert_eq!(app.state().layout().table_width(1), None);
+        check_layout(&app);
+        app.handle(Event::Resize {
+            width: 520.0,
+            height: 500.0,
+        });
+        let divider_hit = check(&app);
+        click(&mut app, divider_hit);
+        let range = text.find(divider).unwrap();
+        assert!(
+            (range..=range + divider.len()).contains(&app.state().caret().offset),
+            "caret {:?} missed {divider:?}",
+            app.state().caret()
+        );
+        assert!(
+            app.state().layout().line(2).unwrap().height >= app.state().metrics().line_height()
+        );
+        assert!(!app.is_dirty());
+        assert_eq!(text, app.text());
+        check_layout(&app);
+    }
+}

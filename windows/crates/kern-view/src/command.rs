@@ -79,6 +79,10 @@ pub enum Command {
     Select(Motion),
     /// Select the whole document.
     SelectAll,
+    /// Wrap the selection in Markdown or remove matching delimiters.
+    ToggleFormat(crate::InlineFormat),
+    /// Toggle the check byte at this source offset in a hidden task box.
+    ToggleTask(usize),
     /// Insert text at the caret, replacing the selection.
     Insert(String),
     /// Insert pasted text at the caret, replacing the selection, as its own
@@ -94,14 +98,14 @@ pub enum Command {
     DeleteWordBackward,
     /// Delete the word after the caret, or the selection.
     DeleteWordForward,
-    /// Split the block at the caret: a blank line between paragraphs, a plain
+    /// Continue lists and quotes, otherwise a blank line between paragraphs or a
     /// line break inside code blocks (see [`EditorState::apply`](crate::EditorState::apply)).
     Enter,
     /// Join the caret's line with the next one.
     Join,
-    /// Insert four spaces at the start of the caret's source line.
+    /// Indent each selected line by the configured number of spaces.
     Indent,
-    /// Remove up to four leading spaces from the caret's source line.
+    /// Remove one tab or up to one indent of spaces per selected line.
     Outdent,
     /// Replace source `range` with `text` as one undoable edit.
     ///

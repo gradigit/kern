@@ -87,20 +87,75 @@ impl OutlineItem {
 /// [`BlockKind::SetextHeading`] is one item. Headings inside containers are
 /// included with their leaf level.
 pub fn outline_items(index: &BlockIndex) -> Vec<OutlineItem> {
-    let mut items = Vec::new();
-    for (block_index, block) in index.blocks().iter().enumerate() {
-        let level = match block.leaf {
-            BlockKind::AtxHeading(level) | BlockKind::SetextHeading(level) => level,
-            _ => continue,
-        };
-        let map = DisplayMap::build(index, block_index, Reveal::NONE);
-        items.push(OutlineItem {
-            level: level.clamp(1, 6),
-            text: heading_text(&map),
-            source: heading_content_start(&map),
-        });
+    headings(index).collect()
+}
+
+fn headings(index: &BlockIndex) -> impl Iterator<Item = OutlineItem> + '_ {
+    let mut cache = kern_core::InlineCache::with_capacity(1);
+    index
+        .blocks()
+        .iter()
+        .enumerate()
+        .filter_map(move |(block_index, block)| {
+            let level = match block.leaf {
+                BlockKind::AtxHeading(level) | BlockKind::SetextHeading(level) => level,
+                _ => return None,
+            };
+            let map = DisplayMap::build_cached_with_tasks(
+                &mut cache,
+                index,
+                block_index,
+                Reveal::NONE,
+                0,
+                true,
+            );
+            Some(OutlineItem {
+                level: level.clamp(1, 6),
+                text: heading_text(&map),
+                source: heading_content_start(&map),
+            })
+        })
+}
+
+/// Find a same-document Markdown heading. Use the rendered heading, including
+/// text inside emphasis and links. A task checkbox is not part of the label.
+pub(crate) fn fragment_target(index: &BlockIndex, fragment: &str) -> Option<usize> {
+    if fragment.is_empty() {
+        return Some(0);
     }
-    items
+    let decoded = crate::image::percent_decode(fragment);
+    let wanted = decoded.to_lowercase().replace(' ', "-");
+    let mut ids = std::collections::HashMap::<String, usize>::new();
+    for heading in headings(index) {
+        let base: String = heading
+            .text
+            .to_lowercase()
+            .chars()
+            .filter(|ch| ch.is_alphanumeric() || ch.is_whitespace() || matches!(ch, '-' | '_'))
+            .map(|ch| if ch.is_whitespace() { '-' } else { ch })
+            .collect();
+        if base.is_empty() {
+            continue;
+        }
+        let id = if let Some(&last) = ids.get(&base) {
+            let mut next = last;
+            loop {
+                next += 1;
+                let candidate = format!("{base}-{next}");
+                if !ids.contains_key(&candidate) {
+                    ids.insert(base, next);
+                    break candidate;
+                }
+            }
+        } else {
+            base
+        };
+        if id == wanted {
+            return Some(heading.source);
+        }
+        ids.insert(id, 0);
+    }
+    None
 }
 
 /// The outline as rows of the shared list overlay (see [`outline_items`]).

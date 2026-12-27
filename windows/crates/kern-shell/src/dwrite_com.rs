@@ -144,7 +144,7 @@ impl DwriteText {
         }
         // SAFETY: format creation is a plain COM call; the result is cached
         // and owns its object.
-        let format = unsafe { create_format(&self.factory, style, self.pixels) }?;
+        let format = unsafe { create_format(&self.factory, style, self.pixels * style.scale()) }?;
         self.formats.borrow_mut().insert(style, format.clone());
         Some(format)
     }
@@ -629,6 +629,7 @@ pub fn platform_metrics(
         }),
         tab_width,
     )
+    .with_document_layout()
 }
 
 /// One line of the report [`report_backend`] writes.

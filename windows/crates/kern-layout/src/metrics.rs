@@ -10,7 +10,7 @@ use kern_core::{BlockKind, StyleSet, WidgetKind};
 /// The style a text run is shaped in.
 ///
 /// These are the metrics-relevant style axes: weight, slant, underline
-/// decoration (some backends measure it) and a monospace/code face. Color,
+/// decoration, code and formula faces, and heading size. Color,
 /// strikethrough, link decoration and Markdown markers are paint, not
 /// metrics, and are deliberately not here.
 ///
@@ -26,6 +26,10 @@ pub struct ShapeStyle {
     pub underline: bool,
     /// Monospace (code) face.
     pub monospace: bool,
+    /// Normalized formula. GDI uses a face with math glyph coverage.
+    pub math: bool,
+    /// Markdown heading level for a scaled document face, or zero for body text.
+    pub heading: u8,
 }
 
 impl ShapeStyle {
@@ -35,6 +39,8 @@ impl ShapeStyle {
         italic: false,
         underline: false,
         monospace: false,
+        math: false,
+        heading: 0,
     };
 
     /// Bold weight.
@@ -87,6 +93,8 @@ impl ShapeStyle {
             italic: styles.contains(StyleSet::EMPHASIS) || styles.contains(StyleSet::MATH),
             underline: false,
             monospace: styles.contains(StyleSet::CODE),
+            math: styles.contains(StyleSet::MATH),
+            heading: 0,
         }
     }
 
@@ -95,8 +103,21 @@ impl ShapeStyle {
     pub fn from_block(kind: BlockKind) -> Self {
         match kind {
             BlockKind::AtxHeading(_) | BlockKind::SetextHeading(_) => Self::BOLD,
-            BlockKind::FencedCode | BlockKind::IndentedCode => Self::MONOSPACE,
+            BlockKind::SourceLine | BlockKind::FencedCode | BlockKind::IndentedCode => {
+                Self::MONOSPACE
+            }
             _ => Self::REGULAR,
+        }
+    }
+
+    /// Scale shared by text measurement, line geometry and DirectWrite paint.
+    pub fn scale(self) -> f32 {
+        match self.heading {
+            1 => 1.75,
+            2 => 1.4,
+            3 => 1.2,
+            4 => 1.1,
+            _ => 1.0,
         }
     }
 
@@ -107,6 +128,8 @@ impl ShapeStyle {
             italic: self.italic || other.italic,
             underline: self.underline || other.underline,
             monospace: self.monospace || other.monospace,
+            math: self.math || other.math,
+            heading: self.heading.max(other.heading),
         }
     }
 }
@@ -159,6 +182,77 @@ impl WidgetSize {
 /// measures the regular space. Styled vertical metrics are deferred until a
 /// recorded golden shows a per-face delta.
 pub trait TextMetrics {
+    /// Number of source spaces inserted by an indentation command.
+    fn indent_columns(&self) -> usize {
+        4
+    }
+
+    /// Rich document geometry is opt-in so fixed-grid consumers and replay
+    /// fixtures keep their exact advances and line boxes.
+    fn document_layout(&self) -> bool {
+        false
+    }
+
+    /// Horizontal space for list markers and the readable column.
+    fn document_inset(&self, width: f32, readable: Option<f32>) -> f32 {
+        let inset = crate::centered_inset(width, readable);
+        if self.document_layout() && width.is_finite() && width > 0.0 {
+            inset.max((self.line_height() * 2.2).min(width * 0.16))
+        } else {
+            inset
+        }
+    }
+
+    /// Style used throughout wrapping, hit testing and painting.
+    fn block_style(&self, kind: BlockKind) -> ShapeStyle {
+        let mut style = ShapeStyle::from_block(kind);
+        if self.document_layout() {
+            if let BlockKind::AtxHeading(level) | BlockKind::SetextHeading(level) = kind {
+                style.heading = level;
+            }
+        }
+        style
+    }
+
+    /// Indent nested containers without exhausting a narrow wrap column.
+    fn block_indent(&self, depth: usize, width: f32) -> f32 {
+        if self.document_layout() {
+            (depth as f32 * self.line_height() * 1.15).min(width.max(0.0) * 0.4)
+        } else {
+            0.0
+        }
+    }
+
+    /// Apply the same line spacing in a fresh layout and an incremental one.
+    fn line_geometry(
+        &self,
+        height: f32,
+        style: ShapeStyle,
+        first: bool,
+        depth: usize,
+    ) -> (f32, f32) {
+        if !self.document_layout() {
+            return (height, self.ascent());
+        }
+        let em = self.line_height();
+        if height > em {
+            // Diagrams and images own their cell, including their label baselines.
+            return (height + em * 0.2, self.ascent());
+        }
+        let scale = style.scale();
+        let space = if !first || depth > 0 {
+            0.0
+        } else if style.heading > 0 {
+            0.8
+        } else {
+            0.4
+        };
+        let extra = em * space;
+        let line = height.max(em * scale);
+        let baseline = self.ascent() * scale + em * 0.09 + extra;
+        (line + extra + em * 0.18, baseline)
+    }
+
     /// Advance in pixels of one char of text.
     fn advance(&self, ch: char) -> f32;
 
@@ -763,6 +857,14 @@ impl<M> CountingMetrics<M> {
 }
 
 impl<M: TextMetrics> TextMetrics for CountingMetrics<M> {
+    fn indent_columns(&self) -> usize {
+        self.inner.indent_columns()
+    }
+
+    fn document_layout(&self) -> bool {
+        self.inner.document_layout()
+    }
+
     fn advance(&self, ch: char) -> f32 {
         self.advance_styled(ch, ShapeStyle::REGULAR)
     }
@@ -1002,6 +1104,14 @@ impl<M: std::fmt::Debug> std::fmt::Debug for CachingMetrics<M> {
 }
 
 impl<M: TextMetrics> TextMetrics for CachingMetrics<M> {
+    fn indent_columns(&self) -> usize {
+        self.inner.indent_columns()
+    }
+
+    fn document_layout(&self) -> bool {
+        self.inner.document_layout()
+    }
+
     fn advance(&self, ch: char) -> f32 {
         self.advance_styled(ch, ShapeStyle::REGULAR)
     }
@@ -1493,11 +1603,15 @@ mod tests {
 
     /// Every style the seam can carry, so a default that ignored one flag
     /// would show.
-    const STYLES: [ShapeStyle; 6] = [
+    const STYLES: [ShapeStyle; 7] = [
         ShapeStyle::REGULAR,
         ShapeStyle::BOLD,
         ShapeStyle::ITALIC,
         ShapeStyle::MONOSPACE,
+        ShapeStyle {
+            math: true,
+            ..ShapeStyle::ITALIC
+        },
         ShapeStyle {
             underline: true,
             ..ShapeStyle::REGULAR
@@ -1507,6 +1621,7 @@ mod tests {
             italic: true,
             underline: true,
             monospace: true,
+            ..ShapeStyle::REGULAR
         },
     ];
 
@@ -1549,20 +1664,25 @@ mod tests {
     fn shape_cache_keys_include_the_style() {
         let counted = CountingMetrics::new(MockMetrics::monospace());
         let cached = CachingMetrics::new(counted.clone());
-        // Same text under three styles: three misses, then three hits.
-        for style in [ShapeStyle::REGULAR, ShapeStyle::BOLD, ShapeStyle::ITALIC] {
-            cached.shape_styled("ab", style);
-        }
-        for style in [ShapeStyle::REGULAR, ShapeStyle::BOLD, ShapeStyle::ITALIC] {
-            cached.shape_styled("ab", style);
+        // Emphasis and formulas are both italic but can use different faces.
+        let styles = [
+            ShapeStyle::REGULAR,
+            ShapeStyle::BOLD,
+            ShapeStyle::ITALIC,
+            ShapeStyle::from_set(StyleSet::MATH),
+        ];
+        for _ in 0..2 {
+            for style in styles {
+                cached.shape_styled("ab", style);
+            }
         }
         // `shape` is the regular style: it hits the first entry.
         cached.shape("ab");
         let counts = cached.counts();
-        assert_eq!(counts.shape_misses, 3, "one miss per style");
-        assert_eq!(counts.shape_hits, 4, "second call per style, plus shape");
-        assert_eq!(cached.shaped_len(), 3);
-        assert_eq!(counted.counts().chars, 3 * 2, "only misses measure");
+        assert_eq!(counts.shape_misses, 4, "one miss per style");
+        assert_eq!(counts.shape_hits, 5, "second call per style, plus shape");
+        assert_eq!(cached.shaped_len(), 4);
+        assert_eq!(counted.counts().chars, 4 * 2, "only misses measure");
         // The same style and text returns the same value as the inner one.
         assert_eq!(
             cached.shape_styled("ab", ShapeStyle::BOLD),
@@ -1651,13 +1771,18 @@ mod tests {
         assert_eq!(ShapeStyle::from_set(StyleSet::STRONG), ShapeStyle::BOLD);
         assert_eq!(ShapeStyle::from_set(StyleSet::EMPHASIS), ShapeStyle::ITALIC);
         assert_eq!(ShapeStyle::from_set(StyleSet::CODE), ShapeStyle::MONOSPACE);
+        let formula = ShapeStyle::from_set(StyleSet::MATH);
+        assert!(formula.math && formula.italic);
+        assert!(!ShapeStyle::from_set(StyleSet::EMPHASIS).math);
+        assert!(ShapeStyle::BOLD.union(formula).math);
+        assert!(formula.union(ShapeStyle::BOLD).math);
         assert_eq!(
             ShapeStyle::from_set(StyleSet::STRONG | StyleSet::EMPHASIS | StyleSet::CODE),
             ShapeStyle {
                 bold: true,
                 italic: true,
-                underline: false,
                 monospace: true,
+                ..ShapeStyle::REGULAR
             }
         );
         // Paint-only styles contribute nothing.
@@ -1703,8 +1828,8 @@ mod tests {
             ShapeStyle {
                 bold: true,
                 italic: true,
-                underline: false,
                 monospace: true,
+                ..ShapeStyle::REGULAR
             }
         );
         assert_eq!(all.union(ShapeStyle::REGULAR), all);
