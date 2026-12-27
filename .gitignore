@@ -144,3 +144,5 @@ docs/assets/readme/*-imagegen-concept.png
 .okf/hooks-fragment.json
 .okf/hooks-codex-fragment.json
 .okf/log.lock
+.okf/sessions/
+.okf/*.bak
