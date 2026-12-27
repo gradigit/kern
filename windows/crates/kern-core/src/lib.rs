@@ -25,7 +25,7 @@ pub use cache::{InlineCache, INLINE_PARSER_VERSION};
 pub use decoration::{
     decorate, decorate_block, decorate_block_cached, decorate_block_with_definitions,
     decorate_block_with_source, decorate_block_with_source_into, decorate_into, BlockMarkerRole,
-    DecorationPiece, PieceKind, Reveal, StyleSet, WidgetKind,
+    CalloutKind, DecorationPiece, PieceKind, Reveal, StyleSet, WidgetKind,
 };
 pub use definitions::{normalize_label, Definition, DefinitionMap};
 pub use display::{Affinity, DisplayEntry, DisplayKind, DisplayLine, DisplayMap, LineBreak};

@@ -19,17 +19,18 @@ use kern_layout::{Cluster, ShapeStyle, ShapedRun};
 use std::cell::OnceCell;
 use std::rc::Rc;
 
-use kern_core::WidgetKind;
+use kern_core::{CalloutKind, WidgetKind};
 use kern_view::{CachingMetrics, TextMetrics};
 
 use windows_sys::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject,
-    ExcludeClipRect, FillRect, GetDC, GetTextExtentPoint32W, GetTextMetricsW, IntersectClipRect,
-    LineTo, MoveToEx, Polygon, Rectangle, ReleaseDC, RestoreDC, RoundRect, SaveDC, SelectObject,
-    SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchDIBits, TextOutW, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DIB_RGB_COLORS, FF_MODERN,
-    FF_ROMAN, FW_BOLD, FW_NORMAL, HALFTONE, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, PS_DOT, PS_SOLID,
+    ExcludeClipRect, FillRect, GetDC, GetStockObject, GetTextExtentPoint32W, GetTextMetricsW,
+    IntersectClipRect, LineTo, MoveToEx, Polygon, Rectangle, ReleaseDC, RestoreDC, RoundRect,
+    SaveDC, SelectObject, SetBkMode, SetBrushOrgEx, SetDCBrushColor, SetDCPenColor,
+    SetStretchBltMode, SetTextColor, StretchDIBits, TextOutW, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    CLEARTYPE_QUALITY, DC_BRUSH, DC_PEN, DEFAULT_CHARSET, DIB_RGB_COLORS, FF_MODERN, FF_ROMAN,
+    FF_SWISS, FW_BOLD, FW_NORMAL, HALFTONE, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, PS_DOT, PS_SOLID,
     SRCCOPY, TEXTMETRICW, TMPF_FIXED_PITCH, TRANSPARENT,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
@@ -44,6 +45,7 @@ use crate::paint::{
 use crate::theme::Palette;
 
 const TEXT_FACE: &str = "Consolas";
+const UI_FACE: &str = "Segoe UI";
 const FORMULA_FACE: &str = "Times New Roman";
 
 /// One font variant a run style can select.
@@ -96,7 +98,9 @@ impl Variant {
             },
             // Math is drawn slanted like TeX math variables.
             Style::Math { .. } => Variant::Italic,
-            Style::Widget | Style::Composition | Style::DiagramLabel { .. } => Variant::Regular,
+            Style::Widget | Style::Composition | Style::DiagramLabel { .. } | Style::Syntax(_) => {
+                Variant::Regular
+            }
         }
     }
 }
@@ -115,6 +119,7 @@ struct FontInner {
     variants: [HFONT; 4],
     headings: [OnceCell<Option<Rc<FontInner>>>; 4],
     formula: OnceCell<Option<Rc<FontInner>>>,
+    chrome: OnceCell<Option<Rc<FontInner>>>,
     /// `TEXTMETRICW` of each variant, measured once at creation (indexed by
     /// [`Variant::index`]).
     text_metrics: [TEXTMETRICW; 4],
@@ -150,6 +155,17 @@ impl Drop for FontInner {
 }
 
 impl FontInner {
+    fn ui(self: &Rc<Self>) -> &Rc<Self> {
+        self.chrome
+            .get_or_init(|| {
+                // SAFETY: this cache owns the lazily created family and its DC.
+                unsafe { Self::create(self.dpi, self.font_size.clamp(14.0, 22.0) * 0.85, UI_FACE) }
+                    .map(Rc::new)
+            })
+            .as_ref()
+            .unwrap_or(self)
+    }
+
     fn for_shape(self: &Rc<Self>, style: ShapeStyle) -> &Rc<Self> {
         let scaled = self.for_heading(style);
         if !style.math {
@@ -252,6 +268,7 @@ impl FontInner {
                 variants,
                 headings: Default::default(),
                 formula: OnceCell::new(),
+                chrome: OnceCell::new(),
                 text_metrics,
                 dpi,
                 font_size,
@@ -341,6 +358,8 @@ impl GdiFont {
 unsafe fn create_font(face: &str, height: i32, weight: i32, italic: u32) -> HFONT {
     let family = if face == FORMULA_FACE {
         FF_ROMAN
+    } else if face == UI_FACE {
+        FF_SWISS
     } else {
         FF_MODERN
     };
@@ -562,7 +581,8 @@ pub struct GdiBrushes {
     caret: HBRUSH,
     marker: HBRUSH,
     diagram_node_fill: HBRUSH,
-    task_fill: HBRUSH,
+    surface: HBRUSH,
+    border: HBRUSH,
     diagram_node_border: HPEN,
     diagram_edge: HPEN,
     diagram_edge_dotted: HPEN,
@@ -602,7 +622,12 @@ impl GdiBrushes {
             colorref(palette.caret),
             colorref(palette.marker),
             colorref(palette.diagram_node_fill),
-            colorref(palette.link),
+            colorref(palette.background.mix(palette.text, 13)),
+            colorref(if *palette == Palette::HIGH_CONTRAST {
+                palette.marker
+            } else {
+                palette.background.mix(palette.text, 56)
+            }),
         ];
         // (width, style, color) of every pen.
         let pen_specs = [
@@ -613,7 +638,7 @@ impl GdiBrushes {
         ];
         // SAFETY: plain GDI object creation/deletion on owned handles.
         unsafe {
-            let mut brushes: [HBRUSH; 10] = [std::ptr::null_mut(); 10];
+            let mut brushes: [HBRUSH; 11] = [std::ptr::null_mut(); 11];
             for (brush, color) in brushes.iter_mut().zip(brush_colors) {
                 *brush = CreateSolidBrush(color);
                 if brush.is_null() {
@@ -652,7 +677,8 @@ impl GdiBrushes {
                 caret: brushes[6],
                 marker: brushes[7],
                 diagram_node_fill: brushes[8],
-                task_fill: brushes[9],
+                surface: brushes[9],
+                border: brushes[10],
                 diagram_node_border: pens[0],
                 diagram_edge: pens[1],
                 diagram_edge_dotted: pens[2],
@@ -678,7 +704,8 @@ impl Drop for GdiBrushes {
                 self.caret,
                 self.marker,
                 self.diagram_node_fill,
-                self.task_fill,
+                self.surface,
+                self.border,
             ] {
                 if !brush.is_null() {
                     DeleteObject(brush);
@@ -823,6 +850,9 @@ impl Painter for GdiPainter<'_> {
 
             let previous = SelectObject(self.dc, self.font.handle());
             let mut selected = self.font.handle();
+            let ui = self.font.inner.ui();
+            let ui_font = ui.variants[Variant::Regular.index()];
+            let ui_metrics = ui.text_metrics[Variant::Regular.index()];
             SetBkMode(self.dc, TRANSPARENT as i32);
             for line in &plan.lines {
                 if damage.is_some_and(|(top, bottom)| {
@@ -833,17 +863,169 @@ impl Painter for GdiPainter<'_> {
                 let y = line.y.round() as i32;
                 for marker in &line.markers {
                     match marker {
+                        BlockPaint::TableRow {
+                            rect,
+                            dividers,
+                            header,
+                            divider,
+                        } => {
+                            let bounds = pixel_rect(*rect);
+                            if *header || *divider {
+                                FillRect(self.dc, &bounds, brushes.surface);
+                            }
+                            let mut rule = bounds;
+                            if *header {
+                                rule.bottom = rule.top + 1;
+                                FillRect(self.dc, &rule, brushes.border);
+                            } else {
+                                rule.top = rule.bottom - 1;
+                                FillRect(self.dc, &rule, brushes.border);
+                            }
+                            for x in [bounds.left, bounds.right - 1]
+                                .into_iter()
+                                .chain(dividers.iter().map(|x| (line.x + x).round() as i32))
+                            {
+                                rule = RECT {
+                                    left: x,
+                                    right: x + 1,
+                                    ..bounds
+                                };
+                                FillRect(self.dc, &rule, brushes.border);
+                            }
+                        }
+                        BlockPaint::Card {
+                            rect,
+                            callout,
+                            first,
+                            last,
+                        } => {
+                            let bounds = pixel_rect(*rect);
+                            let high_contrast = plan.palette == Palette::HIGH_CONTRAST;
+                            let (tint, icon, title) = match callout {
+                                Some(CalloutKind::Tip) => (plan.palette.widget, "✦", "Tip"),
+                                Some(CalloutKind::Success) => (plan.palette.widget, "✓", "Success"),
+                                Some(CalloutKind::Warning) => (
+                                    if high_contrast {
+                                        plan.palette.caret
+                                    } else if plan.palette.background.relative_luminance() < 0.4 {
+                                        Color::rgb(255, 198, 96)
+                                    } else {
+                                        Color::rgb(148, 83, 0)
+                                    },
+                                    "!",
+                                    "Warning",
+                                ),
+                                Some(CalloutKind::Caution) => (plan.palette.code, "!", "Caution"),
+                                Some(CalloutKind::Important) => {
+                                    (plan.palette.math, "◆", "Important")
+                                }
+                                Some(CalloutKind::Note) => (plan.palette.link, "i", "Note"),
+                                None => (plan.palette.text, "", ""),
+                            };
+                            let fill = plan
+                                .palette
+                                .background
+                                .mix(tint, if callout.is_some() { 17 } else { 12 });
+                            let border = if high_contrast {
+                                plan.palette.marker
+                            } else {
+                                plan.palette
+                                    .background
+                                    .mix(tint, if callout.is_some() { 48 } else { 28 })
+                            };
+                            let em = ui_metrics.tmHeight.max(8);
+                            let saved = SaveDC(self.dc);
+                            if saved != 0 {
+                                IntersectClipRect(
+                                    self.dc,
+                                    bounds.left,
+                                    bounds.top,
+                                    bounds.right,
+                                    bounds.bottom,
+                                );
+                                let mut panel = bounds;
+                                if !first {
+                                    panel.top -= em;
+                                }
+                                if !last {
+                                    panel.bottom += em;
+                                }
+                                rounded(self.dc, panel, em, fill, border);
+                                if callout.is_some() {
+                                    rounded(
+                                        self.dc,
+                                        RECT {
+                                            right: panel.left + (em / 5).max(3),
+                                            ..panel
+                                        },
+                                        4,
+                                        tint,
+                                        tint,
+                                    );
+                                }
+                                RestoreDC(self.dc, saved);
+                            } else {
+                                FillRect(self.dc, &bounds, brushes.surface);
+                            }
+                            if *first
+                                && callout.is_some()
+                                && line.x.round() as i32 - bounds.left > em
+                            {
+                                let font = ui.variants[Variant::Bold.index()];
+                                if selected != font {
+                                    SelectObject(self.dc, font);
+                                    selected = font;
+                                }
+                                let cy = (line.y + line.baseline).round() as i32
+                                    - ui_metrics.tmAscent
+                                    + em / 2
+                                    - 1;
+                                let cx = (line.x.round() as i32 + bounds.left + em / 5) / 2;
+                                let r = (em / 2).min((line.x as i32 - bounds.left) / 3);
+                                rounded(
+                                    self.dc,
+                                    RECT {
+                                        left: cx - r,
+                                        top: cy - r,
+                                        right: cx + r,
+                                        bottom: cy + r,
+                                    },
+                                    2 * r,
+                                    tint,
+                                    tint,
+                                );
+                                SetTextColor(self.dc, colorref(plan.palette.background));
+                                draw_text(
+                                    self.dc,
+                                    cx - text_width(self.dc, icon) / 2,
+                                    cy - em / 2 - 1,
+                                    icon,
+                                );
+                                if line.runs.is_empty()
+                                    && line.images.is_empty()
+                                    && line.composition.is_none()
+                                {
+                                    SetTextColor(self.dc, colorref(tint));
+                                    draw_text(
+                                        self.dc,
+                                        line.x.round() as i32 + 2,
+                                        cy - em / 2,
+                                        title,
+                                    );
+                                }
+                            }
+                        }
                         BlockPaint::Panel(rect) => {
-                            FillRect(self.dc, &pixel_rect(*rect), brushes.diagram_node_fill);
+                            FillRect(self.dc, &pixel_rect(*rect), brushes.surface);
                         }
                         BlockPaint::CodeHeader { language, copy } => {
-                            let font = self.font.handle();
+                            let font = ui_font;
                             if selected != font {
                                 SelectObject(self.dc, font);
                                 selected = font;
                             }
-                            let top = (line.y + line.baseline - self.font.ascent_for(Style::PLAIN))
-                                .round() as i32;
+                            let top = (line.y + line.baseline - ui_metrics.tmAscent as f32).round()
+                                as i32;
                             SetTextColor(self.dc, colorref(plan.palette.marker));
                             draw_text(self.dc, line.x.round() as i32, top, language);
                             SetTextColor(self.dc, colorref(plan.palette.link));
@@ -866,8 +1048,14 @@ impl Painter for GdiPainter<'_> {
                         }
                         BlockPaint::Task { rect, checked, .. } => {
                             let bounds = pixel_rect(*rect);
+                            let diameter = ((bounds.right - bounds.left) / 2).max(3);
+                            let (fill, stroke) = if *checked {
+                                (plan.palette.link, plan.palette.link)
+                            } else {
+                                (plan.palette.background, plan.palette.marker)
+                            };
+                            rounded(self.dc, bounds, diameter, fill, stroke);
                             if *checked {
-                                FillRect(self.dc, &bounds, brushes.task_fill);
                                 // A two-segment tick, scaled with the box.
                                 let mut dot = RECT::default();
                                 let size = (bounds.right - bounds.left).max(1);
@@ -878,12 +1066,40 @@ impl Painter for GdiPainter<'_> {
                                     dot.bottom = dot.top + (size / 7).max(2);
                                     FillRect(self.dc, &dot, brushes.background);
                                 }
-                            } else {
-                                frame_rect(self.dc, &bounds, brushes.marker);
                             }
                         }
                         BlockPaint::Rule(rect) => {
                             FillRect(self.dc, &pixel_rect(*rect), brushes.marker);
+                        }
+                    }
+                }
+                // Inline code backgrounds sit below selection and search.
+                if !line
+                    .markers
+                    .iter()
+                    .any(|m| matches!(m, BlockPaint::Card { callout: None, .. }))
+                {
+                    for run in &line.runs {
+                        if matches!(
+                            run.style,
+                            Style::Text {
+                                code: true,
+                                marker: false,
+                                ..
+                            }
+                        ) {
+                            let em = self.font.inner.font_size * self.font.inner.dpi as f32 / 96.0
+                                * run.shape.scale();
+                            let bounds = RECT {
+                                left: run.x.round() as i32 - 1,
+                                right: (run.x + run.width).round() as i32 + 1,
+                                top: (line.y + line.baseline - em).max(line.y).round() as i32,
+                                bottom: (line.y + line.baseline + em * 0.28)
+                                    .min(line.y + line.height)
+                                    .round() as i32,
+                            };
+                            let tint = plan.palette.background.mix(plan.palette.text, 15);
+                            rounded(self.dc, bounds, (em * 0.38) as i32, tint, tint);
                         }
                     }
                 }
@@ -1046,7 +1262,7 @@ impl Painter for GdiPainter<'_> {
                     bottom: (strip.y + strip.height).ceil() as i32,
                 };
                 FillRect(self.dc, &rect, brushes.find_bar);
-                SelectObject(self.dc, self.font.handle());
+                SelectObject(self.dc, ui_font);
                 SetTextColor(self.dc, colorref(plan.palette.text));
                 let rows = if strip.replace_visible { 2.0 } else { 1.0 };
                 let row_height = ((strip.height - 8.0) / rows).max(1.0);
@@ -1132,14 +1348,14 @@ impl Painter for GdiPainter<'_> {
                     right: rect.right,
                     bottom: rect.top + 1,
                 };
-                FillRect(self.dc, &edge, brushes.marker);
+                FillRect(self.dc, &edge, brushes.border);
                 let clipped = SaveDC(self.dc);
                 if clipped != 0 {
                     IntersectClipRect(self.dc, rect.left, rect.top, rect.right, rect.bottom);
                 }
-                SelectObject(self.dc, self.font.handle());
+                SelectObject(self.dc, ui_font);
                 SetTextColor(self.dc, colorref(plan.palette.text));
-                let y = rect.top + 2;
+                let y = rect.top + ((rect.bottom - rect.top - ui_metrics.tmHeight) / 2).max(0);
                 let left = rect.left + 8;
                 let right = rect.right - 8;
                 let row = (right - left).max(0);
@@ -1184,15 +1400,20 @@ impl Painter for GdiPainter<'_> {
                     right: panel_rect.right() as i32,
                     bottom: panel_rect.bottom() as i32,
                 };
-                FillRect(self.dc, &panel, brushes.find_bar);
-                frame_rect(self.dc, &panel, brushes.marker);
+                rounded(
+                    self.dc,
+                    panel,
+                    14,
+                    plan.palette.find_bar,
+                    plan.palette.background.mix(plan.palette.text, 80),
+                );
                 // The plan elides with its metrics; this clip is the
                 // pixel-exact guarantee that nothing leaves the panel.
                 let clipped = SaveDC(self.dc);
                 if clipped != 0 {
                     IntersectClipRect(self.dc, panel.left, panel.top, panel.right, panel.bottom);
                 }
-                SelectObject(self.dc, self.font.handle());
+                SelectObject(self.dc, ui_font);
                 SetTextColor(self.dc, colorref(plan.palette.text));
                 let left = panel.left + OVERLAY_TEXT_MARGIN as i32;
                 let right = panel.right - OVERLAY_TEXT_MARGIN as i32;
@@ -1248,8 +1469,13 @@ impl Painter for GdiPainter<'_> {
                     right: (sheet.rect.x + sheet.rect.width).round() as i32,
                     bottom: (sheet.rect.y + sheet.rect.height).round() as i32,
                 };
-                FillRect(self.dc, &panel, brushes.find_bar);
-                frame_rect(self.dc, &panel, brushes.marker);
+                rounded(
+                    self.dc,
+                    panel,
+                    14,
+                    plan.palette.find_bar,
+                    plan.palette.background.mix(plan.palette.text, 80),
+                );
                 // Whatever the font actually measures, sheet text never
                 // leaves the panel: the plan elides with its metrics, this
                 // clip is the pixel-exact guarantee behind it.
@@ -1257,7 +1483,7 @@ impl Painter for GdiPainter<'_> {
                 if clipped != 0 {
                     IntersectClipRect(self.dc, panel.left, panel.top, panel.right, panel.bottom);
                 }
-                SelectObject(self.dc, self.font.handle());
+                SelectObject(self.dc, ui_font);
                 SetTextColor(self.dc, colorref(plan.palette.text));
                 let left = panel.left + 8;
                 let right = panel.right - 8;
@@ -1504,37 +1730,28 @@ fn pixel_rect(rect: kern_view::Rect) -> RECT {
     }
 }
 
-/// Draw a one-pixel frame just inside `rect` with `brush`.
-fn frame_rect(dc: HDC, rect: &RECT, brush: HBRUSH) {
-    for edge in [
-        RECT {
-            left: rect.left,
-            top: rect.top,
-            right: rect.right,
-            bottom: rect.top + 1,
-        },
-        RECT {
-            left: rect.left,
-            top: rect.bottom - 1,
-            right: rect.right,
-            bottom: rect.bottom,
-        },
-        RECT {
-            left: rect.left,
-            top: rect.top + 1,
-            right: rect.left + 1,
-            bottom: rect.bottom - 1,
-        },
-        RECT {
-            left: rect.right - 1,
-            top: rect.top + 1,
-            right: rect.right,
-            bottom: rect.bottom - 1,
-        },
-    ] {
-        // SAFETY: `dc` is the painter's live device context and `brush` is
-        // owned by the painter's brushes for the call.
-        unsafe { FillRect(dc, &edge, brush) };
+/// Stock brushes and pens keep rounded controls allocation-free. Restore
+/// both objects and DC colors before giving control back to the text sink.
+fn rounded(dc: HDC, rect: RECT, diameter: i32, fill: Color, stroke: Color) {
+    // SAFETY: the caller supplies the live paint DC. Stock objects are borrowed.
+    unsafe {
+        let old_brush = SelectObject(dc, GetStockObject(DC_BRUSH));
+        let old_pen = SelectObject(dc, GetStockObject(DC_PEN));
+        let old_fill = SetDCBrushColor(dc, colorref(fill));
+        let old_line = SetDCPenColor(dc, colorref(stroke));
+        RoundRect(
+            dc,
+            rect.left,
+            rect.top,
+            rect.right,
+            rect.bottom,
+            diameter,
+            diameter,
+        );
+        SetDCPenColor(dc, old_line);
+        SetDCBrushColor(dc, old_fill);
+        SelectObject(dc, old_pen);
+        SelectObject(dc, old_brush);
     }
 }
 

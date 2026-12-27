@@ -1,5 +1,9 @@
 # Event log
 
+## [2026-12-27] windows | Native reading surface and table editing
+
+- [Windows implementation](windows-rewrite.md) records fitted table geometry, native callout projection, syntax colors and shared DirectWrite and GDI paint. The [typing tests](../windows/crates/kern-shell/tests/rendered_editing.rs) now exercise redo of a backward selection.
+
 ## [2026-12-27] windows | Rendered editing as the default
 
 - [Product intent](product-intent.md) and [editing behavior](windows-rewrite.md) now distinguish rendered, hybrid and literal editing. A [generated cross-mode program](../windows/crates/kern-shell/tests/randomized.rs) found a restored redo caret inside a collapsed image. Both history directions now recheck endpoints.

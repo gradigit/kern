@@ -2,7 +2,7 @@
 # Regenerate: cd windows && KERN_REGENERATE_GOLDEN=1 cargo test -p kern-shell --test paint_plan_golden -- --ignored regenerate_paint_plan_golden
 == scenario showcase
 plan width=480 height=376
-palette #ffffff #1e1e1e #6b6b6b #0066cc #008080 #785aa0 #7b2d8e #000000 #3399ff #ffee8c #ffaa3c #f2f2f2 #1e1e1e #eef3f9 #3f6693 #1c2b3a #55636f #404a54
+palette #fcfbf8 #232528 #5e646f #0066cc #aa2f3d #006761 #7b2d8e #000000 #b7dbff #ffee8c #ffaa3c #f4f3f0 #1e1e1e #eef3f9 #3f6693 #1c2b3a #55636f #404a54
 find none
 status x=0 y=376 width=480 height=24
  item label=file value="Untitled"
@@ -73,7 +73,7 @@ line 18 x=0 y=356 height=20 baseline=15 caret_visible=true caret=0,356,1,20
  run x=0 width=160 style=text shape=bold text="Rich Markdown blocks"
 == scenario find
 plan width=480 height=188
-palette #ffffff #1e1e1e #6b6b6b #0066cc #008080 #785aa0 #7b2d8e #000000 #3399ff #ffee8c #ffaa3c #f2f2f2 #1e1e1e #eef3f9 #3f6693 #1c2b3a #55636f #404a54
+palette #fcfbf8 #232528 #5e646f #0066cc #aa2f3d #006761 #7b2d8e #000000 #b7dbff #ffee8c #ffaa3c #f4f3f0 #1e1e1e #eef3f9 #3f6693 #1c2b3a #55636f #404a54
 find y=188 height=28 query="Kern" replace="" replace_visible=false field=Some(Query) match_count=6 truncated=false active=None status=None
 status x=0 y=216 width=480 height=24
  item label=file value="Untitled"
@@ -117,7 +117,7 @@ line 9 x=0 y=180 height=20 baseline=15 caret_visible=false caret=none
  run x=432 width=48 style=text shape=regular text=", and "
 == scenario column
 plan width=480 height=348
-palette #ffffff #1e1e1e #6b6b6b #0066cc #008080 #785aa0 #7b2d8e #000000 #3399ff #ffee8c #ffaa3c #f2f2f2 #1e1e1e #eef3f9 #3f6693 #1c2b3a #55636f #404a54
+palette #fcfbf8 #232528 #5e646f #0066cc #aa2f3d #006761 #7b2d8e #000000 #b7dbff #ffee8c #ffaa3c #f4f3f0 #1e1e1e #eef3f9 #3f6693 #1c2b3a #55636f #404a54
 find y=348 height=28 query="Kern" replace="" replace_visible=false field=None match_count=6 truncated=false active=None status=None
 status x=0 y=376 width=480 height=24
  item label=file value="Untitled"
@@ -176,7 +176,7 @@ line 24 x=90 y=340 height=20 baseline=15 caret_visible=false caret=none
  run x=90 width=160 style=text shape=bold text="Rich Markdown blocks"
 == scenario column_margin_click
 plan width=480 height=376
-palette #ffffff #1e1e1e #6b6b6b #0066cc #008080 #785aa0 #7b2d8e #000000 #3399ff #ffee8c #ffaa3c #f2f2f2 #1e1e1e #eef3f9 #3f6693 #1c2b3a #55636f #404a54
+palette #fcfbf8 #232528 #5e646f #0066cc #aa2f3d #006761 #7b2d8e #000000 #b7dbff #ffee8c #ffaa3c #f4f3f0 #1e1e1e #eef3f9 #3f6693 #1c2b3a #55636f #404a54
 find none
 status x=0 y=376 width=480 height=24
  item label=file value="Untitled"

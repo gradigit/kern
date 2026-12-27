@@ -114,7 +114,19 @@ Click a rendered task box to toggle it. Kern recognizes standalone tasks
 start with `[] Pack`. The first check expands the shortcut to `[x] Pack`.
 In hybrid mode the checkbox reappears as you leave the line.
 
-Use **Copy** in a top-level fenced code block's header to copy only its body.
+Start a quote with `> [!NOTE] Title` for a callout. Tip, Success, Warning,
+Caution and Important work too. Follow it with another quoted line for the
+body. Source view preserves the original tag, any `+` or `-` suffix and the
+title, including custom capitalization.
+
+A simple table that fits the window appears as a grid. In rendered view
+use Tab and Shift+Tab to select the next and previous cells in a top-level
+grid. Enter adds a row below the current one. Tab in the final cell adds a
+row at the end. Switch to source view to edit column delimiters directly.
+
+Add a language name to a fenced block for syntax colors. Supported tags
+include Rust, Swift, Python, JavaScript, TypeScript, C++, SQL, JSON, YAML,
+HTML and PowerShell. Use **Copy** in a top-level block's header to copy only its body.
 To edit the fence itself, reveal the Markdown or switch to source view.
 
 ## Find and replace

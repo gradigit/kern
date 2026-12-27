@@ -111,7 +111,7 @@ use crate::cache::InlineCache;
 use crate::inline::{parse_inline_tree_with, InlineKind, InlineNode, InlineParse, LinkTarget};
 
 mod tasks;
-pub use tasks::{apply_document_tasks, document_task_prefix};
+pub use tasks::{apply_document_extensions, document_task_prefix, CalloutKind};
 
 /// Bit set of inline styles that apply to one text piece.
 ///
@@ -247,6 +247,8 @@ pub enum BlockMarkerRole {
     SetextUnderline,
     /// `>` and the space after it, on one block-quote line.
     QuoteMarker,
+    /// A recognized alert tag at the start of a quoted paragraph.
+    Callout(CalloutKind),
     /// A list bullet or ordered number and the spaces after it.
     ListMarker,
     /// `[ ]` / `[x]` of a task list item, with its checked state.

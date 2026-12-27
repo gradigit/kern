@@ -32,6 +32,17 @@ impl Color {
         Self { r, g, b }
     }
 
+    /// Linear interpolation of the sRGB channels for tinted UI surfaces.
+    pub fn mix(self, other: Self, amount: u8) -> Self {
+        let a = u16::from(amount);
+        let blend = |x, y| ((u16::from(x) * (255 - a) + u16::from(y) * a + 127) / 255) as u8;
+        Self::rgb(
+            blend(self.r, other.r),
+            blend(self.g, other.g),
+            blend(self.b, other.b),
+        )
+    }
+
     /// Opaque white.
     pub const WHITE: Self = Self::rgb(255, 255, 255);
     /// Opaque black.
@@ -74,6 +85,8 @@ impl Color {
 /// fonts, a test compares it directly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Style {
+    /// Color of a token in a fenced code listing. Glyph shaping stays monospaced.
+    Syntax(Role),
     /// Visible text with the Markdown styles that apply to it.
     Text {
         /// `*em*`.
@@ -149,6 +162,7 @@ impl Style {
             Style::Widget => Role::Widget,
             Style::Composition => Role::Composition,
             Style::Math { .. } => Role::Math,
+            Style::Syntax(role) => role,
             Style::DiagramLabel { edge: true } => Role::DiagramEdgeText,
             Style::DiagramLabel { edge: false } => Role::DiagramNodeText,
             Style::Text { marker: true, .. } => Role::Marker,
@@ -305,14 +319,36 @@ pub enum BlockPaint {
         /// Current checked state.
         checked: bool,
     },
-    /// A shaded background behind a code block or table header.
+    /// A shaded background behind a table header in syntax reveal mode.
     Panel(Rect),
+    /// One horizontal slice of a continuous code or callout panel.
+    Card {
+        /// Visible band. A retained repaint clips to this row.
+        rect: Rect,
+        /// A callout has an accent and an icon. Otherwise this is code.
+        callout: Option<kern_core::CalloutKind>,
+        /// Round the top of the panel.
+        first: bool,
+        /// Round the bottom of the panel.
+        last: bool,
+    },
     /// Language label and the hit area for copying a fenced code block.
     CodeHeader {
         /// Short language name taken from the opening fence.
         language: String,
         /// Bounds of the Copy action.
         copy: Rect,
+    },
+    /// An editable row of a fitted table, including the short delimiter row.
+    TableRow {
+        /// Outside edges of the row.
+        rect: Rect,
+        /// Inner vertical rules relative to the line's text origin.
+        dividers: std::rc::Rc<[f32]>,
+        /// Shade the header separately.
+        header: bool,
+        /// The Markdown alignment row leaves a small gap under the header.
+        divider: bool,
     },
     /// A quote bar or thematic rule.
     Rule(Rect),
@@ -824,7 +860,7 @@ mod tests {
                 .map(|(_, name)| *name)
                 .collect(),
                 Style::Widget | Style::Composition | Style::Math { .. } => Vec::new(),
-                Style::DiagramLabel { .. } => Vec::new(),
+                Style::DiagramLabel { .. } | Style::Syntax(_) => Vec::new(),
             };
             assert_eq!(set, [style], "bit {style}");
         }

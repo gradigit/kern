@@ -20,6 +20,7 @@ use crate::history::{AppliedEdit, EditRecord, GroupKind, History};
 use crate::paragraphs::EmptyRows;
 
 mod rendered;
+mod table;
 mod typing;
 
 /// The editor state machine: one document, one layout, one caret and
@@ -1056,7 +1057,8 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         }
         // Preserve legal undo positions verbatim. Normalizing an anchor
         // again at hidden syntax can drift it (F-AR-002).
-        let restoring = matches!(command, Command::Undo | Command::Redo);
+        let restoring = matches!(command, Command::Undo);
+        let redoing = matches!(command, Command::Redo);
         let edit = matches!(
             command,
             Command::Insert(_)
@@ -1227,6 +1229,11 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 self.selection = self.selection_with_atomic_anchor(self.selection);
             }
         } else if outcome.needs_repaint() {
+            // Redo records the post-edit state before the normal selection
+            // pass. Re-run that pass, including its direction affinity.
+            if redoing && self.rendered() {
+                self.normalize_after_toggle();
+            }
             self.settle_selection();
         }
         if follow && self.follow_caret() {
@@ -1601,7 +1608,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             kern_core::decorate_block(&self.index, block, reveal)
         };
         if self.metrics().document_layout() {
-            kern_core::decoration::apply_document_tasks(
+            kern_core::decoration::apply_document_extensions(
                 &self.index.blocks()[block],
                 &source,
                 block_range.start,
@@ -2821,6 +2828,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             return;
         }
         let range = self.deletion_range(false);
+        if self.skip_grid_rule(&range, false, outcome) {
+            return;
+        }
         self.replace_visible(range, "", GroupKind::Backspace, outcome);
     }
 
@@ -2832,6 +2842,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             return;
         }
         let range = self.deletion_range(true);
+        if self.skip_grid_rule(&range, true, outcome) {
+            return;
+        }
         if range.is_empty() {
             return;
         }
@@ -2862,6 +2875,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// Split at the caret: a blank line between paragraphs, a plain break in
     /// code.
     fn enter(&mut self, outcome: &mut EditOutcome) {
+        if self.table_key(false, true, outcome) {
+            return;
+        }
         let mut range = self.selection.range();
         if self.rendered() && range.is_empty() {
             let at = self.after_prefix(range.start);
@@ -2969,6 +2985,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
 
     /// Change indentation for every selected source line as one undo step.
     fn indent(&mut self, remove: bool, outcome: &mut EditOutcome) {
+        if self.table_key(remove, false, outcome) {
+            return;
+        }
         if let Some((range, text, after)) = crate::line_edit::indentation(
             self.index.text_buffer(),
             self.selection,

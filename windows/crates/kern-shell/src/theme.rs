@@ -154,21 +154,20 @@ pub struct Palette {
 }
 
 impl Palette {
-    /// The light palette: dark text on white.
+    /// The light palette uses a warm paper background.
     pub const LIGHT: Self = Self {
-        background: Color::rgb(255, 255, 255),
-        text: Color::rgb(30, 30, 30),
-        // Dimmer than the old #8c8c8c, which was only 3.36:1 on white.
-        marker: Color::rgb(0x6b, 0x6b, 0x6b),
+        background: Color::rgb(252, 251, 248),
+        text: Color::rgb(35, 37, 40),
+        marker: Color::rgb(94, 100, 111),
         link: Color::rgb(0, 102, 204),
-        code: Color::rgb(0, 128, 128),
-        widget: Color::rgb(120, 90, 160),
+        code: Color::rgb(170, 47, 61),
+        widget: Color::rgb(0, 103, 97),
         math: Color::rgb(0x7b, 0x2d, 0x8e),
         caret: Color::BLACK,
-        selection: Color::rgb(0x33, 0x99, 0xFF),
+        selection: Color::rgb(183, 219, 255),
         find_hit: Color::rgb(255, 238, 140),
         find_active: Color::rgb(255, 170, 60),
-        find_bar: Color::rgb(242, 242, 242),
+        find_bar: Color::rgb(244, 243, 240),
         composition: Color::rgb(30, 30, 30),
         diagram_node_fill: Color::rgb(0xee, 0xf3, 0xf9),
         diagram_node_border: Color::rgb(0x3f, 0x66, 0x93),
@@ -184,8 +183,8 @@ impl Palette {
         // Lighter than the old #808080 (4.22:1 on the background).
         marker: Color::rgb(0x9a, 0x9a, 0x9a),
         link: Color::rgb(86, 156, 214),
-        code: Color::rgb(78, 201, 176),
-        widget: Color::rgb(197, 134, 192),
+        code: Color::rgb(255, 157, 147),
+        widget: Color::rgb(106, 208, 188),
         math: Color::rgb(0xd9, 0xa6, 0xe0),
         caret: Color::rgb(255, 255, 255),
         selection: Color::rgb(38, 79, 120),

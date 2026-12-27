@@ -1,4 +1,4 @@
-//! Kern's task syntax is a presentation option. Strict parsing and decoration
+//! Task boxes and callouts are native presentation options. Strict parsing and decoration
 //! stay independent of the editor and its source-preserving extensions.
 use super::{
     atx_heading, container_prefix_claims, skip_spaces, task_box_range, BlockKind, BlockMarkerRole,
@@ -35,16 +35,66 @@ pub fn document_task_prefix(content: &str, block: &Block) -> Option<(Range<usize
     task_box_range(content, pos)
 }
 
-struct Task {
-    marker: Range<usize>,
-    end: usize,
-    checked: bool,
+/// Kern callout types. The aliases and optional fold suffix match
+/// KernCalloutKind and parseCalloutMarker in the macOS editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CalloutKind {
+    /// Note or info.
+    Note,
+    /// Tip or hint.
+    Tip,
+    /// Success, done or check.
+    Success,
+    /// Warning, warn or attention.
+    Warning,
+    /// Caution, danger or error.
+    Caution,
+    /// Important.
+    Important,
 }
 
-/// Project task syntax over a block's already tiled, absolute decoration.
-/// The active line keeps its editable source. Checked tasks style only the
-/// rest of that source line, including all its soft-wrapped fragments.
-pub fn apply_document_tasks(
+fn callout(line: &str, block: &Block) -> Option<(Range<usize>, CalloutKind)> {
+    if block.leaf != BlockKind::Paragraph
+        || !matches!(block.container_path(), [c] if c.kind==crate::ContainerKind::BlockQuote)
+    {
+        return None;
+    }
+    let quote = line.trim_start_matches(' ').strip_prefix('>')?;
+    let body = quote.trim_start_matches([' ', '\t']);
+    let label = body.strip_prefix("[!")?;
+    let end = label.find(']')?;
+    let name = label[..end].trim();
+    if name.len() > 9 {
+        return None;
+    }
+    let kind = match name.to_ascii_lowercase().as_str() {
+        "note" | "info" => CalloutKind::Note,
+        "tip" | "hint" => CalloutKind::Tip,
+        "success" | "done" | "check" => CalloutKind::Success,
+        "warning" | "warn" | "attention" => CalloutKind::Warning,
+        "caution" | "danger" | "error" => CalloutKind::Caution,
+        "important" => CalloutKind::Important,
+        _ => return None,
+    };
+    let rest = &label[end + 1..];
+    let title = rest
+        .strip_prefix(['+', '-'])
+        .unwrap_or(rest)
+        .trim_start_matches([' ', '\t']);
+    let start = line.len() - body.len();
+    Some((start..line.len() - title.len(), kind))
+}
+
+struct Prefix {
+    marker: Range<usize>,
+    end: usize,
+    role: BlockMarkerRole,
+}
+
+/// Project native task and callout syntax over an already tiled, absolute
+/// decoration. A revealed source line retains its editable markers. The
+/// title and checked styling span every soft wrap of the first source line.
+pub fn apply_document_extensions(
     block: &Block,
     source: &str,
     start: usize,
@@ -56,7 +106,7 @@ pub fn apply_document_tasks(
     {
         return;
     }
-    let mut tasks = Vec::new();
+    let mut prefixes = Vec::new();
     let mut next = start;
     let mut entry = 0;
     for raw in source.split_inclusive('\n') {
@@ -67,7 +117,11 @@ pub fn apply_document_tasks(
         if reveal.caret.is_some_and(|at| (base..=end).contains(&at)) || !line.contains('[') {
             continue;
         }
-        let Some((span, checked)) = document_task_prefix(line, block) else {
+        let (span, role) = if let Some((span, checked)) = document_task_prefix(line, block) {
+            (span, BlockMarkerRole::TaskBox { checked })
+        } else if let Some((span, kind)) = (base == start).then(|| callout(line, block)).flatten() {
+            (span, BlockMarkerRole::Callout(kind))
+        } else {
             continue;
         };
         let marker = base + span.start..base + span.end;
@@ -85,51 +139,45 @@ pub fn apply_document_tasks(
             _ => false,
         };
         if eligible && owner.range.end >= marker.end {
-            tasks.push(Task {
-                marker,
-                end,
-                checked,
-            });
+            prefixes.push(Prefix { marker, end, role });
         }
     }
-    if tasks.is_empty() {
+    if prefixes.is_empty() {
         return;
     }
 
     // Sweep once, keeping widgets and inline syntax intact. Splicing in each
     // marker separately would become quadratic on a long standalone list.
-    let mut out = Vec::with_capacity(pieces.len() + tasks.len() * 2);
-    let mut remaining = tasks.as_slice();
+    let mut out = Vec::with_capacity(pieces.len() + prefixes.len() * 2);
+    let mut remaining = prefixes.as_slice();
     for mut piece in pieces.drain(..) {
         while piece.range.start < piece.range.end {
-            let Some(task) = remaining.first() else { break };
-            let pos = piece.range.start;
-            if pos >= task.end {
-                remaining = &remaining[1..];
-            } else if piece.range.end <= task.marker.start {
+            let Some(prefix) = remaining.first() else {
                 break;
-            } else if pos < task.marker.start {
+            };
+            let pos = piece.range.start;
+            if pos >= prefix.end {
+                remaining = &remaining[1..];
+            } else if piece.range.end <= prefix.marker.start {
+                break;
+            } else if pos < prefix.marker.start {
                 out.push(DecorationPiece {
-                    range: pos..task.marker.start,
+                    range: pos..prefix.marker.start,
                     kind: piece.kind.clone(),
                 });
-                piece.range.start = task.marker.start;
-            } else if pos == task.marker.start {
+                piece.range.start = prefix.marker.start;
+            } else if pos == prefix.marker.start {
                 out.push(DecorationPiece {
-                    range: task.marker.clone(),
-                    kind: PieceKind::HiddenBlock {
-                        role: BlockMarkerRole::TaskBox {
-                            checked: task.checked,
-                        },
-                    },
+                    range: prefix.marker.clone(),
+                    kind: PieceKind::HiddenBlock { role: prefix.role },
                 });
-                piece.range.start = task.marker.end;
+                piece.range.start = prefix.marker.end;
             } else if let PieceKind::Text { styles } = piece.kind {
-                let stop = task.end.min(piece.range.end);
-                let styles = if task.checked {
-                    styles | StyleSet::STRIKETHROUGH
-                } else {
-                    styles
+                let stop = prefix.end.min(piece.range.end);
+                let styles = match prefix.role {
+                    BlockMarkerRole::TaskBox { checked: true } => styles | StyleSet::STRIKETHROUGH,
+                    BlockMarkerRole::Callout(_) => styles | StyleSet::STRONG,
+                    _ => styles,
                 };
                 out.push(DecorationPiece {
                     range: pos..stop,

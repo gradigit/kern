@@ -1501,6 +1501,7 @@ fn role_name(role: BlockMarkerRole) -> &'static str {
         BlockMarkerRole::TableDelimiter => "table_delimiter",
         BlockMarkerRole::CodeFence => "code_fence",
         BlockMarkerRole::Definition => "definition",
+        BlockMarkerRole::Callout(_) => panic!("strict decoration projected a callout"),
         BlockMarkerRole::ThematicBreak => "thematic_break",
     }
 }

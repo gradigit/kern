@@ -1,7 +1,7 @@
 # GUI regression gate. Targets only the window this script creates.
 # No foreground keystrokes, user settings, or system clipboard are needed.
 [CmdletBinding()]
-param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct)
+param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct, [switch]$CheckRich)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (!$Executable) { $Executable = Join-Path $root 'target\release\kern-shell.exe' }
@@ -53,7 +53,7 @@ function Save-Frame([string]$name) {
     } finally { $graphics.Dispose(); $bitmap.Dispose() }
 }
 function Invoke-CheckedTask([string]$frame = 'document') {
-    # Locate the filled checkbox by its solid blue top and left edges.
+    # Find two solid perpendicular strokes inside the rounded blue box.
     # This checks actual pixels and does not assume a font or monitor DPI.
     $r = New-Object KernUi+Rect
     if (![KernUi]::GetWindowRect($window,[ref]$r)) { throw 'Window lost' }
@@ -280,6 +280,28 @@ try {
         Enter-Text ' plain'
         Invoke-MenuItem 103
         Assert-Document '**two words** plain'
+        Invoke-MenuItem 207
+    }
+    if ($CheckRich) {
+        # Type a complete table in source view. Tab through the fitted last
+        # cell to create a row, edit the blank first cell and undo both.
+        Invoke-MenuItem 501
+        Invoke-MenuItem 207
+        $table = '| A | B |' + $nl + '| --- | --- |' + $nl + '| one | two |'
+        foreach ($row in $table.Split([char]10)) {
+            if ($row.StartsWith('| ---') -or $row.StartsWith('| one')) { [KernUi]::Send($window,0x100,13) }
+            Enter-Text ($row.TrimEnd([char]13))
+        }
+        Invoke-MenuItem 501
+        [KernUi]::Send($window,0x100,9)
+        Enter-Text 'three'
+        Invoke-MenuItem 103
+        Assert-Document ($table + $nl + '| three |  |')
+        Save-Frame 'grid'
+        Invoke-MenuItem 201
+        Invoke-MenuItem 201
+        Invoke-MenuItem 103
+        Assert-Document $table
         Invoke-MenuItem 207
     }
     Enter-Text '- [x] first'

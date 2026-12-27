@@ -34,6 +34,7 @@ pub mod paint;
 pub mod panic_hook;
 pub mod settings_sheet;
 pub mod status;
+mod syntax;
 #[cfg(test)]
 #[path = "../tests/common/dirs.rs"]
 mod test_dirs;

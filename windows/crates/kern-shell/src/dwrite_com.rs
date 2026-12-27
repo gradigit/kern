@@ -10,9 +10,10 @@
 //! the numbers DirectWrite itself would draw with.
 //!
 //! [`DwriteTextSink`] is the painter half: inside the GDI painter it draws one
-//! line's text through an `IDWriteBitmapRenderTarget`, whose memory DC is a
-//! copy of the frame's line band (text is blended against the real
-//! background), and copies the band back. Every run keeps the x the layout
+//! line's text through an `IDWriteBitmapRenderTarget`. The editor paints
+//! the entire GDI frame in its memory DC and presents once. A caller using
+//! a separate surface can still paint by copying one line band at a time.
+//! Every run keeps the x the layout
 //! measured it at, so the caret and selection geometry stay the layout's.
 //!
 //! Fallback policy: [`platform_metrics`] tries DirectWrite first and, on any
@@ -765,6 +766,7 @@ pub fn report_backend(metrics: &FallbackMetrics) {
 /// across paints and recreated only when the size changes.
 pub struct DwriteTarget {
     target: IDWriteBitmapRenderTarget,
+    renderers: RefCell<Vec<(Color, IDWriteTextRenderer)>>,
     width: i32,
     height: i32,
 }
@@ -796,11 +798,27 @@ fn ensure_target<'a>(
         unsafe { target.SetPixelsPerDip(1.0).ok()? };
         *slot = Some(DwriteTarget {
             target,
+            renderers: RefCell::new(Vec::new()),
             width,
             height,
         });
     }
     slot.as_ref()
+}
+
+/// The memory DC belongs to the target. Keep the target alive and at the
+/// requested size until the last blit. Never delete or replace its bitmap.
+pub(crate) fn frame_dc(
+    slot: &mut Option<DwriteTarget>,
+    text: &DirectWriteMetrics,
+    dc: SysHdc,
+    width: i32,
+    height: i32,
+) -> Option<SysHdc> {
+    let target = ensure_target(slot, text, HDC(dc), width, height)?;
+    // SAFETY: the target is live in the host throughout the frame.
+    let memory = unsafe { target.target.GetMemoryDC() };
+    (!memory.0.is_null()).then_some(memory.0)
 }
 
 /// One piece of a paint run: text, or a tab whose advance depends on the pen.
@@ -863,16 +881,27 @@ fn draw_piece(
     let (baseline, advance) = layout.baseline_and_advance()?;
     let origin_y = crate::paint::baseline_top(draw.cell_top, draw.line_baseline, baseline);
     let color: Color = palette.style_color(draw.style);
-    let renderer: IDWriteTextRenderer = BitmapRenderer {
-        target: target.target.clone(),
-        rendering_params: text.rendering_params().clone(),
-        color: COLORREF(colorref(color)),
-        pixels_per_dip: 1.0,
-    }
-    .into();
+    let mut renderers = target.renderers.borrow_mut();
+    let renderer = match renderers.iter().position(|(c, _)| *c == color) {
+        Some(i) => &renderers[i].1,
+        None => {
+            if renderers.len() >= 32 {
+                renderers.clear();
+            }
+            let renderer: IDWriteTextRenderer = BitmapRenderer {
+                target: target.target.clone(),
+                rendering_params: text.rendering_params().clone(),
+                color: COLORREF(colorref(color)),
+                pixels_per_dip: 1.0,
+            }
+            .into();
+            renderers.push((color, renderer));
+            &renderers.last()?.1
+        }
+    };
     // SAFETY: the renderer owns its target and parameters for the call; the
     // layout and renderer are live.
-    unsafe { layout.raw.Draw(None, &renderer, draw.x, origin_y) }.ok()?;
+    unsafe { layout.raw.Draw(None, renderer, draw.x, origin_y) }.ok()?;
     Some(advance)
 }
 
@@ -885,6 +914,7 @@ pub struct DwriteTextSink<'a> {
     /// tabs with.
     tabs: TabbedMetrics<DirectWriteMetrics>,
     target: &'a mut Option<DwriteTarget>,
+    pub(crate) failed: bool,
     width: i32,
     height: i32,
 }
@@ -903,6 +933,7 @@ impl<'a> DwriteTextSink<'a> {
             text,
             tabs: TabbedMetrics::new(text.clone(), tab_width),
             target,
+            failed: false,
             width,
             height,
         }
@@ -938,18 +969,20 @@ impl LineTextSink for DwriteTextSink<'_> {
         unsafe {
             let memory = target.target.GetMemoryDC();
             let height = bottom - top;
-            if BitBlt(
-                memory,
-                0,
-                top,
-                self.width,
-                height,
-                Some(hdc),
-                0,
-                top,
-                SRCCOPY,
-            )
-            .is_err()
+            let direct = memory == hdc;
+            if !direct
+                && BitBlt(
+                    memory,
+                    0,
+                    top,
+                    self.width,
+                    height,
+                    Some(hdc),
+                    0,
+                    top,
+                    SRCCOPY,
+                )
+                .is_err()
             {
                 return false;
             }
@@ -1005,6 +1038,12 @@ impl LineTextSink for DwriteTextSink<'_> {
                         }
                     }
                 }
+            }
+            if direct {
+                // If a layout failed partway through a direct frame the
+                // host will repaint the complete surface with the GDI fallback.
+                self.failed |= !drawn;
+                return drawn;
             }
             // Only copy back a fully drawn band: a partial one is discarded
             // and the GDI painter draws the whole line instead.

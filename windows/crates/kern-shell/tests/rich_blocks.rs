@@ -1,0 +1,325 @@
+//! The native reading surface. Keep rendered glyphs, caret positions and
+//! saved Markdown in agreement through navigation, reflow, edits and undo.
+use kern_shell::{App, BlockPaint, Event, Role, Style, TabbedMetrics};
+use kern_view::{Caret, Command, Key, KeyEvent, MockMetrics, Modifiers};
+
+type Editor = App<TabbedMetrics<MockMetrics>>;
+
+fn editor(text: &str) -> Editor {
+    App::from_text(
+        TabbedMetrics::new(MockMetrics::monospace(), 4).with_document_layout(),
+        text,
+        720.,
+        800.,
+    )
+}
+fn place(app: &mut Editor, at: usize) {
+    app.state_mut()
+        .set_selection_ends(Caret::before(at), Caret::before(at));
+}
+fn key(app: &mut Editor, key: Key, shift: bool) {
+    let mut event = KeyEvent::new(key);
+    if shift {
+        event = event.with(Modifiers::SHIFT);
+    }
+    app.handle(Event::Key(event));
+    app.state().assert_invariants();
+}
+fn visible(app: &Editor) -> String {
+    app.paint_plan()
+        .lines
+        .iter()
+        .flat_map(|l| l.runs.iter().map(|r| r.text.as_str()))
+        .collect()
+}
+
+#[test]
+fn fenced_tokens_color_visible_bytes_without_changing_metrics_or_source() {
+    let code = "let answer = 42; // 한글";
+    for (tag, rich) in [
+        ("rust", true),
+        ("rs", true),
+        ("Rust linenos", true),
+        ("unknown", false),
+        ("", false),
+    ] {
+        let source = format!("before\n\n```{tag}\n{code}\n```\n");
+        let app = editor(&source);
+        let plan = app.paint_plan();
+        let line = plan
+            .lines
+            .iter()
+            .find(|l| l.runs.iter().any(|r| r.text.contains("answer")))
+            .unwrap();
+        assert_eq!(
+            line.runs
+                .iter()
+                .map(|r| r.text.as_str())
+                .collect::<String>(),
+            code
+        );
+        for (token, role) in [
+            ("let", Role::Link),
+            ("42", Role::Math),
+            ("// 한글", Role::Marker),
+        ] {
+            assert_eq!(
+                line.runs
+                    .iter()
+                    .any(|r| r.text == token && r.style == Style::Syntax(role)),
+                rich,
+                "{tag}: {token:?} {line:?}"
+            );
+        }
+        let mut at = source.find(code).unwrap();
+        for run in &line.runs {
+            assert!(run.shape.monospace);
+            assert_eq!(run.x, app.state().layout().caret_rect(at).unwrap().x);
+            at += run.text.len();
+        }
+        assert_eq!(source, app.text());
+    }
+}
+
+#[test]
+fn table_grid_shares_rules_and_retains_literal_pipes() {
+    let source="| Key | Amount | Other |\n| --- | ---: | :---: |\n| 한글 | 2000 | long |\n| `a|b` | 2 | b |\n";
+    let mut app = editor(source);
+    let plan = app.paint_plan();
+    let rows: Vec<_> = plan
+        .lines
+        .iter()
+        .flat_map(|l| &l.markers)
+        .filter_map(|m| match m {
+            BlockPaint::TableRow {
+                rect,
+                dividers,
+                header,
+                divider,
+            } => Some((rect, dividers, *header, *divider)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rows.len(), 4, "{plan:#?}");
+    for (i, (rect, dividers, header, divider)) in rows.iter().enumerate() {
+        assert_eq!(rect.width, rows[0].0.width);
+        assert!(std::rc::Rc::ptr_eq(rows[0].1, dividers));
+        assert_eq!(dividers.len(), 2);
+        assert!(0.0 < dividers[0] && dividers[0] < dividers[1] && dividers[1] < rect.width);
+        assert_eq!(*header, i == 0);
+        assert_eq!(*divider, i == 1);
+    }
+    let run = |s: &str| {
+        plan.lines
+            .iter()
+            .flat_map(|l| &l.runs)
+            .find(|r| r.text.trim() == s)
+            .unwrap()
+    };
+    assert!(run("Key").shape.bold);
+    assert!(!run("2000").shape.bold);
+    assert_eq!(
+        run("2000").x + run("2000").width,
+        run("2").x + run("2").width
+    );
+    assert_eq!(
+        run("long").x + run("long").width / 2.,
+        run("b").x + run("b").width / 2.
+    );
+    assert_eq!(visible(&app).matches('|').count(), 1);
+    assert!(visible(&app).contains("a|b"));
+    app.handle(Event::Resize {
+        width: 80.,
+        height: 800.,
+    });
+    assert!(visible(&app).matches('|').count() > 1);
+    assert_eq!(app.text(), source);
+}
+
+#[test]
+fn tab_cycle_skips_delimiter_and_extends_last_row_as_one_edit() {
+    for (header, divider, first, last, new) in [
+        (
+            "| A | B |",
+            "|---|---|",
+            "| 한글 | `a|b` |",
+            "| y | z |",
+            "|  |  |",
+        ),
+        ("A | B", "---|---", "한글 | `a|b`", "y | z", "  |  "),
+    ] {
+        for end in ["", "\n", "\n\nAfter"] {
+            let source = format!("🌳\n\n{header}\n{divider}\n{first}\n{last}{end}");
+            let mut app = editor(&source);
+            place(&mut app, source.find('A').unwrap());
+            key(&mut app, Key::Tab, true);
+            assert_eq!(app.state().selected_source(), "A");
+            for want in ["B", "한글", "`a|b`", "y", "z"] {
+                key(&mut app, Key::Tab, false);
+                assert_eq!(app.state().selected_source(), want, "{source:?}");
+                assert_eq!(app.text(), source);
+            }
+            key(&mut app, Key::Tab, false);
+            let expected = format!("🌳\n\n{header}\n{divider}\n{first}\n{last}\n{new}{end}");
+            assert_eq!(app.text(), expected);
+            assert!(
+                app.state().layout().table_width(1).is_some(),
+                "{expected:?}"
+            );
+            app.handle(Event::Text("data".into()));
+            assert_eq!(app.text(), expected.replacen("  |", " data |", 1));
+            app.state_mut().apply(Command::Undo);
+            app.state_mut().apply(Command::Undo);
+            assert_eq!(app.text(), source);
+            app.state_mut().apply(Command::Redo);
+            assert_eq!(app.text(), expected);
+            key(&mut app, Key::Tab, true);
+            assert_eq!(app.state().selected_source(), "z");
+        }
+    }
+}
+
+#[test]
+fn enter_below_header_preserves_alignment_row_and_protects_separators() {
+    let source = "| Note | Name |\n|:--|--:|\n| a | 한글 |";
+    let mut app = editor(source);
+    place(&mut app, source.find("Note").unwrap());
+    key(&mut app, Key::Enter, false);
+    assert_eq!(
+        app.text(),
+        "| Note | Name |\n|:--|--:|\n|  |  |\n| a | 한글 |"
+    );
+    app.state_mut().apply(Command::Undo);
+    let pipe = source.find("| Name").unwrap();
+    place(&mut app, pipe);
+    key(&mut app, Key::Delete, false);
+    assert_eq!(app.state().caret().offset, pipe + 1);
+    key(&mut app, Key::Backspace, false);
+    assert_eq!(app.state().caret().offset, pipe);
+    assert_eq!(app.text(), source);
+    app.state_mut().set_reveal_syntax(true);
+    key(&mut app, Key::Delete, false);
+    assert_eq!(app.text(), source.replacen("| Name", " Name", 1));
+}
+
+#[test]
+fn callout_aliases_keep_their_source_tags_and_native_title() {
+    use kern_core::CalloutKind::*;
+    for (labels, kind) in [
+        ("NOTE info", Note),
+        ("TIP hint", Tip),
+        ("success Done CHECK", Success),
+        ("warning WARN attention", Warning),
+        ("CAUTION error Danger", Caution),
+        ("important", Important),
+    ] {
+        for label in labels.split_whitespace() {
+            let source = format!("> [!{label}]- Native by design\n> Keep **all** the words here.");
+            let mut app = editor(&source);
+            let tag = source.find("Native").unwrap();
+            assert!(
+                !visible(&app).contains("[!"),
+                "{source}: {:?}",
+                visible(&app)
+            );
+            let plan = app.paint_plan();
+            let card = |p: &kern_shell::LinePaint| {
+                p.markers.iter().find_map(|m| match m {
+                    BlockPaint::Card {
+                        first,
+                        last,
+                        callout: Some(k),
+                        ..
+                    } => Some((*first, *last, *k)),
+                    _ => None,
+                })
+            };
+            let first = &plan.lines[0];
+            assert_eq!(card(first), Some((true, false, kind)));
+            assert!(first.runs.first().unwrap().shape.bold);
+            assert_eq!(card(&plan.lines[1]), Some((false, true, kind)));
+            assert!(!plan.lines[1].runs.first().unwrap().shape.bold);
+            place(&mut app, 0);
+            app.handle(Event::Text("A ".into()));
+            assert_eq!(
+                app.text(),
+                format!("{}A {}", &source[..tag], &source[tag..])
+            );
+            app.state_mut().apply(Command::Undo);
+            assert_eq!(app.text(), source);
+            place(&mut app, tag);
+            key(&mut app, Key::Backspace, false);
+            assert_eq!(
+                app.text(),
+                "> Native by design\n> Keep **all** the words here."
+            );
+            app.state_mut().apply(Command::Undo);
+            assert_eq!(app.text(), source);
+            app.handle(Event::Resize {
+                width: 155.,
+                height: 800.,
+            });
+            let plan = app.paint_plan();
+            let cards = plan.lines.iter().filter_map(card).collect::<Vec<_>>();
+            assert!(cards.len() > 2);
+            assert_eq!(cards.len(), plan.lines.len());
+            for (i, row) in cards.iter().enumerate() {
+                assert_eq!(*row, (i == 0, i + 1 == cards.len(), kind));
+            }
+            let state = app.state();
+            let fresh = kern_layout::Layout::build_with_inset(
+                state.index(),
+                state.width(),
+                *state.metrics(),
+                state.reveal(),
+                state.inset(),
+            );
+            assert_eq!(state.layout().lines().collect::<Vec<_>>(), fresh.lines());
+            app.state_mut().set_reveal_syntax(true);
+            assert!(visible(&app).contains("[!"));
+            app.state_mut().set_reveal_syntax(false);
+            assert!(!visible(&app).contains("[!"));
+        }
+    }
+}
+
+#[test]
+fn empty_callout_title_accepts_text_and_the_alias_does_not_consume_links_or_fences() {
+    for source in ["> [!NOTE]\n> details", "> [!TIP]+\n> details", "> [!error]"] {
+        let mut app = editor(source);
+        assert!(!visible(&app).contains("[!"));
+        place(&mut app, 0);
+        app.handle(Event::Text("Title".into()));
+        let at = source.find('\n').unwrap_or(source.len());
+        assert_eq!(
+            app.text(),
+            format!("{}Title{}", &source[..at], &source[at..])
+        );
+        assert!(visible(&app).starts_with("Title"));
+    }
+    for source in [
+        "> [!unknown] Plain",
+        "[!NOTE] Plain",
+        "> [!NOTE](link)",
+        "> `[!NOTE]`",
+        "> words [!TIP]",
+        "```\n> [!NOTE]\n```",
+        "> [!NOTE] Text\n\n[!NOTE]: https://example.com",
+    ] {
+        let app = editor(source);
+        assert!(
+            app.paint_plan()
+                .lines
+                .iter()
+                .flat_map(|line| &line.markers)
+                .all(|m| !matches!(
+                    m,
+                    BlockPaint::Card {
+                        callout: Some(_),
+                        ..
+                    }
+                )),
+            "{source:?}"
+        );
+    }
+}

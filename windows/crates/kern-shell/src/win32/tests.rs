@@ -444,3 +444,67 @@ fn drop_handles_one_long_unicode_path_and_rejects_a_multi_file_drop() {
         assert_eq!(result, (!many).then(|| PathBuf::from(&filename)));
     }
 }
+
+/// Exercise the same private DC the native paint loop uses. Compare a
+/// partial update with a forced full repaint, including anti-aliased edges.
+#[test]
+fn retained_frame_equals_fresh_pixels_after_typing_and_undo() {
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateDIBSection, GdiFlush, GetDC, ReleaseDC, BITMAPINFO, BI_RGB, DIB_RGB_COLORS,
+    };
+    let window = Window::new("KernRetainedFrame");
+    let hwnd = window.0;
+    // SAFETY: the test owns the window, DC and bitmap on the same thread.
+    // Read each bitmap only after flushing GDI and before deselection.
+    unsafe {
+        let screen = GetDC(hwnd);
+        let mut r = RECT::default();
+        assert_ne!(GetClientRect(hwnd, &mut r), 0);
+        let mut spec = BITMAPINFO::default();
+        spec.bmiHeader.biSize = std::mem::size_of_val(&spec.bmiHeader) as u32;
+        spec.bmiHeader.biWidth = r.right;
+        spec.bmiHeader.biHeight = -r.bottom;
+        spec.bmiHeader.biPlanes = 1;
+        spec.bmiHeader.biBitCount = 32;
+        spec.bmiHeader.biCompression = BI_RGB;
+        let mut pixels = ptr::null_mut();
+        let bitmap = CreateDIBSection(
+            screen,
+            &spec,
+            DIB_RGB_COLORS,
+            &mut pixels,
+            ptr::null_mut(),
+            0,
+        );
+        assert!(!bitmap.is_null());
+        let out = CreateCompatibleDC(screen);
+        let stock = SelectObject(out, bitmap);
+        ReleaseDC(hwnd, screen);
+        let capture = |host: &mut Host| {
+            paint_frame(hwnd, out, host);
+            GdiFlush();
+            std::slice::from_raw_parts(pixels as *const u32, (r.right * r.bottom) as usize)
+                .iter()
+                .map(|p| p & 0xffffff)
+                .collect::<Vec<_>>()
+        };
+        with_host(hwnd, |host| {
+            host.app.handle(Event::Text("# Notes\n\nKern **bold** and `inline`.\n\n- [x] Read\n- [ ] Edit\n\n> Callout\n\n```rust\nlet x = true;\n```".into()));
+            host.app.state_mut().set_caret(kern_view::Caret::before(11));
+            let original=capture(host);
+            assert!(original.windows(2).any(|pair| pair[0]!=pair[1]));
+            host.app.handle(Event::Text("한".into()));
+            let partial=capture(host);
+            assert_ne!(original.iter().zip(&partial).filter(|(a,b)|a!=b).count(), 0);
+            host.buffer.frame=None;
+            let full=capture(host);
+            assert_eq!(partial.iter().zip(&full).filter(|(a,b)|a!=b).count(),0, "partial frame diverged");
+            host.app.state_mut().apply(kern_view::Command::Undo);
+            let restored=capture(host);
+            assert_eq!(restored.iter().zip(&original).filter(|(a,b)|a!=b).count(),0, "undo left stale pixels");
+        }).unwrap();
+        SelectObject(out, stock);
+        DeleteObject(bitmap);
+        DeleteDC(out);
+    }
+}

@@ -10,9 +10,12 @@ source, including syntax hidden in the rendered view. See the
   rules, simple tables and fenced code have native presentation. Inline
   formatting shortcuts operate on a single line. Tables align when the rows
   fit, have consistent separators and use supported text. Wrapped, large or
-  complex tables fall back to editable Markdown. There is no spreadsheet
-  editor or code syntax highlighting. Kern also renders standalone and
-  heading checkboxes, which may appear literally in other editors.
+  complex tables fall back to editable Markdown. Fitted top-level grids
+  support keyboard navigation and row insertion. Code colors use a lexical
+  pass on recognized fences up to 64 KiB. They can miss language-specific
+  constructs. Callouts style one quoted paragraph and preserve fold markers
+  without collapsing text. Standalone and heading checkboxes can appear
+  literally in other editors.
 - **Images.** Local PNG files render relative to the saved document or
   from an absolute local path. The image loader rejects URL schemes,
   UNC and device paths. Other formats, remote references, missing files

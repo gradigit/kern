@@ -13,6 +13,19 @@ use crate::summary::HeightSummary;
 /// Caret thickness of [`crate::Rect`] results, in pixels.
 pub(crate) const CARET_WIDTH: f32 = 1.0;
 
+/// A quote card has space above its title and under its final wrapped line.
+pub(crate) fn card_spacing(
+    em: f32,
+    height: f32,
+    baseline: f32,
+    first: bool,
+    last: bool,
+) -> (f32, f32) {
+    let top = if first { em * 0.78 } else { 0.0 };
+    let bottom = if last { em * 0.48 } else { 0.0 };
+    (height + top + bottom, baseline + top)
+}
+
 /// One visual line: a display line (or a wrapped piece of one) with its
 /// source, display and pixel geometry.
 #[derive(Debug, Clone, PartialEq)]
@@ -306,6 +319,7 @@ impl<M: TextMetrics> Layout<M> {
                     |i, width| lines[first_line + i].width = width,
                 );
             }
+            let callout = depth != 0 && map.callout_kind().is_some();
             for line in &mut lines[first_line..] {
                 let paragraph_start = line.line == 0 && !index.is_source();
                 (line.height, line.baseline) = if index.blocks()[block_index].leaf
@@ -317,6 +331,15 @@ impl<M: TextMetrics> Layout<M> {
                 } else {
                     metrics.line_geometry(line.height, base, paragraph_start, depth)
                 };
+                if callout {
+                    (line.height, line.baseline) = card_spacing(
+                        metrics.line_height(),
+                        line.height,
+                        line.baseline,
+                        paragraph_start,
+                        line.source.end == map.block().end,
+                    );
+                }
             }
             let height: f32 = lines[first_line..].iter().map(|line| line.height).sum();
             blocks.push(BlockLayout {
@@ -822,7 +845,7 @@ pub(crate) struct AtomCache {
     lines: std::cell::RefCell<std::collections::HashMap<usize, std::rc::Rc<Vec<Atom>>>>,
     stops: std::cell::RefCell<std::collections::HashMap<usize, crate::LineStops>>,
     /// Widest aligned row, in the same coordinates as the caret stops.
-    table_width: std::cell::Cell<Option<f32>>,
+    grid: std::cell::OnceCell<std::rc::Rc<crate::table::Grid>>,
 }
 
 impl AtomCache {
@@ -836,21 +859,23 @@ impl AtomCache {
         visual_lines: usize,
         mut set_width: impl FnMut(usize, f32),
     ) {
-        if let Some(rows) = crate::table::aligned_rows(map, metrics, width, visual_lines) {
+        if let Some(table) = crate::table::aligned_rows(map, metrics, width, visual_lines) {
             let mut cache = self.lines.borrow_mut();
-            let mut widest = 0.0_f32;
-            for (index, atoms) in rows.into_iter().enumerate() {
+            for (index, atoms) in table.rows.into_iter().enumerate() {
                 let row_width = atoms.iter().map(|a| a.advance).sum();
-                widest = widest.max(row_width);
                 set_width(index, row_width);
                 cache.insert(index, std::rc::Rc::new(atoms));
             }
-            self.table_width.set(Some(widest));
+            self.grid.get_or_init(|| std::rc::Rc::new(table.grid));
         }
     }
 
     pub(crate) fn table_width(&self) -> Option<f32> {
-        self.table_width.get()
+        self.grid.get().map(|g| g.width)
+    }
+
+    pub(crate) fn dividers(&self) -> Option<std::rc::Rc<[f32]>> {
+        self.grid.get().map(|g| g.dividers.clone())
     }
 
     /// Atoms of display line `index`, computed once.
@@ -906,7 +931,7 @@ impl AtomCache {
     pub(crate) fn clear(&mut self) {
         self.lines.borrow_mut().clear();
         self.stops.borrow_mut().clear();
-        self.table_width.set(None);
+        self.grid.take();
     }
 
     /// Diagnostic heap usage of the cached atoms and stops.
@@ -918,6 +943,10 @@ impl AtomCache {
         let lines = self.lines.borrow();
         let mut bytes = lines.capacity()
             * (std::mem::size_of::<usize>() + std::mem::size_of::<std::rc::Rc<Vec<Atom>>>());
+        if let Some(grid) = self.grid.get() {
+            bytes +=
+                std::mem::size_of::<crate::table::Grid>() + std::mem::size_of_val(&*grid.dividers);
+        }
         for atoms in lines.values() {
             bytes += atoms.capacity() * std::mem::size_of::<Atom>();
         }

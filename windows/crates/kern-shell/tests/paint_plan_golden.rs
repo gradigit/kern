@@ -136,6 +136,7 @@ fn color_hex(color: kern_shell::Color) -> String {
 /// Stable name of a run style.
 fn style_name(style: Style) -> String {
     match style {
+        Style::Syntax(role) => format!("syntax-{role:?}"),
         Style::Widget => "widget".to_string(),
         Style::Composition => "composition".to_string(),
         Style::Math { display } => format!("math{}", if display { "-block" } else { "" }),

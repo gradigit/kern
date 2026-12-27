@@ -9,7 +9,11 @@ use std::borrow::Cow;
 fn prefix(role: Role) -> bool {
     matches!(
         role,
-        Role::HeadingHash | Role::ListMarker | Role::QuoteMarker | Role::TaskBox { .. }
+        Role::HeadingHash
+            | Role::ListMarker
+            | Role::QuoteMarker
+            | Role::Callout(_)
+            | Role::TaskBox { .. }
     )
 }
 

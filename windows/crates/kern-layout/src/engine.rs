@@ -2801,6 +2801,7 @@ fn slot_lines<M: TextMetrics>(
         });
         return lines;
     }
+    let callout = depth != 0 && map.callout_kind().is_some();
     for display_line in map.lines() {
         wrap_display_line_into(map, source, display_line, metrics, width, base, scratch);
         for wrapped in &scratch.wrapped {
@@ -2816,6 +2817,17 @@ fn slot_lines<M: TextMetrics>(
                     lines.is_empty() && leaf != BlockKind::SourceLine,
                     depth,
                 )
+            };
+            let (height, ascent) = if callout {
+                crate::layout::card_spacing(
+                    metrics.line_height(),
+                    height,
+                    ascent,
+                    lines.is_empty(),
+                    wrapped.source.end == map.block().end,
+                )
+            } else {
+                (height, ascent)
             };
             lines.push(SlotLine {
                 source: wrapped.source.start - block_start..wrapped.source.end - block_start,
@@ -2978,7 +2990,7 @@ fn block_map(
         );
     }
     if document_tasks {
-        kern_core::decoration::apply_document_tasks(
+        kern_core::decoration::apply_document_extensions(
             &index.blocks()[position],
             &text,
             block_start,
@@ -3237,6 +3249,11 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
     /// or irregular tables have ordinary Markdown rows and no shared width.
     pub fn table_width(&self, block: usize) -> Option<f32> {
         self.slot(block)?.atoms.table_width()
+    }
+
+    /// Interior column rules of a fitted table. All rows share one allocation.
+    pub fn table_dividers(&self, block: usize) -> Option<std::rc::Rc<[f32]>> {
+        self.slot(block)?.atoms.dividers()
     }
 
     /// Block containing `source`, with the offset clamped into that block.
@@ -3615,6 +3632,18 @@ pub struct BlockMap<'a> {
 }
 
 impl BlockMap<'_> {
+    /// The current alert style, if the quoted paragraph has a hidden tag.
+    pub fn callout_kind(&self) -> Option<kern_core::CalloutKind> {
+        self.map.callout_kind()
+    }
+
+    /// Already materialized UTF-8 source. Display entries index this
+    /// string directly. A viewport can paint its clusters without rope
+    /// lookups or one allocation per glyph.
+    pub fn source_text(&self) -> &str {
+        self.map.source()
+    }
+
     /// The block's absolute source range.
     pub fn block(&self) -> Range<usize> {
         self.source.clone()

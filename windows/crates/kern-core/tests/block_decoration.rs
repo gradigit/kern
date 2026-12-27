@@ -198,6 +198,7 @@ fn assert_role(
         .iter()
         .any(|container| matches!(container.kind, ContainerKind::List { task: true, .. }));
     match role {
+        BlockMarkerRole::Callout(_) => panic!("strict decoration projected a callout"),
         BlockMarkerRole::QuoteMarker => {
             assert!(has_quote, "quote marker in a non-quote block: {block:?}");
             assert!(

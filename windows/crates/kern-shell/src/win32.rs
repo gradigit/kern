@@ -814,7 +814,7 @@ struct BackBuffer {
     /// The bitmap the memory DC had selected before ours; restored on release
     /// (it is a stock object owned by the DC, never deleted).
     previous: HGDIOBJ,
-    frame: Option<(usize, PaintPlan)>,
+    frame: Option<((usize, usize), PaintPlan)>,
     width: i32,
     height: i32,
 }
@@ -918,13 +918,6 @@ unsafe fn paint_frame(hwnd: HWND, dc: HDC, host: &mut Host) {
     unsafe { GetClientRect(hwnd, &mut client) };
     let width = (client.right - client.left).max(1);
     let height = (client.bottom - client.top).max(1);
-    // Draw the whole frame into the memory DC, then blit it once, so a line
-    // never flickers.
-    // SAFETY: `dc` is live for the call.
-    if !unsafe { host.buffer.ensure(dc, width, height) } {
-        return;
-    }
-    let memory = host.buffer.memory;
     // Background first: the plan may cover less than the client during a drag.
     let full = RECT {
         left: 0,
@@ -945,9 +938,26 @@ unsafe fn paint_frame(hwnd: HWND, dc: HDC, host: &mut Host) {
             metrics.base().tab_width(),
         )
     };
+    // Retain exactly one drawing surface. GDI and DirectWrite can share
+    // the bitmap target's memory DC. This avoids a pair of full-width
+    // copies and a pipeline flush for every visible line.
+    let shared = dwrite.as_ref().and_then(|text| {
+        crate::dwrite_com::frame_dc(&mut host.text_target, text, dc, width, height)
+    });
     // SAFETY: the buffer, brushes and text target belong to the live host.
     unsafe {
-        let key = font.handle() as usize;
+        let memory = if let Some(memory) = shared {
+            if !host.buffer.bitmap.is_null() {
+                host.buffer.release_bitmap();
+            }
+            memory
+        } else {
+            if !host.buffer.ensure(dc, width, height) {
+                return;
+            }
+            host.buffer.memory
+        };
+        let key = (font.handle() as usize, memory as usize);
         let damage = match host
             .buffer
             .frame
@@ -966,7 +976,7 @@ unsafe fn paint_frame(hwnd: HWND, dc: HDC, host: &mut Host) {
                 return;
             }
         };
-        match &dwrite {
+        match dwrite.as_ref().filter(|_| shared.is_some()) {
             Some(dwrite) => {
                 // Shaped text inside the GDI frame: the sink draws one line's
                 // runs and the painter keeps every fill, highlight, caret and
@@ -983,6 +993,20 @@ unsafe fn paint_frame(hwnd: HWND, dc: HDC, host: &mut Host) {
                     .with_native_find(host.find_fields.as_ref().map(|fields| fields.status_right))
                     .with_text_sink(&mut sink)
                     .paint(&plan);
+                if sink.failed {
+                    // A partial DirectWrite pass may have left glyphs in
+                    // the same bitmap. Restore all backgrounds before GDI.
+                    FillRect(memory, &full, host.brushes.background());
+                    GdiPainter::new(memory, &font, &host.brushes)
+                        .with_native_find(
+                            host.find_fields.as_ref().map(|fields| fields.status_right),
+                        )
+                        .paint(&plan);
+                    BitBlt(dc, 0, 0, width, height, memory, 0, 0, SRCCOPY);
+                    host.buffer.frame = None;
+                    host.text_target = None;
+                    return;
+                }
             }
             None => {
                 // No shaping backend: release its cached paint target, the

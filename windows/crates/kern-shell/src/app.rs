@@ -4530,22 +4530,65 @@ impl<M: TextMetrics + Clone> App<M> {
         let code = matches!(block.leaf, BlockKind::IndentedCode | BlockKind::FencedCode)
             && !matches!(entries.first().map(|e| &e.kind), Some(DisplayKind::Widget { widget, .. }) if matches!(widget.as_ref(), WidgetKind::Mermaid { .. }));
         let table = layout.table_width(line.block);
-        if code || (table.is_some() && line.line == 0) {
-            let padding = if code {
-                (em * 0.5).min(self.state.inset())
-            } else {
-                0.0
-            };
-            let space = if line.line == 0 && block.container_path().is_empty() {
+        let grid = !self.state.reveal_syntax() && table.is_some();
+        if let Some((width, dividers)) = table
+            .filter(|_| grid)
+            .and_then(|w| layout.table_dividers(line.block).map(|cols| (w, cols)))
+        {
+            let pad = (em * 0.32).min(self.state.inset());
+            let header = line.line == 0;
+            let gap = if header && block.container_path().is_empty() {
                 em * 0.3
             } else {
                 0.0
             };
+            markers.push(BlockPaint::TableRow {
+                rect: kern_view::Rect::new(
+                    line.x - pad,
+                    y + gap,
+                    width + 2.0 * pad,
+                    (line.height - gap).max(0.0),
+                ),
+                header,
+                dividers,
+                divider: line.line == 1,
+            });
+        }
+        let callout = if block.container_path().is_empty() {
+            None
+        } else {
+            map.callout_kind()
+        };
+        let first = line.line == 0;
+        let gap = if first && (block.container_path().is_empty() || callout.is_some()) {
+            em * 0.35
+        } else {
+            0.0
+        };
+        if code || callout.is_some() {
+            let pad = (em * 0.5).min(self.state.inset());
+            let left = if callout.is_some() {
+                self.state.inset()
+            } else {
+                line.x
+            };
+            markers.push(BlockPaint::Card {
+                rect: kern_view::Rect::new(
+                    left - pad,
+                    y + gap,
+                    (right - left).max(0.0) + pad * 2.0,
+                    (line.height - gap).max(0.0),
+                ),
+                first,
+                last: line.source.end >= map.block().end,
+                callout,
+            });
+        } else if let Some(width) = table.filter(|_| !grid && first) {
             markers.push(BlockPaint::Panel(kern_view::Rect::new(
-                line.x - padding,
-                y + space,
-                table.unwrap_or(width) + padding * 2.0,
-                (line.height - space).max(0.0),
+                line.x,
+                y + gap,
+                width,
+                (line.height - gap).max(0.0),
             )));
         }
         let mut list = None;
@@ -4560,11 +4603,7 @@ impl<M: TextMetrics + Clone> App<M> {
                 {
                     let max_chars = ((width / em - 4.0).max(0.0) as usize).min(24);
                     let language = if entry.source.len() < 4096 {
-                        self.state
-                            .index()
-                            .text_buffer()
-                            .slice_bytes(base + entry.source.start..base + entry.source.end)
-                            .unwrap_or_default()
+                        map.source_text()[entry.source.clone()]
                             .trim_start_matches(['`', '~'])
                             .split_whitespace()
                             .next()
@@ -4583,7 +4622,7 @@ impl<M: TextMetrics + Clone> App<M> {
                     );
                     markers.push(BlockPaint::CodeHeader { language, copy });
                 }
-                Some(BlockMarkerRole::TableDelimiter) => {
+                Some(BlockMarkerRole::TableDelimiter) if !grid => {
                     markers.push(BlockPaint::Rule(kern_view::Rect::new(
                         line.x,
                         y + line.height * 0.3,
@@ -4593,7 +4632,7 @@ impl<M: TextMetrics + Clone> App<M> {
                 }
                 Some(BlockMarkerRole::TaskBox { checked }) => {
                     let scale = self.state.metrics().block_style(block.leaf).scale();
-                    let size = (em * 0.67 * scale).round().min((line.x - 2.0).max(1.0));
+                    let size = (em * 0.76 * scale).round().min((line.x - 2.0).max(1.0));
                     let left = (line.x - size - em * 0.33).max(0.0);
                     let rect = kern_view::Rect::new(left, y + line.baseline - size, size, size);
                     if let Some(BlockPaint::List { label, .. }) = list.take() {
@@ -4609,13 +4648,7 @@ impl<M: TextMetrics + Clone> App<M> {
                     });
                 }
                 Some(BlockMarkerRole::ListMarker) => {
-                    let range = base + entry.source.start..base + entry.source.end;
-                    let text = self
-                        .state
-                        .index()
-                        .text_buffer()
-                        .slice_bytes(range)
-                        .unwrap_or_default();
+                    let text = &map.source_text()[entry.source.clone()];
                     let label = if text.starts_with(|ch: char| ch.is_ascii_digit()) {
                         text.trim().to_string()
                     } else {
@@ -4626,7 +4659,7 @@ impl<M: TextMetrics + Clone> App<M> {
                         right: line.x - em * 0.35,
                     });
                 }
-                Some(BlockMarkerRole::QuoteMarker) => {
+                Some(BlockMarkerRole::QuoteMarker) if callout.is_none() => {
                     markers.push(BlockPaint::Rule(kern_view::Rect::new(
                         quote_x,
                         y,
@@ -4674,6 +4707,7 @@ impl<M: TextMetrics + Clone> App<M> {
         let hits = self.hit_spans(viewport.lines.clone(), &stops);
         let composition = self.state.composition_paint();
         let mut next_selection = 0;
+        let mut syntax = crate::syntax::Highlight::default();
         let mut lines = Vec::new();
         for (offset, index) in viewport.lines.clone().enumerate() {
             let Some(line) = layout.line(index) else {
@@ -4700,6 +4734,7 @@ impl<M: TextMetrics + Clone> App<M> {
                 stops.get(offset).and_then(Option::as_ref),
                 line.x,
                 self.image_store.as_ref(),
+                &mut syntax,
             );
             lines.push(LinePaint {
                 line: index,
@@ -5417,6 +5452,7 @@ fn line_runs<M: TextMetrics + Clone>(
     stops: Option<&kern_view::LineStops>,
     start_x: f32,
     images: Option<&ImageStore>,
+    syntax: &mut crate::syntax::Highlight,
 ) -> (Vec<TextRun>, Vec<ImagePaint>, Vec<DiagramPaint>) {
     let Some(stops) = stops else {
         return (Vec::new(), Vec::new(), Vec::new());
@@ -5436,7 +5472,19 @@ fn line_runs<M: TextMetrics + Clone>(
         .unwrap_or(ShapeStyle::REGULAR);
     let table = state.metrics().document_layout()
         && state.index().blocks()[line.block].leaf == BlockKind::Table;
-    let buffer = state.index().text_buffer();
+    let fit = table && layout.table_width(line.block).is_some();
+    let base = if fit && line.line == 0 {
+        base.with_bold(true)
+    } else {
+        base
+    };
+    let source = map.source_text();
+    let block_start = map.block().start;
+    let code = state.metrics().document_layout()
+        && state.index().blocks()[line.block].leaf == BlockKind::FencedCode;
+    if code {
+        syntax.for_block(line.block, source);
+    }
     let mut runs: Vec<TextRun> = Vec::new();
     let mut painted: Vec<ImagePaint> = Vec::new();
     let mut diagrams: Vec<DiagramPaint> = Vec::new();
@@ -5455,17 +5503,19 @@ fn line_runs<M: TextMetrics + Clone>(
         let entry = &map.entries()[entry_index];
         match &entry.kind {
             DisplayKind::Text { styles } => {
-                let chars = buffer.byte_to_char(segment.source.start)
-                    ..buffer.byte_to_char(segment.source.end);
-                let text = buffer.slice(chars);
+                let text =
+                    &source[segment.source.start - block_start..segment.source.end - block_start];
                 if table && styles.contains(kern_core::StyleSet::MARKER) && text == "|" {
+                    if fit && !state.reveal_syntax() {
+                        continue;
+                    }
                     // Padding belongs to the separator's advance so the next
                     // cell always begins at the same stop. Draw at its end.
                     let width = state.metrics().advance('|').min(segment.advance);
                     runs.push(TextRun {
                         x: start_x + segment.x + segment.advance - width,
                         width,
-                        text,
+                        text: text.to_owned(),
                         style: Style::from_set(*styles),
                         shape: base,
                     });
@@ -5474,9 +5524,13 @@ fn line_runs<M: TextMetrics + Clone>(
                 push_text(
                     &mut runs,
                     start_x + segment.x,
-                    &text,
+                    text,
                     segment.advance,
-                    Style::from_set(*styles),
+                    if code && !styles.contains(kern_core::StyleSet::MARKER) {
+                        syntax.style(segment.source.start - block_start, Style::from_set(*styles))
+                    } else {
+                        Style::from_set(*styles)
+                    },
                     base.union(ShapeStyle::from_set(*styles)),
                 );
             }
@@ -5687,7 +5741,7 @@ fn push_text(
     shape: ShapeStyle,
 ) {
     if let Some(last) = runs.last_mut() {
-        if last.style == style && last.shape == shape {
+        if last.style == style && last.shape == shape && (last.x + last.width - x).abs() < 0.05 {
             last.text.push_str(text);
             last.width += advance;
             return;

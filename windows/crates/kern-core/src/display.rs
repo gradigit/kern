@@ -309,7 +309,7 @@ impl DisplayMap {
             definitions.spans(),
         );
         if document_tasks {
-            crate::decoration::apply_document_tasks(
+            crate::decoration::apply_document_extensions(
                 block,
                 &source,
                 block_range.start,
@@ -516,6 +516,18 @@ impl DisplayMap {
             lines: self.lines.capacity() * std::mem::size_of::<DisplayLine>(),
             widget_payload,
         }
+    }
+
+    /// Alert style of this block. The prefix can contain indentation,
+    /// one quote marker and optional spacing before the tag.
+    pub fn callout_kind(&self) -> Option<crate::CalloutKind> {
+        self.entries
+            .iter()
+            .take(4)
+            .find_map(|entry| match entry.kind.block_marker() {
+                Some(crate::BlockMarkerRole::Callout(kind)) => Some(kind),
+                _ => None,
+            })
     }
 
     /// The entries, in source and display order.

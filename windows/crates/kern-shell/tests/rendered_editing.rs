@@ -287,3 +287,20 @@ fn empty_selection_arms_typing_without_inserting_a_rule_or_fence() {
     assert_eq!(app.text(), "- [ ] **a word 한글** normal");
     assert!(!app.state().typing_style(InlineFormat::Bold));
 }
+
+#[test]
+fn redo_restores_the_final_backward_selection_in_every_view() {
+    for (reveal, raw) in [(false, false), (true, false), (false, true)] {
+        let mut app = editor("a 한🙂 b");
+        app.state_mut().set_reveal_syntax(reveal);
+        app.state_mut().set_source_mode(raw);
+        app.state_mut()
+            .set_selection_ends(Caret::before(9), Caret::before(2));
+        apply(&mut app, Command::ToggleFormat(InlineFormat::Bold));
+        let selected = app.state().selection();
+        assert_eq!(app.state().selected_source(), "한🙂");
+        apply(&mut app, Command::Undo);
+        apply(&mut app, Command::Redo);
+        assert_eq!(app.state().selection(), selected);
+    }
+}
