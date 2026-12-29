@@ -333,9 +333,11 @@ impl DisplayMap {
         );
         if document_tasks {
             crate::decoration::apply_document_extensions(
-                block,
+                index,
+                block_index,
                 &source,
                 block_range.start,
+                definitions,
                 reveal,
                 &mut pieces,
             );

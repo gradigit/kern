@@ -1566,6 +1566,19 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         if let Some(blank) = self.blank.filter(|_| self.caret.offset == caret.offset) {
             return Some(blank.caret);
         }
+        // The code header is chrome in the rendered view. Paint where
+        // text will be inserted without changing the raw selection offset.
+        let mut caret = caret;
+        if self.rendered()
+            && self
+                .block_containing(caret.offset)
+                .is_some_and(|i| self.index.blocks()[i].semantic_leaf() == BlockKind::FencedCode)
+        {
+            let pos = self.after_prefix(caret.offset);
+            if pos != caret.offset {
+                caret = Caret::after(pos);
+            }
+        }
         let mut rect = self
             .layout()
             .caret_rect_with(caret.offset, caret.affinity)?;
@@ -2884,7 +2897,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     fn code_at(index: &BlockIndex, offset: usize) -> bool {
         Self::block_in(index, offset).is_some_and(|block| {
             matches!(
-                index.blocks()[block].leaf,
+                index.blocks()[block].semantic_leaf(),
                 BlockKind::FencedCode | BlockKind::IndentedCode
             )
         })

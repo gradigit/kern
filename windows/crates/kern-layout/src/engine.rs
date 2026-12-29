@@ -212,11 +212,36 @@ struct RevealKey {
 /// marker reveal), then tested against the block's closed byte range. The
 /// closed interval is conservative at shared boundaries: both neighbours
 /// rebuild.
-fn reveal_key(source: &Range<usize>, text_bytes: usize, reveal: Reveal) -> Option<RevealKey> {
+fn reveal_key(
+    index: &BlockIndex,
+    position: usize,
+    source: &Range<usize>,
+    text_bytes: usize,
+    reveal: Reveal,
+) -> Option<RevealKey> {
     let raw = reveal.caret?;
     let clamped = raw.min(text_bytes);
-    (source.start <= clamped && clamped <= source.end).then(|| RevealKey {
-        local: clamped - source.start,
+    if source.contains(&clamped) || clamped == source.end {
+        return Some(RevealKey {
+            local: clamped - source.start,
+            raw,
+        });
+    }
+    let block = &index.blocks()[position];
+    if !block.shared_syntax() {
+        return None;
+    }
+    // A node or physical line can cross layout pages. Moving the caret
+    // between them must update the other visible end of a marked span.
+    let scope = index.logical_blocks(position);
+    let start = index
+        .text_buffer()
+        .char_to_byte(index.blocks()[scope.start].range.start);
+    let end = index
+        .text_buffer()
+        .char_to_byte(index.blocks()[scope.end - 1].range.end);
+    (start <= clamped && clamped <= end).then(|| RevealKey {
+        local: clamped.wrapping_sub(source.start),
         raw,
     })
 }
@@ -1427,7 +1452,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                 .expect("an indexed block has a byte range");
             let source_shift = self.source_shifts.shift_at(position);
             let char_shift = self.char_shifts.shift_at(position);
-            let key = reveal_key(&source, text_bytes, reveal);
+            let key = reveal_key(index, position, &source, text_bytes, reveal);
             let same_content = {
                 let slot = &self.slots[position];
                 slot.id == block.id && slot.content_hash == block.content_hash
@@ -1443,7 +1468,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                     && slot.reveal_key == key
                     && slot.definitions_stamp == definitions_stamp
                     && slot.definition_overlap == overlap
-                    && slot.leaf == block.leaf
+                    && slot.leaf == block.layout_leaf()
                     && slot.containers.as_slice() == block.container_path()
             };
             if key_matches {
@@ -1520,7 +1545,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
             let source = index
                 .block_byte_range(position)
                 .expect("an indexed block has a byte range");
-            let key = reveal_key(&source, text_bytes, reveal);
+            let key = reveal_key(index, position, &source, text_bytes, reveal);
             let overlap = definition_overlap(spans, &source);
             stats.blocks_inserted += 1;
             let new_slot = build_slot(
@@ -1587,7 +1612,8 @@ impl<M: TextMetrics> LayoutEngine<M> {
                     };
                 }
                 slot.char_range = block.range.clone();
-                if reveal_key(&slot.source, text_bytes, reveal) != slot.reveal_key {
+                if reveal_key(index, position, &slot.source, text_bytes, reveal) != slot.reveal_key
+                {
                     stale_reveal.push(position);
                 } else if slot.reveal_key.is_some() {
                     revealed.push(position);
@@ -1595,7 +1621,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
             }
             for position in stale_reveal {
                 let source = self.slots[position].source.clone();
-                let key = reveal_key(&source, text_bytes, reveal);
+                let key = reveal_key(index, position, &source, text_bytes, reveal);
                 let old_lines = self.slots[position].lines.len();
                 let affects = self.slots[position].affects_definitions;
                 let overlap = self.slots[position].definition_overlap;
@@ -1648,7 +1674,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
             let source = index
                 .block_byte_range(position)
                 .expect("an indexed block has a byte range");
-            let key = reveal_key(&source, text_bytes, reveal);
+            let key = reveal_key(index, position, &source, text_bytes, reveal);
             let slot = &self.slots[position];
             if slot.reveal_key == key {
                 if key.is_some() {
@@ -1847,7 +1873,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
             let source = index
                 .block_byte_range(position)
                 .expect("an indexed block has a byte range");
-            let key = reveal_key(&source, text_bytes, reveal);
+            let key = reveal_key(index, position, &source, text_bytes, reveal);
             if self.slots[position].reveal_key == key {
                 if key.is_some() {
                     revealed.push(position);
@@ -2299,7 +2325,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                         .expect("an indexed block has a byte range"),
                     "derived byte range must equal the rope's"
                 );
-                let key = reveal_key(&source, text_bytes, reveal);
+                let key = reveal_key(index, position, &source, text_bytes, reveal);
                 // An unaffected block decorates identically under any reveal;
                 // pass the raw caret only where it can matter.
                 let effective_reveal = if key.is_some() { reveal } else { Reveal::NONE };
@@ -2318,7 +2344,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                     && self.slots[position].reveal_key == key
                     && self.slots[position].definitions_stamp == definitions_stamp
                     && self.slots[position].definition_overlap == overlap
-                    && self.slots[position].leaf == block.leaf
+                    && self.slots[position].leaf == block.layout_leaf()
                     && self.slots[position].containers.as_slice() == block.container_path();
                 if key_matches
                     && !stats.width_changed
@@ -2347,6 +2373,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                             wrap_width,
                             slot.containers.len(),
                             slot.leaf,
+                            block.starts_block(),
                             &slot.atoms,
                             &mut scratch,
                         )
@@ -2550,7 +2577,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                     .expect("an indexed block has a byte range"),
                 "derived byte range must equal the rope's"
             );
-            let key = reveal_key(&source, text_bytes, reveal);
+            let key = reveal_key(index, position, &source, text_bytes, reveal);
             // An unaffected block decorates identically under any reveal; pass
             // the raw caret only where it can matter.
             let effective_reveal = if key.is_some() { reveal } else { Reveal::NONE };
@@ -2564,7 +2591,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                         && old_slot.reveal_key == key
                         && old_slot.definitions_stamp == definitions_stamp
                         && old_slot.definition_overlap == overlap
-                        && old_slot.leaf == block.leaf
+                        && old_slot.leaf == block.layout_leaf()
                         && old_slot.containers.as_slice() == block.container_path();
                     if key_matches
                         && !stats.width_changed
@@ -2590,6 +2617,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
                             wrap_width,
                             old_slot.containers.len(),
                             old_slot.leaf,
+                            block.starts_block(),
                             &old_slot.atoms,
                             &mut scratch,
                         );
@@ -2776,6 +2804,7 @@ fn slot_lines<M: TextMetrics>(
     width: f32,
     depth: usize,
     leaf: BlockKind,
+    starts: bool,
     atoms: &AtomCache,
     scratch: &mut WrapScratch,
 ) -> Vec<SlotLine> {
@@ -2814,7 +2843,7 @@ fn slot_lines<M: TextMetrics>(
                 metrics.line_geometry(
                     wrapped.height,
                     base,
-                    lines.is_empty() && leaf != BlockKind::SourceLine && !leaf.is_page(),
+                    starts && lines.is_empty() && leaf != BlockKind::SourceLine,
                     depth,
                 )
             };
@@ -2871,6 +2900,7 @@ fn has_no_block_claims(
         .get(first)
         .is_some_and(|span| span.start < block_range.end);
     block.container_path().is_empty()
+        && !block.shared_syntax()
         && !matches!(
             block.leaf,
             BlockKind::AtxHeading(_)
@@ -2921,7 +2951,8 @@ fn build_slot<M: TextMetrics>(
         metrics,
         width,
         block.container_path().len(),
-        block.leaf,
+        block.layout_leaf(),
+        block.starts_block(),
         &atoms,
         scratch,
     );
@@ -2933,7 +2964,7 @@ fn build_slot<M: TextMetrics>(
         content_hash: block.content_hash,
         reveal_key,
         definitions_stamp,
-        leaf: block.leaf,
+        leaf: block.layout_leaf(),
         containers: block.container_path().to_vec(),
         definition_overlap,
         source: source.clone(),
@@ -2991,9 +3022,11 @@ fn block_map(
     }
     if document_tasks {
         kern_core::decoration::apply_document_extensions(
-            &index.blocks()[position],
+            index,
+            position,
             &text,
             block_start,
+            definitions,
             reveal,
             pieces,
         );

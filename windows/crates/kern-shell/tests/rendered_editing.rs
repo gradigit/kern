@@ -304,3 +304,87 @@ fn redo_restores_the_final_backward_selection_in_every_view() {
         assert_eq!(app.state().selection(), selected);
     }
 }
+
+#[test]
+fn typing_at_a_rendered_code_header_edits_the_body_and_keeps_the_fence() {
+    for body in ["".to_owned(), "hello\n".into(), "let x = 1;\n".repeat(8000)] {
+        let text = format!("```rust\n{body}```\n");
+        let mut app = editor(&text);
+        let body_start = "```rust\n".len();
+        apply(&mut app, Command::Insert("한".into()));
+        assert_eq!(app.state().caret().offset, body_start + "한".len());
+        if body.len() > 32768 {
+            assert_eq!(app.state().index().last_reparse_range().unwrap().len(), 1);
+        }
+        let tail = if body.is_empty() { "\n" } else { &body };
+        assert_eq!(app.text(), format!("```rust\n한{tail}```\n"));
+        apply(&mut app, Command::Undo);
+        assert_eq!(app.text(), text);
+        select(&mut app, body_start..body_start);
+        apply(&mut app, Command::Backspace);
+        assert_eq!(app.text(), text);
+        app.state_mut().set_source_mode(true);
+        select(&mut app, 0..0);
+        apply(&mut app, Command::Insert("X".into()));
+        assert_eq!(app.text(), format!("X{text}"));
+    }
+}
+
+#[test]
+fn editing_part_of_a_multi_page_style_keeps_its_distant_text_and_delimiters() {
+    let body = "a".repeat(48000);
+    let doc = format!("**{body}**");
+    let mut app = editor(&doc);
+    let page = app.state().index().block_byte_range(0).unwrap();
+    select(&mut app, 2..page.end);
+    apply(&mut app, Command::Backspace);
+    assert_eq!(app.text().len(), doc.len() - page.end + 2);
+    assert_eq!(app.text(), format!("**{}**", &body[page.end - 2..]));
+    apply(&mut app, Command::Undo);
+    select(&mut app, 6050..6050);
+    apply(&mut app, Command::Enter);
+    assert_eq!(app.text().len(), doc.len() + 6);
+    assert_eq!(
+        app.text(),
+        format!("{}**\n\n**{}", &doc[..6050], &doc[6050..])
+    );
+    apply(&mut app, Command::Undo);
+    assert_eq!(app.text(), doc);
+}
+
+#[test]
+fn code_caret_and_structural_breaks_agree_across_layout_pages() {
+    for (open, close) in [("```rust\n", "```"), ("  ~~~c\r\n", "   ~~~")] {
+        for body in [
+            "".to_string(),
+            "abc\r\n".into(),
+            "a\n".repeat(40960 - open.len() / 2),
+        ] {
+            let text = format!("{open}{body}{close}");
+            let mut app = editor(&text);
+            let expected = app
+                .state()
+                .layout()
+                .caret_rect_with(open.len(), kern_core::Affinity::After)
+                .unwrap();
+            assert_eq!(app.state().caret_rect().unwrap().y, expected.y);
+            apply(&mut app, Command::Backspace);
+            assert_eq!(app.text(), text);
+            if !body.is_empty() {
+                let end = open.len() + body.trim_end_matches(['\n', '\r']).len();
+                select(&mut app, end..end);
+                apply(&mut app, Command::Delete);
+                assert_eq!(app.text(), text);
+            }
+            select(&mut app, text.len()..text.len());
+            apply(&mut app, Command::Insert("q".into()));
+            if body.is_empty() {
+                assert_eq!(app.text(), format!("{open}q\n{close}"));
+            } else {
+                let mut expected = text.clone();
+                expected.insert(open.len() + body.trim_end_matches(['\n', '\r']).len(), 'q');
+                assert_eq!(app.text(), expected);
+            }
+        }
+    }
+}

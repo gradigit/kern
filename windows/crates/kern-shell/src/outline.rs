@@ -108,7 +108,11 @@ pub(crate) fn heading_at(
     position: usize,
     definitions: Option<&kern_core::DefinitionMap>,
 ) -> Option<OutlineItem> {
-    let level = match index.blocks().get(position)?.leaf {
+    let block = index.blocks().get(position)?;
+    if !block.starts_block() {
+        return None;
+    }
+    let level = match block.semantic_leaf() {
         BlockKind::AtxHeading(level) | BlockKind::SetextHeading(level) => level,
         _ => return None,
     };
@@ -121,10 +125,33 @@ pub(crate) fn heading_at(
         true,
         definitions,
     );
+    let mut text = map.display_text();
+    let mut source = first_visible(&map);
+    if !block.ends_block() {
+        for at in index.logical_blocks(position).skip(1) {
+            let page = DisplayMap::build_with_definitions(
+                cache,
+                index,
+                at,
+                Reveal::NONE,
+                0,
+                true,
+                definitions,
+            );
+            if source.is_none() {
+                source = first_visible(&page);
+            }
+            text.push_str(&page.display_text());
+        }
+    }
     Some(OutlineItem {
         level: level.clamp(1, 6),
-        text: heading_text(&map),
-        source: heading_content_start(&map),
+        text: heading_text(&text),
+        source: source.unwrap_or_else(|| {
+            map.lines()
+                .first()
+                .map_or(map.block().start, |line| line.content_source.end)
+        }),
     })
 }
 
@@ -197,12 +224,8 @@ pub(crate) fn rows_with_definitions(
 /// `\t`) plus ordinary spaces, while U+00A0 and other Unicode whitespace are
 /// Markdown content and must survive so a query pasted from the heading still
 /// matches it.
-fn heading_text(map: &DisplayMap) -> String {
-    let text = map
-        .display_text()
-        .split_ascii_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+fn heading_text(text: &str) -> String {
+    let text = text.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
     if text.is_empty() {
         EMPTY_HEADING.to_string()
     } else {
@@ -217,18 +240,16 @@ fn heading_text(map: &DisplayMap) -> String {
 /// hidden entries, so this lands on the heading content. A heading with
 /// nothing visible falls back to the end of its first line's content (after
 /// the hashes, before the line break).
-fn heading_content_start(map: &DisplayMap) -> usize {
+fn first_visible(map: &DisplayMap) -> Option<usize> {
     for entry in map.entries() {
         if matches!(
             entry.kind,
             DisplayKind::Text { .. } | DisplayKind::Widget { .. } | DisplayKind::Math { .. }
         ) {
-            return entry.source.start;
+            return Some(entry.source.start);
         }
     }
-    map.lines()
-        .first()
-        .map_or(map.block().start, |line| line.content_source.end)
+    None
 }
 
 #[cfg(test)]

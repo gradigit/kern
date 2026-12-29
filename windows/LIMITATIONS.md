@@ -12,13 +12,13 @@ source, including syntax hidden in the rendered view. See the
   fit, have consistent separators and use supported text. Wrapped, large or
   complex tables fall back to editable Markdown. Fitted top-level grids
   support keyboard navigation and row insertion. Code colors use a lexical
-  pass on recognized fences up to 64 KiB. They can miss language-specific
-  constructs. Callouts style one quoted paragraph and preserve fold markers
+  pass on recognized fences. A token crossing a page boundary or
+  using language-specific syntax may lose its color. Callouts style one quoted paragraph and preserve fold markers
   without collapsing text. Standalone and heading checkboxes can appear
-  literally in other editors. A single construct longer than 32,768 Unicode
-  scalar values uses literal text pages to limit shaping time. A long
-  physical line may wrap earlier at a page boundary. The saved Markdown
-  and hard-line navigation keep their original line boundaries.
+  literally in other editors. For single constructs longer than 32,768
+  Unicode scalar values, layout works in pages that share Markdown syntax.
+  A long physical line may wrap earlier at a page boundary. The saved
+  Markdown and hard-line navigation keep their original line boundaries.
 - **Images.** Local PNG, JPEG, GIF, BMP and TIFF files render relative to
   the saved document or from an absolute local path. GIF and TIFF display
   the first frame. Windows reads JPEG and TIFF orientation metadata. The image loader rejects URL schemes,
@@ -50,8 +50,8 @@ source, including syntax hidden in the rendered view. See the
 
 - **Windows.** Tabs can be detached into new windows. There are no
   split views. Opening a file again in one process selects the existing
-  tab. Separate launches have independent documents. The outline is a
-  picker. DirectWrite supports the Windows font chooser for the body
+  tab. Separate launches have independent documents. The outline is
+  available in a resizable sidebar and a picker. DirectWrite supports the Windows font chooser for the body
   family and size. The GDI fallback keeps its fixed-width family.
   The editor includes three themes and no custom palette designer.
 - **Saving.** Background checks use file size and timestamps. Changes

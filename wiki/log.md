@@ -1,6 +1,8 @@
 # Event log
 
 ## 2026-12-29
+* **Windows**: Preserved rendered Markdown across large layout pages and kept code header input in the body
+  - [Paging and editing invariants](windows-rewrite.md) · [Windows diagnostic](windows-benchmark-harness.md)
 * **Windows**: Desktop icon regression check
   - [Resource test](../windows/crates/kern-shell/tests/packaging.rs) compares the shared icon ID in the host with the resource script and checks the [top-level class](../windows/crates/kern-shell/src/win32/frame.rs) that consumes it.
 * **Windows**: Heading sidebar and Windows keyboard conventions

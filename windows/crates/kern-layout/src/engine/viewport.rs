@@ -240,11 +240,11 @@ impl<M: TextMetrics> EditorLayout<M> {
                         slot.source = shifted_range(&slot.source, delta);
                     }
                 }
-                let stale = slot.reveal_key != reveal_key(&slot.source, bytes, reveal)
+                let stale = slot.reveal_key != reveal_key(index, at, &slot.source, bytes, reveal)
                     || (edited
                         && (slot.id != block.id
                             || slot.content_hash != block.content_hash
-                            || slot.leaf != block.leaf
+                            || slot.leaf != block.layout_leaf()
                             || slot.containers != block.container_path()
                             || slot.definition_overlap
                                 != definition_overlap(engine.definitions.spans(), &slot.source)));
@@ -371,7 +371,7 @@ impl Window {
             at,
             &source,
             engine.last_reveal,
-            reveal_key(&source, engine.text_bytes, engine.last_reveal),
+            reveal_key(index, at, &source, engine.text_bytes, engine.last_reveal),
             engine.definitions_stamp,
             index.blocks()[at].may_affect_definitions(),
             definition_overlap(engine.definitions.spans(), &source),
@@ -416,8 +416,8 @@ impl Estimate {
     }
 
     fn height(&self, block: &kern_core::Block) -> f64 {
-        let first = if block.leaf == BlockKind::SourceLine
-            || block.leaf.is_page()
+        let first = if block.semantic_leaf() == BlockKind::SourceLine
+            || !block.starts_block()
             || !block.container_path().is_empty()
         {
             self.line

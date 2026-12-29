@@ -267,7 +267,7 @@ impl<M: TextMetrics> Layout<M> {
             let block_display = map.display();
             // The block base style has no display-map carrier: headings and
             // code blocks get theirs from the block kind.
-            let base = metrics.block_style(index.blocks()[block_index].leaf);
+            let base = metrics.block_style(index.blocks()[block_index].layout_leaf());
             let depth = index.blocks()[block_index].container_path().len();
             let indent = metrics.block_indent(depth, wrap_width);
             let first_line = lines.len();
@@ -321,7 +321,9 @@ impl<M: TextMetrics> Layout<M> {
             }
             let callout = depth != 0 && map.callout_kind().is_some();
             for line in &mut lines[first_line..] {
-                let paragraph_start = line.line == 0 && !index.is_source();
+                let paragraph_start = line.line == 0
+                    && !index.is_source()
+                    && index.blocks()[block_index].starts_block();
                 (line.height, line.baseline) = if index.blocks()[block_index].leaf
                     == kern_core::BlockKind::Table
                     && metrics.document_layout()

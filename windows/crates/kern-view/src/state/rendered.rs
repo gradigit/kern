@@ -42,16 +42,57 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// name the source position just before its hidden prefix.
     pub(super) fn after_prefix(&self, at: usize) -> usize {
         let layout = self.layout();
-        let Some(map) = self
-            .block_containing(at)
-            .and_then(|i| layout.block_display_map(i))
-        else {
+        let Some(map_index) = self.block_containing(at) else {
+            return at;
+        };
+        let Some(map) = layout.block_display_map(map_index) else {
             return at;
         };
         let Some(index) = map.entry_at_source(at) else {
             return at;
         };
         let base = map.block().start;
+        let entries = map.entries();
+        // A rendered fence header is chrome. Inserting before it would
+        // turn the entire listing into a paragraph. A literal view never
+        // comes through this path. Keep a just-typed unfinished info line
+        // editable until there is a physical break after it.
+        let block = &self.index.blocks()[map_index];
+        if block.semantic_leaf() == BlockKind::FencedCode {
+            let buffer = self.index.text_buffer();
+            // A delimiter can be indented. A caret to its left or on the
+            // delimiter's own line break has the same insertion point.
+            let marker = |n: usize| {
+                entries
+                    .get(n)
+                    .is_some_and(|e| e.kind.block_marker() == Some(Role::CodeFence))
+            };
+            let fence = marker(index)
+                || (index > 0
+                    && matches!(entries[index].kind, DisplayKind::LineBreak)
+                    && marker(index - 1))
+                || (marker(index + 1) && !matches!(entries[index].kind, DisplayKind::LineBreak));
+            if fence {
+                let group = self.index.logical_blocks(map_index);
+                let first = buffer.char_to_line(self.index.blocks()[group.start].range.start);
+                let line = buffer.char_to_line(buffer.byte_to_char(at));
+                if line == first {
+                    if let Some(start) = buffer.line_to_char(line + 1) {
+                        return buffer.char_to_byte(start);
+                    }
+                } else if line
+                    == buffer.char_to_line(self.index.blocks()[group.end - 1].range.end - 1)
+                {
+                    if line == first + 1 {
+                        return buffer
+                            .char_to_byte(buffer.line_to_char(line).expect("closing line"));
+                    }
+                    if let Some(prev) = buffer.line_range(line - 1) {
+                        return buffer.char_to_byte(prev.end);
+                    }
+                }
+            }
+        }
         let mut pos = at;
         for entry in &map.entries()[index..] {
             if base + entry.source.start != pos || !entry.kind.block_marker().is_some_and(prefix) {
@@ -91,6 +132,17 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                     || (!forward && (pos <= span.start || pos > span.end))
                 {
                     break;
+                }
+                if entry.kind.block_marker() == Some(Role::CodeFence) {
+                    return pos..pos;
+                }
+                // The breaks separating the code from its two fences are
+                // structural. Removing either would expose the delimiter.
+                if matches!(entry.kind, DisplayKind::LineBreak)
+                    && ((forward && self.after_prefix(span.end) < span.end)
+                        || (!forward && self.after_prefix(span.start) > span.start))
+                {
+                    return pos..pos;
                 }
                 match entry.kind {
                     DisplayKind::Hidden(None) => {
@@ -133,6 +185,17 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             }
             let at = self.after_prefix(range.start);
             range = at..at;
+            if !text.ends_with('\n') && self.on_empty_fence(at) {
+                let replacement = format!("{text}\n");
+                self.replace_source_parked(
+                    range,
+                    &replacement,
+                    GroupKind::None,
+                    Some(Selection::caret(Caret::before(at + text.len()))),
+                    outcome,
+                );
+                return;
+            }
             // An ordinary character inside a run needs no syntax inspection.
             if !text.starts_with(char::is_whitespace) && !text.contains('\n') {
                 self.replace_source(range, text, group, outcome);
@@ -143,6 +206,28 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         self.replace_source_parked(edit.range, &edit.text, group, edit.park, outcome);
     }
 
+    fn on_empty_fence(&self, at: usize) -> bool {
+        let Some(position) = self.block_containing(at) else {
+            return false;
+        };
+        let block = &self.index.blocks()[position];
+        if block.semantic_leaf() != BlockKind::FencedCode || !block.starts_block() {
+            return false;
+        }
+        let layout = self.layout();
+        let Some(map) = layout.block_display_map(position) else {
+            return false;
+        };
+        let lines = map.lines();
+        if lines.len() != 2 || map.block().start + lines[1].source.start != at {
+            return false;
+        }
+        map.entries().iter().any(|e| {
+            e.source.start >= lines[1].source.start
+                && e.kind.block_marker() == Some(Role::CodeFence)
+        })
+    }
+
     fn protect_inline<'a>(&self, mut range: Range<usize>, text: &'a str) -> Protected<'a> {
         let start = self.block_containing(range.start);
         let end = self.block_containing(range.end);
@@ -151,21 +236,32 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let mut open = Vec::new();
         let split = text.contains('\n');
         let layout = self.layout();
+        let mut previous = None;
         for block in [start, end.filter(|i| Some(*i) != start)]
             .into_iter()
             .flatten()
         {
-            let Some(map) = layout.block_display_map(block) else {
-                continue;
-            };
-            if !map
-                .entries()
-                .iter()
-                .any(|e| matches!(e.kind, DisplayKind::Hidden(None) | DisplayKind::Math { .. }))
-            {
-                continue;
-            }
-            let parsed = self.index.parse_inline_tree_with(block, &self.definitions);
+            let parsed =
+                if let Some(shared) = self.index.shared_inline_tree(block, &self.definitions) {
+                    // Both endpoints may be in different pages of one node.
+                    // Resolve it once with the original delimiter boundaries.
+                    let first = self.index.logical_blocks(block).start;
+                    if previous == Some(first) {
+                        continue;
+                    }
+                    previous = Some(first);
+                    Cow::Borrowed(shared)
+                } else {
+                    let Some(map) = layout.block_display_map(block) else {
+                        continue;
+                    };
+                    if !map.entries().iter().any(|e| {
+                        matches!(e.kind, DisplayKind::Hidden(None) | DisplayKind::Math { .. })
+                    }) {
+                        continue;
+                    }
+                    Cow::Owned(self.index.parse_inline_tree_with(block, &self.definitions))
+                };
             // When the last glyph of a nested style is deleted, remove
             // empty wrappers from the inside out before resolving the
             // surviving pairs in document order.

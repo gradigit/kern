@@ -53,7 +53,7 @@ use pages::{Page, LITERAL_THRESHOLD};
 pub enum BlockKind {
     /// One literal physical line in the editor's Markdown source view.
     SourceLine,
-    /// An editor-only literal slice of a very large prose block.
+    /// An editor-only layout slice of a large Markdown block.
     TextPage,
     /// An editor-only literal slice of a very large code block or source line.
     CodePage,
@@ -73,7 +73,7 @@ pub enum BlockKind {
 }
 
 impl BlockKind {
-    /// Literal portions of a construct that is too large to shape at once.
+    /// Layout portions of a construct that is too large to shape at once.
     pub fn is_page(self) -> bool {
         matches!(self, Self::TextPage | Self::CodePage)
     }
@@ -158,7 +158,7 @@ impl Block {
     fn definition_candidate(&self) -> bool {
         self.has_definition_marker
             && matches!(
-                self.leaf,
+                self.semantic_leaf(),
                 BlockKind::Paragraph | BlockKind::ReferenceDefinition
             )
     }
@@ -172,7 +172,8 @@ impl Block {
     /// Whether the block may take part in a reference definition (see the
     /// field docs): it contains `]:`, or has more `[` than `]`.
     pub fn may_affect_definitions(&self) -> bool {
-        self.leaf != BlockKind::SourceLine && !self.leaf.is_page() && self.definition_relevant
+        self.definition_relevant
+            && !matches!(self.leaf, BlockKind::SourceLine | BlockKind::CodePage)
     }
 }
 
@@ -236,6 +237,8 @@ pub struct BlockIndex {
     /// Document-scoped reference definitions, built on first use and dropped
     /// by every edit. `None` until [`BlockIndex::definitions`] is called.
     definitions: OnceLock<DefinitionMap>,
+    /// Lazily shared cross-page syntax. Plain text and code never need it.
+    page_groups: OnceLock<Vec<pages::Group>>,
     /// Monotonic edit counter, bumped by every [`BlockIndex::apply_edit`].
     revision: u64,
     /// The most recent edit, or `None` before the first one.
@@ -308,6 +311,7 @@ impl BlockIndex {
             checkpoints,
             next_id,
             definitions: OnceLock::new(),
+            page_groups: OnceLock::new(),
             revision,
             last_edit: None,
             last_reparse: None,
@@ -483,6 +487,7 @@ impl BlockIndex {
     /// a full rescan, so a single edit can cost about as much as rebuilding
     /// the index.
     pub fn apply_edit(&mut self, range: Range<usize>, replacement: &str) {
+        self.page_groups.take();
         let len = self.buffer.len_chars();
         let start = range.start.min(len);
         let end = range.end.min(len).max(start);
@@ -670,7 +675,11 @@ impl BlockIndex {
                 .iter()
                 .zip(new_blocks.iter_mut())
             {
-                new.id = old.id;
+                // Markers on a different layout page may affect every
+                // fragment of the logical block, even if this slice matches.
+                if old.page.is_none() && new.page.is_none() {
+                    new.id = old.id;
+                }
             }
         }
         let old_blocks = &self.blocks[from_idx..suffix_start];
@@ -1097,8 +1106,8 @@ impl<'a> Scanner<'a> {
             range: current.start..current.end,
             containers: current.containers,
             page,
-            has_definition_marker: page.is_none() && has_definition_marker,
-            definition_relevant: page.is_none() && (has_definition_marker || bracket_depth > 0),
+            has_definition_marker,
+            definition_relevant: has_definition_marker || bracket_depth > 0,
             physical_lines: lines.min(u32::MAX as usize) as u32,
         });
         self.convergeable.push(current.convergeable);

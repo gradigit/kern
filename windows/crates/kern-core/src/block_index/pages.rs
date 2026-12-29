@@ -5,16 +5,203 @@ use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Page {
-    first: bool,
-    last: bool,
-    top_level_fence: bool,
+    leaf: BlockKind,
+    flags: u8,
+}
+
+impl Page {
+    fn first(self) -> bool {
+        self.flags & 1 != 0
+    }
+    fn last(self) -> bool {
+        self.flags & 2 != 0
+    }
+    fn markup(self) -> bool {
+        self.flags & 4 != 0
+    }
+}
+
+impl Block {
+    /// Original Markdown leaf, independent of the shaping page budget.
+    pub fn semantic_leaf(&self) -> BlockKind {
+        self.page.map_or(self.leaf, |p| p.leaf)
+    }
+    /// Typography follows the entire Markdown construct. A table split
+    /// over several pages cannot independently align each set of rows.
+    pub fn layout_leaf(&self) -> BlockKind {
+        if self.leaf.is_page() && self.semantic_leaf() == BlockKind::Table {
+            self.leaf
+        } else {
+            self.semantic_leaf()
+        }
+    }
+
+    /// Does this fragment include the logical block's opening?
+    pub fn starts_block(&self) -> bool {
+        self.page.map_or(true, Page::first)
+    }
+    /// Does this fragment include the logical block's end?
+    pub fn ends_block(&self) -> bool {
+        self.page.map_or(true, Page::last)
+    }
+    /// Whether the first character begins a real source line. A visual
+    /// page boundary inside prose cannot start a new list or checkbox.
+    pub fn starts_line(&self) -> bool {
+        self.page.map_or(true, |p| p.flags & 8 == 0)
+    }
+    /// Could syntax elsewhere in a large block change this page's projection?
+    pub fn shared_syntax(&self) -> bool {
+        self.page.is_some_and(|p| {
+            p.markup()
+                || !self.containers.is_empty()
+                || !matches!(
+                    p.leaf,
+                    BlockKind::Paragraph | BlockKind::SourceLine | BlockKind::IndentedCode
+                )
+        })
+    }
+}
+
+fn has_markup(text: &str) -> bool {
+    text.as_bytes().iter().any(|b| {
+        matches!(
+            *b,
+            b'*' | b'_' | b'`' | b'[' | b']' | b'<' | b'~' | b'$' | b'\\'
+        )
+    })
+}
+
+// Parser offsets identify atomic widgets even inside links. Ask the broken
+// reference callback to include possible images resolved elsewhere in the file.
+fn atomic_ranges(buffer: &TextBuffer, chars: Range<usize>) -> Vec<Range<usize>> {
+    use pulldown_cmark::{BrokenLink, CowStr, Event, Parser, Tag};
+    let offset = buffer.char_to_byte(chars.start);
+    let text = buffer.slice(chars);
+    if !text.contains('$') && !text.contains("![") {
+        return Vec::new();
+    }
+    let placeholder = |_: BrokenLink<'_>| Some((CowStr::from(""), CowStr::from("")));
+    let parser =
+        Parser::new_with_broken_link_callback(&text, crate::parser::GFM_OPTIONS, Some(placeholder));
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    for (event, range) in parser.into_offset_iter() {
+        if matches!(
+            event,
+            Event::Start(Tag::Image { .. }) | Event::InlineMath(_) | Event::DisplayMath(_)
+        ) {
+            let boundary = |at, forward| {
+                buffer.byte_to_char(buffer.grapheme_boundary(offset + at, forward, true))
+            };
+            let span = boundary(range.start, false)..boundary(range.end, true);
+            if let Some(last) = ranges.last_mut().filter(|r| r.end > span.start) {
+                last.end = last.end.max(span.end);
+            } else {
+                ranges.push(span);
+            }
+        }
+    }
+    ranges
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Group {
+    blocks: Range<usize>,
+    syntax: OnceLock<std::sync::Arc<crate::InlineParse>>,
+    claims: OnceLock<std::sync::Arc<[crate::decoration::Claim]>>,
 }
 
 impl BlockIndex {
+    /// Block indices sharing this logical Markdown construct.
+    pub fn logical_blocks(&self, at: usize) -> Range<usize> {
+        if self.blocks.get(at).is_some_and(Block::shared_syntax) {
+            return self.page_group(at).blocks.clone();
+        }
+        self.scan_group(at)
+    }
+    fn scan_group(&self, at: usize) -> Range<usize> {
+        let Some(block) = self.blocks.get(at) else {
+            return 0..0;
+        };
+        if block.page.is_none() {
+            return at..at + 1;
+        }
+        let mut first = at;
+        while first > 0 && !self.blocks[first].starts_block() {
+            first -= 1;
+        }
+        let mut last = at;
+        while last + 1 < self.blocks.len() && !self.blocks[last].ends_block() {
+            last += 1;
+        }
+        first..last + 1
+    }
+
+    fn page_group(&self, at: usize) -> &Group {
+        let groups = self.page_groups.get_or_init(|| {
+            let mut groups = Vec::new();
+            for (n, block) in self.blocks.iter().enumerate() {
+                if block.starts_block() && block.shared_syntax() {
+                    groups.push(Group {
+                        blocks: self.scan_group(n),
+                        syntax: OnceLock::new(),
+                        claims: OnceLock::new(),
+                    });
+                }
+            }
+            groups
+        });
+        &groups[groups.partition_point(|g| g.blocks.end <= at)]
+    }
+
+    pub(crate) fn page_claims(
+        &self,
+        at: usize,
+        build: impl FnOnce(Range<usize>) -> Vec<crate::decoration::Claim>,
+    ) -> &[crate::decoration::Claim] {
+        let group = self.page_group(at);
+        group.claims.get_or_init(|| {
+            let start = self.blocks[group.blocks.start].range.start;
+            let last = self.blocks[group.blocks.end - 1].range.end;
+            build(start..last).into()
+        })
+    }
+
+    /// Inline delimiter matching is a property of the whole paragraph.
+    /// Parse once on demand and pass just the overlapping nodes to layout.
+    pub(crate) fn page_tree(&self, at: usize, definitions: &DefinitionMap) -> crate::InlineParse {
+        let Some(tree) = self.shared_inline_tree(at, definitions) else {
+            return Default::default();
+        };
+        tree.for_page(self.block_byte_range(at).expect("live page"))
+    }
+
+    /// Entire inline tree of a paged Markdown construct. Edits need both
+    /// ends of a pair even when only a sliver of its body is visible.
+    pub fn shared_inline_tree(
+        &self,
+        at: usize,
+        definitions: &DefinitionMap,
+    ) -> Option<&crate::InlineParse> {
+        if !self.blocks.get(at)?.page.is_some_and(Page::markup) {
+            return None;
+        }
+        let group = self.page_group(at);
+        let tree = group.syntax.get_or_init(|| {
+            let start = self.blocks[group.blocks.start].range.start;
+            let last = self.blocks[group.blocks.end - 1].range.end;
+            std::sync::Arc::new(crate::parse_inline_tree_in_block_with(
+                &self.buffer.slice(start..last),
+                self.buffer.char_to_byte(start),
+                definitions,
+            ))
+        });
+        Some(tree)
+    }
+
     /// Keep the other pages' boundaries and hashes for an edit that
     /// provably cannot change the surrounding block structure. This is
-    /// deliberately conservative. A possible fence marker, newline, split
-    /// grapheme, structural edit or overfull page takes the normal scanner.
+    /// deliberately conservative. A possible fence marker, split grapheme,
+    /// structural edit or overfull page takes the normal scanner.
     pub(super) fn try_page_edit(
         &mut self,
         chars: Range<usize>,
@@ -31,11 +218,7 @@ impl BlockIndex {
             return false;
         };
         let Some(page) = block.page else { return false };
-        if chars.start < block.range.start
-            || chars.end > block.range.end
-            || (!self.source_mode
-                && (removed.contains(['\r', '\n']) || replacement.contains(['\r', '\n'])))
-        {
+        if chars.start < block.range.start || chars.end > block.range.end {
             return false;
         }
         let new_end = block.range.end.saturating_add_signed(delta);
@@ -52,11 +235,11 @@ impl BlockIndex {
             let mut len = new_end - block.range.start;
             let mut left = at;
             let mut right = at;
-            while len <= LITERAL_THRESHOLD && self.blocks[left].page.is_some_and(|p| !p.first) {
+            while len <= LITERAL_THRESHOLD && self.blocks[left].page.is_some_and(|p| !p.first()) {
                 left -= 1;
                 len += self.blocks[left].range.len();
             }
-            while len <= LITERAL_THRESHOLD && self.blocks[right].page.is_some_and(|p| !p.last) {
+            while len <= LITERAL_THRESHOLD && self.blocks[right].page.is_some_and(|p| !p.last()) {
                 right += 1;
                 len += self.blocks[right].range.len();
             }
@@ -67,10 +250,10 @@ impl BlockIndex {
 
         let fence_line = if self.source_mode {
             None
-        } else if page.top_level_fence {
+        } else if page.leaf == BlockKind::FencedCode && block.container_path().is_empty() {
             let line = self.buffer.char_to_line(chars.start);
             let start = self.buffer.line_to_char(line).unwrap_or(0);
-            if page.first && start == block.range.start || start >= block.range.end {
+            if page.first() && start == block.range.start || start >= block.range.end {
                 return false;
             }
             // The opening line itself can extend over more than one page.
@@ -79,11 +262,15 @@ impl BlockIndex {
             }
             Some(start)
         } else if block.leaf == BlockKind::TextPage
+            && !page.markup()
+            && page.leaf == BlockKind::Paragraph
+            && !has_markup(replacement)
+            && block.container_path().is_empty()
             && self.buffer.len_lines() == 1
-            && chars.start > 0
+            && !replacement.contains(['\r', '\n'])
             && self.buffer.char_at(0).is_some_and(char::is_alphabetic)
         {
-            // Top-level single-line prose with an unchanged non-marker start.
+            // Top-level single-line prose. Check the new first character below.
             None
         } else {
             return false;
@@ -95,14 +282,37 @@ impl BlockIndex {
         if let Some(start) = fence_line {
             // A closer needs a leading run of at least three marker bytes
             // following at most three spaces. Neither line may be a closer.
-            let possible = |text: &TextBuffer| {
-                let head = text.slice(start..(start + 7).min(text.len_chars()));
-                let head = head.trim_start_matches([' ', '\t']);
-                head.starts_with("```") || head.starts_with("~~~")
+            // Check each line touched by a split or a join too, including
+            // the suffix brought onto the last line of the replacement.
+            let possible = |text: &TextBuffer, through: usize| {
+                let span = text.slice(start..(through + 7).min(text.len_chars()));
+                let mut offset = start;
+                span.split_inclusive('\n').any(|line| {
+                    let relevant = offset <= through;
+                    offset += line.chars().count();
+                    let head = line.trim_start_matches(' ');
+                    relevant && (head.starts_with("```") || head.starts_with("~~~"))
+                })
             };
-            if possible(&self.buffer) || possible(&updated) {
+            if possible(&self.buffer, chars.end)
+                || possible(&updated, chars.end.saturating_add_signed(delta))
+            {
                 return false;
             }
+        } else if !self.source_mode
+            && chars.start == 0
+            && !updated.char_at(0).is_some_and(char::is_alphabetic)
+        {
+            return false;
+        }
+        // A page beginning inside a physical line has different prefix
+        // rules. Rescan if a split or join changed this for our neighbor.
+        if (removed.contains('\n') || replacement.contains('\n'))
+            && chars.end == block.range.end
+            && (self.buffer.char_at(chars.end - 1) == Some('\n'))
+                != (updated.char_at(new_end - 1) == Some('\n'))
+        {
+            return false;
         }
         for offset in [block.range.start, new_end] {
             let byte = updated.char_to_byte(offset);
@@ -114,9 +324,7 @@ impl BlockIndex {
         block.range.end = new_end;
         let slice = updated.slice(block.range.clone());
         block.content_hash = fnv1a64(slice.as_bytes());
-        if self.source_mode {
-            block.physical_lines = slice.split_inclusive('\n').count() as u32;
-        }
+        block.physical_lines = slice.split_inclusive('\n').count() as u32;
         self.buffer = updated;
         if delta != 0 {
             for block in &mut self.blocks[at + 1..] {
@@ -249,8 +457,31 @@ impl Scanner<'_> {
         };
         let mut first = true;
         let mut start = current.start;
+        let mut markup = false;
+        let mut atomic = false;
+        if kind == BlockKind::TextPage {
+            let mut reader = BlockReader::new(self.buffer, start);
+            reader.until(current.end, |part| {
+                markup |= has_markup(part);
+                atomic |= part.contains(['!', '$']);
+            });
+        }
+        let objects = if atomic {
+            atomic_ranges(self.buffer, start..current.end)
+        } else {
+            Vec::new()
+        };
         while start < current.end {
-            let end = page_end(self.buffer, start, current.end);
+            let mut end = page_end(self.buffer, start, current.end);
+            // Atomic images and math must be measured and painted just once.
+            let next = objects.partition_point(|obj| obj.end <= end);
+            if let Some(obj) = objects.get(next).filter(|obj| obj.start < end) {
+                end = if obj.start > start {
+                    obj.start
+                } else {
+                    obj.end
+                };
+            }
             let id = if first {
                 current.id
             } else {
@@ -264,15 +495,16 @@ impl Scanner<'_> {
                     leaf: kind,
                     start,
                     end,
-                    containers: Vec::new(),
+                    containers: current.containers.clone(),
                     convergeable: first && current.convergeable && current.containers.is_empty(),
                     resume: current.resume.take(),
                 },
                 Some(Page {
-                    first,
-                    last: end == current.end,
-                    top_level_fence: current.leaf == BlockKind::FencedCode
-                        && current.containers.is_empty(),
+                    leaf: current.leaf,
+                    flags: u8::from(first)
+                        | (u8::from(end == current.end) << 1)
+                        | (u8::from(markup) << 2)
+                        | (u8::from(!first && self.buffer.char_at(start - 1) != Some('\n')) << 3),
                 }),
             );
             start = end;

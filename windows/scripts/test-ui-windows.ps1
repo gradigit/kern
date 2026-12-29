@@ -836,13 +836,16 @@ if ($IncludeFixtures -or $CheckImages -or $CheckLarge) {
         $code = '```rust' + "`n" + ("let x = 1;`n" * 100000) + '```' + "`n`n# Tail"
         [IO.File]::WriteAllText((Join-Path $artifacts 'giant-line.md'),$line)
         [IO.File]::WriteAllText((Join-Path $artifacts 'giant-fence.md'),$code)
-        $cases = @('giant-line.md','giant-fence.md') + $cases
+        $rich = '**Opening bold** and [a link](https://example.org) with `inline code` ' +
+            ('A long *emphasized* sentence. ' * 2400) + '[last](./next.md)' + "`n`n# Closing heading"
+        [IO.File]::WriteAllText((Join-Path $artifacts 'giant-rich.md'),$rich)
+        $cases = @('giant-line.md','giant-fence.md','giant-rich.md') + $cases
     }
     foreach ($name in $cases) {
         # Exercise only the copied file. Navigation uses scrollbar requests
         # so no global keyboard state or physical mouse movement is needed.
         $file = Join-Path $artifacts $name
-        if ($name -notin @('raster.md','giant-line.md','giant-fence.md')) { Copy-Item -LiteralPath (Join-Path $fixtures $name) -Destination $file }
+        if ($name -notin @('raster.md','giant-line.md','giant-fence.md','giant-rich.md')) { Copy-Item -LiteralPath (Join-Path $fixtures $name) -Destination $file }
         $hash = (Get-FileHash -LiteralPath $file).Hash
         $log = Join-Path $artifacts "$name-latency.csv"
         $info.Arguments = $name

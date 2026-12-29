@@ -18,10 +18,12 @@ pub(crate) struct HeadingIndex {
 
 fn headings(index: &BlockIndex, span: std::ops::Range<usize>) -> impl Iterator<Item = usize> + '_ {
     span.filter(|&i| {
-        matches!(
-            index.blocks()[i].leaf,
-            BlockKind::AtxHeading(_) | BlockKind::SetextHeading(_)
-        )
+        let block = &index.blocks()[i];
+        block.starts_block()
+            && matches!(
+                block.semantic_leaf(),
+                BlockKind::AtxHeading(_) | BlockKind::SetextHeading(_)
+            )
     })
 }
 
@@ -73,7 +75,7 @@ impl HeadingIndex {
             .index(state)?
             .blocks()
             .get(*self.positions.get(row)?)?
-            .leaf
+            .semantic_leaf()
         {
             BlockKind::AtxHeading(level) | BlockKind::SetextHeading(level) => Some(level),
             _ => None,

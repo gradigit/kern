@@ -731,7 +731,7 @@ enum ClaimRole {
 
 /// One block-syntax range to hide (or reveal), in absolute document bytes.
 #[derive(Debug, Clone)]
-struct Claim {
+pub(crate) struct Claim {
     range: Range<usize>,
     role: ClaimRole,
     /// Document line whose caret reveals this claim; `None` never reveals.
@@ -838,6 +838,113 @@ fn block_claims(
     caret_line: Option<usize>,
     scratch: &mut DecorationScratch,
 ) {
+    let block = &index.blocks()[block_index];
+    if block.leaf.is_page()
+        && (!block.container_path().is_empty()
+            || matches!(
+                block.semantic_leaf(),
+                BlockKind::AtxHeading(_)
+                    | BlockKind::SetextHeading(_)
+                    | BlockKind::FencedCode
+                    | BlockKind::Table
+                    | BlockKind::ThematicBreak
+            ))
+    {
+        // Resolve block syntax against real lines, never against a layout
+        // page that happens to start with a marker or end in hashes.
+        let claims = index.page_claims(block_index, |chars| {
+            let buffer = index.text_buffer();
+            if block.semantic_leaf() == BlockKind::FencedCode && block.container_path().is_empty() {
+                return paged_fence(buffer, chars);
+            }
+            let bytes = buffer.char_to_byte(chars.start)..buffer.char_to_byte(chars.end);
+            let mut all = DecorationScratch::default();
+            // Cache actual line numbers even when first painted unrevealed.
+            collect_claims(
+                index,
+                block_index,
+                &bytes,
+                &buffer.slice(chars),
+                definition_spans,
+                Some(0),
+                &mut all,
+            );
+            all.claims
+        });
+        let first = claims.partition_point(|claim| claim.range.end <= block_range.start);
+        scratch.claims.clear();
+        for claim in claims[first..]
+            .iter()
+            .take_while(|c| c.range.start < block_range.end)
+        {
+            let mut local = claim.clone();
+            local.range = intersect(&claim.range, block_range);
+            scratch.claims.push(local);
+        }
+    } else {
+        collect_claims(
+            index,
+            block_index,
+            block_range,
+            source,
+            definition_spans,
+            caret_line,
+            scratch,
+        );
+    }
+}
+
+// Only the first and last physical lines can be fences. A million-line
+// program needs neither a million-line scratch table nor a contiguous copy.
+fn paged_fence(buffer: &TextBuffer, chars: Range<usize>) -> Vec<Claim> {
+    let mut claims = Vec::with_capacity(2);
+    let first = buffer.char_to_line(chars.start);
+    let last = buffer.char_to_line(chars.end - 1);
+    let Some(open) = buffer.line(first) else {
+        return claims;
+    };
+    let p = skip_spaces(open.as_bytes(), 0, 3);
+    let Some((ch, count)) = fence_open(&open[p..]) else {
+        return claims;
+    };
+    let start = buffer.char_to_byte(chars.start) + p;
+    let end = buffer.char_to_byte(
+        buffer
+            .line_to_char(first + 1)
+            .unwrap_or(chars.end)
+            .min(chars.end),
+    );
+    claims.push(Claim::marker(
+        start..end,
+        BlockMarkerRole::CodeFence,
+        Some(first),
+    ));
+    if last > first {
+        if let Some(close) = buffer.line(last) {
+            let p = skip_spaces(close.as_bytes(), 0, 3);
+            if fence_close(&close[p..], ch, count) {
+                let start =
+                    buffer.char_to_byte(buffer.line_to_char(last).expect("last fence line")) + p;
+                claims.push(Claim::marker(
+                    start..buffer.char_to_byte(chars.end),
+                    BlockMarkerRole::CodeFence,
+                    Some(last),
+                ));
+            }
+        }
+    }
+    claims
+}
+
+fn collect_claims(
+    index: &BlockIndex,
+    block_index: usize,
+    block_range: &Range<usize>,
+    source: &str,
+    definition_spans: &[Range<usize>],
+    caret_line: Option<usize>,
+    scratch: &mut DecorationScratch,
+) {
     let buffer = index.text_buffer();
     let block = &index.blocks()[block_index];
     let containers = block.container_path();
@@ -883,7 +990,7 @@ fn block_claims(
     // prefixes and definition spans claim bytes. Stream lines without
     // building the line table.
     if matches!(
-        block.leaf,
+        block.semantic_leaf(),
         BlockKind::Paragraph
             | BlockKind::IndentedCode
             | BlockKind::HtmlBlock
@@ -950,7 +1057,7 @@ fn block_claims(
     // strips up to three columns of indentation after the container prefix
     // before matching a leaf (four make indented code), so the same strip is
     // applied here (see `leaf_body`).
-    match block.leaf {
+    match block.semantic_leaf() {
         BlockKind::AtxHeading(_) => {
             if let Some(line) = lines.first() {
                 if let Some((body, body_start)) = leaf_body(line, source, content_starts[0]) {

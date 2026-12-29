@@ -289,3 +289,94 @@ fn mode_cache_shares_the_revision_and_expires_on_edits_or_reconfiguration() {
     assert!(state.text().ends_with("Eedit\nnd"));
     state.assert_invariants();
 }
+
+#[test]
+fn large_markup_stays_editable_and_copies_like_the_unpaged_document() {
+    let body = "안녕 ".repeat(13000);
+    let title = format!("prefix {}suffix", "abc ".repeat(9600));
+    let doc = format!("# **{title}** ###\n\n{body}**bold [label](https://example.org)**\n\nAfter");
+    let mut state = editor(&doc);
+    let outline = kern_shell::outline_items(state.index());
+    assert_eq!(outline.len(), 1);
+    assert_eq!(outline[0].text, title);
+    assert_eq!(outline[0].source, 4);
+    assert_eq!(state.layout().block_base_style(1).unwrap().heading, 1);
+    state.apply(Command::SelectAll);
+    let plain = state.selected_display_text();
+    assert_eq!(plain, format!("{title}\n\n{body}bold label\n\nAfter"));
+    assert_eq!(state.selected_source(), doc);
+    state.set_caret(Caret::before(doc.find("label").unwrap() + 2));
+    assert_eq!(state.link_at(state.caret().offset).unwrap().text, "label");
+    state.apply(Command::Insert("new".into()));
+    assert_eq!(
+        state.link_at(state.caret().offset).unwrap().text,
+        "lanewbel"
+    );
+    state.apply(Command::Undo);
+    assert_eq!(state.text(), doc);
+    state.set_source_mode(true);
+    state.apply(Command::SelectAll);
+    assert_eq!(state.selected_display_text(), doc);
+    state.set_source_mode(false);
+    state.assert_invariants();
+}
+
+#[test]
+fn hybrid_reveals_the_other_end_of_a_very_long_inline_node() {
+    let doc = format!("**{}** rest", "alpha ".repeat(8200) + "end");
+    let mut state = editor(&doc);
+    state.set_reveal_syntax(true);
+    state.set_caret(Caret::before(6200));
+    state.scroll_to(0.);
+    assert!(state
+        .layout()
+        .block_display_map(0)
+        .unwrap()
+        .display_text()
+        .starts_with("**"));
+    state.set_caret(Caret::before(doc.len()));
+    state.scroll_to(0.);
+    assert!(!state
+        .layout()
+        .block_display_map(0)
+        .unwrap()
+        .display_text()
+        .starts_with('*'));
+    state.set_caret(Caret::before(9000));
+    state.scroll_to(0.);
+    assert!(state
+        .layout()
+        .block_display_map(0)
+        .unwrap()
+        .display_text()
+        .starts_with("**"));
+}
+
+#[test]
+fn fences_reparse_splits_and_joins_only_when_a_closer_can_change() {
+    let original = format!("```js\n{}```\n\nAfter", "let x = 'safe';\r\n".repeat(5000));
+    let mut index = BlockIndex::interactive(&original, false);
+    let pos = original.match_indices("safe").nth(1400).unwrap().0;
+    for insertion in ["\n", "\r\n", "\nlet y = 'ok';\n", "ab\ncd\nef\n"] {
+        index.apply_edit(pos..pos, insertion);
+        assert_eq!(index.last_reparse_range().unwrap().len(), 1);
+        check_index(&index);
+        index.apply_edit(pos..pos + insertion.len(), "");
+        assert_eq!(index.last_reparse_range().unwrap().len(), 1);
+        check_index(&index);
+        assert_eq!(index.text_buffer().to_string(), original);
+    }
+    index.apply_edit(pos..pos, "\n  ```\n");
+    assert!(index.last_reparse_range().unwrap().len() > 1);
+    assert_eq!(
+        index
+            .blocks()
+            .iter()
+            .find(|b| b.ends_block())
+            .unwrap()
+            .range
+            .end,
+        pos + 7
+    );
+    check_index(&index);
+}

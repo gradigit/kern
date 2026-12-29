@@ -213,6 +213,25 @@ pub(crate) struct Highlight {
 }
 
 impl Highlight {
+    pub fn for_fragment(&mut self, index: &kern_core::BlockIndex, block: usize, source: &str) {
+        if self.block == Some(block) {
+            return;
+        }
+        if index.blocks()[block].starts_block() {
+            self.for_block(block, source);
+            return;
+        }
+        self.block = Some(block);
+        self.spans.clear();
+        let first = index.logical_blocks(block).start;
+        let header = index
+            .text_buffer()
+            .slice(index.blocks()[first].range.clone());
+        if let Some(lang) = header.lines().next().and_then(Language::from_fence) {
+            self.scan(lang, source, 0);
+        }
+    }
+
     pub fn for_block(&mut self, block: usize, source: &str) {
         if self.block == Some(block) {
             return;

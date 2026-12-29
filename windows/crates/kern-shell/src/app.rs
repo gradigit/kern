@@ -2729,9 +2729,10 @@ impl<M: TextMetrics + Clone> App<M> {
                             }
                             BlockAction::CopyCode(block) => {
                                 let index = self.state.index();
-                                let source = index
-                                    .text_buffer()
-                                    .slice(index.blocks()[block].range.clone());
+                                let pages = index.logical_blocks(block);
+                                let range = index.blocks()[pages.start].range.start
+                                    ..index.blocks()[pages.end - 1].range.end;
+                                let source = index.text_buffer().slice(range);
                                 if let Some(body) =
                                     kern_core::block_index::fenced_code_body(&source)
                                         .filter(|s| !s.is_empty())
@@ -2844,7 +2845,9 @@ impl<M: TextMetrics + Clone> App<M> {
         let line = layout.line(layout.line_at_y(self.state.layout_y(y + self.state.scroll())?)?)?;
         // A checkbox sits in the margin. Only a code header can be
         // clickable to the right of a line's text origin.
-        if x >= line.x && self.state.index().blocks()[line.block].leaf != BlockKind::FencedCode {
+        if x >= line.x
+            && self.state.index().blocks()[line.block].semantic_leaf() != BlockKind::FencedCode
+        {
             return None;
         }
         let inside = |rect: kern_view::Rect| {
@@ -4717,8 +4720,10 @@ impl<M: TextMetrics + Clone> App<M> {
         let block = &self.state.index().blocks()[line.block];
         let right = self.state.width() - self.state.inset();
         let width = (right - line.x).max(0.0);
-        let code = matches!(block.leaf, BlockKind::IndentedCode | BlockKind::FencedCode)
-            && !matches!(entries.first().map(|e| &e.kind), Some(DisplayKind::Widget { widget, .. }) if matches!(widget.as_ref(), WidgetKind::Mermaid { .. }));
+        let code = matches!(
+            block.semantic_leaf(),
+            BlockKind::IndentedCode | BlockKind::FencedCode
+        ) && !matches!(entries.first().map(|e| &e.kind), Some(DisplayKind::Widget { widget, .. }) if matches!(widget.as_ref(), WidgetKind::Mermaid { .. }));
         let table = layout.table_width(line.block);
         let grid = !self.state.reveal_syntax() && table.is_some();
         if let Some((width, dividers)) = table
@@ -4749,7 +4754,7 @@ impl<M: TextMetrics + Clone> App<M> {
         } else {
             map.callout_kind()
         };
-        let first = line.line == 0;
+        let first = line.line == 0 && block.starts_block();
         let gap = if first && (block.container_path().is_empty() || callout.is_some()) {
             em * 0.35
         } else {
@@ -4770,7 +4775,7 @@ impl<M: TextMetrics + Clone> App<M> {
                     (line.height - gap).max(0.0),
                 ),
                 first,
-                last: line.source.end >= map.block().end,
+                last: block.ends_block() && line.source.end >= map.block().end,
                 callout,
             });
         } else if let Some(width) = table.filter(|_| !grid && first) {
@@ -4789,7 +4794,7 @@ impl<M: TextMetrics + Clone> App<M> {
             }
             match entry.kind.block_marker() {
                 Some(BlockMarkerRole::CodeFence)
-                    if line.line == 0 && width > em * 5.0 && block.container_path().is_empty() =>
+                    if first && width > em * 5.0 && block.container_path().is_empty() =>
                 {
                     let max_chars = ((width / em - 4.0).max(0.0) as usize).min(24);
                     let language = if entry.source.len() < 4096 {
@@ -4821,7 +4826,11 @@ impl<M: TextMetrics + Clone> App<M> {
                     )));
                 }
                 Some(BlockMarkerRole::TaskBox { checked }) => {
-                    let scale = self.state.metrics().block_style(block.leaf).scale();
+                    let scale = self
+                        .state
+                        .metrics()
+                        .block_style(block.layout_leaf())
+                        .scale();
                     let size = (em * 0.76 * scale).round().min((line.x - 2.0).max(1.0));
                     let left = (line.x - size - em * 0.33).max(0.0);
                     let rect = kern_view::Rect::new(left, y + line.baseline - size, size, size);
@@ -5726,9 +5735,9 @@ fn line_runs<M: TextMetrics + Clone>(
     let source = map.source_text();
     let block_start = map.block().start;
     let code = state.metrics().document_layout()
-        && state.index().blocks()[line.block].leaf == BlockKind::FencedCode;
+        && state.index().blocks()[line.block].semantic_leaf() == BlockKind::FencedCode;
     if code {
-        syntax.for_block(line.block, source);
+        syntax.for_fragment(state.index(), line.block, source);
     }
     let mut runs: Vec<TextRun> = Vec::new();
     let mut painted: Vec<ImagePaint> = Vec::new();

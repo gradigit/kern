@@ -11,14 +11,17 @@ use std::ops::Range;
 /// one separating space, as for GFM tasks. Callers must also check that a
 /// parsed reference, code span or other inline construct does not own it.
 pub fn document_task_prefix(content: &str, block: &Block) -> Option<(Range<usize>, bool)> {
-    if !matches!(block.leaf, BlockKind::Paragraph | BlockKind::AtxHeading(_)) {
+    if !matches!(
+        block.semantic_leaf(),
+        BlockKind::Paragraph | BlockKind::AtxHeading(_)
+    ) {
         return None;
     }
     let mut claims = Vec::new();
     let pos = container_prefix_claims(content, 0, block.container_path(), 0, &mut claims);
     let bytes = content.as_bytes();
     let mut pos = skip_spaces(bytes, pos, 3);
-    if matches!(block.leaf, BlockKind::AtxHeading(_)) {
+    if matches!(block.semantic_leaf(), BlockKind::AtxHeading(_)) {
         pos += atx_heading(content.get(pos..)?)? as usize;
         while matches!(bytes.get(pos), Some(b' ' | b'\t')) {
             pos += 1;
@@ -54,7 +57,7 @@ pub enum CalloutKind {
 }
 
 fn callout(line: &str, block: &Block) -> Option<(Range<usize>, CalloutKind)> {
-    if block.leaf != BlockKind::Paragraph
+    if block.semantic_leaf() != BlockKind::Paragraph
         || !matches!(block.container_path(), [c] if c.kind==crate::ContainerKind::BlockQuote)
     {
         return None;
@@ -91,57 +94,74 @@ struct Prefix {
     role: BlockMarkerRole,
 }
 
-/// Project native task and callout syntax over an already tiled, absolute
-/// decoration. A revealed source line retains its editable markers. The
-/// title and checked styling span every soft wrap of the first source line.
+/// Project task checkboxes and callouts. A checked task can span many
+/// layout pages on a single physical line. Find the real prefix once per
+/// fragment, including the inline ownership check (e.g. `[x]` as a link).
 pub fn apply_document_extensions(
-    block: &Block,
+    index: &crate::BlockIndex,
+    position: usize,
     source: &str,
     start: usize,
-    reveal: Reveal,
+    definitions: &crate::DefinitionMap,
+    mut reveal: Reveal,
     pieces: &mut Vec<DecorationPiece>,
 ) {
-    if !matches!(block.leaf, BlockKind::Paragraph | BlockKind::AtxHeading(_))
-        || !source.contains('[')
-    {
+    let block = &index.blocks()[position];
+    if !matches!(
+        block.semantic_leaf(),
+        BlockKind::AtxHeading(_) | BlockKind::Paragraph
+    ) {
         return;
     }
     let mut prefixes = Vec::new();
-    let mut next = start;
-    let mut entry = 0;
-    for raw in source.split_inclusive('\n') {
-        let base = next;
-        next += raw.len();
-        let line = raw.trim_end_matches(['\r', '\n']);
-        let end = base + line.len();
-        if reveal.caret.is_some_and(|at| (base..=end).contains(&at)) || !line.contains('[') {
-            continue;
+    if block.shared_syntax() {
+        let buffer = index.text_buffer();
+        let line_at = |at| buffer.char_to_line(buffer.byte_to_char(at));
+        let caret_line = reveal.caret.map(line_at);
+        let end = start + source.len();
+        if !block.starts_line() {
+            let number = line_at(start);
+            if caret_line != Some(number) {
+                let first = buffer
+                    .line_to_char(number)
+                    .expect("line containing page start");
+                let owner = index
+                    .blocks()
+                    .partition_point(|b| b.range.start <= first)
+                    .saturating_sub(1);
+                let head = &index.blocks()[owner];
+                let text = buffer.slice(head.range.clone());
+                if text.contains('[') {
+                    let mut cache = crate::InlineCache::with_capacity(1);
+                    let earlier = super::decorate_block_with_definitions(
+                        &mut cache,
+                        index,
+                        owner,
+                        Reveal::NONE,
+                        definitions,
+                        definitions.spans(),
+                    );
+                    find_prefixes(
+                        &mut prefixes,
+                        head,
+                        &text,
+                        buffer.char_to_byte(head.range.start),
+                        Reveal::NONE,
+                        &earlier,
+                    );
+                    let limit = buffer.char_to_byte(head.range.end);
+                    prefixes.retain(|prefix| prefix.end == limit);
+                    if let Some(prefix) = prefixes.first_mut() {
+                        prefix.end = start + source.find(['\r', '\n']).unwrap_or(source.len());
+                    }
+                }
+            }
         }
-        let (span, role) = if let Some((span, checked)) = document_task_prefix(line, block) {
-            (span, BlockMarkerRole::TaskBox { checked })
-        } else if let Some((span, kind)) = (base == start).then(|| callout(line, block)).flatten() {
-            (span, BlockMarkerRole::Callout(kind))
-        } else {
-            continue;
-        };
-        let marker = base + span.start..base + span.end;
-        while entry < pieces.len() && pieces[entry].range.end <= marker.start {
-            entry += 1;
-        }
-        let Some(owner) = pieces.get(entry) else {
-            break;
-        };
-        let eligible = match owner.kind {
-            PieceKind::Text { styles } => styles.is_empty(),
-            PieceKind::HiddenBlock {
-                role: BlockMarkerRole::TaskBox { .. },
-            } => true,
-            _ => false,
-        };
-        if eligible && owner.range.end >= marker.end {
-            prefixes.push(Prefix { marker, end, role });
+        if reveal.caret.is_some_and(|at| at > end) && caret_line == Some(line_at(end)) {
+            reveal = Reveal::caret(end);
         }
     }
+    find_prefixes(&mut prefixes, block, source, start, reveal, pieces);
     if prefixes.is_empty() {
         return;
     }
@@ -193,4 +213,63 @@ pub fn apply_document_extensions(
         }
     }
     *pieces = out;
+}
+
+fn find_prefixes(
+    prefixes: &mut Vec<Prefix>,
+    block: &Block,
+    source: &str,
+    start: usize,
+    reveal: Reveal,
+    pieces: &[DecorationPiece],
+) {
+    if !matches!(
+        block.semantic_leaf(),
+        BlockKind::Paragraph | BlockKind::AtxHeading(_)
+    ) || !source.contains('[')
+    {
+        return;
+    }
+
+    let mut next = start;
+    let mut entry = 0;
+    for raw in source.split_inclusive('\n') {
+        let base = next;
+        next += raw.len();
+        let line = raw.trim_end_matches(['\r', '\n']);
+        let end = base + line.len();
+        if (base == start && !block.starts_line())
+            || reveal.caret.is_some_and(|at| (base..=end).contains(&at))
+            || !line.contains('[')
+        {
+            continue;
+        }
+        let (span, role) = if let Some((span, checked)) = document_task_prefix(line, block) {
+            (span, BlockMarkerRole::TaskBox { checked })
+        } else if let Some((span, kind)) = (base == start && block.starts_block())
+            .then(|| callout(line, block))
+            .flatten()
+        {
+            (span, BlockMarkerRole::Callout(kind))
+        } else {
+            continue;
+        };
+        let marker = base + span.start..base + span.end;
+        while entry < pieces.len() && pieces[entry].range.end <= marker.start {
+            entry += 1;
+        }
+        let Some(owner) = pieces.get(entry) else {
+            break;
+        };
+        let eligible = match owner.kind {
+            PieceKind::Text { styles } => styles.is_empty(),
+            PieceKind::HiddenBlock {
+                role: BlockMarkerRole::TaskBox { .. },
+            } => true,
+            _ => false,
+        };
+        if eligible && owner.range.end >= marker.end {
+            prefixes.push(Prefix { marker, end, role });
+        }
+    }
 }

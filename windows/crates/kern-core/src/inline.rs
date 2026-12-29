@@ -400,6 +400,108 @@ pub struct InlineParse {
     pub links: Vec<LinkInfo>,
 }
 
+impl InlineParse {
+    /// Preserve the full source range of enclosing nodes and links so the
+    /// caret can reveal either delimiter and editing a link has its whole
+    /// destination. Content and flat spans cover only this layout page.
+    pub(crate) fn for_page(&self, page: Range<usize>) -> Self {
+        let mut out = Self::default();
+        if self.nodes.is_empty() {
+            return out;
+        }
+        let overlap = |r: &Range<usize>| r.end > page.start && r.start < page.end;
+        let clip = |r: &Range<usize>| r.start.max(page.start)..r.end.min(page.end);
+        let from = self.spans.partition_point(|s| s.range.end <= page.start);
+        for s in self.spans[from..]
+            .iter()
+            .take_while(|s| s.range.start < page.end)
+        {
+            out.spans.push(InlineSpan {
+                kind: s.kind,
+                range: clip(&s.range),
+            });
+        }
+        // Nodes are in document order, parent before child. Walk up from
+        // the insertion point to catch all enclosing nodes. Earlier siblings
+        // cannot intersect the page.
+        let at = self
+            .nodes
+            .partition_point(|node| node.range.start < page.start);
+        let mut enclosing = Vec::new();
+        let mut previous = at.checked_sub(1);
+        while let Some(i) = previous {
+            if self.nodes[i].range.end > page.start {
+                enclosing.push(i);
+            }
+            previous = self.nodes[i].parent;
+        }
+        let mut ancestors = Vec::<(usize, usize)>::new();
+        for i in enclosing.into_iter().rev().chain(at..self.nodes.len()) {
+            let node = &self.nodes[i];
+            if node.range.start >= page.end {
+                break;
+            }
+            if !overlap(&node.range) {
+                continue;
+            }
+            while ancestors
+                .last()
+                .is_some_and(|&(old, _)| Some(old) != node.parent)
+            {
+                ancestors.pop();
+            }
+            let parent = ancestors.last().map(|&(_, n)| n);
+            let idx = out.nodes.len();
+            if let Some(parent) = parent {
+                out.nodes[parent].children.push(idx);
+            }
+            let mut content = InlineRanges::new();
+            if overlap(&node.content.first) {
+                content.push(clip(&node.content.first));
+            }
+            let start = node.content.rest.partition_point(|r| r.end <= page.start);
+            for r in node.content.rest[start..]
+                .iter()
+                .take_while(|r| r.start < page.end)
+            {
+                content.push(clip(r));
+            }
+            out.nodes.push(InlineNode {
+                kind: node.kind,
+                range: node.range.clone(),
+                parent,
+                children: InlineChildren::new(),
+                content,
+            });
+            if !node.children.is_empty() {
+                ancestors.push((i, idx));
+            }
+        }
+        let first_link = out
+            .nodes
+            .iter()
+            .take_while(|node| node.range.start < page.start)
+            .find(|node| {
+                matches!(
+                    node.kind,
+                    InlineKind::Link | InlineKind::Autolink | InlineKind::Image
+                )
+            })
+            .map_or(page.start, |node| node.range.start);
+        let start = self
+            .links
+            .partition_point(|link| link.range.start < first_link);
+        out.links.extend(
+            self.links[start..]
+                .iter()
+                .take_while(|link| link.range.start < page.end)
+                .filter(|link| overlap(&link.range))
+                .cloned(),
+        );
+        out
+    }
+}
+
 /// Parse block `block_index` of `index` into the inline tree.
 ///
 /// Returns an empty parse when the index has no such block. `block_index`
@@ -431,7 +533,7 @@ pub fn parse_inline_tree_with(
         return InlineParse::default();
     };
     if block.leaf.is_page() {
-        return InlineParse::default();
+        return index.page_tree(block_index, definitions);
     }
     let buffer = index.text_buffer();
     let source = buffer.slice(block.range.clone());
@@ -530,7 +632,7 @@ pub fn parse_inlines_with(
         return Vec::new();
     };
     if block.leaf.is_page() {
-        return Vec::new();
+        return index.page_tree(block_index, definitions).spans;
     }
     let buffer = index.text_buffer();
     let source = buffer.slice(block.range.clone());

@@ -121,7 +121,8 @@ fn cache_key(block: &Block, start_byte: usize, definitions: &crate::DefinitionMa
 
 /// Parse `block`'s inline tree from its extracted `source` (miss path).
 fn parse_block_tree(
-    block: &Block,
+    index: &BlockIndex,
+    position: usize,
     source: &str,
     start_byte: usize,
     definitions: &crate::DefinitionMap,
@@ -133,9 +134,9 @@ fn parse_block_tree(
     // "complete tag alone" rule also accepts lines like `<a@b.c>` that
     // pulldown parses as an email autolink, so its inline parse can
     // still produce a link.)
-    Arc::new(match block.leaf {
-        BlockKind::TextPage
-        | BlockKind::CodePage
+    Arc::new(match index.blocks()[position].leaf {
+        BlockKind::TextPage => index.page_tree(position, definitions),
+        BlockKind::CodePage
         | BlockKind::SourceLine
         | BlockKind::FencedCode
         | BlockKind::IndentedCode
@@ -196,7 +197,8 @@ impl InlineCache {
         self.misses += 1;
         let source = index.text_buffer().slice(block.range.clone());
         let tree = parse_block_tree(
-            block,
+            index,
+            block_index,
             &source,
             start_byte,
             index.definitions(),
@@ -293,7 +295,14 @@ impl InlineCache {
                 &owned
             }
         };
-        let tree = parse_block_tree(block, source, start_byte, definitions, &mut self.frames);
+        let tree = parse_block_tree(
+            index,
+            block_index,
+            source,
+            start_byte,
+            definitions,
+            &mut self.frames,
+        );
         self.insert_entry(key, Arc::clone(&tree), None);
         Some(tree)
     }

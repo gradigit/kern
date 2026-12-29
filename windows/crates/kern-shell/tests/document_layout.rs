@@ -989,3 +989,44 @@ fn table_header_and_divider_follow_fitted_columns_and_click_reveals_the_source()
         check_layout(&app);
     }
 }
+
+#[test]
+fn copy_code_and_enter_on_a_later_page_use_the_entire_fenced_construct() {
+    use kern_view::{Caret, Command};
+    let body = "fn extra() { println!(\"hello\"); }\n".repeat(4000);
+    let doc = format!("```rust\n{body}```\n\nAfter");
+    let mut app = editor(&doc);
+    let plan = app.paint_plan();
+    let headers: Vec<_> = plan
+        .lines
+        .iter()
+        .flat_map(|l| &l.markers)
+        .filter_map(|mark| match mark {
+            BlockPaint::CodeHeader { language, copy } => {
+                assert_eq!(language, "rust");
+                Some(*copy)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(headers.len(), 1);
+    let copy = headers[0];
+    let effects = app.handle(Event::Mouse(MouseEvent {
+        kind: MouseKind::Down,
+        x: copy.x + 1.,
+        y: copy.y + 1.,
+        modifiers: Modifiers::NONE,
+    }));
+    assert!(effects
+        .iter()
+        .any(|effect| matches!(effect,kern_shell::Effect::SetClipboard(value) if value==&body)));
+    let at = doc.match_indices("println").nth(2000).unwrap().0;
+    app.state_mut().set_caret(Caret::after(at));
+    app.handle(Event::Key(KeyEvent::new(Key::Enter)));
+    let mut expected = doc.clone();
+    expected.insert(at, '\n');
+    assert_eq!(app.text(), expected);
+    app.state_mut().apply(Command::Undo);
+    assert_eq!(app.text(), doc);
+    assert!(app.state().resident_blocks() < 20);
+}
