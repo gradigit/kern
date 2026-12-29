@@ -152,10 +152,11 @@ Caution and Important work too. Follow it with another quoted line for the
 body. Source view preserves the original tag, any `+` or `-` suffix and the
 title, including custom capitalization.
 
-A simple table that fits the window appears as a grid. In rendered view
-use Tab and Shift+Tab to select the next and previous cells in a top-level
-grid. Enter adds a row below the current one. Tab in the final cell adds a
-row at the end. Switch to source view to edit column delimiters directly.
+Kern wraps long cells independently and aligns columns using the Markdown
+delimiter row. In a rendered top-level table, Tab and Shift+Tab select the
+next and previous cells. Home and End follow the current wrapped line.
+Enter adds a row below the current one. Tab in the final cell adds a row at
+the end. Switch to source view to edit column delimiters directly.
 
 Add a language name to a fenced block for syntax colors. Supported tags
 include Rust, Swift, Python, JavaScript, TypeScript, C++, SQL, JSON, YAML,

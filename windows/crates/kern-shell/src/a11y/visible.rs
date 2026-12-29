@@ -71,6 +71,7 @@ impl AccessibleText {
 struct Row {
     range: Range<usize>,
     rect: Rect,
+    region: Rect,
     stops: Vec<LineStop>,
 }
 
@@ -107,23 +108,49 @@ impl VisibleText {
     pub(crate) fn capture<M: TextMetrics + Clone>(state: &EditorState<M>) -> Self {
         let viewport = state.viewport();
         let layout = state.layout();
-        let rows = viewport
-            .lines
-            .filter_map(|i| {
-                let line = layout.line(i)?;
-                let y = state.line_y(line.y) - viewport.top;
-                let top = y.max(0.);
-                let bottom = (y + line.height).min(viewport.height);
-                if bottom <= top {
-                    return None;
+        let mut rows = Vec::new();
+        for i in viewport.lines {
+            let Some(line) = layout.line(i) else { continue };
+            let y = state.line_y(line.y) - viewport.top;
+            let top = y.max(0.);
+            let bottom = (y + line.height).min(viewport.height);
+            if bottom <= top {
+                continue;
+            }
+            if let Some(cells) = layout.cell_lines(i) {
+                let Some(dividers) = layout.table_dividers(line.block) else {
+                    continue;
+                };
+                for cell in cells {
+                    let start = y + (cell.line.y - line.y);
+                    let end = (start + cell.line.height).min(bottom);
+                    if end <= start.max(top) {
+                        continue;
+                    }
+                    let left = cell.column.checked_sub(1).map_or(0., |c| dividers[c]);
+                    let right = dividers.get(cell.column).copied().unwrap_or(line.width);
+                    rows.push(Row {
+                        range: cell.line.source,
+                        rect: Rect::new(
+                            cell.line.x,
+                            start.max(top),
+                            cell.line.width,
+                            end - start.max(top),
+                        ),
+                        region: Rect::new(line.x + left, top, right - left, bottom - top),
+                        stops: cell.stops.stops().to_vec(),
+                    });
                 }
-                Some(Row {
+            } else if let Some(stops) = state.line_stops(i) {
+                let rect = Rect::new(line.x, top, line.width, bottom - top);
+                rows.push(Row {
                     range: line.source,
-                    rect: Rect::new(line.x, top, line.width, bottom - top),
-                    stops: state.line_stops(i)?.stops().to_vec(),
-                })
-            })
-            .collect();
+                    rect,
+                    region: rect,
+                    stops: stops.stops().to_vec(),
+                });
+            }
+        }
         let caret = state.caret_rect().and_then(|mut rect| {
             rect.y -= viewport.top;
             let top = rect.y.max(0.);
@@ -153,12 +180,19 @@ impl VisibleText {
     }
 
     pub(crate) fn hit(&self, x: f32, y: f32) -> usize {
-        let distance = |row: &Row| (row.rect.y - y).max(y - row.rect.bottom()).max(0.);
-        let Some(row) = self
-            .rows
-            .iter()
-            .min_by(|a, b| distance(a).total_cmp(&distance(b)))
-        else {
+        let distance = |row: &Row| {
+            let dy = (row.region.y - y).max(y - row.region.bottom()).max(0.);
+            let dx = (row.region.x - x).max(x - row.region.right()).max(0.);
+            let line = (row.rect.y - y).max(y - row.rect.bottom()).max(0.);
+            (dy, dx, line)
+        };
+        let Some(row) = self.rows.iter().min_by(|a, b| {
+            let a = distance(a);
+            let b = distance(b);
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.total_cmp(&b.1))
+                .then_with(|| a.2.total_cmp(&b.2))
+        }) else {
             return self.caret.map_or(0, |(at, _)| at);
         };
         let x = x - row.rect.x;
@@ -228,6 +262,30 @@ mod tests {
         }
         assert!(!text.is_materialized());
         assert_eq!(text.as_str(), raw);
+    }
+
+    #[test]
+    fn wrapped_table_cells_keep_their_own_rectangles_and_hit_targets() {
+        let raw = "| First | Second |\n|---|---|\n| one two three four five six | 한글 |\n";
+        let app = crate::App::from_text(
+            crate::TabbedMetrics::new(MockMetrics::monospace(), 4).with_document_layout(),
+            raw,
+            195.,
+            900.,
+        );
+        let view = VisibleText::capture(app.state());
+        let mut top = 0.;
+        for word in ["one", "six", "한글"] {
+            let pos = raw.find(word).unwrap();
+            let rects = view.rectangles(pos..pos + word.len());
+            assert_eq!(rects.len(), 1, "{word}");
+            assert_eq!(view.hit(rects[0].x, rects[0].y + 1.), pos);
+            match word {
+                "one" => top = rects[0].y,
+                "six" => assert!(rects[0].y > top),
+                _ => assert_eq!(rects[0].y, top),
+            }
+        }
     }
 
     #[test]

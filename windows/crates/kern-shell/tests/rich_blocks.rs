@@ -132,7 +132,9 @@ fn table_grid_shares_rules_and_retains_literal_pipes() {
         width: 80.,
         height: 800.,
     });
-    assert!(visible(&app).matches('|').count() > 1);
+    assert!(app.state().layout().table_wraps(0));
+    assert_eq!(visible(&app).matches('|').count(), 1);
+    assert!(visible(&app).contains("a|b"));
     assert_eq!(app.text(), source);
 }
 
@@ -322,4 +324,53 @@ fn empty_callout_title_accepts_text_and_the_alias_does_not_consume_links_or_fenc
             "{source:?}"
         );
     }
+}
+
+#[test]
+fn large_grid_reuses_columns_and_navigates_both_ways_across_layout_pages() {
+    let mut text = String::from("intro\n\n| Name | Value |\n| :--- | ---: |\n");
+    for row in 0..4000 {
+        text.push_str(&format!("| 제{row:04} | {row} |\n"));
+    }
+    let mut app = editor(&text);
+    let index = app.state().index();
+    let group = index.logical_blocks(1);
+    assert!(group.len() > 16);
+    let start = index.block_byte_range(group.start).unwrap().end;
+    let first = text[..start].trim_end_matches('\n').rfind(' ').unwrap() - 1;
+    let a = text[..first].rfind(' ').unwrap() + 1;
+    let next = start + 2;
+    let word = &text[next..text[next..].find(' ').unwrap() + next];
+    place(&mut app, a);
+    let columns = app.state().layout().table_dividers(group.start).unwrap();
+    key(&mut app, Key::Tab, false);
+    assert_eq!(app.state().selected_source(), word);
+    assert_eq!(app.state().selection().range().start, next);
+    let later = app
+        .state()
+        .layout()
+        .table_dividers(group.start + 1)
+        .unwrap();
+    assert_eq!(columns, later);
+    key(&mut app, Key::Tab, true);
+    assert_eq!(app.state().selection().range().start, a);
+    let last = text.rfind("3999").unwrap();
+    place(&mut app, last);
+    let plan = app.paint_plan();
+    assert!(
+        !plan.lines.iter().any(|l| l.markers.iter().any(|m| matches!(
+            m,
+            BlockPaint::TableRow { header: true, .. } | BlockPaint::TableRow { divider: true, .. }
+        )))
+    );
+    assert!(!visible(&app).contains('|'));
+    app.handle(Event::Text("x".into()));
+    assert_eq!(app.state().index().last_reparse_range().unwrap().len(), 1);
+    app.state_mut().apply(Command::Undo);
+    assert_eq!(app.text(), text);
+    key(&mut app, Key::Tab, false);
+    assert_eq!(app.text(), format!("{text}|  |  |\n"));
+    app.state_mut().apply(Command::Undo);
+    assert_eq!(app.text(), text);
+    assert!(app.state().resident_blocks() < 12);
 }

@@ -165,6 +165,25 @@ function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$se
         !$result.Contains("Caret.Offset=$end`n")) { throw "UI Automation failure $result" }
 }
 function Invoke-MenuItem([int]$id) { [KernUi]::Send($window,0x111,$id) }
+function Read-TestPreferences {
+    # Read a single generation without blocking an atomic replacement.
+    # NTFS and WSL's file provider can briefly disagree on its availability.
+    $file = Join-Path $artifacts 'Kern\config.json'
+    for ($attempt=0; $attempt -lt 40; $attempt++) {
+        try {
+            $sharing = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+            $stream = [IO.File]::Open($file,[IO.FileMode]::Open,[IO.FileAccess]::Read,$sharing)
+            try {
+                $reader = [IO.StreamReader]::new($stream,[Text.Encoding]::UTF8)
+                try { $json = $reader.ReadToEnd() } finally { $reader.Dispose() }
+            } finally { $stream.Dispose() }
+            return ($json | ConvertFrom-Json)
+        } catch [IO.IOException] {
+            if ($attempt -eq 39) { throw }
+            Start-Sleep -Milliseconds 50
+        }
+    }
+}
 function Enter-Text([string]$value) {
     foreach ($c in $value.ToCharArray()) { [KernUi]::Send($window,0x102,[int]$c) }
 }
@@ -312,7 +331,7 @@ try {
         for ($attempt=0; $attempt -lt 60; $attempt++) {
             Start-Sleep -Milliseconds 100
             if (Test-Path -LiteralPath $prefsPath) {
-                $prefs = Get-Content -LiteralPath $prefsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                $prefs = Read-TestPreferences
                 if ($prefs.font_size -eq 18) { break }
             }
         }
@@ -325,7 +344,7 @@ try {
         [KernUi]::Send($window,0x100,39)
         Save-Frame 'settings'
         [KernUi]::Send($window,0x100,27)
-        $prefs = Get-Content -LiteralPath $prefsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $prefs = Read-TestPreferences
         if ($prefs.font_family -ne 'Georgia' -or $prefs.font_size -ne 16) { throw 'Font update failed' }
         Save-Frame 'serif'
         if (![KernUi]::PostMessageW($window,0x111,[IntPtr]506,[IntPtr]::Zero)) { throw 'Font menu failed' }
@@ -340,17 +359,17 @@ try {
         [KernUi]::Send($window,0x100,38)
         [KernUi]::Send($window,0x100,37)
         [KernUi]::Send($window,0x100,27)
-        $prefs = Get-Content -LiteralPath $prefsPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $prefs = Read-TestPreferences
         if ($prefs.font_family -ne 'Segoe UI') { throw 'Font not restored' }
         Assert-Document $sample
     }
     if ($CheckProduct) {
         Invoke-MenuItem 502
         Save-Frame 'hybrid'
-        $prefs = Get-Content -LiteralPath (Join-Path $artifacts 'Kern\config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        $prefs = Read-TestPreferences
         if (!$prefs.reveal_syntax) { throw 'Hybrid mode not saved' }
         Invoke-MenuItem 502
-        $prefs = Get-Content -LiteralPath (Join-Path $artifacts 'Kern\config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        $prefs = Read-TestPreferences
         if ($prefs.reveal_syntax) { throw 'Rendered mode not restored' }
         # A keystroke at the first visible position belongs in the title.
         Enter-Text 'X'
@@ -394,7 +413,7 @@ try {
         [IO.File]::WriteAllText($path,$sample)
         Invoke-MenuItem 106
         Assert-AccessibleDocument 'uia-manual-reload' $sample
-        $prefs = Get-Content -LiteralPath (Join-Path $artifacts 'Kern\config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+        $prefs = Read-TestPreferences
         if ($prefs.autosave) { throw 'Autosave preference failed to persist' }
     }
     $nl = if ($sample.Contains("`r")) { "`r`n" } else { "`n" }
@@ -417,7 +436,7 @@ try {
     Invoke-MenuItem 201
     Invoke-MenuItem 103
     Assert-Document $sample
-    $prefs = Get-Content -LiteralPath (Join-Path $artifacts 'Kern\config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    $prefs = Read-TestPreferences
     if ($prefs.recent_files[0] -ne $path) { throw 'Recent file did not preserve the launch directory' }
     # Use the native EDIT selection and character messages. Middle-of-query
     # edits and the Tab hand-off must not mutate the document behind the bar.
@@ -506,6 +525,29 @@ try {
         Invoke-MenuItem 201
         Invoke-MenuItem 103
         Assert-Document $table
+        # Check that each narrow column wraps independently, that a second
+        # column keeps its aligned start and that Tab still adds a full row.
+        Invoke-MenuItem 501
+        Invoke-MenuItem 207
+        $rows = @('| Topic | Description | Total |','| --- | --- | ---: |',
+            '| Kern | A native editor with **wrapped cells**, [a link](https://example.org) and `one|two` in code. | 1200 |',
+            '| A longer label | One phrase that continues to a second line. | 5 |')
+        $wrapped = $rows -join $nl
+        for ($n=0; $n -lt $rows.Length; $n++) {
+            if ($n -ne 0) { [KernUi]::Send($window,0x100,13) }
+            Enter-Text $rows[$n]
+        }
+        Invoke-MenuItem 501
+        if (![KernUi]::SetWindowPos($window,[IntPtr]::Zero,0,0,580,$height,22)) { throw 'Table resize failed' }
+        Save-Frame 'wrapped-table'
+        [KernUi]::Send($window,0x100,9)
+        Enter-Text 'New'
+        [KernUi]::Send($window,0x100,9)
+        $edited = $wrapped + $nl + '| New |  |  |'
+        Invoke-MenuItem 103
+        Assert-Document $edited
+        Assert-AccessibleDocument 'wrapped-table-edit' $edited '' ($edited.Replace("`r",'').Length - 5)
+        if (![KernUi]::SetWindowPos($window,[IntPtr]::Zero,0,0,$width,$height,22)) { throw 'Table restore failed' }
         Invoke-MenuItem 207
     }
     if ($CheckLinks) { Test-Links }
@@ -734,8 +776,7 @@ function Test-Sidebar {
         $list = [KernUi]::GetDlgItem($window,701)
         if (![KernUi]::IsWindowVisible($list) -or [KernUi]::Request($list,0x1004,0,0) -ne 1) { throw 'Heading not rediscovered in source view' }
         Invoke-MenuItem 507
-        $prefsFile = Join-Path $artifacts 'Kern\config.json'
-        $prefs = Get-Content -LiteralPath $prefsFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        $prefs = Read-TestPreferences
         if ($prefs.heading_outline -ne $false -or [KernUi]::IsWindowVisible($list)) { throw 'Sidebar preference not saved' }
         Invoke-MenuItem 507
         Invoke-MenuItem 501

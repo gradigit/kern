@@ -271,8 +271,18 @@ impl<M: TextMetrics> Layout<M> {
             let depth = index.blocks()[block_index].container_path().len();
             let indent = metrics.block_indent(depth, wrap_width);
             let first_line = lines.len();
-
-            if map.lines().is_empty() {
+            let atoms = AtomCache::default();
+            let table = (index.blocks()[block_index].semantic_leaf()
+                == kern_core::BlockKind::Table)
+                .then(|| atoms.table_lines(&map, &metrics, wrap_width - indent, index, block_index))
+                .flatten();
+            if let Some(rows) = table {
+                lines.extend(rows.into_iter().map(|mut row| {
+                    row.block = block_index;
+                    row.x = inset + indent;
+                    row
+                }));
+            } else if map.lines().is_empty() {
                 // Empty block: still one line box, so every block occupies
                 // vertical space and the summary has an entry per block.
                 lines.push(LineBox {
@@ -309,18 +319,11 @@ impl<M: TextMetrics> Layout<M> {
                 }
             }
 
-            let atoms = AtomCache::default();
-            if index.blocks()[block_index].leaf == kern_core::BlockKind::Table {
-                atoms.align_table(
-                    &map,
-                    &metrics,
-                    wrap_width - indent,
-                    lines.len() - first_line,
-                    |i, width| lines[first_line + i].width = width,
-                );
-            }
             let callout = depth != 0 && map.callout_kind().is_some();
             for line in &mut lines[first_line..] {
+                if atoms.grid().is_some() {
+                    break;
+                }
                 let paragraph_start = line.line == 0
                     && !index.is_source()
                     && index.blocks()[block_index].starts_block();
@@ -460,6 +463,13 @@ impl<M: TextMetrics> Layout<M> {
         self.data.get(block).map(|data| &data.map)
     }
 
+    /// Wrapped cell fragments of this row in source order.
+    pub fn cell_lines(&self, line: usize) -> Option<impl Iterator<Item = crate::CellLine> + '_> {
+        let row = self.line(line)?;
+        let cells = self.data.get(row.block)?.atoms.grid()?.cells(row.line)?;
+        Some(cells.iter().map(move |cell| cell.absolute(row, 0, 0)))
+    }
+
     /// The caret stops of visual line `line`, in document coordinates.
     ///
     /// One walk of the line's shaped atoms: cluster boundaries, widget edges,
@@ -469,9 +479,18 @@ impl<M: TextMetrics> Layout<M> {
     ///
     /// The walk is cached per line (a `Layout` is immutable), so repeated
     /// queries hand out the same shared stops without re-measuring.
+    /// Independently wrapped cells have separate stops in [`Self::cell_lines`].
     pub fn line_stops(&self, line: usize) -> Option<crate::LineStops> {
         let line_box = self.line(line)?;
         let data = self.data.get(line_box.block)?;
+        if data
+            .atoms
+            .grid()
+            .and_then(|g| g.cells(line_box.line))
+            .is_some()
+        {
+            return None;
+        }
         // A block whose map has no lines still has one synthetic line box:
         // it has no atoms, but its single stop is real.
         let atoms = match data.map.line_of_source(line_box.source.start) {
@@ -851,25 +870,55 @@ pub(crate) struct AtomCache {
 }
 
 impl AtomCache {
-    /// Prime this block's atom cache only when the whole table fits.
-    /// Commit all row widths together to keep narrow resizes reversible.
-    pub(crate) fn align_table<M: TextMetrics>(
+    /// Build all cell positions before publishing any table geometry.
+    pub(crate) fn table_lines<M: TextMetrics>(
         &self,
         map: &DisplayMap,
         metrics: &M,
         width: f32,
-        visual_lines: usize,
-        mut set_width: impl FnMut(usize, f32),
-    ) {
-        if let Some(table) = crate::table::aligned_rows(map, metrics, width, visual_lines) {
-            let mut cache = self.lines.borrow_mut();
-            for (index, atoms) in table.rows.into_iter().enumerate() {
-                let row_width = atoms.iter().map(|a| a.advance).sum();
-                set_width(index, row_width);
-                cache.insert(index, std::rc::Rc::new(atoms));
-            }
-            self.grid.get_or_init(|| std::rc::Rc::new(table.grid));
+        index: &BlockIndex,
+        position: usize,
+    ) -> Option<Vec<LineBox>> {
+        let table = crate::table::aligned_rows(map, metrics, width, index, position)?;
+        let depth = index.blocks()[position].container_path().len();
+        let mut cache = self.lines.borrow_mut();
+        let mut rows = table.rows.into_iter();
+        let mut lines = Vec::with_capacity(map.lines().len());
+        for (i, row) in map.lines().iter().enumerate() {
+            let (width, height, baseline) = if let Some(cells) = table.grid.cells(i) {
+                let height = cells.iter().map(|c| c.line.bottom()).fold(0.0, f32::max);
+                (table.grid.width, height, cells[0].line.baseline)
+            } else {
+                let atoms = rows.next().unwrap_or_default();
+                let w = atoms.iter().map(|a| a.advance).sum();
+                cache.insert(i, std::rc::Rc::new(atoms));
+                let (h, baseline) = if i == 1 {
+                    crate::table::divider_geometry(metrics)
+                } else {
+                    metrics.line_geometry(metrics.line_height(), ShapeStyle::REGULAR, i == 0, depth)
+                };
+                (w, h, baseline)
+            };
+            lines.push(LineBox {
+                block: 0,
+                line: i,
+                source: row.source.clone(),
+                display: row.display.clone(),
+                content_source: row.content_source.clone(),
+                content_display: row.content_display.clone(),
+                x: 0.,
+                y: 0.,
+                width,
+                height,
+                baseline,
+            });
         }
+        self.grid.get_or_init(|| std::rc::Rc::new(table.grid));
+        Some(lines)
+    }
+
+    pub(crate) fn grid(&self) -> Option<&crate::table::Grid> {
+        self.grid.get().map(AsRef::as_ref)
     }
 
     pub(crate) fn table_width(&self) -> Option<f32> {
@@ -946,8 +995,7 @@ impl AtomCache {
         let mut bytes = lines.capacity()
             * (std::mem::size_of::<usize>() + std::mem::size_of::<std::rc::Rc<Vec<Atom>>>());
         if let Some(grid) = self.grid.get() {
-            bytes +=
-                std::mem::size_of::<crate::table::Grid>() + std::mem::size_of_val(&*grid.dividers);
+            bytes += grid.heap_bytes();
         }
         for atoms in lines.values() {
             bytes += atoms.capacity() * std::mem::size_of::<Atom>();

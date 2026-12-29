@@ -1,40 +1,30 @@
-//! Spreadsheet-like movement in a fitted Markdown table. Separator roles
-//! come from the decorated source, including its decisions about escapes
-//! and code spans. An ordinary paragraph, literal view or irregular table
+//! Spreadsheet-like movement in a Markdown table. The same separator
+//! scan drives painting and navigation, even when the next row is on a
+//! layout page that has not been measured yet. An ordinary paragraph, literal view or irregular table
 //! retains normal indentation and line splitting.
 use super::*;
 use kern_core::StyleSet;
-use kern_layout::BlockMap;
 
 struct Row {
+    base: usize,
+    text: String,
     cells: Vec<Range<usize>>,
     leading: bool,
     trailing: bool,
 }
 
-fn row_at(map: &BlockMap<'_>, row: usize, columns: usize) -> Option<Row> {
-    let range = map.lines().get(row)?.content_source.clone();
-    let text = map.source_text();
+fn row_at(buffer: &kern_core::TextBuffer, row: usize, columns: usize) -> Option<Row> {
+    let base = buffer.char_to_byte(buffer.line_to_char(row)?);
+    let text = buffer.line(row)?;
     let mut cells = Vec::with_capacity(columns + 2);
-    let mut start = range.start;
-    let entries = map.entries();
-    let first = entries.partition_point(|e| e.source.end <= start);
-    for entry in &entries[first..] {
-        if entry.source.start >= range.end {
-            break;
+    let mut start = 0;
+    kern_core::table_pipes(&text, |at, protected| {
+        if !protected {
+            cells.push(start..at);
+            start = at + 1;
         }
-        if !matches!(entry.kind, DisplayKind::Text{styles} if styles.contains(StyleSet::MARKER)) {
-            continue;
-        }
-        for (pos, _) in text[entry.source.clone()].match_indices('|') {
-            let at = entry.source.start + pos;
-            if at >= start && at < range.end {
-                cells.push(start..at);
-                start = at + 1;
-            }
-        }
-    }
-    cells.push(start..range.end);
+    });
+    cells.push(start..text.len());
     let leading = text[cells.first()?.clone()].trim().is_empty();
     let trailing = text[cells.last()?.clone()].trim().is_empty();
     // A row without outside pipes can begin or end with a blank cell.
@@ -52,6 +42,8 @@ fn row_at(map: &BlockMap<'_>, row: usize, columns: usize) -> Option<Row> {
         return None;
     }
     Some(Row {
+        base,
+        text,
         cells,
         leading,
         trailing,
@@ -74,22 +66,30 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         }
         let layout = self.layout();
         let block = layout.block_at_source(self.caret.offset)?;
-        if self.index.blocks()[block].leaf != BlockKind::Table
+        if self.index.blocks()[block].semantic_leaf() != BlockKind::Table
             || !self.index.blocks()[block].container_path().is_empty()
         {
             return None;
         }
         let columns = layout.table_dividers(block)?.len() + 1;
-        let map = layout.block_display_map(block)?;
-        let text = map.source_text();
-        let base = map.block().start;
-        let row = map.line_of_source(self.caret.offset)?;
-        let range = self.selection.range();
-        let line = &map.lines().get(row)?.content_source;
-        if range.start < base + line.start || range.end > base + line.end {
+        let buffer = self.index.text_buffer();
+        let group = self.index.logical_blocks(block);
+        let first = buffer.char_to_line(self.index.blocks()[group.start].range.start);
+        let last = buffer.char_to_line(self.index.blocks()[group.end - 1].range.end - 1);
+        let number = buffer.char_to_line(buffer.byte_to_char(self.caret.offset));
+        if !(first..=last).contains(&number) {
             return None;
         }
-        let current = row_at(&map, if row == 1 { 0 } else { row }, columns)?;
+        let row = number - first;
+        let range = self.selection.range();
+        let line = buffer.line_range(number)?;
+        if range.start < buffer.char_to_byte(line.start)
+            || range.end > buffer.char_to_byte(line.end)
+        {
+            return None;
+        }
+        let current = row_at(buffer, if row == 1 { first } else { number }, columns)?;
+        let base = current.base;
         let pos = self.caret.offset - base;
         let col = current
             .cells
@@ -120,31 +120,34 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         } else {
             (row.max(1) + 1, 0)
         };
-        if !enter && next < map.lines().len() {
-            if let Some(target) = row_at(&map, next, columns) {
+        if !enter && first + next <= last {
+            if let Some(target) = row_at(buffer, first + next, columns) {
                 let cell = &target.cells[num];
-                let raw = &text[cell.clone()];
+                let raw = &target.text[cell.clone()];
                 let value = raw.trim_matches([' ', '\t']);
                 let offset = if value.is_empty() {
                     raw.len() / 2
                 } else {
                     raw.len() - raw.trim_start_matches([' ', '\t']).len()
                 };
-                let start = base + cell.start + offset;
+                let start = target.base + cell.start + offset;
                 return Some(Action::Select(start..start + value.len()));
             }
-            if !map.lines()[next].content_source.is_empty() {
-                return None;
-            }
+            return None;
         }
-        let anchor = map.lines().get(row.max(1))?.content_source.end;
-        let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        let anchor = buffer.char_to_byte(buffer.line_range(first + row.max(1))?.end);
+        let br = buffer.line_range(first)?.end;
+        let newline = if buffer.char_at(br) == Some('\r') {
+            "\r\n"
+        } else {
+            "\n"
+        };
         let mut insert = String::with_capacity(3 * columns + 4);
         insert.push_str(newline);
         if current.leading {
             insert.push('|');
         }
-        let caret = base + anchor + insert.len() + 1;
+        let caret = anchor + insert.len() + 1;
         for column in 0..columns {
             if column != 0 {
                 insert.push('|');
@@ -155,7 +158,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             insert.push('|');
         }
         Some(Action::Insert {
-            at: base + anchor,
+            at: anchor,
             text: insert,
             caret,
         })

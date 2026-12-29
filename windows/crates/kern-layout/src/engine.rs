@@ -2371,9 +2371,8 @@ impl<M: TextMetrics> LayoutEngine<M> {
                             slot.map.source(),
                             &self.metrics,
                             wrap_width,
-                            slot.containers.len(),
-                            slot.leaf,
-                            block.starts_block(),
+                            index,
+                            position,
                             &slot.atoms,
                             &mut scratch,
                         )
@@ -2615,9 +2614,8 @@ impl<M: TextMetrics> LayoutEngine<M> {
                             old_slot.map.source(),
                             &self.metrics,
                             wrap_width,
-                            old_slot.containers.len(),
-                            old_slot.leaf,
-                            block.starts_block(),
+                            index,
+                            position,
                             &old_slot.atoms,
                             &mut scratch,
                         );
@@ -2802,12 +2800,15 @@ fn slot_lines<M: TextMetrics>(
     source: &str,
     metrics: &M,
     width: f32,
-    depth: usize,
-    leaf: BlockKind,
-    starts: bool,
+    index: &BlockIndex,
+    position: usize,
     atoms: &AtomCache,
     scratch: &mut WrapScratch,
 ) -> Vec<SlotLine> {
+    let block = &index.blocks()[position];
+    let leaf = block.layout_leaf();
+    let depth = block.container_path().len();
+    let starts = block.starts_block();
     let base = metrics.block_style(leaf);
     let width = width - metrics.block_indent(depth, width);
     let block_start = map.block().start;
@@ -2829,6 +2830,25 @@ fn slot_lines<M: TextMetrics>(
             y: 0.0,
         });
         return lines;
+    }
+    if leaf == BlockKind::Table {
+        if let Some(rows) = atoms.table_lines(map, metrics, width, index, position) {
+            for row in rows {
+                lines.push(SlotLine {
+                    source: row.source.start - block_start..row.source.end - block_start,
+                    content_source: row.content_source.start - block_start
+                        ..row.content_source.end - block_start,
+                    display: row.display,
+                    content_display: row.content_display,
+                    width: row.width,
+                    height: row.height,
+                    baseline: row.baseline,
+                    y,
+                });
+                y += f64::from(row.height);
+            }
+            return lines;
+        }
     }
     let callout = depth != 0 && map.callout_kind().is_some();
     for display_line in map.lines() {
@@ -2871,9 +2891,6 @@ fn slot_lines<M: TextMetrics>(
             });
             y += f64::from(height);
         }
-    }
-    if leaf == BlockKind::Table {
-        atoms.align_table(map, metrics, width, lines.len(), |i, w| lines[i].width = w);
     }
     lines
 }
@@ -2950,9 +2967,8 @@ fn build_slot<M: TextMetrics>(
         map.source(),
         metrics,
         width,
-        block.container_path().len(),
-        block.layout_leaf(),
-        block.starts_block(),
+        index,
+        position,
         &atoms,
         scratch,
     );
@@ -3312,6 +3328,50 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         })
     }
 
+    /// True for a table with independently wrapped text in each column.
+    pub fn table_wraps(&self, block: usize) -> bool {
+        self.slot(block)
+            .and_then(|slot| slot.atoms.grid())
+            .and_then(|grid| grid.cells(0))
+            .is_some()
+    }
+
+    /// Wrapped cell fragments of this row in source order. Only their
+    /// origins change when an earlier block's length or height changes.
+    pub fn cell_lines(
+        &self,
+        line: usize,
+    ) -> Option<impl DoubleEndedIterator<Item = crate::CellLine> + '_> {
+        let (block, local) = self.locate(line)?;
+        let cells = self.slot(block)?.atoms.grid()?.cells(local)?;
+        let row = self.line(line)?;
+        let source = self.source_range(block).start;
+        let display = self.engine.display_counts.prefix(block);
+        Some(
+            cells
+                .iter()
+                .map(move |cell| cell.absolute(&row, source, display)),
+        )
+    }
+
+    /// Fragment at a caret, with affinity choosing the side of a soft wrap.
+    pub fn cell_at(
+        &self,
+        line: usize,
+        offset: usize,
+        affinity: Affinity,
+    ) -> Option<crate::CellLine> {
+        let (block, local) = self.locate(line)?;
+        let grid = self.slot(block)?.atoms.grid()?;
+        let source = self.source_range(block).start;
+        let cell = grid.cell_for_source(local, offset.saturating_sub(source), affinity)?;
+        Some(cell.absolute(
+            &self.line(line)?,
+            source,
+            self.engine.display_counts.prefix(block),
+        ))
+    }
+
     /// The caret stops of visual line `line`, in document coordinates.
     ///
     /// [`Layout::line_stops`](crate::Layout::line_stops) over the incremental
@@ -3322,9 +3382,13 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
     /// block-relative walks for hit testing, so this materializes one walk per
     /// call. The shell computes it once per visible line per frame and shares
     /// it between the find spans and the text runs.
+    /// Wrapped table rows return their stops through [`Self::cell_lines`].
     pub fn line_stops(&self, line: usize) -> Option<crate::LineStops> {
-        let (block, _) = self.locate(line)?;
+        let (block, local) = self.locate(line)?;
         let slot = self.slot(block)?;
+        if slot.atoms.grid().and_then(|g| g.cells(local)).is_some() {
+            return None;
+        }
         let local_line = self.local_line(line)?;
         // A block whose map has no lines still has one synthetic line box.
         let atoms = match slot.map.line_of_source(local_line.source.start) {
@@ -3432,6 +3496,13 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         let display = slot.map.normalize_caret_position(display);
         let line_index = self.caret_line(block, local_source, affinity)?;
         let line = self.local_line(line_index)?;
+        if let Some(rect) = slot
+            .atoms
+            .grid()
+            .and_then(|g| g.caret(&line, local_source, display, affinity, &self.engine.metrics))
+        {
+            return Some(rect);
+        }
         // Local line index: the slot cache is cleared on re-wrap, and the
         // stops are block-relative, so a moved slot still hits.
         let key = line_index - self.engine.line_counts.prefix(block);
@@ -3465,6 +3536,13 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         let line_index = self.line_at_y(point.y)?;
         let line = self.local_line(line_index)?;
         let slot = self.slot(line.block)?;
+        if let Some(offset) = slot
+            .atoms
+            .grid()
+            .and_then(|g| g.hit(&line, point, affinity, &slot.map))
+        {
+            return Some(offset + self.source_range(line.block).start);
+        }
         // Sanitized so a malformed metrics cannot make the clamp panic.
         let max_x = if line.width.is_nan() {
             0.0

@@ -2898,6 +2898,21 @@ impl<M: TextMetrics + Clone> App<M> {
         if point.x < line.x || point.x > line.x + line.width {
             return None;
         }
+        if let Some(mut cells) = layout.cell_lines(line_index) {
+            let cell = cells.find(|c| {
+                point.x >= c.line.x
+                    && point.x < c.line.x + c.line.width
+                    && point.y >= c.line.y
+                    && point.y < c.line.bottom()
+            })?;
+            let local = point.x - cell.line.x;
+            let segment = cell
+                .stops
+                .segments()
+                .into_iter()
+                .find(|s| s.x <= local && local < s.x + s.advance)?;
+            return self.state.link_at(segment.source.start);
+        }
         let local_x = point.x - line.x;
         if let Some(stops) = layout.line_stops(line_index) {
             let segment = stops.segments().into_iter().find(|segment| {
@@ -2999,6 +3014,12 @@ impl<M: TextMetrics + Clone> App<M> {
         let Some(offset) = layout.offset_at_point_with(point, Affinity::Before) else {
             return self.state.caret();
         };
+        if let Some(row) = layout
+            .line_at_y(point.y)
+            .filter(|&row| layout.cell_at(row, offset, Affinity::Before).is_some())
+        {
+            return self.state.caret_in_cell(row, offset, point.y);
+        }
         let at_line_start = layout
             .line_at_y(point.y)
             .and_then(|index| layout.line(index))
@@ -4725,13 +4746,14 @@ impl<M: TextMetrics + Clone> App<M> {
             BlockKind::IndentedCode | BlockKind::FencedCode
         ) && !matches!(entries.first().map(|e| &e.kind), Some(DisplayKind::Widget { widget, .. }) if matches!(widget.as_ref(), WidgetKind::Mermaid { .. }));
         let table = layout.table_width(line.block);
-        let grid = !self.state.reveal_syntax() && table.is_some();
+        let grid =
+            table.is_some() && (!self.state.reveal_syntax() || layout.table_wraps(line.block));
         if let Some((width, dividers)) = table
             .filter(|_| grid)
             .and_then(|w| layout.table_dividers(line.block).map(|cols| (w, cols)))
         {
             let pad = (em * 0.32).min(self.state.inset());
-            let header = line.line == 0;
+            let header = line.line == 0 && block.starts_block();
             let gap = if header && block.container_path().is_empty() {
                 em * 0.3
             } else {
@@ -4746,7 +4768,7 @@ impl<M: TextMetrics + Clone> App<M> {
                 ),
                 header,
                 dividers,
-                divider: line.line == 1,
+                divider: line.line == 1 && block.starts_block(),
             });
         }
         let callout = if block.container_path().is_empty() {
@@ -4896,70 +4918,106 @@ impl<M: TextMetrics + Clone> App<M> {
         // Selection spans for the visible lines, in line order (a line the
         // selection does not cover has no entry).
         let selections = self.state.selection_lines(viewport.lines.clone());
-        // One stop walk per visible line for the whole frame: the find spans
-        // and the text runs read the same geometry instead of walking twice.
-        let stops: Vec<Option<LineStops>> = viewport
-            .lines
-            .clone()
-            .map(|index| self.state.line_stops(index))
-            .collect();
-        let hits = self.hit_spans(viewport.lines.clone(), &stops);
         let composition = self.state.composition_paint();
         let mut next_selection = 0;
         let mut syntax = crate::syntax::Highlight::default();
         let mut lines = Vec::new();
-        for (offset, index) in viewport.lines.clone().enumerate() {
-            let Some(line) = layout.line(index) else {
+        for index in viewport.lines.clone() {
+            let Some(row) = layout.line(index) else {
                 continue;
             };
-            let y = self.state.line_y(line.y) - top;
-            let caret =
-                caret.filter(|caret| caret.y < y + line.height && caret.y + caret.height > y);
-            let mut selection = Vec::new();
-            while let Some(span) = selections.get(next_selection) {
-                if span.line != index {
-                    break;
+            let y = self.state.line_y(row.y) - top;
+            let caret = caret.filter(|c| c.y < y + row.height && c.bottom() > y);
+            let piece = composition.as_ref().filter(|p| p.line == index);
+            let markers = self.block_markers(&row, y);
+            let mut draw = |line: &kern_layout::LineBox,
+                            stops: Option<&LineStops>,
+                            markers: Vec<BlockPaint>,
+                            caret: Option<kern_view::Rect>,
+                            composing: bool,
+                            background: bool| {
+                let y = y + (line.y - row.y);
+                let mut selection = Vec::new();
+                if !background {
+                    while let Some(span) = selections.get(next_selection) {
+                        if span.line != index
+                            || span.source.start >= line.source.end && !line.source.is_empty()
+                        {
+                            break;
+                        }
+                        selection.push(SelectionSpan {
+                            x: row.x + span.x,
+                            width: span.width,
+                        });
+                        next_selection += 1;
+                    }
+                    if y >= viewport.height || y + line.height <= 0. {
+                        return;
+                    }
                 }
-                selection.push(SelectionSpan {
-                    x: line.x + span.x,
-                    width: span.width,
-                });
-                next_selection += 1;
-            }
-            let (runs, images, diagrams) = line_runs(
-                &self.state,
-                index,
-                y,
-                stops.get(offset).and_then(Option::as_ref),
-                line.x,
-                self.image_store.as_ref(),
-                &mut syntax,
-            );
-            lines.push(LinePaint {
-                line: index,
-                markers: self.block_markers(&line, y),
-                x: line.x,
-                y,
-                height: line.height,
-                baseline: line.baseline,
-                runs,
-                images,
-                diagrams,
-                hits: hits.get(offset).cloned().unwrap_or_default(),
-                selection,
-                composition: composition
-                    .as_ref()
-                    .filter(|piece| piece.line == index)
-                    .map(|piece| TextRun {
-                        x: line.x + piece.x,
-                        width: piece.width,
-                        text: piece.text.clone(),
+                let (runs, images, diagrams) = line_runs(
+                    &self.state,
+                    line,
+                    y,
+                    stops,
+                    line.x,
+                    self.image_store.as_ref(),
+                    &mut syntax,
+                );
+                lines.push(LinePaint {
+                    line: index,
+                    markers,
+                    x: line.x,
+                    y,
+                    height: line.height,
+                    baseline: line.baseline,
+                    runs,
+                    images,
+                    diagrams,
+                    hits: self.hit_spans(line, stops),
+                    selection,
+                    composition: piece.filter(|_| composing).map(|p| TextRun {
+                        x: row.x + p.x,
+                        width: p.width,
+                        text: p.text.clone(),
                         style: Style::Composition,
                         shape: ShapeStyle::REGULAR,
                     }),
-                caret_visible: caret.is_some(),
-                caret,
-            });
+                    caret_visible: caret.is_some(),
+                    caret,
+                });
+            };
+            if let Some(cells) = layout.cell_lines(index) {
+                // Keep the grid behind all cell fragments, including when
+                // the first text line has scrolled beyond the viewport.
+                draw(&row, None, markers, None, false, true);
+                let active = self.state.caret();
+                let caret_cell =
+                    caret.and_then(|_| layout.cell_at(index, active.offset, active.affinity));
+                let composing = piece
+                    .and_then(|_| self.state.composition())
+                    .and_then(|ime| layout.cell_at(index, ime.range.start, Affinity::After));
+                for cell in cells {
+                    let caret = caret.filter(|_| {
+                        caret_cell
+                            .as_ref()
+                            .is_some_and(|c| c.line.source == cell.line.source)
+                    });
+                    draw(
+                        &cell.line,
+                        Some(&cell.stops),
+                        Vec::new(),
+                        caret,
+                        composing
+                            .as_ref()
+                            .is_some_and(|c| c.line.source == cell.line.source),
+                        false,
+                    );
+                }
+            } else {
+                let stops = self.state.line_stops(index);
+                draw(&row, stops.as_ref(), markers, caret, true, false);
+            }
         }
         let blank = self.state.blank_caret();
         if viewport.height > 0.0 && (blank.is_some() || layout.line_count() == 0) {
@@ -5133,95 +5191,74 @@ impl<M: TextMetrics + Clone> App<M> {
         }
     }
 
-    /// Find-match hit spans per line of `lines`, in line order.
-    ///
-    /// Work is per visible line, not per match x viewport: each line with a
-    /// match builds one display-offset -> x table, then every match
-    /// intersecting it is a binary search on that table. A match crossing a
-    /// soft wrap contributes to each line it covers; a hidden-only match has
-    /// zero display width and contributes no span (it stays counted and
-    /// selectable).
-    fn hit_spans(
-        &self,
-        lines: Range<usize>,
-        line_stops: &[Option<LineStops>],
-    ) -> Vec<Vec<HitSpan>> {
-        let mut hits = vec![Vec::new(); lines.len()];
-        let Some(find) = &self.find else {
+    /// Find matches clipped to a visible text line. The binary search also
+    /// keeps narrow, independently wrapped cells independent of match count.
+    fn hit_spans(&self, line: &kern_layout::LineBox, stops: Option<&LineStops>) -> Vec<HitSpan> {
+        let mut hits = Vec::new();
+        let (Some(find), Some(stops)) = (&self.find, stops) else {
             return hits;
         };
-        if find.state.matches().is_empty() || lines.is_empty() {
+        let matches = find.state.matches();
+        let first = matches.partition_point(|m| m.end <= line.source.start);
+        if first >= matches.len() {
             return hits;
         }
         let layout = self.state.layout();
-        let matches = find.state.matches();
+        let Some(map) = layout.block_display_map(line.block) else {
+            return hits;
+        };
         let active = find.state.active_index();
-        for (offset, line_index) in lines.clone().enumerate() {
-            let Some(line) = layout.line(line_index) else {
-                continue;
-            };
-            let first = matches.partition_point(|m| m.end <= line.source.start);
-            if first >= matches.len() {
+        for (index, m) in matches[first..].iter().enumerate() {
+            if m.start >= line.source.end {
+                break;
+            }
+            let clipped = m.start.max(line.source.start)..m.end.min(line.source.end);
+            if clipped.is_empty() {
                 continue;
             }
-            let Some(map) = layout.block_display_map(line.block) else {
-                continue;
+            let mut display = map.source_range_to_display(clipped.clone(), Affinity::After);
+            // Widgets are atomic, like the selection geometry: a match
+            // that merely starts or ends inside one does not claim its
+            // display width; a fully covered widget is included.
+            let block_start = map.block().start;
+            let display_base = map.display().start;
+            let widget_at = |source: usize| {
+                let entry = &map.entries()[map.entry_at_source(source)?];
+                if !matches!(&entry.kind, DisplayKind::Widget { .. }) {
+                    return None;
+                }
+                Some((
+                    block_start + entry.source.start..block_start + entry.source.end,
+                    display_base + entry.display.start..display_base + entry.display.end,
+                ))
             };
-            let Some(stops) = line_stops.get(offset).and_then(Option::as_ref) else {
-                continue;
-            };
-            for (index, m) in matches[first..].iter().enumerate() {
-                if m.start >= line.source.end {
-                    break;
+            if let Some((source, widget)) = widget_at(clipped.start) {
+                if source.start < clipped.start && clipped.start < source.end {
+                    display.start = display.start.min(widget.start);
                 }
-                let clipped = m.start.max(line.source.start)..m.end.min(line.source.end);
-                if clipped.is_empty() {
-                    continue;
+            }
+            if let Some((source, widget)) = widget_at(clipped.end.saturating_sub(1)) {
+                if source.start < clipped.end && clipped.end < source.end {
+                    display.end = display.end.min(widget.start);
                 }
-                let mut display = map.source_range_to_display(clipped.clone(), Affinity::After);
-                // Widgets are atomic, like the selection geometry: a match
-                // that merely starts or ends inside one does not claim its
-                // display width; a fully covered widget is included.
-                let block_start = map.block().start;
-                let display_base = map.display().start;
-                let widget_at = |source: usize| {
-                    let entry = &map.entries()[map.entry_at_source(source)?];
-                    if !matches!(&entry.kind, DisplayKind::Widget { .. }) {
-                        return None;
-                    }
-                    Some((
-                        block_start + entry.source.start..block_start + entry.source.end,
-                        display_base + entry.display.start..display_base + entry.display.end,
-                    ))
-                };
-                if let Some((source, widget)) = widget_at(clipped.start) {
-                    if source.start < clipped.start && clipped.start < source.end {
-                        display.start = display.start.min(widget.start);
-                    }
-                }
-                if let Some((source, widget)) = widget_at(clipped.end.saturating_sub(1)) {
-                    if source.start < clipped.end && clipped.end < source.end {
-                        display.end = display.end.min(widget.start);
-                    }
-                }
-                let start = display
-                    .start
-                    .max(line.content_display.start)
-                    .min(line.content_display.end);
-                let end = display.end.max(start).min(line.content_display.end);
-                // Start: Before (the smallest preimage, never inside a
-                // cluster). End: After - a match ending inside a shaped
-                // cluster covers it whole, exactly like the caret cannot sit
-                // inside one.
-                let x0 = stops.x_at(start);
-                let x1 = stops.x_at_with(end, Affinity::After);
-                if x1 > x0 {
-                    hits[offset].push(HitSpan {
-                        x: line.x + x0,
-                        width: x1 - x0,
-                        active: active == Some(first + index),
-                    });
-                }
+            }
+            let start = display
+                .start
+                .max(line.content_display.start)
+                .min(line.content_display.end);
+            let end = display.end.max(start).min(line.content_display.end);
+            // Start: Before (the smallest preimage, never inside a
+            // cluster). End: After - a match ending inside a shaped
+            // cluster covers it whole, exactly like the caret cannot sit
+            // inside one.
+            let x0 = stops.x_at(start);
+            let x1 = stops.x_at_with(end, Affinity::After);
+            if x1 > x0 {
+                hits.push(HitSpan {
+                    x: line.x + x0,
+                    width: x1 - x0,
+                    active: active == Some(first + index),
+                });
             }
         }
         hits
@@ -5701,7 +5738,7 @@ fn title_for(path: Option<&Path>, dirty: bool, source_mode: bool) -> String {
 /// so its painted geometry is exactly the reserved cell.
 fn line_runs<M: TextMetrics + Clone>(
     state: &EditorState<M>,
-    line_index: usize,
+    line: &kern_layout::LineBox,
     line_y: f32,
     stops: Option<&kern_view::LineStops>,
     start_x: f32,
@@ -5712,9 +5749,6 @@ fn line_runs<M: TextMetrics + Clone>(
         return (Vec::new(), Vec::new(), Vec::new());
     };
     let layout = state.layout();
-    let Some(line) = layout.line(line_index) else {
-        return (Vec::new(), Vec::new(), Vec::new());
-    };
     let Some(map) = layout.block_display_map(line.block) else {
         return (Vec::new(), Vec::new(), Vec::new());
     };
@@ -5725,9 +5759,9 @@ fn line_runs<M: TextMetrics + Clone>(
         .block_base_style(line.block)
         .unwrap_or(ShapeStyle::REGULAR);
     let table = state.metrics().document_layout()
-        && state.index().blocks()[line.block].leaf == BlockKind::Table;
+        && state.index().blocks()[line.block].semantic_leaf() == BlockKind::Table;
     let fit = table && layout.table_width(line.block).is_some();
-    let base = if fit && line.line == 0 {
+    let base = if fit && line.line == 0 && state.index().blocks()[line.block].starts_block() {
         base.with_bold(true)
     } else {
         base

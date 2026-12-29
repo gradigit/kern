@@ -736,6 +736,17 @@ impl PaintPlan {
             }
         }
         if first < last {
+            // A wrapped row has a background and several text baselines.
+            // The GDI fill can cover all its cells, even if only one changed.
+            for line in &self.lines {
+                if matches!(line.markers.first(), Some(BlockPaint::TableRow { .. })) {
+                    let (top, bottom) = line.pixel_band();
+                    if bottom > first && top < last {
+                        first = first.min(top);
+                        last = last.max(bottom);
+                    }
+                }
+            }
             Redraw::Band(first.max(0), last)
         } else if self.status != old.status {
             Redraw::Band(0, 0)

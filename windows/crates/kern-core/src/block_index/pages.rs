@@ -26,14 +26,9 @@ impl Block {
     pub fn semantic_leaf(&self) -> BlockKind {
         self.page.map_or(self.leaf, |p| p.leaf)
     }
-    /// Typography follows the entire Markdown construct. A table split
-    /// over several pages cannot independently align each set of rows.
+    /// Typography follows the logical Markdown construct.
     pub fn layout_leaf(&self) -> BlockKind {
-        if self.leaf.is_page() && self.semantic_leaf() == BlockKind::Table {
-            self.leaf
-        } else {
-            self.semantic_leaf()
-        }
+        self.semantic_leaf()
     }
 
     /// Does this fragment include the logical block's opening?
@@ -189,11 +184,13 @@ impl BlockIndex {
         let tree = group.syntax.get_or_init(|| {
             let start = self.blocks[group.blocks.start].range.start;
             let last = self.blocks[group.blocks.end - 1].range.end;
-            std::sync::Arc::new(crate::parse_inline_tree_in_block_with(
-                &self.buffer.slice(start..last),
-                self.buffer.char_to_byte(start),
-                definitions,
-            ))
+            let text = self.buffer.slice(start..last);
+            let byte = self.buffer.char_to_byte(start);
+            std::sync::Arc::new(if self.blocks[at].semantic_leaf() == BlockKind::Table {
+                crate::inline::parse_table_tree(&text, byte, definitions, &mut Vec::new())
+            } else {
+                crate::parse_inline_tree_in_block_with(&text, byte, definitions)
+            })
         });
         Some(tree)
     }
@@ -261,6 +258,25 @@ impl BlockIndex {
                 return false;
             }
             Some(start)
+        } else if page.leaf == BlockKind::Table
+            && !page.markup()
+            && block.container_path().is_empty()
+            && !has_markup(replacement)
+            && !removed.contains(['\n', '\r', '|'])
+            && !replacement.contains(['\n', '\r', '|'])
+        {
+            let line = self.buffer.char_to_line(chars.start);
+            let start = self.buffer.line_to_char(line).unwrap_or(0);
+            // The header and its rule determine all column positions.
+            // An edit after a body row's first pipe cannot start a block.
+            if (page.first() && line < self.buffer.char_to_line(block.range.start) + 2)
+                || chars.start <= start
+                || start < block.range.start
+                || self.buffer.char_at(start) != Some('|')
+            {
+                return false;
+            }
+            None
         } else if block.leaf == BlockKind::TextPage
             && !page.markup()
             && page.leaf == BlockKind::Paragraph
@@ -473,6 +489,30 @@ impl Scanner<'_> {
         };
         while start < current.end {
             let mut end = page_end(self.buffer, start, current.end);
+            // Keep complete table rows on each page, including the header
+            // and delimiter pair. Retain the ordinary shaping budget for a
+            // pathological single row longer than the paging threshold.
+            if current.leaf == BlockKind::Table && end < current.end {
+                let line = self.buffer.char_to_line(end);
+                let next_line = if self.buffer.line_to_char(line) == Some(end) {
+                    line
+                } else {
+                    line + 1
+                };
+                let min_line = if first {
+                    self.buffer.char_to_line(start) + 2
+                } else {
+                    0
+                };
+                let limit = self
+                    .buffer
+                    .line_to_char(next_line.max(min_line))
+                    .unwrap_or(current.end)
+                    .min(current.end);
+                if limit - start <= LITERAL_THRESHOLD {
+                    end = limit;
+                }
+            }
             // Atomic images and math must be measured and painted just once.
             let next = objects.partition_point(|obj| obj.end <= end);
             if let Some(obj) = objects.get(next).filter(|obj| obj.start < end) {

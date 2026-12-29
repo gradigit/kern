@@ -1,6 +1,8 @@
 # Event log
 
 ## 2026-12-29
+* **Windows**: Added wrapped table cells, image scaling, cross-page navigation and inline code pipes
+  - [Geometry and source ownership](windows-rewrite.md) · [native edit and accessibility checks](../windows/scripts/test-ui-windows.ps1)
 * **Windows**: Preserved rendered Markdown across large layout pages and kept code header input in the body
   - [Paging and editing invariants](windows-rewrite.md) · [Windows diagnostic](windows-benchmark-harness.md)
 * **Windows**: Desktop icon regression check

@@ -527,15 +527,14 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             let map = layout.block_display_map(line.block)?;
             let display =
                 map.normalize_caret_position(map.source_to_display(caret.offset, caret.affinity));
-            let stops = layout.line_stops(line_index)?;
-            (
-                line_index,
-                stops
+            let x = if let Some(cell) = layout.cell_at(line_index, caret.offset, caret.affinity) {
+                cell.line.x - line.x + cell.stops.x_at_with(display, caret.affinity)
+            } else {
+                layout
+                    .line_stops(line_index)?
                     .x_at_with(display, caret.affinity)
-                    // A malformed metrics must not make the clamp panic: the
-                    // upper bound is the line width, never negative.
-                    .clamp(0.0, line.width.max(0.0)),
-            )
+            };
+            (line_index, x.clamp(0.0, line.width.max(0.0)))
         };
         // The overlay is not part of the document, so it has no stops of its
         // own: measure it with the layout's cluster/tab/kerning rules from the
@@ -1963,8 +1962,28 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             let Some(line_index) = self.painted_line(caret) else {
                 return Caret::before(if down { self.doc_end() } else { 0 });
             };
+            let layout = self.layout();
+            if let Some(cell) = layout.cell_at(line_index, caret.offset, caret.affinity) {
+                let y = if down {
+                    cell.line.bottom() + 0.5
+                } else {
+                    cell.line.y - 0.5
+                };
+                if layout.line_at_y(y) == Some(line_index) {
+                    let point = Point::new(desired, y);
+                    if let Some(source) = layout.offset_at_point_with(point, Affinity::Before) {
+                        let next = self.caret_in_cell(line_index, source, y);
+                        let current = cell.line.source;
+                        if layout
+                            .cell_at(line_index, next.offset, next.affinity)
+                            .is_some_and(|c| c.line.source != current)
+                        {
+                            return next;
+                        }
+                    }
+                }
+            }
             if self.empty_rows.count() > 0 {
-                let layout = self.layout();
                 let top = self.line_y(layout.y_for_line(line_index));
                 let adjacent = if down {
                     top + (layout.y_for_line(line_index + 1) - layout.y_for_line(line_index)) + 0.5
@@ -1986,11 +2005,32 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         if target >= self.engine.line_count() {
             return Caret::after(self.doc_end());
         }
-        let line = self.layout().line(target).expect("target line exists");
-        let point = Point::new(desired, line.y + line.height / 2.0);
-        let Some(source) = self.layout().offset_at_point_with(point, Affinity::Before) else {
+        let layout = self.layout();
+        let mut line = layout.line(target).expect("target line exists");
+        let mut target = target;
+        if self.rendered()
+            && layout.table_width(line.block).is_some()
+            && line.line == 1
+            && self.index.blocks()[line.block].starts_block()
+        {
+            let other = if down { target + 1 } else { target - 1 };
+            if let Some(neighbor) = layout.line(other) {
+                target = other;
+                line = neighbor;
+            }
+        }
+        let y = if down {
+            line.y + 0.5
+        } else {
+            line.bottom() - 0.5
+        };
+        let point = Point::new(desired, y);
+        let Some(source) = layout.offset_at_point_with(point, Affinity::Before) else {
             return caret;
         };
+        if layout.cell_at(target, source, Affinity::Before).is_some() {
+            return self.caret_in_cell(target, source, y);
+        }
         self.caret_on_line(
             source,
             target,
@@ -2000,6 +2040,20 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 Affinity::Before
             },
         )
+    }
+
+    /// At a soft cell wrap, a single source offset has two possible
+    /// baselines within the row. Use the side containing the pointer.
+    pub fn caret_in_cell(&self, row: usize, source: usize, y: f32) -> Caret {
+        if self
+            .layout()
+            .cell_at(row, source, Affinity::After)
+            .is_some_and(|cell| cell.line.source.start == source && y >= cell.line.y)
+        {
+            Caret::after(source)
+        } else {
+            Caret::before(source)
+        }
     }
 
     /// One page up or down: a viewport minus one line of overlap.
@@ -2131,6 +2185,13 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         };
         let layout = self.layout();
         let line = layout.line(painted).expect("painted line exists");
+        if let Some(cell) = layout.cell_at(painted, caret.offset, caret.affinity) {
+            return if end {
+                Caret::before(cell.line.content_source.end)
+            } else {
+                Caret::after(cell.line.content_source.start)
+            };
+        }
         let Some(map) = layout.block_display_map(line.block) else {
             return Caret::before(fallback);
         };
@@ -2317,8 +2378,8 @@ impl<M: TextMetrics + Clone> EditorState<M> {
 
     /// The selection sliced per visual line, for the lines in `lines`.
     ///
-    /// Every line of the half-open range the selection covers appears exactly
-    /// once, in line order: a line where the selection starts is highlighted
+    /// Lines appear in source order. A table row can include a separate
+    /// span per cell fragment. A line where the selection starts is highlighted
     /// from the selection start's caret x to the line end, a fully covered
     /// line from 0 to its width, a line where it ends from 0 to the end's
     /// caret x. Soft-wrap boundaries are owned by exactly one line each (the
@@ -2366,6 +2427,30 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 && range.start < line.source.start
                 && range.end > line.source.start;
             if !covered && !empty_inside {
+                continue;
+            }
+            if let Some(cells) = layout.cell_lines(index) {
+                let Some(map) = layout.block_display_map(line.block) else {
+                    continue;
+                };
+                for cell in cells {
+                    let source = range.start.max(cell.line.source.start)
+                        ..range.end.min(cell.line.source.end);
+                    if source.is_empty() {
+                        continue;
+                    }
+                    let display = map.source_range_to_display(source.clone(), Affinity::After);
+                    let x0 = cell.stops.x_at(display.start);
+                    let x1 = cell.stops.x_at_with(display.end, Affinity::After);
+                    if x1 > x0 {
+                        out.push(LineSelection {
+                            line: index,
+                            source,
+                            x: cell.line.x - line.x + x0,
+                            width: x1 - x0,
+                        });
+                    }
+                }
                 continue;
             }
             let x0 = if range.start <= line.source.start {

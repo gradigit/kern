@@ -330,3 +330,38 @@ fn an_untitled_document_cannot_resolve_a_relative_path() {
         .expect("placeholder");
     assert_eq!(placeholder.text, "[image: x]");
 }
+
+#[test]
+fn image_in_a_table_scales_to_its_column_and_stays_clickable_after_reflow() {
+    use kern_shell::TabbedMetrics;
+    let dir = image_dir("table-layout");
+    write_image(&dir, "red.png", 480, 240, [255, 0, 0, 255]);
+    let text="| Photo | Description |\n| --- | --- |\n| ![item](red.png) | Text beside the photograph |\n";
+    let store = ImageStore::new();
+    store.set_document_dir(Some(dir));
+    let metrics = ImageMetrics::new(
+        TabbedMetrics::new(MockMetrics::monospace(), 4).with_document_layout(),
+        store.clone(),
+    );
+    let mut app = App::from_text(metrics, text, 500., 780.).with_image_store(store);
+    let mut previous = 0.;
+    for w in [215., 340., 480., 680.] {
+        app.handle(Event::Resize {
+            width: w,
+            height: 780.,
+        });
+        let layout = app.state().layout();
+        let divider = layout.table_dividers(0).unwrap()[0] + app.state().inset();
+        let plan = app.paint_plan();
+        let line = line_with_image(&plan);
+        let rect = line.images[0].rect;
+        assert!(rect.right() <= divider && rect.bottom() <= line.y + line.height);
+        assert!((rect.width - rect.height * 2.).abs() < 1.);
+        assert!(rect.width >= previous, "{w} {previous} {rect:?}");
+        previous = rect.width;
+        for x in [rect.x + 1., rect.right() - 1.] {
+            assert!(app.link_at_point(x, rect.y + rect.height / 2.).is_some());
+        }
+        assert_eq!(app.text(), text);
+    }
+}

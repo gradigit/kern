@@ -97,6 +97,20 @@ impl Default for LineStops {
 }
 
 impl LineStops {
+    pub(crate) fn rebased(&self, source: usize, display: usize) -> Self {
+        if source == 0 && display == 0 {
+            return self.clone();
+        }
+        let mut stops = self.stops.as_ref().clone();
+        for stop in &mut stops {
+            stop.source += source;
+            stop.display += display;
+        }
+        Self {
+            stops: std::rc::Rc::new(stops),
+        }
+    }
+
     /// Diagnostic heap usage of the shared stop list.
     pub(crate) fn heap_bytes(&self) -> usize {
         self.stops.capacity() * std::mem::size_of::<LineStop>()

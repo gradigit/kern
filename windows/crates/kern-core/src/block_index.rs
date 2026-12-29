@@ -287,6 +287,11 @@ impl BlockIndex {
         )
     }
 
+    /// Editor-only extensions can change how cell delimiters are interpreted.
+    pub(crate) fn interactive_syntax(&self) -> bool {
+        self.interactive && !self.source_mode
+    }
+
     /// Whether blocks represent literal lines instead of Markdown constructs.
     pub fn is_source(&self) -> bool {
         self.source_mode
@@ -1556,7 +1561,11 @@ impl<'a> Scanner<'a> {
         self.last_paragraph_line_start = start;
         self.last_paragraph_line_has_pipe = body.contains('|');
         self.last_paragraph_cells = if self.last_paragraph_line_has_pipe {
-            cell_count(body)
+            if self.interactive {
+                cell_count(body)
+            } else {
+                split_cells(body).count()
+            }
         } else {
             0
         };
@@ -2300,22 +2309,64 @@ const HTML_BLOCK_TAGS: &[&str] = &[
     "ul",
 ];
 
-fn split_cells(text: &str) -> Vec<&str> {
+fn split_cells(text: &str) -> impl Iterator<Item = &str> {
     let trimmed = text.trim();
     let trimmed = trimmed.strip_prefix('|').unwrap_or(trimmed);
     let trimmed = trimmed.strip_suffix('|').unwrap_or(trimmed);
-    trimmed.split('|').collect()
+    trimmed.split('|')
+}
+
+/// Keep the same separators for header recognition, inline parsing and
+/// cell decoration. A backtick run is protective only when matched, and
+/// escaped delimiters, including those inside a code span, stay literal.
+pub fn table_pipes(text: &str, mut visit: impl FnMut(usize, bool)) {
+    use pulldown_cmark::{Event, Parser};
+    let mut code = text.contains('`').then(|| {
+        Parser::new(text)
+            .into_offset_iter()
+            .filter_map(|(event, range)| matches!(event, Event::Code(_)).then_some(range))
+            .peekable()
+    });
+    for (at, _) in text.match_indices('|') {
+        if text.as_bytes()[..at]
+            .iter()
+            .rev()
+            .take_while(|&&b| b == b'\\')
+            .count()
+            % 2
+            == 1
+        {
+            continue;
+        }
+        let protected = code.as_mut().is_some_and(|spans| {
+            while spans.peek().is_some_and(|r| r.end <= at) {
+                spans.next();
+            }
+            spans.peek().is_some_and(|r| r.start <= at)
+        });
+        visit(at, protected);
+    }
 }
 
 fn cell_count(text: &str) -> usize {
-    split_cells(text).len()
+    if !text.contains(['`', '\\']) {
+        return split_cells(text).count();
+    }
+    let text = text.trim();
+    let mut n = 1;
+    table_pipes(text, |at, code| {
+        if !code && at != 0 && at + 1 < text.len() {
+            n += 1;
+        }
+    });
+    n
 }
 
 pub(crate) fn is_table_delimiter(text: &str) -> bool {
     if !text.contains('|') {
         return false;
     }
-    split_cells(text).iter().all(|cell| {
+    split_cells(text).all(|cell| {
         let cell = cell.trim();
         let cell = cell.strip_prefix(':').unwrap_or(cell);
         let cell = cell.strip_suffix(':').unwrap_or(cell);

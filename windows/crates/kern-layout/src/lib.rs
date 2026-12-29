@@ -26,8 +26,9 @@
 //!    visual line, and no visual line crosses a display line.
 //! 3. `content_source`/`content_display` are the line without its break; only
 //!    the last visual line of a display line owns the break.
-//! 4. A line's `width` is the sum of the advances of its content atoms. A
-//!    trailing whitespace run may hang past the wrap width.
+//! 4. A prose line's `width` is the sum of its content advances. Trailing
+//!    whitespace can hang past the wrap width. A table row can contain
+//!    independently wrapped [cell lines](CellLine) within the grid width.
 //! 5. `y` is the prefix sum of the heights before the line; the height
 //!    summary and the line boxes always agree.
 //!
@@ -88,4 +89,5 @@ pub use replay::{
 };
 pub use stops::{LineSegment, LineStop, LineStops, StopAffinity};
 pub use summary::HeightSummary;
+pub use table::cells::CellLine;
 pub use utf16::{clusters_from_utf16, clusters_from_utf16_with, ClusterError, Utf16Cluster};

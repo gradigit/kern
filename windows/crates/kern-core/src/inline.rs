@@ -538,7 +538,11 @@ pub fn parse_inline_tree_with(
     let buffer = index.text_buffer();
     let source = buffer.slice(block.range.clone());
     let start_byte = buffer.char_to_byte(block.range.start);
-    parse_inline_tree_in_block_with(&source, start_byte, definitions)
+    if index.interactive_syntax() && block.leaf == crate::BlockKind::Table {
+        parse_table_tree(&source, start_byte, definitions, &mut Vec::new())
+    } else {
+        parse_inline_tree_in_block_with(&source, start_byte, definitions)
+    }
 }
 
 impl BlockIndex {
@@ -583,6 +587,49 @@ pub fn parse_inline_tree_in_block_with(
 ) -> InlineParse {
     let mut frames = Vec::new();
     parse_inline_tree_in_block_with_scratch(source, start_byte, definitions, &mut frames)
+}
+
+/// The native editor treats a pipe inside a code span as text. The GFM
+/// parser normally splits before resolving those spans. Substitute one
+/// ASCII byte only in the parser's input. Every range and all displayed
+/// content still come from the unmodified Markdown.
+pub(crate) fn parse_table_tree(
+    source: &str,
+    start_byte: usize,
+    definitions: &DefinitionMap,
+    frames: &mut Vec<Frame>,
+) -> InlineParse {
+    let mut masked: Option<Vec<u8>> = None;
+    if source.contains('`') {
+        let mut offset = 0;
+        for line in source.split_inclusive('\n') {
+            if line.contains('`') {
+                crate::block_index::table_pipes(line, |at, protected| {
+                    if protected {
+                        masked.get_or_insert_with(|| source.as_bytes().to_owned())[offset + at] =
+                            b'x';
+                    }
+                });
+            }
+            offset += line.len();
+        }
+    }
+    let Some(masked) = masked else {
+        return parse_inline_tree_in_block_with_scratch(source, start_byte, definitions, frames);
+    };
+    let input = std::str::from_utf8(&masked).expect("ASCII replacement preserves UTF-8");
+    let callback = |link: BrokenLink<'_>| -> Option<(CowStr<'_>, CowStr<'_>)> {
+        definitions
+            .get(link.reference.as_ref())
+            .map(|_| (CowStr::from(""), CowStr::from("")))
+    };
+    fold_parse_into(
+        source,
+        Parser::new_with_broken_link_callback(input, GFM_OPTIONS, Some(callback)),
+        start_byte,
+        Some(definitions),
+        frames,
+    )
 }
 
 /// [`parse_inline_tree_in_block_with`] reusing `frames` as the temporary
@@ -637,7 +684,11 @@ pub fn parse_inlines_with(
     let buffer = index.text_buffer();
     let source = buffer.slice(block.range.clone());
     let start_byte = buffer.char_to_byte(block.range.start);
-    parse_inlines_in_block_with(&source, start_byte, definitions)
+    if index.interactive_syntax() && block.leaf == crate::BlockKind::Table {
+        parse_table_tree(&source, start_byte, definitions, &mut Vec::new()).spans
+    } else {
+        parse_inlines_in_block_with(&source, start_byte, definitions)
+    }
 }
 
 impl BlockIndex {

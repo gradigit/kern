@@ -846,7 +846,6 @@ fn block_claims(
                 BlockKind::AtxHeading(_)
                     | BlockKind::SetextHeading(_)
                     | BlockKind::FencedCode
-                    | BlockKind::Table
                     | BlockKind::ThematicBreak
             ))
     {
@@ -1079,7 +1078,9 @@ fn collect_claims(
             }
         }
         BlockKind::FencedCode => fence_claims(lines, source, content_starts, claims),
-        BlockKind::Table => table_claims(lines, source, content_starts, claims),
+        BlockKind::Table => {
+            table_claims(lines, source, content_starts, claims, block.starts_block())
+        }
         BlockKind::ThematicBreak => {
             if let Some(line) = lines.first() {
                 claims.push(Claim::marker(
@@ -1500,10 +1501,11 @@ fn table_claims(
     source: &str,
     content_starts: &[usize],
     claims: &mut Vec<Claim>,
+    first: bool,
 ) {
     for (line_number, (line, content_start)) in lines.iter().zip(content_starts).enumerate() {
         let body = &line.content(source)[*content_start..];
-        if line_number == 1 && is_table_delimiter(body) {
+        if first && line_number == 1 && is_table_delimiter(body) {
             claims.push(Claim::marker(
                 (line.start + content_start)..line.end,
                 BlockMarkerRole::TableDelimiter,
@@ -1511,38 +1513,12 @@ fn table_claims(
             ));
             continue;
         }
-        // Cell pipes: cosmetic markers, never content. Pipes inside a code
-        // span are not cell separators (GFM splits cells around code spans),
-        // so track backtick runs and skip them while code is open.
-        let mut code: Option<usize> = None;
-        let mut i = 0usize;
-        while i < body.len() {
-            let byte = body.as_bytes()[i];
-            if byte == b'`' {
-                let run = body[i..].bytes().take_while(|&b| b == b'`').count();
-                match code {
-                    None => code = Some(run),
-                    Some(open) if open == run => code = None,
-                    Some(_) => {}
-                }
-                i += run;
-                continue;
+        crate::block_index::table_pipes(body, |i, protected| {
+            if !protected {
+                let at = line.start + content_start + i;
+                claims.push(Claim::table_pipe(at..at + 1, line.number));
             }
-            if byte == b'|' && code.is_none() {
-                let escaped = body[..i]
-                    .bytes()
-                    .rev()
-                    .take_while(|&prev| prev == b'\\')
-                    .count()
-                    % 2
-                    == 1;
-                if !escaped {
-                    let at = line.start + content_start + i;
-                    claims.push(Claim::table_pipe(at..(at + 1), line.number));
-                }
-            }
-            i += 1;
-        }
+        });
     }
 }
 

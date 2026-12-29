@@ -7,11 +7,12 @@ source, including syntax hidden in the rendered view. See the
 ## Markdown display
 
 - **Formatting and blocks.** Headings, quotes, list markers, task boxes,
-  rules, simple tables and fenced code have native presentation. Inline
-  formatting shortcuts operate on a single line. Tables align when the rows
-  fit, have consistent separators and use supported text. Wrapped, large or
-  complex tables fall back to editable Markdown. Fitted top-level grids
-  support keyboard navigation and row insertion. Code colors use a lexical
+  rules, tables and fenced code have native presentation. Inline
+  formatting shortcuts operate on a single line. Tables with consistent
+  separators wrap within columns. Large tables use equal widths across
+  pages. Irregular rows, more than 64 separators or insufficient space
+  for an indivisible character can fall back to editable Markdown.
+  Top-level grids support keyboard navigation and row insertion. Code colors use a lexical
   pass on recognized fences. A token crossing a page boundary or
   using language-specific syntax may lose its color. Callouts style one quoted paragraph and preserve fold markers
   without collapsing text. Standalone and heading checkboxes can appear

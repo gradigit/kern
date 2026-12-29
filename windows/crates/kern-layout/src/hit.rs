@@ -67,6 +67,13 @@ impl<M: TextMetrics> Layout<M> {
         let display = data.map.normalize_caret_position(display);
         let line_index = self.caret_line(block, source, affinity)?;
         let line = &self.lines[line_index];
+        if let Some(rect) = data
+            .atoms
+            .grid()
+            .and_then(|g| g.caret(line, source, display, affinity, &self.metrics))
+        {
+            return Some(rect);
+        }
         let stops = cached_stops(
             &data.atoms,
             &data.map,
@@ -102,6 +109,13 @@ impl<M: TextMetrics> Layout<M> {
         let line_index = self.summary.line_at_y(point.y)?;
         let line = &self.lines[line_index];
         let data = &self.data[line.block];
+        if let Some(offset) = data
+            .atoms
+            .grid()
+            .and_then(|g| g.hit(line, point, affinity, &data.map))
+        {
+            return Some(offset);
+        }
         // Clamp x to the clicked line before choosing a stop: a point past a
         // wrapped line's end must resolve to that line's end, never to a stop
         // of a later line. The width is sanitized so a malformed metrics

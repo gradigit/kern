@@ -205,3 +205,38 @@ fn typing_at_start_of_large_plain_text_stays_local_until_markup_appears() {
         kern_core::BlockKind::AtxHeading(1)
     );
 }
+
+#[test]
+fn table_body_pages_keep_cell_markers_separate_from_the_delimiter() {
+    let rows = "| **one** | `a+b` |\n| next | [final](dest) |\n".repeat(830);
+    check(&format!("| `AB` | C |\n| :--- | ---: |\n{rows}"));
+}
+
+#[test]
+fn editor_code_pipe_extension_never_contaminates_the_strict_gfm_cache() {
+    use kern_core::{BlockKind, InlineKind};
+    let raw = "| A | B |\n| --- | --- |\n| `a|b` | **strong** |\n";
+    let standard = BlockIndex::new(raw);
+    let editor = BlockIndex::interactive(raw, false);
+    let mut cache = InlineCache::with_capacity(4);
+    for (index, expected) in [
+        (&standard, false),
+        (&editor, true),
+        (&standard, false),
+        (&editor, true),
+    ] {
+        let parsed = cache.parse_tree(index, 0);
+        assert_eq!(*parsed, index.parse_inline_tree(0));
+        assert_eq!(parsed.spans, index.parse_inlines(0));
+        assert_eq!(
+            parsed.nodes.iter().any(|n| n.kind == InlineKind::Code),
+            expected
+        );
+    }
+    let heading = "| `a|b` | B |\n| --- | --- |\n";
+    assert_eq!(
+        BlockIndex::interactive(heading, false).blocks()[0].leaf,
+        BlockKind::Table
+    );
+    assert_ne!(BlockIndex::new(heading).blocks()[0].leaf, BlockKind::Table);
+}

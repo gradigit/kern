@@ -29,6 +29,11 @@ fn check_layout(app: &Editor) {
     assert_eq!(layout.lines().collect::<Vec<_>>(), fresh.lines());
     for i in 0..fresh.lines().len() {
         assert_eq!(layout.line_stops(i), fresh.line_stops(i), "line {i}");
+        assert_eq!(
+            layout.cell_lines(i).map(|c| c.collect::<Vec<_>>()),
+            fresh.cell_lines(i).map(|c| c.collect::<Vec<_>>()),
+            "cells of line {i}"
+        );
     }
 }
 
@@ -967,7 +972,14 @@ fn table_header_and_divider_follow_fitted_columns_and_click_reveals_the_source()
             width: 65.0,
             height: 500.0,
         });
-        assert_eq!(app.state().layout().table_width(1), None);
+        assert!(app.state().layout().table_wraps(1));
+        assert!(
+            app.state().layout().table_width(1).unwrap() <= app.state().layout().content_width()
+        );
+        assert!(app.paint_plan().lines.iter().any(|line| line
+            .markers
+            .iter()
+            .any(|m| matches!(m, BlockPaint::TableRow { .. }))));
         check_layout(&app);
         app.handle(Event::Resize {
             width: 520.0,
@@ -1029,4 +1041,191 @@ fn copy_code_and_enter_on_a_later_page_use_the_entire_fenced_construct() {
     app.state_mut().apply(Command::Undo);
     assert_eq!(app.text(), doc);
     assert!(app.state().resident_blocks() < 20);
+}
+
+#[test]
+fn wrapped_cells_keep_both_sides_of_each_soft_boundary_and_rebase_all_stops() {
+    use kern_core::Affinity;
+    use kern_layout::Point;
+    use kern_view::Caret;
+    for (head, rule, row) in [
+        (
+            "| Key | Amount |",
+            "| --- | ---: |",
+            "| one two three four five six seven eight nine ten | 1200 |",
+        ),
+        (
+            "Key | Amount",
+            ":---: | ---:",
+            "one two three four five six seven eight nine ten | 7",
+        ),
+        (
+            "| `a|b` | c |",
+            "| --- | --- |",
+            "| 한글 👩🏽‍💻 e\u{301} English [inline link](target) | 옆 |",
+        ),
+        (
+            r"| A\|B | C |",
+            "|---|---|",
+            "| **emphasis** and *more words* to wrap |  |",
+        ),
+        (
+            "| A | B |",
+            "|---|---|",
+            "| tab\ttext\twith many more words | x |",
+        ),
+    ] {
+        let source = format!("intro\n\n{head}\n{rule}\n{row}\n\nend");
+        let mut app = editor(&source);
+        for w in [210., 255., 189., 355., 270.] {
+            app.handle(Event::Resize {
+                width: w,
+                height: 1300.,
+            });
+            check_layout(&app);
+            let layout = app.state().layout();
+            assert!(layout.table_width(1).is_some(), "{row:?} {w}");
+            let fresh = Layout::build_with_inset(
+                app.state().index(),
+                app.state().width(),
+                app.state().metrics().clone(),
+                app.state().reveal(),
+                app.state().inset(),
+            );
+            if let Some(lines) = layout.cell_lines(3) {
+                for cell in lines {
+                    let c = &cell.line;
+                    let bounds = layout.line(3).unwrap();
+                    assert!(
+                        c.x >= bounds.x && c.x + c.width <= bounds.x + bounds.width + 0.01,
+                        "{c:?} {bounds:?}"
+                    );
+                    for &x in &[0., c.width * 0.5, c.width] {
+                        let point = Point::new(c.x + x, c.y + c.height * 0.6);
+                        for affinity in [Affinity::Before, Affinity::After] {
+                            let actual = layout.offset_at_point_with(point, affinity);
+                            assert_eq!(actual, fresh.offset_at_point_with(point, affinity));
+                            let actual = actual.unwrap();
+                            assert!((c.source.start..=c.source.end).contains(&actual));
+                            assert!(app.text().is_char_boundary(actual));
+                            assert_eq!(
+                                layout.caret_rect_with(actual, affinity),
+                                fresh.caret_rect_with(actual, affinity)
+                            );
+                        }
+                    }
+                }
+            }
+            app.state_mut().set_caret(Caret::before(0));
+            app.handle(Event::Text("한🌿".into()));
+            check_layout(&app);
+        }
+    }
+}
+
+#[test]
+fn wrapped_table_keyboard_mouse_ime_hits_selection_and_find_share_a_baseline() {
+    use kern_view::{Caret, Command};
+    let source="| Name | Detail | Value |\n| --- | --- | ---: |\n| a | one two three four five six seven eight nine ten [link](test) | 1234 |\n| b | next | 5 |";
+    let mut app = editor(source);
+    app.handle(Event::Resize {
+        width: 300.,
+        height: 960.,
+    });
+    let cells: Vec<_> = app
+        .state()
+        .layout()
+        .cell_lines(2)
+        .unwrap()
+        .filter(|c| c.column == 1)
+        .collect();
+    assert!(cells.len() >= 3);
+    let start = cells[1].line.source.start;
+    let end = cells[1].line.source.end;
+    let x = cells[1].line.x;
+    let y = cells[1].line.y;
+    click(&mut app, Rect::new(x, y, 1., 14.));
+    assert_eq!(app.state().caret(), Caret::after(start));
+    let old = visible_caret(&app);
+    assert_eq!(old.x, x);
+    assert!(old.y >= y && old.y < cells[1].line.bottom());
+    for (key, pos) in [
+        (Key::End, end),
+        (Key::Home, start),
+        (Key::Down, end),
+        (Key::Up, start),
+    ] {
+        app.handle(Event::Key(KeyEvent::new(key)));
+        assert_eq!(app.state().caret().offset, pos, "{key:?}");
+        app.state().assert_invariants();
+    }
+    app.handle(Event::Composition(kern_shell::CompositionEvent::Update(
+        "글".into(),
+    )));
+    let plan = app.paint_plan();
+    let comp = plan.lines.iter().find(|l| l.composition.is_some()).unwrap();
+    assert_eq!(comp.y, y);
+    assert_eq!(comp.composition.as_ref().unwrap().x, x);
+    app.handle(Event::Composition(kern_shell::CompositionEvent::Commit(
+        "글".into(),
+    )));
+    let mut expected = source.to_owned();
+    expected.insert(start, '글');
+    assert_eq!(app.text(), expected);
+    app.state_mut().apply(Command::Undo);
+    assert_eq!(app.text(), source);
+    let link = source.find("link").unwrap();
+    let rect = app
+        .state()
+        .layout()
+        .caret_rect_with(link, kern_core::Affinity::After)
+        .unwrap();
+    assert!(app.link_at_point(rect.x + 1., rect.y + 2.).is_some());
+    let before = source.find("one").unwrap();
+    let after = source.find("ten").unwrap() + 3;
+    app.state_mut()
+        .set_selection_ends(Caret::before(before), Caret::before(after));
+    let plan = app.paint_plan();
+    let selected: Vec<_> = plan
+        .lines
+        .iter()
+        .filter(|l| !l.selection.is_empty())
+        .map(|l| l.y)
+        .collect();
+    assert!(selected.len() > 1);
+    app.state_mut().set_caret(Caret::before(before));
+    shortcut(&mut app, 'f');
+    app.handle(Event::Text(source[before..after].into()));
+    let plan = app.paint_plan();
+    let hits: Vec<_> = plan
+        .lines
+        .iter()
+        .filter(|l| !l.hits.is_empty())
+        .map(|l| l.y)
+        .collect();
+    assert_eq!(hits, selected);
+    assert_eq!(app.text(), source);
+}
+
+#[test]
+fn table_code_pipe_is_code_in_both_fitted_and_wrapped_rows() {
+    let raw="| `a|b` | B |\n| --- | --- |\n| ``c`|d`` | some long plain text to wrap onto the next line |";
+    let mut app = editor(raw);
+    for w in [900., 285.] {
+        app.handle(Event::Resize {
+            width: w,
+            height: 1000.,
+        });
+        check_layout(&app);
+        let plan = app.paint_plan();
+        let text = plan
+            .lines
+            .iter()
+            .flat_map(|l| &l.runs)
+            .filter(|r| r.shape.monospace)
+            .map(|r| r.text.as_str())
+            .collect::<String>();
+        assert_eq!(text, "a|bc`|d");
+        assert_eq!(app.text(), raw);
+    }
 }

@@ -23,7 +23,7 @@ use crate::inline::{parse_inline_tree_in_block_with_scratch, Frame, InlineParse,
 ///
 /// Bump this whenever span or tree output changes for the same input, so
 /// cached entries from an older parser can never be reused.
-pub const INLINE_PARSER_VERSION: u16 = 2;
+pub const INLINE_PARSER_VERSION: u16 = 3;
 
 /// Everything a cached inline parse depends on.
 ///
@@ -46,6 +46,8 @@ struct CacheKey {
     start_byte: usize,
     definitions: u64,
     parser: u16,
+    leaf: BlockKind,
+    interactive: bool,
 }
 
 /// A bounded cache of per-block inline parses.
@@ -106,7 +108,12 @@ struct CacheEntry {
 }
 
 /// Cache key for block `block` starting at document byte `start_byte`.
-fn cache_key(block: &Block, start_byte: usize, definitions: &crate::DefinitionMap) -> CacheKey {
+fn cache_key(
+    index: &BlockIndex,
+    block: &Block,
+    start_byte: usize,
+    definitions: &crate::DefinitionMap,
+) -> CacheKey {
     CacheKey {
         block_id: block.id,
         content_hash: block.content_hash,
@@ -116,6 +123,8 @@ fn cache_key(block: &Block, start_byte: usize, definitions: &crate::DefinitionMa
         // Attribution-aware: the cached tree embeds definition epochs.
         definitions: definitions.identity(),
         parser: INLINE_PARSER_VERSION,
+        leaf: block.leaf,
+        interactive: index.interactive_syntax(),
     }
 }
 
@@ -136,6 +145,9 @@ fn parse_block_tree(
     // still produce a link.)
     Arc::new(match index.blocks()[position].leaf {
         BlockKind::TextPage => index.page_tree(position, definitions),
+        BlockKind::Table if index.interactive_syntax() => {
+            crate::inline::parse_table_tree(source, start_byte, definitions, frames)
+        }
         BlockKind::CodePage
         | BlockKind::SourceLine
         | BlockKind::FencedCode
@@ -180,7 +192,7 @@ impl InlineCache {
             return Arc::from(Vec::new());
         };
         let start_byte = index.text_buffer().char_to_byte(block.range.start);
-        let key = cache_key(block, start_byte, index.definitions());
+        let key = cache_key(index, block, start_byte, index.definitions());
         if let Some(entry) = self.entries.get(&key) {
             self.hits += 1;
             if let Some(spans) = &entry.spans {
@@ -281,7 +293,7 @@ impl InlineCache {
             Some(start_byte) => start_byte,
             None => index.text_buffer().char_to_byte(block.range.start),
         };
-        let key = cache_key(block, start_byte, definitions);
+        let key = cache_key(index, block, start_byte, definitions);
         if let Some(entry) = self.entries.get(&key) {
             self.hits += 1;
             return Some(Arc::clone(&entry.tree));
