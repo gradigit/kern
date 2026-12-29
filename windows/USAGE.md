@@ -426,11 +426,21 @@ include a backtrace in the record. Only panics are reported this way: an abort,
 a stack overflow or an access violation still terminates the process without a
 box. Include the log file (and what you did) in a bug report.
 
+## Accessibility
+
+Windows UI Automation reads the Markdown source, including hidden syntax.
+A screen reader or other client can query the caret and visible text,
+select a range and scroll it into view. Selecting an empty range moves the
+caret. Scrolling preserves the selection.
+
+A client can also replace the entire document through the Value pattern.
+Kern handles this as one edit. Use **Ctrl+Z** to undo or **Ctrl+Y** to redo.
+The same Save and autosave settings apply as when you type.
+
 ## Known limitations
 
 Kern uses DirectWrite with a GDI fallback
 and supports local and opt-in web images (PNG, JPEG, BMP, GIF and TIFF), Unicode math and native Mermaid diagrams.
 Other image formats use placeholders. Unsupported diagrams remain editable
-code. The read-only accessibility provider exposes document text, selection
-and caret. For rendering limits, keyboard layouts and testing scope, see
+code. For rendering limits, keyboard layouts and testing scope, see
 [Windows limitations](LIMITATIONS.md).

@@ -47,6 +47,8 @@ pub(super) fn document_settings() -> crate::config::LoadedConfig {
 #[derive(Default)]
 struct Frame {
     group: Group<HWND>,
+    #[cfg(feature = "uia")]
+    destroyed: bool,
     strip: Option<strip::Strip>,
     sidebar: Option<sidebar::Sidebar>,
     sidebar_width: Option<i32>,
@@ -152,6 +154,8 @@ pub(super) unsafe fn run(paths: impl Iterator<Item = PathBuf>) {
     }
     let mut message = MSG::default();
     while GetMessageW(&mut message, ptr::null_mut(), 0, 0) > 0 {
+        #[cfg(feature = "uia")]
+        crate::uia::deliver();
         if preferences::translate(&message) {
             continue;
         }
@@ -730,10 +734,7 @@ pub(super) unsafe fn settings(source: HWND, config: &Config) {
             if let Some(effects) = effects {
                 #[cfg(feature = "uia")]
                 if let Some(notification) = notification {
-                    notification.raise();
-                    if IsWindow(editor) == 0 {
-                        continue;
-                    }
+                    notification.defer();
                 }
                 typography::drop_pending(editor);
                 apply_effects(editor, effects);
@@ -777,6 +778,11 @@ unsafe extern "system" fn frame_proc(
         SetWindowLongPtrW(window, GWLP_USERDATA, Box::into_raw(state) as isize);
         WINDOWS.with(|w| w.borrow_mut().push(window));
         return 0;
+    }
+    #[cfg(feature = "uia")]
+    if message == WM_DESTROY {
+        with_frame(window, |f| f.destroyed = true);
+        crate::uia::destroyed(window.cast());
     }
     if message == WM_NCDESTROY {
         let p = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Frame;
@@ -916,7 +922,10 @@ unsafe extern "system" fn frame_proc(
             0
         }
         #[cfg(feature = "uia")]
-        WM_GETOBJECT if lp as i32 == crate::uia::root_object_id() => {
+        WM_GETOBJECT
+            if lp as i32 == crate::uia::root_object_id()
+                && with_frame(window, |f| !f.destroyed) == Some(true) =>
+        {
             update_accessible_origin(editor);
             let provider = with_host(editor, |host| host.a11y.root_provider(&host.app)).flatten();
             if let Some(provider) = provider {

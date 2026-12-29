@@ -155,13 +155,13 @@ public static class KernUi {
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h,out Rect rect);
     [StructLayout(LayoutKind.Sequential)] public struct Rect { public int left,top,right,bottom; }
     [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h,uint msg,IntPtr wp,IntPtr lp);
-    [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeoutW(IntPtr h,uint msg,IntPtr wp,IntPtr lp,uint flags,uint wait,out IntPtr result);
+    [DllImport("user32.dll",SetLastError=true)] public static extern IntPtr SendMessageTimeoutW(IntPtr h,uint msg,IntPtr wp,IntPtr lp,uint flags,uint wait,out IntPtr result);
     public static void Send(IntPtr h,uint msg,int wp) { SendAt(h,msg,wp,0); }
     public static void SendAt(IntPtr h,uint msg,int wp,int lp) { Request(h,msg,wp,lp); }
     public static int Request(IntPtr h,uint msg,int wp,int lp) {
         IntPtr result;
         if(SendMessageTimeoutW(h,msg,(IntPtr)wp,(IntPtr)lp,2,10000,out result)==IntPtr.Zero)
-            throw new Exception("Timed out sending message "+msg);
+            throw new Exception("Window did not answer message 0x"+msg.ToString("X")+", wParam="+wp+", error "+Marshal.GetLastWin32Error());
         return result.ToInt32();
     }
 }
@@ -210,7 +210,7 @@ function Invoke-CheckedTask([string]$frame = 'document') {
         throw 'Checked task missing in the captured frame'
     } finally { $image.Dispose() }
 }
-function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$selection = '', [int]$start = 0) {
+function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$selection = '', [int]$start = 0, [switch]$Exercise) {
     if (!$UiaProbe) { return }
     # Rust writes UTF-8 to redirected stdout. Windows PowerShell 5.1
     # otherwise decodes native output through the current console code page.
@@ -218,6 +218,7 @@ function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$se
     $probeInfo.FileName = (Resolve-Path -LiteralPath $UiaProbe).ProviderPath
     $probeInfo.Arguments = [string]$window.ToInt64()
     if ($CheckGeometry) { $probeInfo.Arguments += ' --geometry' }
+    if ($Exercise) { $probeInfo.Arguments += ' --exercise-accessibility' }
     $probeInfo.UseShellExecute = $false
     $probeInfo.CreateNoWindow = $true
     $probeInfo.RedirectStandardOutput = $true
@@ -235,9 +236,9 @@ function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$se
     [IO.File]::WriteAllText((Join-Path $artifacts "$name.txt"),$result)
     $expected = $expected.Replace("`r","")
     $end = $start + $selection.Length
-    if ($exit -or $result -notmatch 'Probe=OK' -or ($CheckGeometry -and $result -notmatch 'Geometry=OK') -or
+    if ($exit -or ($Exercise -and $result -notmatch 'Exercise=OK') -or $result -notmatch 'Probe=OK' -or ($CheckGeometry -and $result -notmatch 'Geometry=OK') -or
         $result -notmatch 'TextPattern2=OK' -or $result -match 'Pattern=ERR' -or
-        !$result.Contains("Value=$expected ReadOnly=BOOL(1)") -or
+        !$result.Contains("Value=$expected ReadOnly=BOOL(0)") -or
         !$result.Contains("DocumentText.len=$($expected.Length) ") -or
         !$result.Contains("Selection.Text=$selection`n") -or
         !$result.Contains("Selection.Offset=$start`n") -or
@@ -486,6 +487,14 @@ function Test-Theme {
 function Enter-Text([string]$value) {
     foreach ($c in $value.ToCharArray()) { [KernUi]::Send($window,0x102,[int]$c) }
 }
+function Wait-Autosave([string]$expected) {
+    for ($attempt=0; $attempt -lt 100; $attempt++) {
+        Start-Sleep -Milliseconds 100
+        $app.Refresh()
+        if (!$app.MainWindowTitle.StartsWith('*') -and [IO.File]::ReadAllText($path) -ceq $expected) { return }
+    }
+    throw 'Timed out waiting for autosave'
+}
 function Assert-Document([string]$expected) {
     $actual = [IO.File]::ReadAllText($path)
     if ($actual -cne $expected) { throw "Unexpected bytes on disk. Expected '$expected', got '$actual'" }
@@ -689,6 +698,31 @@ try {
         Assert-Document $sample
     }
     Assert-AccessibleDocument 'uia-open' $sample
+    if ($CheckProduct -and $UiaProbe) {
+        $chosen = [string][char]0xD55C + [char]::ConvertFromUtf32(0x1F642)
+        $replacement = "**Kern** $chosen`n`n" + ("row`n`n" * 1300) + "outside`n`n" + ("tail`n`n" * 80) + 'end'
+        if ($sample.Contains("`r`n")) { $replacement = $replacement.Replace("`n","`r`n") }
+        Assert-AccessibleDocument 'uia-change' $replacement $chosen 9 -Exercise
+        $app.Refresh()
+        if (!$app.MainWindowTitle.StartsWith('*')) { throw 'UIA edit did not mark the document dirty' }
+        Assert-Document $sample
+        Invoke-MenuItem 201
+        Assert-AccessibleDocument 'uia-undo' $sample
+        Invoke-MenuItem 202
+        Invoke-MenuItem 103
+        Assert-Document $replacement
+        Invoke-MenuItem 201
+        Invoke-MenuItem 103
+        Assert-Document $sample
+        if ($CheckFiles) {
+            Invoke-MenuItem 107
+            Assert-AccessibleDocument 'uia-autosave' $replacement $chosen 9 -Exercise
+            Wait-Autosave $replacement
+            Invoke-MenuItem 201
+            Wait-Autosave $sample
+            Invoke-MenuItem 107
+        }
+    }
     if ($CheckFiles) {
         # Auto reload only a clean document. Probe the live buffer, then
         # check an idle save and conflict refusal without touching user files.
@@ -699,12 +733,7 @@ try {
         Invoke-MenuItem 107
         Invoke-MenuItem 207
         Enter-Text 'Autosave checkpoint'
-        for ($attempt=0; $attempt -lt 100; $attempt++) {
-            Start-Sleep -Milliseconds 100
-            $app.Refresh()
-            if (!$app.MainWindowTitle.StartsWith('*') -and [IO.File]::ReadAllText($path) -ceq 'Autosave checkpoint') { break }
-        }
-        Assert-Document 'Autosave checkpoint'
+        Wait-Autosave 'Autosave checkpoint'
         Invoke-MenuItem 207
         Enter-Text 'keep mine'
         [IO.File]::WriteAllText($path,'The other editor wrote this')
@@ -967,6 +996,33 @@ function Close-OtherWindow([IntPtr]$other) {
     }
     if ($n -eq 100 -or $app.HasExited) { throw 'Closing the other window lost the session' }
 }
+function Test-ProviderClose([IntPtr]$editor, [scriptblock]$close) {
+    if (!$UiaProbe) { & $close; return }
+    # Keep an actual cross-process range alive while the owner is destroyed.
+    $watch = New-Object Diagnostics.ProcessStartInfo
+    $watch.FileName = (Resolve-Path -LiteralPath $UiaProbe).ProviderPath
+    $watch.Arguments = [string]$editor.ToInt64() + ' --watch-close'
+    $watch.UseShellExecute = $false
+    $watch.CreateNoWindow = $true
+    $watch.RedirectStandardInput = $true
+    $watch.RedirectStandardOutput = $true
+    $client = [Diagnostics.Process]::Start($watch)
+    try {
+        $ready = $client.StandardOutput.ReadLineAsync()
+        if (!$ready.Wait(15000) -or $ready.Result -cne 'Watching=OK') { throw 'Could not retain a live editor range' }
+        & $close
+        $client.StandardInput.WriteLine('closed')
+        if (!$client.WaitForExit(15000) -or $client.ExitCode -ne 0 -or
+            $client.StandardOutput.ReadToEnd().Trim() -cne 'Disconnected=OK') {
+            throw 'Closed document retained a live provider'
+        }
+        Assert-WindowTitle 'first.md'
+        Assert-AccessibleDocument 'uia-after-close' 'Edited one' '' 10
+    } finally {
+        if (!$client.HasExited) { $client.Kill(); $client.WaitForExit() }
+        $client.Dispose()
+    }
+}
 function Test-Tabs {
     $first = Join-Path $artifacts 'first.md'
     $second = Join-Path $artifacts 'second.md'
@@ -1056,7 +1112,7 @@ function Test-Tabs {
         Assert-WindowTitle 'first.md'
         [KernUi]::Send($other,0x111,103)
         if ([IO.File]::ReadAllText($second) -cne 'Edited two') { throw 'Detached tab lost edits' }
-        Close-OtherWindow $other
+        Test-ProviderClose $secondEditor { Close-OtherWindow $other }
         Invoke-MenuItem 101
         $other = Wait-OtherWindow
         if ([KernUi]::Read($other) -ne 'Untitled - Kern') { throw 'Missing New Window' }
@@ -1068,7 +1124,7 @@ function Test-Tabs {
         Invoke-MenuItem 108
         Assert-WindowTitle 'Untitled'
         if (![KernUi]::PathCommands($window,$false)) { throw 'Untitled document has File path commands' }
-        Invoke-MenuItem 109
+        Test-ProviderClose ([KernUi]::ActiveEditor($window)) { Invoke-MenuItem 109 }
         Assert-WindowTitle 'first.md'
         Invoke-MenuItem 108
         Invoke-MenuItem 604

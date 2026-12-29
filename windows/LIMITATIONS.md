@@ -78,13 +78,12 @@ source, including syntax hidden in the rendered view. See the
   to Latin-1. Open only text files. After an edit, mixed line endings can
   normalize, repaired text can replace invalid input and Latin-1 can upgrade
   to UTF-8. A clean save preserves the original bytes.
-- **Accessibility.** The default UI Automation provider exposes the
-  document through read-only Text and Value patterns, including a caret
-  or selection range. Text ranges support visible bounds and hit testing.
-  UI Automation clients cannot edit or scroll the document or inspect
-  the app-drawn pickers as separate controls. Settings uses native
-  Windows controls. Reading or
-  subscribing to the complete Value can materialize the whole document.
+- **Accessibility.** UI Automation exposes the Markdown source in all
+  views. A client can move the caret, select one range, scroll, query
+  visible bounds, hit test or replace the full value in one undo step.
+  The app-drawn pickers lack individual accessible controls. Settings
+  uses native Windows controls. Reading or subscribing to the complete
+  Value can materialize the whole document.
   Narrator and NVDA sessions still need testing.
 - **Input and DPI.** A Windows test composed and committed Korean text
   using a private input context. The native font and selection tests send

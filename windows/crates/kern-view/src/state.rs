@@ -720,7 +720,11 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     }
 
     fn blank_paragraph(&self) -> Option<BlankParagraph> {
-        let (row, block) = self.empty_rows.at_source(&self.index, self.caret.offset)?;
+        self.blank_at(self.caret.offset)
+    }
+
+    fn blank_at(&self, offset: usize) -> Option<BlankParagraph> {
+        let (row, block) = self.empty_rows.at_source(&self.index, offset)?;
         let (step, baseline) = self.paragraph_geometry();
         let (origin, next) = self.layout().block_origin(block);
         let top = origin + step * row as f32;
@@ -1853,23 +1857,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let before = self.scroll;
         let mut panned = false;
         if let Some(rect) = self.rect_of(self.caret) {
-            if self.index.options().horizontal_tables {
-                if let Some(block) = self.layout().block_at_source(self.caret.offset) {
-                    if let Some(view) = self.layout().table_viewport(block) {
-                        let margin = self.metrics().line_height().min(view.width * 0.2);
-                        let delta = if rect.x < view.left {
-                            rect.x - view.left - margin
-                        } else if rect.x + rect.width > view.right() {
-                            rect.x + rect.width - view.right() + margin
-                        } else {
-                            0.
-                        };
-                        if delta != 0. {
-                            panned = self.pan_table(block, delta);
-                        }
-                    }
-                }
-            }
+            panned = self.reveal_table_position(self.caret.offset, rect);
             if rect.y < self.scroll {
                 self.scroll = rect.y;
             } else if rect.bottom() > self.scroll + self.viewport_height {
@@ -1878,6 +1866,64 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         }
         self.clamp_scroll();
         panned || self.scroll != before
+    }
+
+    fn reveal_table_position(&mut self, offset: usize, rect: Rect) -> bool {
+        if self.index.options().horizontal_tables {
+            if let Some(block) = self.layout().block_at_source(offset) {
+                if let Some(view) = self.layout().table_viewport(block) {
+                    let margin = self.metrics().line_height().min(view.width * 0.2);
+                    let delta = if rect.x < view.left {
+                        rect.x - view.left - margin
+                    } else if rect.x + rect.width > view.right() {
+                        rect.x + rect.width - view.right() + margin
+                    } else {
+                        0.
+                    };
+                    if delta != 0. {
+                        return self.pan_table(block, delta);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Vertically align a source range for a reader without moving the
+    /// insertion point, changing selection, or expanding hidden syntax.
+    /// A soft wrap belongs to the following line at the start of a range
+    /// and the preceding line at its end.
+    pub fn scroll_range_into_view(&mut self, range: Range<usize>, top: bool) {
+        let offset = if top { range.start } else { range.end }.min(self.doc_end());
+        let affinity = if range.is_empty() && offset == self.caret.offset {
+            self.caret.affinity
+        } else if top || range.is_empty() {
+            Affinity::After
+        } else {
+            Affinity::Before
+        };
+        // Preparing a sparse page can refine preceding height estimates.
+        // Realign against the final viewport after loading its neighbors.
+        for _ in 0..2 {
+            self.engine.prepare_position(&self.index, offset);
+            let caret = self.normalize_caret(Caret::new(offset, affinity));
+            let Some(rect) = self
+                .blank_at(caret.offset)
+                .map(|p| p.caret)
+                .or_else(|| self.rect_of(caret))
+            else {
+                break;
+            };
+            self.reveal_table_position(caret.offset, rect);
+            let next = if top {
+                rect.y
+            } else {
+                rect.bottom() - self.viewport_height
+            };
+            self.scroll = next;
+            self.clamp_scroll();
+            self.prepare_viewport();
+        }
     }
 
     /// Pan one overflowing table independently from vertical scrolling.

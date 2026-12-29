@@ -170,6 +170,23 @@ pub struct CutTarget {
     selection: Selection,
 }
 
+/// Native accessibility operations. Ranges refer to source UTF-8 bytes
+/// after the provider has converted its UTF-16 endpoints.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AccessibleAction {
+    /// Select an exact range, or place the caret for an empty range.
+    Select(Range<usize>),
+    /// Scroll to the start or end of a range without changing selection.
+    Scroll {
+        /// Source byte range to bring into view.
+        range: Range<usize>,
+        /// Align the start at the top, or the end at the bottom.
+        top: bool,
+    },
+    /// Replace the underlying Markdown in a single undo step.
+    SetValue(String),
+}
+
 /// One input to the app, translated from a host message.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
@@ -179,6 +196,8 @@ pub enum Event {
     /// endings normalized to LF, not a key. Pasted clipboard text is
     /// [`Event::Clipboard`], which normalizes the same way.
     Text(String),
+    /// A request addressed to the document's UI Automation provider.
+    Accessible(AccessibleAction),
     /// An IME composition transition (the host's `WM_IME_*`).
     Composition(CompositionEvent),
     /// The window moved to a monitor with a different DPI (the host's
@@ -347,6 +366,7 @@ impl Event {
         match self {
             Event::Key(_) => "key",
             Event::Text(_) => "text",
+            Event::Accessible(_) => "accessible",
             Event::Composition(_) => "composition",
             Event::DpiChanged(_) => "dpi_changed",
             Event::Resize { .. } => "resize",
@@ -2000,6 +2020,7 @@ impl<M: TextMetrics + Clone> App<M> {
         }
         match event {
             Event::Key(key) => self.handle_key(key, &mut effects),
+            Event::Accessible(action) => self.accessible(action, &mut effects),
             Event::Text(text) => {
                 if self.find_focused() {
                     self.append_find_text(&text, &mut effects);
@@ -2745,6 +2766,39 @@ impl<M: TextMetrics + Clone> App<M> {
         }
         if outcome.needs_repaint() {
             effects.push(Effect::Repaint);
+        }
+    }
+
+    fn accessible(&mut self, action: AccessibleAction, effects: &mut Vec<Effect>) {
+        match action {
+            AccessibleAction::Select(range) => {
+                if let Some(find) = self.find.as_mut() {
+                    find.focused = false;
+                    find.last_replacement = None;
+                }
+                if range.is_empty() {
+                    self.state.set_caret(Caret::after(range.start));
+                } else {
+                    self.state
+                        .set_selection_ends(Caret::before(range.start), Caret::after(range.end));
+                }
+                effects.push(Effect::Repaint);
+            }
+            AccessibleAction::Scroll { range, top } => {
+                self.state.scroll_range_into_view(range, top);
+                effects.push(Effect::Repaint);
+            }
+            AccessibleAction::SetValue(value) => {
+                let text = if value.contains('\r') {
+                    normalize_line_endings(&value)
+                } else {
+                    value
+                };
+                let range = 0..self.state.index().text_buffer().len_bytes();
+                let outcome =
+                    self.apply_edit(Command::ReplaceRange { range, text }, "uia_set_value");
+                self.note_outcome(outcome, effects);
+            }
         }
     }
 
@@ -6107,6 +6161,7 @@ fn modal_captures(event: &Event) -> bool {
         event,
         Event::Key(_)
             | Event::Text(_)
+            | Event::Accessible(_)
             | Event::Composition(_)
             | Event::Clipboard(_)
             | Event::Mouse(_)

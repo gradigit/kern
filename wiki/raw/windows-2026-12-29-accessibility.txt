@@ -1,0 +1,21 @@
+Windows UI Automation references inspected 2026-12-29 KST
+Product direction in the Kern editor Windows rewrite Paseo thread, 2026-12-29
+"Yes, support undoable edits through UI Automation"
+
+Microsoft Learn
+https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-supportdocumentcontroltype
+https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-implementingvalue
+https://learn.microsoft.com/en-us/windows/win32/api/uiautomationcore/nf-uiautomationcore-ivalueprovider-setvalue
+The Document control type and Value pattern guidance call for Value when editing.
+The SetValue remarks discuss multi-line text as Text. Kern offers both patterns,
+using Value only for the complete Markdown and Text for ranges.
+https://learn.microsoft.com/en-us/windows/win32/api/uiautomationcore/nf-uiautomationcore-itextrangeprovider-select
+https://learn.microsoft.com/en-us/windows/win32/api/uiautomationcore/nf-uiautomationcore-itextrangeprovider-scrollintoview
+https://learn.microsoft.com/en-us/windows/win32/api/uiautomationcore/nf-uiautomationcore-itextrangeprovider2-showcontextmenu
+https://learn.microsoft.com/en-us/windows/win32/api/uiautomationcoreapi/nf-uiautomationcoreapi-uiadisconnectprovider
+https://learn.microsoft.com/en-us/windows/win32/api/uiautomationcoreapi/nf-uiautomationcoreapi-uiareturnrawelementprovider
+https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-provideroverview
+https://learn.microsoft.com/en-us/windows/win32/api/uiautomationcoreapi/nf-uiautomationcoreapi-uiadisconnectallproviders
+The disconnect API excludes calls made while processing a synchronous message.
+The app tells UIA when a window is destroyed, drains outbound events and
+disconnections from the message loop, and disconnects providers at shutdown.

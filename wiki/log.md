@@ -1,6 +1,8 @@
 # Event log
 
 ## 2026-12-29
+* **Windows**: Enable UI Automation selection, scrolling and undoable Markdown replacement
+  - [Provider contract](windows-rewrite.md) · [Windows client output](raw/windows-2026-12-29-uia-client.txt) · [Limits](v1-scope.md)
 * **Windows**: Reuse the live block index without trapping the editor behind search readers
   - [Revocation, input bursts and retained Find pixels](windows-rewrite.md#shipped-implementation) with [paired native measurements](windows-benchmark-harness.md#timing-the-application). A [test pauses a reader across an edit](../windows/crates/kern-view/tests/find.rs).
 * **Windows**: Bound repeated work on escaped Markdown

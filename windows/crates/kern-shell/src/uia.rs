@@ -68,21 +68,27 @@ use windows::Win32::UI::Accessibility::{
     UIA_TextPatternId, UIA_Text_TextChangedEventId, UIA_Text_TextSelectionChangedEventId,
     UIA_ValuePatternId, UIA_ValueValuePropertyId, UiaGetReservedNotSupportedValue, UiaPoint,
     UiaRaiseAutomationEvent, UiaRaiseAutomationPropertyChangedEvent, UiaReturnRawElementProvider,
-    UiaRootObjectId, UIA_E_INVALIDOPERATION, UIA_E_NOTSUPPORTED, UIA_PATTERN_ID, UIA_PROPERTY_ID,
+    UiaRootObjectId, UIA_E_INVALIDOPERATION, UIA_PATTERN_ID, UIA_PROPERTY_ID,
 };
 use windows_core::IUnknownImpl;
 
 use crate::a11y::{
     find_text, A11yChanges, A11yTracker, DocumentElement, RangeEndpoint, TextSpan, TextUnitKind,
 };
-use crate::app::App;
+use crate::app::{AccessibleAction, App};
+mod delivery;
+mod request;
+pub(crate) use delivery::{deliver, destroyed, shutdown};
 use kern_view::TextMetrics;
+pub(crate) use request::REQUEST;
 
 /// The editor element's provider: one per window, created on first request.
 type Shared = Arc<Mutex<Published>>;
 
 #[derive(Default)]
 struct Published {
+    window: usize,
+    pending: Vec<request::Request>,
     text: Arc<AccessibleText>,
     anchor: usize,
     active: usize,
@@ -124,6 +130,7 @@ pub unsafe fn return_root(
     lparam: isize,
     provider: &IRawElementProviderSimple,
 ) -> isize {
+    delivery::used();
     let hwnd = windows::Win32::Foundation::HWND(hwnd);
     // SAFETY: the caller guarantees the window; the provider is live for the
     // call (the host keeps its own reference).
@@ -147,6 +154,7 @@ pub unsafe fn return_root(
 /// raises the change events.
 #[derive(Default)]
 pub struct A11yHost {
+    window: usize,
     bridge: Option<A11yBridge>,
     origin: (i32, i32),
 }
@@ -183,6 +191,8 @@ impl A11yHost {
         let bridge = self.bridge.get_or_insert_with(|| {
             let state = app.state();
             let snapshot = Published {
+                window: self.window,
+                pending: Vec::new(),
                 text: Arc::new(AccessibleText::new(state.index().text_buffer())),
                 anchor: state.selection().anchor.offset,
                 active: state.selection().head.offset,
@@ -566,10 +576,18 @@ impl ITextProvider2_Impl for DocumentProvider_Impl {
 // -- the value pattern ------------------------------------------------------
 
 impl IValueProvider_Impl for DocumentProvider_Impl {
-    fn SetValue(&self, _val: &windows::core::PCWSTR) -> Result<()> {
-        // The document is readable but not settable through UIA in v1: edits
-        // go through the editor's own input path.
-        Err(Error::from_hresult(HRESULT(UIA_E_NOTSUPPORTED as i32)))
+    fn SetValue(&self, val: &windows::core::PCWSTR) -> Result<()> {
+        use windows::Win32::Foundation::E_INVALIDARG;
+        if val.is_null() {
+            return Err(Error::from_hresult(E_INVALIDARG));
+        }
+        // SAFETY: IValueProvider passes a null-terminated UTF-16 string
+        // valid for this call. Own it before crossing to the editor.
+        let text = String::from_utf16(unsafe { val.as_wide() })
+            .map_err(|_| Error::from_hresult(E_INVALIDARG))?;
+        request::submit(&self.get_impl().shared, false, |_| {
+            AccessibleAction::SetValue(text)
+        })
     }
 
     fn Value(&self) -> Result<BSTR> {
@@ -578,7 +596,7 @@ impl IValueProvider_Impl for DocumentProvider_Impl {
     }
 
     fn IsReadOnly(&self) -> Result<BOOL> {
-        Ok(true.into())
+        Ok((lock(&self.get_impl().shared).window == 0).into())
     }
 }
 
@@ -701,7 +719,7 @@ impl ITextRangeProvider_Impl for TextRange_Impl {
         attributeid: windows::Win32::UI::Accessibility::UIA_TEXTATTRIBUTE_ID,
     ) -> Result<VARIANT> {
         Ok(match attributeid {
-            UIA_IsReadOnlyAttributeId => variant_bool(true),
+            UIA_IsReadOnlyAttributeId => variant_bool(lock(&self.get_impl().shared).window == 0),
             // The contract: an unsupported attribute is the reserved
             // NotSupported value, not an empty variant.
             _ => {
@@ -805,9 +823,11 @@ impl ITextRangeProvider_Impl for TextRange_Impl {
     }
 
     fn Select(&self) -> Result<()> {
-        // Read-only v1: the provider cannot move the app's selection, so it
-        // reports that instead of pretending the selection changed.
-        Err(Error::from_hresult(HRESULT(UIA_E_NOTSUPPORTED as i32)))
+        let range = self.get_impl();
+        let span = range.span();
+        request::submit(&range.shared, false, |text| {
+            AccessibleAction::Select(text.bytes(span))
+        })
     }
 
     fn AddToSelection(&self) -> Result<()> {
@@ -819,10 +839,13 @@ impl ITextRangeProvider_Impl for TextRange_Impl {
         Err(Error::from_hresult(HRESULT(UIA_E_INVALIDOPERATION as i32)))
     }
 
-    fn ScrollIntoView(&self, _aligntotop: BOOL) -> Result<()> {
-        // The caret already scrolls into view when the editor moves it, and
-        // the provider has no host write path to scroll.
-        Err(Error::from_hresult(HRESULT(UIA_E_NOTSUPPORTED as i32)))
+    fn ScrollIntoView(&self, aligntotop: BOOL) -> Result<()> {
+        let range = self.get_impl();
+        let span = range.span();
+        request::submit(&range.shared, false, |text| AccessibleAction::Scroll {
+            range: text.bytes(span),
+            top: aligntotop.as_bool(),
+        })
     }
 
     fn GetChildren(&self) -> Result<*mut SAFEARRAY> {
@@ -833,8 +856,12 @@ impl ITextRangeProvider_Impl for TextRange_Impl {
 
 impl ITextRangeProvider2_Impl for TextRange_Impl {
     fn ShowContextMenu(&self) -> Result<()> {
-        // The editor owns its context menu (there is none on this surface).
-        Ok(())
+        let range = self.get_impl();
+        let span = range.span();
+        request::submit(&range.shared, true, |text| {
+            let at = text.bytes(span).start;
+            AccessibleAction::Select(at..at)
+        })
     }
 }
 
@@ -1118,7 +1145,7 @@ mod tests {
     }
 
     #[test]
-    fn the_value_pattern_is_read_only() {
+    fn a_detached_value_pattern_cannot_edit_and_rejects_null_input() {
         let _com = Com::new();
         let element = provider("hello world", 0, 0);
         // SAFETY: the COM object is live (COM initialized above).
@@ -1132,7 +1159,10 @@ mod tests {
             assert!(value.IsReadOnly().unwrap().as_bool());
             let set = value.SetValue(windows::core::PCWSTR::null());
             assert!(set.is_err());
-            assert_eq!(set.unwrap_err().code().0 as u32, UIA_E_NOTSUPPORTED);
+            assert_eq!(
+                set.unwrap_err().code(),
+                windows::Win32::Foundation::E_INVALIDARG
+            );
         }
     }
 

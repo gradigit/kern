@@ -169,10 +169,15 @@ pub fn run() {
         // DirectWrite is COM: initialize the UI thread once, before any
         // factory is created. A failure is not fatal - the text backend falls
         // back to GDI when DirectWrite cannot initialize.
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         frame::run(paths);
         export::collect(ptr::null_mut(), true);
+        #[cfg(feature = "uia")]
+        crate::uia::shutdown();
+        if com.is_ok() {
+            windows::Win32::System::Com::CoUninitialize();
+        }
     }
 }
 
@@ -254,6 +259,30 @@ unsafe extern "system" fn wndproc(
         export::READY => {
             export::collect(hwnd, false);
             0
+        }
+        #[cfg(feature = "uia")]
+        crate::uia::REQUEST => {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{GetAncestor, PostMessageW, GA_ROOT};
+            let Some((action, menu)) = with_host(hwnd, |host| {
+                if host.app.modal_open() {
+                    return None;
+                }
+                host.a11y.take(wparam)
+            })
+            .flatten() else {
+                return 0;
+            };
+            if IsWindowEnabled(hwnd) == 0 || IsWindowEnabled(GetAncestor(hwnd, GA_ROOT)) == 0 {
+                return 0;
+            }
+            dispatch(hwnd, Event::Accessible(action));
+            if menu {
+                // Opening the popup synchronously would block its caller
+                // until someone dismisses the menu.
+                return PostMessageW(hwnd, WM_CONTEXTMENU, hwnd as usize, -1) as isize;
+            }
+            1
         }
         FIND_READY => {
             dispatch(hwnd, Event::FindReady);
@@ -784,6 +813,11 @@ unsafe extern "system" fn wndproc(
             let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Host;
             if !pointer.is_null() {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                #[cfg(feature = "uia")]
+                {
+                    (*pointer).a11y.detach();
+                    crate::uia::destroyed(hwnd.cast());
+                }
                 drop(Box::from_raw(pointer));
             }
             // Only the last top-level frame ends the message loop.
@@ -1161,7 +1195,7 @@ unsafe fn attach_host(hwnd: HWND, loaded: crate::config::LoadedConfig) -> bool {
         pending_resize: None,
         last_double: None,
         #[cfg(feature = "uia")]
-        a11y: crate::uia::A11yHost::default(),
+        a11y: crate::uia::A11yHost::for_window(hwnd as usize),
     });
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(host) as isize);
     SetWindowTextW(hwnd, title.as_ptr());
@@ -1254,10 +1288,10 @@ unsafe fn dispatch_inner(hwnd: HWND, event: Event, zoom: bool) {
     if zoom {
         typography::coalesce_zoom(hwnd, &mut effects);
     }
-    // The borrow is over: raising can pump messages safely now.
+    // Dispatch the outbound event off the synchronous window call.
     #[cfg(feature = "uia")]
     if let Some(notification) = notification {
-        notification.raise();
+        notification.defer();
     }
     apply_effects(hwnd, effects);
     if IsWindow(hwnd) != 0 {
