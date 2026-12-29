@@ -31,8 +31,8 @@ The current third-party dependency surface is test and tooling oriented.
 
 The native Windows app is the `windows/` Cargo workspace: pure-Rust headless
 crates (`kern-core`, `kern-layout`, `kern-view`) plus the Win32/DirectWrite
-host (`kern-shell`) and `kern-bench`. It links no C/C++ runtime, WebView,
-Electron, or Tauri layer. `windows/Cargo.lock` is tracked and is the resolved
+host (`kern-shell`) and `kern-bench`. The x64 MSVC release uses a static CRT
+(`windows/.cargo/config.toml`). It uses no WebView, Electron or Tauri layer. `windows/Cargo.lock` is tracked and is the resolved
 dependency source of truth; update it with Cargo, not by hand.
 
 | Area | Dependency | Policy | Where it is declared |
@@ -47,12 +47,19 @@ dependency source of truth; update it with Cargo, not by hand.
 | Settings and benchmark JSON | `serde` 1 (derive), `serde_json` 1 | Workspace lock pins; JSON schemas derive from Rust types. | `windows/crates/kern-shell/Cargo.toml`, `windows/crates/kern-bench/Cargo.toml` |
 | Fixture identity | `sha2` 0.10 | Direct pin shared by shell benchmark metadata and `kern-bench`. | `windows/crates/kern-shell/Cargo.toml`, `windows/crates/kern-bench/Cargo.toml` |
 | Windows APIs | `windows` 0.61, `windows-core` 0.61, `windows-sys` 0.101 | `cfg(windows)` dependencies for Win32, DirectWrite, system theme colors, DWM window captions, UI Automation, opt-in web images through WinHTTP and Windows Imaging Component decoding of JPEG, BMP, GIF and TIFF files. `windows-sys` sets the workspace MSRV to Rust 1.85. | `windows/crates/kern-shell/Cargo.toml` |
-| Test-only helpers | `miniz_oxide`, `roxmltree`, `serde_json`, `serde` (replay testkit) | Dev-dependencies only; not linked into the shipped shell binary. | `windows/crates/kern-shell/Cargo.toml`, `windows/crates/kern-core/Cargo.toml`, `windows/crates/kern-layout/Cargo.toml` |
+| Test-only helpers | `miniz_oxide`, `roxmltree`, `serde_json`, `serde` (replay testkit) | Test manifests declare these directly. The application also uses Serde for configuration and can include miniz_oxide through PNG decoding. | `windows/crates/kern-shell/Cargo.toml`, `windows/crates/kern-core/Cargo.toml`, `windows/crates/kern-layout/Cargo.toml` |
 
 Windows contributors need Rust 1.85+ and the MSVC toolchain (PowerShell is
 used by the per-user install scripts); the optional `x86_64-pc-windows-gnu`
 check/clippy lane is used on Linux. The release app is built from the
 `windows/` workspace and reinstalled after code changes.
+
+After changing the Windows dependency graph, refresh
+`windows/THIRD-PARTY-NOTICES.txt` with `python3 scripts/gen-notices.py`
+from `windows/`. The generator matches the normal and build dependencies of
+`kern-shell` for x64 MSVC against their locked source files, including the
+vendored parser. The Windows packages also ship `COPYRIGHT-library.html`
+from the Rust toolchain used for the release.
 
 ### Vendored `pulldown-cmark` policy
 

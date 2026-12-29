@@ -31,6 +31,8 @@ $files = [ordered]@{
     'USAGE.md' = Join-Path $root 'USAGE.md'
     'README.windows.md' = Join-Path $root 'README.windows.md'
     'LIMITATIONS.md' = Join-Path $root 'LIMITATIONS.md'
+    'THIRD-PARTY-NOTICES.txt' = Join-Path $root 'THIRD-PARTY-NOTICES.txt'
+    'COPYRIGHT-library.html' = & (Join-Path $PSScriptRoot 'rust-notices.ps1') -Source $Source
     'LICENSE' = Join-Path (Split-Path -Parent $root) 'LICENSE'
 }
 $previous = $null

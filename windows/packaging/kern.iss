@@ -1,11 +1,14 @@
 ; Inno Setup script for Kern for Windows.
-; Compile with:  iscc windows\packaging\kern.iss
+; Use scripts\package-windows.ps1 -InstallerCompiler with the path to ISCC.
 ; (Use Inno Setup 6.3+ or 7. See README.md in this directory.)
 ; The result is an unsigned per-user installer - no admin rights required.
 
 #define AppName "Kern"
 #ifndef KernBinary
   #define KernBinary SourcePath + "..\target\release\kern-shell.exe"
+#endif
+#ifndef RustNotices
+  #error Use package-windows.ps1 to supply the Rust standard library notices
 #endif
 #define AppVersion GetStringFileInfo(KernBinary, "ProductVersion")
 #if AppVersion == ""
@@ -51,6 +54,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Source: "{#KernBinary}"; DestDir: "{app}"; DestName: "{#AppExe}"; Flags: ignoreversion
 Source: "..\USAGE.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.windows.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#RustNotices}"; DestDir: "{app}"; DestName: "COPYRIGHT-library.html"; Flags: ignoreversion
 Source: "..\LIMITATIONS.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
@@ -93,6 +98,7 @@ begin
     Exit;
   if FileExists(Folder + '{#AppExe}') or FileExists(Folder + 'USAGE.md') or
      FileExists(Folder + 'README.windows.md') or FileExists(Folder + 'LIMITATIONS.md') or
+     FileExists(Folder + 'THIRD-PARTY-NOTICES.txt') or FileExists(Folder + 'COPYRIGHT-library.html') or
      FileExists(Folder + 'LICENSE') then
     Result := 'This folder already contains files with names used by Kern. Choose another installation folder to keep those files.';
 end;

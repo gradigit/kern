@@ -14,7 +14,8 @@ $artifacts = Join-Path $root ('target\installer-test\' + [guid]::NewGuid())
 Write-Host "Installer test artifacts $artifacts"
 $dest = Join-Path $artifacts 'Kern Test'
 $definition = Join-Path $root 'packaging\kern.iss'
-& $InstallerCompiler /Q /DKernSmokeTest "/DKernBinary=$exe" "/O$artifacts" /Fsmoke $definition
+$runtime = & (Join-Path $PSScriptRoot 'rust-notices.ps1') -Source (Split-Path -Parent $exe)
+& $InstallerCompiler /Q /DKernSmokeTest "/DRustNotices=$runtime" "/DKernBinary=$exe" "/O$artifacts" /Fsmoke $definition
 if ($LASTEXITCODE) { throw "ISCC failed with exit code $LASTEXITCODE" }
 function Invoke-SetupProcess([string]$file, [string]$options, [string]$log, [int]$expectedExit = 0) {
     $info = New-Object Diagnostics.ProcessStartInfo
@@ -33,8 +34,8 @@ function Invoke-SetupProcess([string]$file, [string]$options, [string]$log, [int
 $setup = Join-Path $artifacts 'smoke.exe'
 $note = Join-Path $dest 'personal notes.md'
 $target = Join-Path $dest 'Kern.exe'
-# Both tests must stop during PrepareToInstall, before any payload is written.
-foreach ($name in 'kern-install.json','USAGE.md') {
+# All conflicts must stop during PrepareToInstall, before any payload is written.
+foreach ($name in 'kern-install.json','USAGE.md','THIRD-PARTY-NOTICES.txt','COPYRIGHT-library.html') {
     $existing = Join-Path $artifacts ("Conflict " + $name)
     [IO.Directory]::CreateDirectory($existing) | Out-Null
     $file = Join-Path $existing $name
@@ -50,10 +51,14 @@ foreach ($pass in 1,2) {
     if ((Get-FileHash -LiteralPath $target).Hash -ne (Get-FileHash -LiteralPath $exe).Hash) {
         throw 'Installed executable differs from the release binary'
     }
-    foreach ($name in 'README.windows.md','LIMITATIONS.md','USAGE.md','LICENSE') {
-        $source = if ($name -eq 'LICENSE') { Split-Path -Parent $root } else { $root }
+    foreach ($name in 'README.windows.md','LIMITATIONS.md','USAGE.md','LICENSE','THIRD-PARTY-NOTICES.txt','COPYRIGHT-library.html') {
+        $source = switch ($name) {
+            'LICENSE' { Join-Path (Split-Path -Parent $root) 'LICENSE' }
+            'COPYRIGHT-library.html' { $runtime }
+            default { Join-Path $root $name }
+        }
         if ((Get-FileHash -LiteralPath (Join-Path $dest $name)).Hash -ne
-            (Get-FileHash -LiteralPath (Join-Path $source $name)).Hash) {
+            (Get-FileHash -LiteralPath $source).Hash) {
             throw "Installed $name differs from the source"
         }
     }

@@ -662,7 +662,12 @@ fn packaging_script_stages_the_windows_docs_and_license() {
     assert!(script.contains("Join-Path $stageFull 'USAGE.md'"));
     assert!(script.contains("Join-Path $stageFull 'LICENSE'"));
     // The docs the script copies exist.
-    for doc in ["README.windows.md", "USAGE.md", "LIMITATIONS.md"] {
+    for doc in [
+        "README.windows.md",
+        "USAGE.md",
+        "LIMITATIONS.md",
+        "THIRD-PARTY-NOTICES.txt",
+    ] {
         assert!(windows_dir().join(doc).is_file(), "{doc} is missing");
     }
 }
@@ -679,12 +684,14 @@ fn portable_package_verifies_the_final_entries_before_emitting_the_checksum() {
         .unwrap();
     assert!(compress < verify && verify < checksum);
     let verification = &script[verify..checksum];
-    assert!(verification.contains("@($exe, $license, $readme, $usage, $limitations)"));
+    assert!(verification
+        .contains("@($exe, $license, $readme, $usage, $limitations, $notices, $runtime)"));
     assert!(verification.contains("$matchesInZip.Count -ne 1"));
     assert!(verification.contains("Get-FileHash -Algorithm SHA256 -InputStream"));
     assert!(verification.contains("Get-FileHash -Algorithm SHA256 -LiteralPath $file"));
-    assert!(read("scripts/test-installer-windows.ps1")
-        .contains("Get-FileHash -LiteralPath (Join-Path $source $name)"));
+    assert!(
+        read("scripts/test-installer-windows.ps1").contains("Get-FileHash -LiteralPath $source")
+    );
 }
 
 #[test]
@@ -693,6 +700,7 @@ fn ci_checks_the_icon_and_uploads_the_package() {
     let workflow = fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
     assert!(workflow.contains("python scripts/gen-icon.py --check"));
+    assert!(workflow.contains("python scripts/gen-notices.py --check"));
     assert!(workflow.contains("package-windows.ps1"));
     assert!(workflow.contains("upload-artifact"));
     assert!(workflow.contains("windows/target/package/*.zip"));
@@ -721,8 +729,17 @@ fn installer_and_zip_ship_the_same_version_and_scope() {
     assert!(installer.contains("PrivilegesRequired=lowest"));
     assert!(installer.contains("SupportedTypes"));
     assert!(!installer.contains("Root: HKLM"));
-    for name in ["README.windows.md", "USAGE.md", "LIMITATIONS.md", "LICENSE"] {
+    for name in [
+        "README.windows.md",
+        "USAGE.md",
+        "LIMITATIONS.md",
+        "LICENSE",
+        "THIRD-PARTY-NOTICES.txt",
+        "COPYRIGHT-library.html",
+    ] {
         assert!(package.contains(&format!("Join-Path $stageFull '{name}'")));
         assert!(installer.contains(name));
+        assert!(read("scripts/install-windows.ps1").contains(name));
+        assert!(read("scripts/uninstall-windows.ps1").contains(name));
     }
 }

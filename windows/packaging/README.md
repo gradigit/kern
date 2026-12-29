@@ -41,7 +41,14 @@ pass `-Source <release-directory>` to the script test and
 Under `target\package\` the archive is `Kern-<version>-windows-x64.zip`
 and the installer is `Kern-<version>-windows-x64-setup.exe`. Each has a
 `.sha256` companion. Both include the same executable, README, usage guide,
-limitations and license. Setup calls the installed binary `Kern.exe`.
+limitations, license, third-party crate notices and Rust standard library
+notices. Setup calls the installed binary `Kern.exe`.
+
+After changing dependencies, run `python scripts/gen-notices.py` and
+commit `THIRD-PARTY-NOTICES.txt`. CI checks the file against the locked
+Windows release dependency tree. When packaging with `-SkipBuild`, use
+the toolchain that built the binary so `COPYRIGHT-library.html` matches.
+
 The package script reopens the ZIP and checks the name and SHA-256 of each
 entry against its input before writing the archive checksum.
 

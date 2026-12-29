@@ -40,6 +40,14 @@ Invoke-TestUninstall
 & $install -Source $Source -Destination $dest -NoShortcut -NoPath
 & $install -Source $Source -Destination $dest -NoShortcut -NoPath
 if (!(Test-Path -LiteralPath $exe)) { throw 'Executable missing after upgrade' }
+$notices = Join-Path $dest 'THIRD-PARTY-NOTICES.txt'
+$runtime = Join-Path $dest 'COPYRIGHT-library.html'
+$expected = & (Join-Path $PSScriptRoot 'rust-notices.ps1') -Source $Source
+if ((Get-FileHash -LiteralPath $runtime).Hash -ne (Get-FileHash -LiteralPath $expected).Hash -or
+    (Get-FileHash -LiteralPath $notices).Hash -ne
+    (Get-FileHash -LiteralPath (Join-Path $root 'THIRD-PARTY-NOTICES.txt')).Hash) {
+    throw 'Incorrect third-party notices'
+}
 [IO.File]::WriteAllText($doc, 'modified')
 $refused = $false
 try {
@@ -51,7 +59,8 @@ try {
 if (!$refused) { throw 'Upgrade replaced a user-modified file' }
 Add-TestShortcut '--background'
 Invoke-TestUninstall
-if ((Test-Path -LiteralPath $login) -or (Test-Path -LiteralPath $exe) -or [IO.File]::ReadAllText($note) -ne 'personal' -or
+if ((Test-Path -LiteralPath $notices) -or (Test-Path -LiteralPath $runtime) -or
+    (Test-Path -LiteralPath $login) -or (Test-Path -LiteralPath $exe) -or [IO.File]::ReadAllText($note) -ne 'personal' -or
     [IO.File]::ReadAllText($doc) -ne 'modified') { throw 'Incorrect uninstall contents' }
 if ($userPath -ne [Environment]::GetEnvironmentVariable('Path', 'User')) { throw 'Unexpected PATH change' }
 # A pre-receipt install has an older document of unknown ownership.

@@ -44,7 +44,7 @@ if ($startup) {
 }
 
 # Use a fixed allowlist. Never take deletion paths from a writable receipt.
-foreach ($name in 'Kern.exe', 'USAGE.md', 'README.windows.md', 'LIMITATIONS.md', 'LICENSE') {
+foreach ($name in 'Kern.exe', 'USAGE.md', 'README.windows.md', 'LIMITATIONS.md', 'LICENSE', 'THIRD-PARTY-NOTICES.txt', 'COPYRIGHT-library.html') {
     $file = Join-Path $Destination $name
     if (!(Test-Path -LiteralPath $file -PathType Leaf)) { continue }
     if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -eq $record.files.$name) {

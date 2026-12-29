@@ -56,3 +56,5 @@ profile and document under `target\ui-test` and captures its own window.
 
 Kern is distributed under Apache-2.0. The `LICENSE` file is beside the
 executable in a Windows package and at the root of a source checkout.
+[Third-party notices](THIRD-PARTY-NOTICES.txt) cover the Rust crates.
+Windows packages also include `COPYRIGHT-library.html` from the Rust toolchain.

@@ -1,6 +1,7 @@
 # Event log
 
 ## 2026-12-29
+* **Windows**: Include locked crate and compiler notices in the [Windows packages](../windows/packaging/README.md) and check them on upgrade.
 * **Windows**: Preserve formatted clipboard selections, convert RTF and HTML, and add Paste as Plain Text
   - [Copy, paste and UI Automation](windows-rewrite.md) · [Native format references and decision](raw/windows-2026-12-29-clipboard.txt) · [Limitations](../windows/LIMITATIONS.md)
 * **Windows**: Stream indexed accessibility ranges and eliminate temporary per-glyph paint lists

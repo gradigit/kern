@@ -5,7 +5,7 @@
 
 .DESCRIPTION
     Produces target\package\Kern-<version>-windows-<arch>.zip containing the
-    release executable, LICENSE, README.windows.md, LIMITATIONS.md and USAGE.md, plus a
+    release executable, license, third-party notices, Windows guides, plus a
     .sha256 file next to the zip, and prints the artifact path.
 
     The docs are the tracked Windows files (windows\README.windows.md and
@@ -90,11 +90,13 @@ $binaryDir = $metadata.target_directory
 if ($env:CARGO_BUILD_TARGET) { $binaryDir = Join-Path $binaryDir $targetTriple }
 $exe = Join-Path $binaryDir "$Configuration\kern-shell.exe"
 $license = Join-Path $repoDir 'LICENSE'
+$notices = Join-Path $windowsDir 'THIRD-PARTY-NOTICES.txt'
+$runtime = & (Join-Path $PSScriptRoot 'rust-notices.ps1') -Source (Split-Path -Parent $exe)
 # The Windows docs, not the repository's macOS README.
 $readme = Join-Path $windowsDir 'README.windows.md'
 $limitations = Join-Path $windowsDir 'LIMITATIONS.md'
 $usage = Join-Path $windowsDir 'USAGE.md'
-foreach ($required in @($exe, $license, $readme, $usage, $limitations)) {
+foreach ($required in @($exe, $license, $readme, $usage, $limitations, $notices, $runtime)) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "missing $required" }
 }
 
@@ -179,6 +181,8 @@ if (Test-Path -LiteralPath $stageFull) {
 New-Item -ItemType Directory -Force -Path $stageFull | Out-Null
 
 Copy-Item -LiteralPath $exe -Destination (Join-Path $stageFull 'kern-shell.exe') -Force
+Copy-Item -LiteralPath $notices -Destination (Join-Path $stageFull 'THIRD-PARTY-NOTICES.txt') -Force
+Copy-Item -LiteralPath $runtime -Destination (Join-Path $stageFull 'COPYRIGHT-library.html') -Force
 Copy-Item -LiteralPath $license -Destination (Join-Path $stageFull 'LICENSE') -Force
 Copy-Item -LiteralPath $readme -Destination (Join-Path $stageFull 'README.windows.md') -Force
 Copy-Item -LiteralPath $limitations -Destination (Join-Path $stageFull 'LIMITATIONS.md') -Force
@@ -192,7 +196,7 @@ Compress-Archive -LiteralPath $stageFull -DestinationPath $zip -Force
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $archive = [IO.Compression.ZipFile]::OpenRead($zip)
 try {
-    $expected = @($exe, $license, $readme, $usage, $limitations)
+    $expected = @($exe, $license, $readme, $usage, $limitations, $notices, $runtime)
     if ($archive.Entries.Count -ne $expected.Count) { throw 'Unexpected portable package contents' }
     foreach ($file in $expected) {
         $entryName = "$artifactName/$(Split-Path -Leaf $file)"
@@ -219,7 +223,7 @@ if ($InstallerCompiler) {
         throw 'The installer requires an x64 release build'
     }
     $definition = Join-Path $windowsDir 'packaging\kern.iss'
-    & $InstallerCompiler /Qp "/DKernBinary=$exe" "/O$packageDir" $definition
+    & $InstallerCompiler /Qp "/DKernBinary=$exe" "/DRustNotices=$runtime" "/O$packageDir" $definition
     if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
     $installer = Join-Path $packageDir "$artifactName-setup.exe"
     $installerHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash
