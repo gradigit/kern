@@ -137,6 +137,7 @@ mod export;
 pub use export::{ExportStyle, MarkdownExport};
 mod files;
 mod links;
+mod search;
 use crate::encoding::{
     decode_file_owned, detect_line_ending, encode, encode_buffer, normalize_line_endings,
     DecodedFile, Encoding, FileMeta,
@@ -257,6 +258,8 @@ pub enum Event {
     FileTick,
     /// The image worker has finished one or more visible requests.
     ImagesReady,
+    /// Collect a completed search of the latest document snapshot.
+    FindReady,
     /// The host wrote the pending save successfully.
     Saved,
     /// The host could not write the pending save.
@@ -362,6 +365,7 @@ impl Event {
             Event::LinkEdited(_, _) => "link_edited",
             Event::FileTick => "file_tick",
             Event::ImagesReady => "images_ready",
+            Event::FindReady => "find_ready",
             Event::Saved => "saved",
             Event::SaveFailed(_) => "save_failed",
             Event::SaveCancelled => "save_cancelled",
@@ -572,6 +576,7 @@ pub enum FindField {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FindBar {
     state: FindState,
+    pending: Option<search::Pending>,
     /// The selection when the bar opened: Escape restores it while the
     /// document revision is unchanged.
     pre_find_selection: Selection,
@@ -607,6 +612,11 @@ pub struct FindBar {
 }
 
 impl FindBar {
+    /// Whether this query is awaiting a complete result.
+    pub fn searching(&self) -> bool {
+        self.pending.is_some()
+    }
+
     /// The matching and navigation state.
     pub fn state(&self) -> &FindState {
         &self.state
@@ -746,6 +756,7 @@ enum BlockAction {
 /// [`MockMetrics`](kern_view::MockMetrics).
 pub struct App<M: TextMetrics = PlatformMetrics> {
     desktop: bool,
+    search: search::Queue,
     state: EditorState<M>,
     path: Option<PathBuf>,
     dirty: bool,
@@ -1090,6 +1101,7 @@ impl<M: TextMetrics + Clone> App<M> {
             saved_text,
             after_save: None,
             desktop: false,
+            search: search::Queue::default(),
             generation: 0,
             prompt_generation: None,
             focused: true,
@@ -1246,6 +1258,7 @@ impl<M: TextMetrics + Clone> App<M> {
             self.readable_width_px(self.config.readable_width),
             self.config.reveal_syntax,
         );
+        self.search.close();
         self.find = None;
         self.last_query = String::new();
         // The list-overlay picker's purpose is fulfilled by an open, whoever
@@ -1909,6 +1922,7 @@ impl<M: TextMetrics + Clone> App<M> {
             &event,
             Event::FileTick
                 | Event::ImagesReady
+                | Event::FindReady
                 | Event::Wheel(_)
                 | Event::ScrollBar(_)
                 | Event::Resize { .. }
@@ -2082,6 +2096,12 @@ impl<M: TextMetrics + Clone> App<M> {
             }
             Event::Save => self.save(&mut effects),
             Event::LinkEdited(draft, change) => self.commit_link(*draft, change, &mut effects),
+            Event::FindReady => {
+                self.finish_search(&mut effects);
+                if effects.is_empty() {
+                    return effects;
+                }
+            }
             Event::ImagesReady => {
                 let Some(images) = &self.image_store else {
                     return effects;
@@ -2095,6 +2115,7 @@ impl<M: TextMetrics + Clone> App<M> {
                 effects.push(Effect::Repaint);
             }
             Event::FileTick => {
+                self.finish_search(&mut effects);
                 self.file_tick(&mut effects);
                 if effects.is_empty() {
                     return effects;
@@ -3270,10 +3291,28 @@ impl<M: TextMetrics + Clone> App<M> {
             .find
             .as_ref()
             .map_or_else(|| self.last_query.is_empty(), |f| f.query().is_empty());
+        let already_searching = self.find.as_ref().is_some_and(FindBar::searching);
         self.focus_search(false, selected || empty_query, effects);
         let Some(find) = &mut self.find else {
             return;
         };
+        if let Some(pending) = &mut find.pending {
+            let anchor = if next { selection.end } else { selection.start };
+            let target = search::Target::From {
+                anchor,
+                forward: next,
+            };
+            if already_searching
+                && !selected
+                && matches!(pending.target, search::Target::From { .. })
+            {
+                pending.steps = pending.steps.saturating_add(if next { 1 } else { -1 });
+            } else {
+                pending.target = target;
+                pending.steps = 0;
+            }
+            return;
+        }
         find.status = None;
         find.last_replacement = None;
         find.anchor_pending = false;
@@ -3320,6 +3359,7 @@ impl<M: TextMetrics + Clone> App<M> {
         self.find = Some(FindBar {
             // An empty query matches nothing, so the document is not
             // materialized just to open the bar.
+            pending: None,
             state: FindState::new(FindQuery::smart_case(""), "", DEFAULT_MATCH_CAP),
             pre_find_selection,
             pre_find_revision: self.state.index().revision(),
@@ -3432,6 +3472,7 @@ impl<M: TextMetrics + Clone> App<M> {
     /// Close the find bar, restore the editor viewport and the selection from
     /// before it opened.
     fn close_find(&mut self, effects: &mut Vec<Effect>) {
+        self.search.close();
         let Some(find) = self.find.take() else {
             return;
         };
@@ -3478,15 +3519,27 @@ impl<M: TextMetrics + Clone> App<M> {
         find.last_replacement = None;
         find.query_selected = false;
         if text.is_empty() {
+            self.search.cancel();
+            find.pending = None;
             find.state.set_query_text("", "", DEFAULT_MATCH_CAP);
             find.anchor_pending = true;
+            effects.push(Effect::Repaint);
+            return;
+        }
+        let start = self.state.selection().range().start;
+        if self.queue_search(
+            &text,
+            search::Target::From {
+                anchor: start,
+                forward: true,
+            },
+        ) {
             effects.push(Effect::Repaint);
             return;
         }
         self.ensure_find_haystack();
         let find = self.find.as_mut().expect("checked above");
         if self.desktop {
-            let start = self.state.selection().range().start;
             find.state = find
                 .haystack
                 .search(text, || false)
@@ -3508,8 +3561,14 @@ impl<M: TextMetrics + Clone> App<M> {
         let Some(find) = &mut self.find else {
             return;
         };
+        if let Some(pending) = &mut find.pending {
+            if find.replace != text {
+                pending.replace_all = None;
+            }
+        } else {
+            find.status = None;
+        }
         find.replace = text;
-        find.status = None;
         effects.push(Effect::Repaint);
     }
 
@@ -3605,6 +3664,10 @@ impl<M: TextMetrics + Clone> App<M> {
 
     /// [`replace_one`](Self::replace_one) without the latency wrapper.
     fn replace_one_inner(&mut self, effects: &mut Vec<Effect>) {
+        if let Some(pending) = self.find.as_mut().and_then(|find| find.pending.as_mut()) {
+            pending.replace_all = Some(false);
+            return;
+        }
         if self
             .find
             .as_ref()
@@ -3672,7 +3735,9 @@ impl<M: TextMetrics + Clone> App<M> {
             Caret::after(inserted.end),
         ));
         let find = self.find.as_mut().expect("checked above");
-        if self.desktop {
+        if let Some(pending) = &mut find.pending {
+            pending.target = search::Target::Inserted(inserted.clone());
+        } else if self.desktop {
             find.state
                 .next_from_avoiding(inserted.end, inserted.clone());
             find.anchor_pending = false;
@@ -3695,6 +3760,10 @@ impl<M: TextMetrics + Clone> App<M> {
 
     /// [`replace_all`](Self::replace_all) without the latency wrapper.
     fn replace_all_inner(&mut self, effects: &mut Vec<Effect>) {
+        if let Some(pending) = self.find.as_mut().and_then(|find| find.pending.as_mut()) {
+            pending.replace_all = Some(true);
+            return;
+        }
         let Some(find) = &self.find else {
             return;
         };
@@ -3752,6 +3821,17 @@ impl<M: TextMetrics + Clone> App<M> {
         let Some(find) = &mut self.find else {
             return;
         };
+        if let Some(pending) = &mut find.pending {
+            if let search::Target::Refresh(None) = pending.target {
+                pending.target = search::Target::From {
+                    anchor: caret,
+                    forward: next,
+                };
+            } else {
+                pending.steps = pending.steps.saturating_add(if next { 1 } else { -1 });
+            }
+            return;
+        }
         find.last_replacement = None;
         let range = if find.anchor_pending {
             // First step after a query change starts from the caret, not
@@ -3795,6 +3875,13 @@ impl<M: TextMetrics + Clone> App<M> {
         // is empty and nothing is searched now.
         find.haystack_stale = true;
         if find.state.query().is_empty() {
+            self.search.close();
+            find.pending = None;
+            return;
+        }
+        let active = find.state.active_range();
+        let query = find.query().to_owned();
+        if self.queue_search(&query, search::Target::Refresh(active)) {
             return;
         }
         self.ensure_find_haystack();
@@ -4452,6 +4539,7 @@ impl<M: TextMetrics + Clone> App<M> {
             self.readable_width_px(self.config.readable_width),
             self.config.reveal_syntax,
         );
+        self.search.close();
         self.find = None;
         self.last_query = String::new();
         // The picker's purpose is fulfilled by a new document, like an open.

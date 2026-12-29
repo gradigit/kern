@@ -306,11 +306,16 @@ impl BlockIndex {
         Self::from_buffer(TextBuffer::from_text(text), true, 0, false)
     }
 
-    /// Editor projection. Very large constructs become literal layout
-    /// pages so shaping and caret geometry stay local even for a document
-    /// with only one physical line. `new` and `source` retain exact blocks.
+    /// Editor projection. Large constructs share their semantic parses
+    /// across layout pages, keeping shaping and caret geometry local.
     pub fn interactive(text: &str, source_mode: bool) -> Self {
-        Self::from_buffer(TextBuffer::from_text(text), source_mode, 0, true)
+        Self::interactive_snapshot(TextBuffer::from_text(text), source_mode)
+    }
+
+    /// Build the editor projection of a shared text snapshot, including
+    /// when indexing it on a thread separate from the live editor.
+    pub fn interactive_snapshot(buffer: TextBuffer, source_mode: bool) -> Self {
+        Self::from_buffer(buffer, source_mode, 0, true)
     }
 
     /// Re-index the shared rope without changing the document revision.

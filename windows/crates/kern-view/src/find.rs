@@ -259,6 +259,16 @@ pub struct FindState {
 }
 
 impl FindState {
+    /// Store a query while a separate worker prepares its results.
+    pub fn empty(query: FindQuery) -> Self {
+        Self {
+            matches: Matches::new(query.text.len()),
+            query,
+            active: None,
+            truncated: false,
+        }
+    }
+
     /// Search `haystack` for `query`, capped at `cap` matches, with no active
     /// match yet.
     pub fn new(query: FindQuery, haystack: &str, cap: usize) -> Self {

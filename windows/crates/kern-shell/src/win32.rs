@@ -256,6 +256,10 @@ unsafe extern "system" fn wndproc(
             export::collect(hwnd, false);
             0
         }
+        FIND_READY => {
+            dispatch(hwnd, Event::FindReady);
+            0
+        }
         IMAGES_READY => {
             dispatch(hwnd, Event::ImagesReady);
             0
@@ -1034,6 +1038,7 @@ unsafe fn create_host(hwnd: HWND) -> bool {
     attach_host(hwnd, loaded)
 }
 
+const FIND_READY: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 41;
 const IMAGES_READY: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 38;
 
 /// Attach the editor with the supplied settings. The isolated native tests
@@ -1081,7 +1086,14 @@ unsafe fn attach_host(hwnd: HWND, loaded: crate::config::LoadedConfig) -> bool {
         .with_loaded_config(loaded)
         .with_latency_log(latency.log);
     let mut app = if frame::managed(hwnd) {
-        app.with_desktop()
+        app.with_desktop().with_background_find(move || {
+            windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                target as HWND,
+                FIND_READY,
+                0,
+                0,
+            );
+        })
     } else {
         app
     };
@@ -1162,7 +1174,10 @@ unsafe fn dispatch(hwnd: HWND, event: Event) {
 }
 
 unsafe fn dispatch_inner(hwnd: HWND, event: Event, zoom: bool) {
-    let quiet = matches!(&event, Event::FileTick | Event::ImagesReady);
+    let quiet = matches!(
+        &event,
+        Event::FileTick | Event::ImagesReady | Event::FindReady
+    );
     let activate_find = match &event {
         Event::FindOpen | Event::FindToggleReplace | Event::FindCommand(_) => true,
         Event::Key(key) => {

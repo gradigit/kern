@@ -1,6 +1,8 @@
 # Event log
 
 ## 2026-12-29
+* **Windows**: Move large Find jobs off the Windows message thread
+  - [Search revisions and native timing](windows-rewrite.md#shipped-implementation) with [paired samples](raw/windows-2026-12-29-search-runs.csv) and [host data](raw/windows-2026-12-29-search-environment.json).
 * **Windows**: Full-document Find and Replace
   - [Desktop Find](windows-rewrite.md#shipped-implementation) covers displayed phrases, Markdown source, accent folding and a single undo across all matches. [Dependency inventory](../docs/dependencies.md).
 * **Windows**: Find keyboard navigation

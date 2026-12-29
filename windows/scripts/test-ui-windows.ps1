@@ -1247,6 +1247,35 @@ public static class TestRenderer {
     [KernUi]::Send($dialog,0x111,1)
 }
 
+function Test-LargeSearch([string]$original) {
+    # Rapid typing and an immediate Replace All exercise the queued action
+    # before the Markdown projection has necessarily finished.
+    Invoke-MenuItem 209
+    $editor = [KernUi]::ActiveEditor($window)
+    $query = [KernUi]::GetDlgItem($editor,1001)
+    $replacement = [KernUi]::GetDlgItem($editor,1002)
+    if ($query -eq [IntPtr]::Zero -or $replacement -eq [IntPtr]::Zero) { throw 'Missing large Find bar' }
+    foreach ($c in 'emphasized'.ToCharArray()) { [KernUi]::Send($query,0x102,[int]$c) }
+    foreach ($c in 'updated'.ToCharArray()) { [KernUi]::Send($replacement,0x102,[int]$c) }
+    $all = [KernUi]::GetDlgItem($editor,1007)
+    if (![KernUi]::IsWindowVisible($all)) { throw 'Missing Replace All button' }
+    [KernUi]::Send($all,0xF5,0)
+    for ($i = 0; $i -lt 500; ++$i) {
+        $app.Refresh()
+        if ($app.MainWindowTitle.StartsWith('*')) { break }
+        Start-Sleep -Milliseconds 20
+    }
+    if ($i -eq 500) { throw 'Replace All did not finish in a large document' }
+    [KernUi]::Send([KernUi]::GetDlgItem($editor,1005),0xF5,0)
+    Invoke-MenuItem 103
+    $expected = $original.Replace('*emphasized*','*updated*')
+    if (![string]::Equals([IO.File]::ReadAllText($file), $expected, [StringComparison]::Ordinal)) {
+        throw 'Large search lost a match or changed formatting'
+    }
+    Invoke-MenuItem 201
+    Invoke-MenuItem 103
+    if ((Get-FileHash -LiteralPath $file).Hash -ne $hash) { throw 'Large search undo failed' }
+}
 function Test-DiagramModes {
     $dialog=Open-Settings
     [KernUi]::Choose($dialog,2201,2)
@@ -1388,6 +1417,7 @@ End of sample.
             if ($app.MainWindowTitle -ne "*$name - Kern") { throw "Undo should be dirty after save in $name" }
             Invoke-MenuItem 103
             if ((Get-FileHash -LiteralPath $file).Hash -ne $hash) { throw "Source undo failed in $name" }
+            if ($name -eq 'giant-rich.md') { Test-LargeSearch $original }
             if (!$app.CloseMainWindow() -or !$app.WaitForExit(15000) -or $app.ExitCode -ne 0) {
                 throw "Unclean exit for $name"
             }

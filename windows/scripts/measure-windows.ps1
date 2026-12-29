@@ -9,6 +9,7 @@ param(
     [ValidateRange(1,20)][int]$Repeat = 1,
     [string]$Fixture,
     [switch]$ReferenceEdits,
+    [switch]$FindEdits,
     [ValidateSet('directwrite','gdi')][string]$Backend = 'directwrite'
 )
 $ErrorActionPreference = 'Stop'
@@ -41,6 +42,10 @@ try {
             $prefix = [Text.Encoding]::UTF8.GetBytes("Text at the caret.`n`nA [reference][kern-bench] in use.`n`n")
             $stream.Write($prefix,0,$prefix.Length)
         }
+        if ($FindEdits) {
+            $prefix = [Text.Encoding]::UTF8.GetBytes("This **editor** test uses editneedle once.`n`n")
+            $stream.Write($prefix,0,$prefix.Length)
+        }
         for ($i = 0; $i -lt $Repeat; ++$i) {
             if ($i) { $stream.WriteByte(10) }
             $stream.Write($bytes, 0, $bytes.Length)
@@ -62,6 +67,7 @@ try {
         fixture = [IO.Path]::GetFileName($Fixture)
         repeat = $Repeat
         referenceEdits = [bool]$ReferenceEdits
+        findEdits = [bool]$FindEdits
         bytes = (Get-Item -LiteralPath $doc).Length
         sha256 = $before
         binaries = $hashes
@@ -74,7 +80,7 @@ try {
         $order = @($inputs.Keys)
         if ($round % 2 -eq 0) { [array]::Reverse($order) }
         foreach ($key in $order) {
-            $row = [KernHostBench]::Measure($scratch, $key, $Backend, $Steps, $round, [bool]$ReferenceEdits)
+            $row = [KernHostBench]::Measure($scratch, $key, $Backend, $Steps, $round, [bool]$ReferenceEdits, [bool]$FindEdits)
             $row | Export-Csv -NoTypeInformation -Encoding UTF8 -Append -LiteralPath $results
             Write-Host $row
         }

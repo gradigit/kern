@@ -13,6 +13,9 @@ public static class KernHostBench {
         IntPtr hwnd, IntPtr rect, IntPtr region, uint flags);
     [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("kernel32.dll")] static extern bool GetSystemPowerStatus([Out] byte[] status);
+    [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr h, int id);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr FindWindowExW(
+        IntPtr parent, IntPtr after, string className, string caption);
     public static int Power() {
         byte[] status = new byte[12];
         return GetSystemPowerStatus(status) ? status[0] : -1;
@@ -28,6 +31,11 @@ public static class KernHostBench {
         public double FirstCharMs { get; set; }
         public double TypeP50Ms { get; set; }
         public double TypeP95Ms { get; set; }
+        public string QuerySamplesMs { get; set; }
+        public double? QueryP50Ms { get; set; }
+        public double? QueryMaxMs { get; set; }
+        public double? QueryToEditMs { get; set; }
+        public long? FindPrivateBytes { get; set; }
         public double? EnterMs { get; set; }
         public double? UndoEnterMs { get; set; }
         public double? OpenBracketMs { get; set; }
@@ -70,7 +78,7 @@ public static class KernHostBench {
     static string Series(double[] samples) {
         return String.Join(" ", Array.ConvertAll(samples, x => x.ToString("F5", System.Globalization.CultureInfo.InvariantCulture)));
     }
-    public static Sample Measure(string path, string build, string backend, int n, int round, bool referenceEdits) {
+    public static Sample Measure(string path, string build, string backend, int n, int round, bool referenceEdits, bool findEdits) {
         Sample sample = new Sample { Build=build, Round=round };
         string profile = Path.Combine(path,build+"-"+round);
         Directory.CreateDirectory(profile);
@@ -142,6 +150,46 @@ public static class KernHostBench {
                 sample.RenderedMs=Frame(h,0x111,501);
                 app.Refresh();
                 if (app.MainWindowTitle!=clean) throw new Exception("Rendered failed");
+                if(findEdits) {
+                    Frame(h,0x111,209);
+                    IntPtr editor=FindWindowExW(h,IntPtr.Zero,"KernDocumentWindow",null);
+                    IntPtr query=GetDlgItem(editor,1001);
+                    IntPtr replace=GetDlgItem(editor,1002);
+                    IntPtr one=GetDlgItem(editor,1006);
+                    IntPtr close=GetDlgItem(editor,1005);
+                    if(query==IntPtr.Zero || replace==IntPtr.Zero || one==IntPtr.Zero || close==IntPtr.Zero)
+                        throw new Exception("Cannot find the native Replace controls");
+                    Send(replace,0x102,'z');
+                    const string term="editneedle";
+                    var chars=new double[term.Length];
+                    var time=Stopwatch.StartNew();
+                    for(int i=0;i<term.Length;++i) {
+                        long started=Stopwatch.GetTimestamp();
+                        Send(query,0x102,term[i]);
+                        Frame(h,0,0);
+                        chars[i]=(Stopwatch.GetTimestamp()-started)*1000.0/Stopwatch.Frequency;
+                    }
+                    // Include completion, even when matching is asynchronous.
+                    Send(one,0xF5,0);
+                    do {
+                        app.Refresh();
+                        if(app.HasExited || time.ElapsedMilliseconds>90000)
+                            throw new Exception("Find did not complete the requested replacement");
+                        if(app.MainWindowTitle=="*"+clean) break;
+                        Thread.Sleep(1);
+                    } while(true);
+                    Frame(h,0,0);
+                    sample.QueryToEditMs=time.Elapsed.TotalMilliseconds;
+                    sample.QuerySamplesMs=Series(chars);
+                    sample.QueryP50Ms=Percentile(chars,0.5);
+                    sample.QueryMaxMs=chars[chars.Length-1];
+                    app.Refresh();
+                    sample.FindPrivateBytes=app.PrivateMemorySize64;
+                    Send(close,0xF5,0);
+                    Frame(h,0x111,201);
+                    app.Refresh();
+                    if(app.MainWindowTitle!=clean) throw new Exception("Cannot undo replacement");
+                }
                 sample.PeakWorkingSet=app.PeakWorkingSet64;
                 sample.CpuMs=app.TotalProcessorTime.TotalMilliseconds;
                 Send(h,0x10,0);

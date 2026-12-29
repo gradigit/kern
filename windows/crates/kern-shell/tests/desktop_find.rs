@@ -119,3 +119,121 @@ fn the_desktop_navigates_and_replaces_every_result_in_one_undo_step() {
     assert_eq!(app.text(), "cafe cafe α\n\n".repeat(n));
     app.state().assert_invariants();
 }
+
+fn open_async(source: &str) -> (Editor, std::sync::mpsc::Receiver<()>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    (
+        open(source).with_background_find(move || {
+            let _ = tx.send(());
+        }),
+        rx,
+    )
+}
+
+fn collect(app: &mut Editor, rx: &std::sync::mpsc::Receiver<()>) {
+    while app.find().unwrap().searching() {
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a complete search");
+        app.handle(Event::FindReady);
+    }
+    app.state().assert_invariants();
+}
+
+#[test]
+fn latest_query_wins_and_navigation_retains_its_anchor() {
+    use kern_shell::desktop::FindCommand;
+    let source = "**Édit** and [edit](./edit)\n\n".repeat(1400);
+    let (mut app, rx) = open_async(&source);
+    search(&mut app, "obsolete");
+    for s in ["edi", "ed", "e", "Edi", "edit"] {
+        app.handle(Event::FindQueryChanged(s.into()));
+    }
+    assert!(app.find().unwrap().searching());
+    assert_eq!(app.find().unwrap().query(), "edit");
+    app.handle(Event::FindNext);
+    collect(&mut app, &rx);
+    assert_eq!(app.find().unwrap().match_count(), 2800);
+    assert_eq!(app.find().unwrap().active_index(), Some(1));
+    assert_eq!(app.state().selected_source(), "edit");
+    app.handle(Event::FindClose);
+    app.handle(Event::FindCommand(FindCommand::Next));
+    collect(&mut app, &rx);
+    assert_eq!(app.find().unwrap().active_index(), Some(0));
+    assert_eq!(app.state().selected_source(), "Édit");
+    app.handle(Event::FindClose);
+    app.handle(Event::FindCommand(FindCommand::Previous));
+    collect(&mut app, &rx);
+    assert_eq!(app.find().unwrap().active_index(), Some(2799));
+    app.handle(Event::FindQueryChanged("and".into()));
+    app.handle(Event::FindQueryChanged(String::new()));
+    app.handle(Event::FindReady);
+    assert_eq!(app.find().unwrap().match_count(), 0);
+    assert!(!app.find().unwrap().searching());
+    app.handle(Event::FindClose);
+}
+
+#[test]
+fn deferred_actions_run_on_the_correct_query_and_replace_in_one_undo_step() {
+    let source = "**one** a\n\n".repeat(3200);
+    let (mut app, rx) = open_async(&source);
+    search(&mut app, "one");
+    replace_all(&mut app, "two");
+    assert!(app.find().unwrap().searching());
+    assert_eq!(app.text(), source);
+    collect(&mut app, &rx);
+    assert_eq!(app.text(), source.replace("one", "two"));
+    assert_eq!(app.find().unwrap().status(), Some("Replaced 3200 matches"));
+    assert_eq!(app.find().unwrap().match_count(), 0);
+    app.handle(Event::FindClose);
+    ctrl(&mut app, 'z');
+    assert_eq!(app.text(), source);
+    search(&mut app, "one");
+    app.handle(Event::FindReplaceChanged("one one".into()));
+    app.handle(Event::FindReplaceOne);
+    collect(&mut app, &rx);
+    assert_eq!(app.find().unwrap().active_index(), Some(2));
+    assert_eq!(app.text(), source.replacen("one", "one one", 1));
+    app.handle(Event::FindClose);
+}
+
+#[test]
+fn closing_or_changing_a_search_cannot_apply_a_late_replacement() {
+    let source = "[one](./one) two\n\n".repeat(2000);
+    let (mut app, rx) = open_async(&source);
+    for round in 0..5 {
+        search(&mut app, "one");
+        replace_all(&mut app, "bad");
+        assert!(app.find().unwrap().searching());
+        match round {
+            0 => {
+                rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+                app.handle(Event::FindClose);
+                app.handle(Event::FindReady);
+                assert!(app.find().is_none());
+            }
+            1 => {
+                app.handle(Event::FindQueryChanged("two".into()));
+                collect(&mut app, &rx);
+                assert_eq!(app.state().selected_source(), "two");
+            }
+            2 => {
+                app.handle(Event::FindReplaceChanged("other".into()));
+                collect(&mut app, &rx);
+                assert_eq!(app.find().unwrap().match_count(), 2000);
+            }
+            3 => {
+                let mut config = app.config().clone();
+                config.source_mode = true;
+                app.handle(Event::SettingsChanged(config));
+                collect(&mut app, &rx);
+                assert_eq!(app.find().unwrap().match_count(), 4000);
+            }
+            _ => {
+                app.handle(Event::FindQueryChanged(String::new()));
+                app.handle(Event::FindReady);
+            }
+        }
+        assert_eq!(app.text(), source);
+        app.handle(Event::FindClose);
+    }
+}
