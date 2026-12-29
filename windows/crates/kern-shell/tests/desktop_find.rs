@@ -237,3 +237,20 @@ fn closing_or_changing_a_search_cannot_apply_a_late_replacement() {
         app.handle(Event::FindClose);
     }
 }
+
+#[test]
+fn each_visible_match_in_a_fraction_can_be_edited_separately() {
+    let original = r"$\frac{x}{x} + x^2$";
+    let mut app = open(original);
+    search(&mut app, "x");
+    assert_eq!(app.find().unwrap().match_count(), 3);
+    app.handle(Event::FindCommand(kern_shell::desktop::FindCommand::Next));
+    assert_eq!(app.find().unwrap().active_index(), Some(1));
+    app.handle(Event::FindReplaceChanged("y".into()));
+    app.handle(Event::FindReplaceOne);
+    assert_eq!(app.text(), r"$\frac{x}{y} + x^2$");
+    app.handle(Event::FindClose);
+    ctrl(&mut app, 'z');
+    assert_eq!(app.text(), original);
+    app.state().assert_invariants();
+}

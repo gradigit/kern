@@ -186,7 +186,15 @@ impl SearchDocument {
         }
         let first = if all { 0 } else { results.active_index()? };
         let count = if all { results.match_count() } else { 1 };
-        let mut hits = results.matches.iter_from(first).take(count).peekable();
+        let mut hits = (first..)
+            .zip(results.matches.iter_from(first).take(count))
+            .peekable();
+        let partial = &results.matches.partial;
+        let mut partial = partial[partial.partition_point(|p| p.rank < first)..]
+            .iter()
+            .peekable();
+        let mut offsets = Vec::new();
+        let mut patch = String::new();
         let mut pairs = Pairs {
             source: &self.source,
             remaining: self.visible.as_ref().map_or(&[], |v| v.markup.as_slice()),
@@ -207,19 +215,70 @@ impl SearchDocument {
         }
         let mut start = None;
         let mut cursor = 0;
-        while let Some(mut hit) = hits.next() {
-            if replacement.is_empty() {
-                while hits.peek().is_some_and(|next| next.start == hit.end) {
-                    hit.end = hits.next()?.end;
+        while let Some((rank, mut hit)) = hits.next() {
+            let mut identity = false;
+            let replacement = if partial.peek().is_some_and(|p| p.rank == rank) {
+                let first = partial.next()?;
+                let start = first.left.start;
+                let mut end = first.right.end;
+                offsets.clear();
+                offsets.push(first.left.end - start..first.right.start - start);
+                // Several visible matches can belong to the same original
+                // command. Rebuild that command once, in display order.
+                while hits.peek().is_some_and(|(_, next)| next.start < hit.end) {
+                    let (rank, next) = hits.next()?;
+                    let part = partial.next().filter(|p| p.rank == rank)?;
+                    offsets.push(part.left.end - start..part.right.start - start);
+                    hit.end = next.end;
+                    end = part.right.end;
                 }
-            }
-            let r = if pairs.remaining.is_empty() && pairs.active.is_empty() {
+                let display = self.visible.as_ref()?.text.get(start..end)?;
+                let raw = self.source.slice_bytes(hit.clone())?;
+                if offsets.iter().all(|r| &display[r.clone()] == replacement) {
+                    identity = true;
+                    patch.clear();
+                    patch.push_str(&raw);
+                } else {
+                    let mapped = kern_core::math::command_edits(&raw, display, &offsets);
+                    let (body, ranges) = if let Some(ref mapped) = mapped {
+                        (raw.as_str(), mapped)
+                    } else {
+                        (display, &offsets)
+                    };
+                    patch.clear();
+                    let mut pos = 0;
+                    for span in ranges {
+                        patch.push_str(body.get(pos..span.start)?);
+                        patch.push_str(replacement);
+                        pos = span.end;
+                    }
+                    patch.push_str(body.get(pos..)?);
+                }
+                patch.as_str()
+            } else {
+                if replacement.is_empty() {
+                    while hits.peek().is_some_and(|(rank, next)| {
+                        next.start == hit.end && !partial.peek().is_some_and(|p| p.rank == *rank)
+                    }) {
+                        hit.end = hits.next()?.1.end;
+                    }
+                }
+                replacement
+            };
+            let r = if identity {
+                pairs.close.clear();
+                pairs.open.clear();
+                hit
+            } else if pairs.remaining.is_empty() && pairs.active.is_empty() {
                 hit
             } else {
                 pairs.adjust(
                     hit,
                     replacement.is_empty(),
-                    cursor..hits.peek().map_or(self.source.len_bytes(), |r| r.start),
+                    cursor
+                        ..hits
+                            .peek()
+                            .map_or(self.source.len_bytes(), |(_, r)| r.start),
                 )
             };
             if r.end > self.source.len_bytes() {
@@ -255,6 +314,47 @@ mod tests {
             text.replace_range(edit.range, &edit.text);
         }
         assert_eq!(text, expected, "{source:?} {query:?}");
+    }
+
+    #[test]
+    fn partial_formula_edits_do_not_swallow_other_operands() {
+        for (source, query, replace, expected, count) in [
+            ("$x^2 + y^2$", "y", "z", "$x^2 + z^2$", 1),
+            ("$x^2$", "x²", "x²", "$x^2$", 1),
+            (r"$\alpha$", "α", "α", r"$\alpha$", 1),
+            ("one **two**", "one two", "one two", "one **two**", 1),
+            (
+                "a **blue** bird",
+                "a blue bird",
+                "a blue bird",
+                "a **blue** bird",
+                1,
+            ),
+            ("$x^2 + y^2$", "²", "^3", "$x^3 + y^3$", 2),
+            (r"$\alpha + x^2$", "α", "a", "$a + x^2$", 1),
+            (r"$\frac{x}{x} + x$", "x", "p", r"$\frac{p}{p} + p$", 3),
+            (r"$\frac{a}{b} + x^2$", "/", "+", "$a+b + x^2$", 1),
+            (r"$\frac{x}{y} + x^2$", "y + x", "b", "$x/b^2$", 1),
+            (r"$\sqrt{x+z} + x^2$", "x", "y", r"$\sqrt{y+z} + y^2$", 2),
+            (
+                r"$\mathbf{x} \quad \text{seven x}$",
+                "x",
+                "y",
+                r"$\mathbf{y} \quad \text{seven y}$",
+                2,
+            ),
+            (r"$\frac{x}{1}+\alpha$", "x/1", "", r"$+\alpha$", 1),
+            (r"$x^{12} + y^2$", "¹", "³", "$x³² + y^2$", 1),
+            (
+                r"start $x^2 + y^2$ end",
+                "start x²",
+                "z",
+                "z$ + y^2$ end",
+                1,
+            ),
+        ] {
+            run(source, query, replace, expected, count);
+        }
     }
 
     #[test]

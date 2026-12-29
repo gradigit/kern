@@ -83,7 +83,14 @@ impl Projection {
                     self.push("\u{fffc}", start, end)
                 }
                 DisplayKind::Math { text, .. } => {
-                    self.push(text, start, if raw == text.as_ref() { 0 } else { end })
+                    kern_core::math::visit_latex(raw, text, |r, shown| {
+                        let atom_end = if raw[r.clone()] == text[shown.clone()] {
+                            0
+                        } else {
+                            start + r.end
+                        };
+                        self.push(&text[shown], start + r.start, atom_end);
+                    });
                 }
                 _ => {}
             }
@@ -106,7 +113,6 @@ impl Projection {
         }
         let mut out = Matches::new(query.text.len());
         let mut at = 0;
-        let mut last = 0;
         for (n, range) in matches.iter_from(0).enumerate() {
             if n % 4096 == 0 && cancelled() {
                 return None;
@@ -133,10 +139,27 @@ impl Projection {
             } else {
                 b.source + (range.end - b.offset)
             };
-            if start >= last && end > start {
-                out.push(start..end);
-                last = end;
+            let left = if a.atom_end > 0 {
+                a.offset
+            } else {
+                range.start
+            };
+            let right = if b.atom_end > 0 {
+                self.parts.get(at + 1).map_or(self.text.len(), |p| p.offset)
+            } else {
+                range.end
+            };
+            // A result crossing hidden punctuation, or changing width
+            // inside a command, needs its original display bytes so an
+            // identity replacement can leave its Markdown alone.
+            if a.offset != b.offset || a.atom_end != 0 {
+                out.partial.push(super::index::PartialToken {
+                    rank: out.len(),
+                    left: left..range.start,
+                    right: range.end..right,
+                });
             }
+            out.push(start..end);
         }
         Some(out)
     }

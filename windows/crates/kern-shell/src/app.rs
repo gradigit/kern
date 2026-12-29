@@ -3316,7 +3316,16 @@ impl<M: TextMetrics + Clone> App<M> {
         find.status = None;
         find.last_replacement = None;
         find.anchor_pending = false;
-        let hit = if next {
+        // Two visible operands can share one Markdown command. Step
+        // by rank while the selected hit is still current, and re-anchor
+        // at the user's selection after an independent caret movement.
+        let hit = if !selected && find.state.active_range().as_ref() == Some(&selection) {
+            if next {
+                find.state.next()
+            } else {
+                find.state.prev()
+            }
+        } else if next {
             find.state.next_from(selection.end)
         } else {
             find.state.prev_from(selection.start)

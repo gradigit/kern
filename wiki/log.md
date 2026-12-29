@@ -1,6 +1,8 @@
 # Event log
 
 ## 2026-12-29
+* **Windows**: Edit individual formula terms through rendered Find
+  - [Math token correspondence](../windows/crates/kern-core/src/math/mapping.rs) and [Windows behavior choices](windows-rewrite.md#shipped-implementation) for Find, startup and wide tables.
 * **Windows**: Move large Find jobs off the Windows message thread
   - [Search revisions and native timing](windows-rewrite.md#shipped-implementation) with [paired samples](raw/windows-2026-12-29-search-runs.csv) and [host data](raw/windows-2026-12-29-search-environment.json).
 * **Windows**: Full-document Find and Replace

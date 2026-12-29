@@ -7,6 +7,15 @@
 
 use std::{ops::Range, sync::OnceLock};
 
+/// Unmatched display bytes on either edge of an edit within a single
+/// transformed token, such as one operand in a rendered fraction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PartialToken {
+    pub rank: usize,
+    pub left: Range<usize>,
+    pub right: Range<usize>,
+}
+
 const GROUP: usize = 128;
 
 #[derive(Clone, Debug)]
@@ -25,7 +34,10 @@ enum Data {
 pub(super) struct Matches {
     width: usize,
     count: usize,
+    previous: usize,
+    overlaps: bool,
     end: usize,
+    pub(super) partial: Vec<PartialToken>,
     groups: Vec<Group>,
     deltas: Vec<u8>,
     // For API clients that explicitly request the entire contiguous slice.
@@ -35,7 +47,9 @@ pub(super) struct Matches {
 
 impl PartialEq for Matches {
     fn eq(&self, other: &Self) -> bool {
-        self.count == other.count && self.iter_from(0).eq(other.iter_from(0))
+        self.count == other.count
+            && self.partial == other.partial
+            && self.iter_from(0).eq(other.iter_from(0))
     }
 }
 impl Eq for Matches {}
@@ -46,6 +60,9 @@ impl Matches {
             width,
             count: 0,
             end: 0,
+            previous: 0,
+            overlaps: false,
+            partial: Vec::new(),
             groups: Vec::new(),
             deltas: Vec::new(),
             flat: OnceLock::new(),
@@ -54,10 +71,14 @@ impl Matches {
 
     pub(super) fn push(&mut self, range: Range<usize>) {
         debug_assert!(self.flat.get().is_none());
-        debug_assert!(range.start >= self.end && range.start < range.end);
+        debug_assert!(
+            range.start >= self.previous && range.end >= self.end && range.start < range.end
+        );
+        self.overlaps |= range.start < self.end;
         let index = self.count % GROUP;
         let width = range.len();
-        let gap = range.start - self.end;
+        let gap = range.start - self.previous;
+        self.previous = range.start;
         self.count += 1;
         self.end = range.end;
         if index == 0 {
@@ -77,11 +98,11 @@ impl Matches {
         let group = self.groups.last_mut().expect("group started");
         if let Data::Stride(stride) = group.data {
             if width == self.width {
-                if index == 1 {
-                    group.data = Data::Stride(gap + width);
+                if index == 1 && gap >= width {
+                    group.data = Data::Stride(gap);
                     return;
                 }
-                if gap == stride - self.width {
+                if gap == stride {
                     return;
                 }
             }
@@ -89,7 +110,7 @@ impl Matches {
             group.data = Data::Packed(self.deltas.len());
             self.deltas.push(0);
             for _ in 1..index {
-                encode(&mut self.deltas, (stride - self.width) << 1);
+                encode(&mut self.deltas, stride << 1);
             }
         }
         encode_range(&mut self.deltas, gap, width, self.width);
@@ -104,6 +125,7 @@ impl Matches {
     pub(super) fn heap_bytes(&self) -> usize {
         self.groups.capacity() * std::mem::size_of::<Group>()
             + self.deltas.capacity()
+            + self.partial.capacity() * std::mem::size_of::<PartialToken>()
             + self
                 .flat
                 .get()
@@ -140,6 +162,20 @@ impl Matches {
     /// Return the rank of the first match whose start is at or past
     /// `offset`, or whose end is past `offset` for viewport clipping.
     pub(super) fn seek(&self, offset: usize, by_end: bool) -> usize {
+        // Separate visible hits can share the same source command, even
+        // across group boundaries. Ends are still monotonic.
+        if self.overlaps && by_end {
+            let (mut lo, mut hi) = (0, self.count);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if self.get(mid).expect("in range").end <= offset {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            return lo;
+        }
         let group = self.groups.partition_point(|g| g.start < offset);
         if group == 0 {
             return 0;
@@ -176,7 +212,13 @@ impl Matches {
     }
     pub(super) fn position(&self, range: Range<usize>) -> Option<usize> {
         let rank = self.seek(range.start, false);
-        (self.get(rank) == Some(range)).then_some(rank)
+        if !self.overlaps {
+            return (self.get(rank) == Some(range)).then_some(rank);
+        }
+        self.iter_from(rank)
+            .take_while(|r| r.start == range.start)
+            .position(|r| r == range)
+            .map(|n| n + rank)
     }
 }
 
@@ -224,8 +266,8 @@ impl Iterator for Iter<'_> {
                 } else {
                     decode(&mut self.deltas)
                 };
-                self.previous = start + width;
-                Some(start..self.previous)
+                self.previous = start;
+                Some(start..start + width)
             }
         }
     }
@@ -320,6 +362,31 @@ mod tests {
                 assert_eq!(index.as_slice(), simple);
                 assert_eq!(before, index);
             }
+        }
+    }
+
+    #[test]
+    fn several_visible_hits_can_share_a_formula_command() {
+        let mut index = Matches::new(1);
+        let mut flat = Vec::new();
+        for r in (0..125)
+            .map(|i| i..i + 1)
+            .chain((0..300).map(|_| 126..295))
+            .chain([126..296, 300..301])
+        {
+            index.push(r.clone());
+            flat.push(r);
+        }
+        assert_eq!(index.as_slice(), flat);
+        for offset in 0..305 {
+            assert_eq!(
+                index.seek(offset, true),
+                flat.partition_point(|r| r.end <= offset)
+            );
+            assert_eq!(
+                index.seek(offset, false),
+                flat.partition_point(|r| r.start < offset)
+            );
         }
     }
 

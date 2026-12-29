@@ -207,13 +207,24 @@ fn matching_brace(source: &str, open: usize) -> Option<usize> {
 /// including for incomplete commands. Keep one closing bracket lookahead
 /// per level so a row of unclosed indexed roots takes one scan.
 fn render(source: &str, depth: usize) -> String {
+    render_tokens(source, depth, |_, _| {})
+}
+
+fn render_tokens(
+    source: &str,
+    depth: usize,
+    mut emit: impl FnMut(std::ops::Range<usize>, &str),
+) -> String {
     if depth > MAX_DEPTH {
+        emit(0..source.len(), source);
         return source.to_owned();
     }
     let mut out = String::with_capacity(source.len());
     let mut pos = 0usize;
     let mut bracket = 0;
     while let Some(ch) = char_at(source, pos) {
+        let start = pos;
+        let output = out.len();
         match ch {
             '\\' => pos = command(source, pos, depth, &mut out, &mut bracket),
             '{' => pos = literal_group(source, pos, depth, &mut out),
@@ -253,9 +264,13 @@ fn render(source: &str, depth: usize) -> String {
                 pos += ch.len_utf8();
             }
         }
+        emit(start..pos, &out[output..]);
     }
     out
 }
+
+mod mapping;
+pub use mapping::{command_edits, visit_latex};
 
 /// A `{...}` group that no command consumed: kept with its braces.
 fn literal_group(source: &str, pos: usize, depth: usize, out: &mut String) -> usize {
@@ -1218,6 +1233,7 @@ mod tests {
         for formula in formulas {
             let once = normalize_latex(formula);
             let twice = normalize_latex(&once);
+            visit_latex(&formula, &once, |_, _| {});
             assert_eq!(once, twice, "{formula:?}");
         }
     }
@@ -1341,6 +1357,7 @@ mod tests {
             let formula = random_formula(&mut rng);
             let once = normalize_latex(&formula);
             let twice = normalize_latex(&once);
+            visit_latex(&formula, &once, |_, _| {});
             assert_eq!(once, twice, "{formula:?}");
             assert!(once.len() <= formula.len() * 4);
         }
@@ -1359,6 +1376,7 @@ mod tests {
                 .collect();
             let output = normalize_latex(&source);
             assert!(output.len() <= source.len() * 4);
+            visit_latex(&source, &output, |_, _| {});
             // Deterministic: the same input gives the same output.
             assert_eq!(output, normalize_latex(&source));
         }
