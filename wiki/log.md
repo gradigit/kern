@@ -1,5 +1,9 @@
 # Event log
 
+## 2026-12-29
+* **Windows**: Editing links and local image paths
+  - [Windows dialogs](windows-rewrite.md) use parser label boundaries. The [packaging script](../windows/scripts/package-windows.ps1) checks resource IDs before staging. Reusing a Cargo target between checkouts with identical package versions picked up an older `kern.res` with no dialog. Use a separate target directory for control builds.
+
 ## 2026-12-27
 * **Windows**: Font selection, zoom and native menu routing
   - [Windows controls](windows-rewrite.md) include a font chooser and clickable settings. [The window test](../windows/scripts/test-ui-windows.ps1) can check preference changes in its isolated profile. [File menu dispatch](../windows/crates/kern-shell/src/win32.rs) now distinguishes Reload from Exit, which had shared ID 106.

@@ -64,6 +64,8 @@ pub(crate) const MENUS: &[(&str, &[Item])] = &[
             ctrl(302, "&Italic", 'i'),
             shifted(303, "&Strikethrough", 'x'),
             ctrl(304, "Inline &Code", 'e'),
+            ctrl(305, "Insert or Edit &Link...", 'k'),
+            shifted(306, "Insert I&mage...", 'i'),
         ],
     ),
     (

@@ -132,6 +132,7 @@ use crate::config::{
     recent_key, Config, ConfigWarning, LoadedConfig, CONFIG_VERSION, MAX_RECENT_FILES,
 };
 mod files;
+mod links;
 use crate::encoding::{
     decode_file_owned, detect_line_ending, encode, encode_buffer, normalize_line_endings,
     DecodedFile, Encoding, FileMeta,
@@ -150,6 +151,7 @@ use crate::settings_sheet::{self, SettingsSheet};
 use crate::status::{caret_line_column, range_chars, StatusInfo};
 use crate::theme::{Palette, ThemeChoice};
 use crate::PlatformMetrics;
+pub use links::{LinkChange, LinkDraft};
 
 /// The selection a Cut is allowed to remove once the host has successfully
 /// transferred its text. Clipboard calls can pump messages, including edits.
@@ -199,6 +201,8 @@ pub enum Event {
         /// Modifier state at the time of the click.
         modifiers: Modifiers,
     },
+    /// Apply the user's response to the link or image dialog.
+    LinkEdited(Box<LinkDraft>, LinkChange),
     /// Clipboard text for a paste; `None` when the clipboard holds no text.
     Clipboard(Option<String>),
     /// The window gained (`true`) or lost keyboard focus.
@@ -340,6 +344,7 @@ impl Event {
             Event::FindNext => "find_next",
             Event::FindPrev => "find_prev",
             Event::Save => "save",
+            Event::LinkEdited(_, _) => "link_edited",
             Event::FileTick => "file_tick",
             Event::Saved => "saved",
             Event::SaveFailed(_) => "save_failed",
@@ -635,6 +640,8 @@ impl FindBar {
 /// One thing the host must do after an event.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
+    /// Edit the label and target of a link or local image.
+    EditLink(Box<LinkDraft>),
     /// Open the system font chooser for document text.
     ChooseFont,
     /// Repaint the client area.
@@ -1980,6 +1987,7 @@ impl<M: TextMetrics + Clone> App<M> {
             Event::FindNext => self.find_step(true, &mut effects),
             Event::FindPrev => self.find_step(false, &mut effects),
             Event::Save => self.save(&mut effects),
+            Event::LinkEdited(draft, change) => self.commit_link(*draft, change, &mut effects),
             Event::FileTick => {
                 self.file_tick(&mut effects);
                 if effects.is_empty() {
@@ -2364,6 +2372,9 @@ impl<M: TextMetrics + Clone> App<M> {
         M: ConfigMetrics,
     {
         match action {
+            ShellAction::EditLink | ShellAction::InsertImage => {
+                self.begin_link(action == ShellAction::InsertImage, effects);
+            }
             ShellAction::ChooseFont => effects.push(Effect::ChooseFont),
             ShellAction::ZoomIn | ShellAction::ZoomOut | ShellAction::ResetZoom => {
                 let mut config = self.config.clone();
@@ -4029,6 +4040,8 @@ impl<M: TextMetrics + Clone> App<M> {
             Action::ZoomOut => self.run_shell_action(ShellAction::ZoomOut, effects),
             Action::ResetZoom => self.run_shell_action(ShellAction::ResetZoom, effects),
             Action::ChooseFont => self.run_shell_action(ShellAction::ChooseFont, effects),
+            Action::EditLink => self.run_shell_action(ShellAction::EditLink, effects),
+            Action::InsertImage => self.run_shell_action(ShellAction::InsertImage, effects),
             Action::Settings => self.run_shell_action(ShellAction::Settings, effects),
             Action::ClearRecents => self.clear_recents(effects),
             Action::ClosePicker => self.overlay_cancel(effects),
@@ -4322,6 +4335,8 @@ impl<M: TextMetrics + Clone> App<M> {
                 | ShellAction::ZoomOut
                 | ShellAction::ResetZoom
                 | ShellAction::ChooseFont
+                | ShellAction::EditLink
+                | ShellAction::InsertImage
                 | ShellAction::ToggleAutosave
                 | ShellAction::ToggleSource
                 | ShellAction::ToggleReveal
@@ -5263,6 +5278,10 @@ fn warning_message(warnings: &[ConfigWarning]) -> Option<String> {
 /// A file command the shell owns before the view keymap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellAction {
+    /// Insert or edit link.
+    EditLink,
+    /// Insert image.
+    InsertImage,
     /// Zoom in.
     ZoomIn,
     /// Zoom out.
@@ -5333,6 +5352,8 @@ pub fn shell_shortcut(key: KeyEvent) -> Option<ShellAction> {
         Key::Char('c' | 'C') => Some(ShellAction::Copy),
         Key::Char('x' | 'X') if !key.modifiers.shift => Some(ShellAction::Cut),
         Key::Char('v' | 'V') => Some(ShellAction::Paste),
+        Key::Char('k' | 'K') if !key.modifiers.shift => Some(ShellAction::EditLink),
+        Key::Char('i' | 'I') if key.modifiers.shift => Some(ShellAction::InsertImage),
         Key::Char('=' | '+') => Some(ShellAction::ZoomIn),
         Key::Char('-') => Some(ShellAction::ZoomOut),
         Key::Char('0') if !key.modifiers.shift => Some(ShellAction::ResetZoom),
@@ -5562,6 +5583,7 @@ fn modal_captures(event: &Event) -> bool {
             | Event::Clipboard(_)
             | Event::Mouse(_)
             | Event::LinkClick { .. }
+            | Event::LinkEdited(_, _)
             | Event::Wheel(_)
             | Event::ScrollBar(_)
             | Event::Copy

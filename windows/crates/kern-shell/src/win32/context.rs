@@ -27,7 +27,7 @@ pub(super) unsafe fn build() -> Option<HMENU> {
             201..=202 => 1,
             203..=206 => 2,
             207 => 3,
-            301..=304 => 4,
+            301..=306 => 4,
             _ => continue,
         };
         if (section != 0
@@ -103,7 +103,7 @@ pub(super) unsafe fn refresh(hwnd: HWND, menu: HMENU) {
             MF_BYCOMMAND | if enabled { MF_ENABLED } else { MF_GRAYED },
         );
     }
-    for id in 301..=304 {
+    for id in 301..=306 {
         EnableMenuItem(
             menu,
             id,

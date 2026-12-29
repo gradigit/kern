@@ -76,6 +76,8 @@ files** from the command palette to forget them.
 |---|---|
 | `Ctrl+B` / `Ctrl+I` | Toggle bold / italic |
 | `Ctrl+Shift+X` / `Ctrl+E` | Toggle strikethrough / inline code |
+| `Ctrl+K` | Insert or edit a link |
+| `Ctrl+Shift+I` | Insert a local image |
 | `Ctrl+Shift+C` | Copy as Markdown, including hidden markers |
 | `Ctrl+Shift+M` | Toggle Markdown source view |
 | `Ctrl+Shift+R` | Reveal Markdown syntax at the caret or return to rendered editing |
@@ -213,6 +215,15 @@ the **Dark** fallback and the sheet says
 `Custom (not installed, using Dark)`.
 
 ## Links
+
+Select text and press `Ctrl+K` to make a link. Inside a link you can
+change the address or remove the link while keeping its label. Editing
+a reference creates an inline link for that occurrence and leaves its
+shared definition intact. Link edits work on one line.
+
+Press `Ctrl+Shift+I` to choose a local image and edit its alternative
+text. Kern uses a relative path for images inside the document folder.
+You can use `Ctrl+K` on an image to edit its description or path.
 
 `Ctrl+click` a table-of-contents link such as `[Plans](#travel-plans)` to jump
 to the **Travel plans** heading. Duplicate headings use suffixes such as

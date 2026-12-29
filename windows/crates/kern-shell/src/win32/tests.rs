@@ -383,11 +383,14 @@ fn native_view_menu_tracks_the_active_projection_without_dirtying_the_file() {
 
 #[test]
 fn all_menu_chords_reach_the_same_key_from_windows_without_eating_altgr() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_OEM_MINUS, VK_OEM_PLUS};
     for item in crate::menu::MENUS.iter().flat_map(|(_, items)| *items) {
         let event = crate::menu::shortcut(item.id).unwrap();
         let vk = match event.key {
             Key::Char(',') => VK_OEM_COMMA,
-            Key::Char(c) if c.is_ascii_alphabetic() => c.to_ascii_uppercase() as u16,
+            Key::Char('=') => VK_OEM_PLUS,
+            Key::Char('-') => VK_OEM_MINUS,
+            Key::Char(c) if c.is_ascii_alphanumeric() => c.to_ascii_uppercase() as u16,
             other => panic!("missing virtual key for {other:?}"),
         };
         assert_eq!(

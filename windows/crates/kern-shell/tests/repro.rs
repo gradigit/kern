@@ -88,6 +88,7 @@ impl ReplayHost {
                 | Effect::SetFindStrip(_)
                 | Effect::SetPalette(_)
                 | Effect::SaveConfig(_)
+                | Effect::EditLink(_)
                 | Effect::ChooseFont
                 | Effect::OpenUrl(_) => {}
             }

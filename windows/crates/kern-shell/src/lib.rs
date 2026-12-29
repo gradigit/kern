@@ -57,8 +57,8 @@ pub use a11y::{
 pub use app::{
     link_click_opens, link_policy, link_scheme, link_scheme_allowed, open_url_for, shell_shortcut,
     App, CompositionEvent, ConfirmChoice, CutTarget, Discard, Effect, Event, FindBar, FindField,
-    LinkPolicy, MouseEvent, MouseKind, PickerPage, ScrollBarEvent, ScrollMetrics, ShellAction,
-    ALLOWED_LINK_SCHEMES,
+    LinkChange, LinkDraft, LinkPolicy, MouseEvent, MouseKind, PickerPage, ScrollBarEvent,
+    ScrollMetrics, ShellAction, ALLOWED_LINK_SCHEMES,
 };
 pub use commands::{available, command_for, Action, Command, CommandContext, COMMANDS};
 pub use config::{

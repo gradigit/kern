@@ -1,7 +1,7 @@
 # GUI regression gate. Targets only the window this script creates.
 # No foreground keystrokes, user settings, or system clipboard are needed.
 [CmdletBinding()]
-param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct, [switch]$CheckRich, [switch]$CheckImages, [switch]$CheckFiles, [switch]$CheckLarge, [switch]$CheckPreferences)
+param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct, [switch]$CheckRich, [switch]$CheckImages, [switch]$CheckFiles, [switch]$CheckLarge, [switch]$CheckPreferences, [switch]$CheckLinks)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (!$Executable) { $Executable = Join-Path $root 'target\release\kern-shell.exe' }
@@ -21,6 +21,23 @@ public static class KernUi {
     [DllImport("user32.dll")] public static extern int GetMenuItemCount(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr GetLastActivePopup(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr h,int id);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode, EntryPoint="SendMessageTimeoutW", ExactSpelling=true)]
+    static extern IntPtr SetText(IntPtr h,uint msg,IntPtr wp,string value,uint flags,uint wait,out IntPtr result);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode, EntryPoint="SendMessageTimeoutW", ExactSpelling=true)]
+    static extern IntPtr ReadText(IntPtr h,uint msg,IntPtr wp,System.Text.StringBuilder value,uint flags,uint wait,out IntPtr result);
+    public static string Read(IntPtr h) {
+        var buf = new System.Text.StringBuilder(1024);
+        IntPtr result;
+        if(ReadText(h,13,(IntPtr)buf.Capacity,buf,2,5000,out result)==IntPtr.Zero)
+            throw new Exception("Control read failed");
+        return buf.ToString();
+    }
+    public static void Fill(IntPtr h,int id,string text) {
+        var control = GetDlgItem(h,id);
+        IntPtr result;
+        if(SetText(control,12,IntPtr.Zero,text,2,5000,out result)==IntPtr.Zero ||
+           result==IntPtr.Zero || Read(control)!=text) throw new Exception("Field did not accept the value");
+    }
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int w,int height,uint flags);
@@ -122,6 +139,81 @@ function Enter-Text([string]$value) {
 function Assert-Document([string]$expected) {
     $actual = [IO.File]::ReadAllText($path)
     if ($actual -cne $expected) { throw "Unexpected bytes on disk. Expected '$expected', got '$actual'" }
+}
+function Open-LinkEditor {
+    if (![KernUi]::PostMessageW($window,0x111,[IntPtr]305,[IntPtr]::Zero)) { throw 'Link menu failed' }
+    for ($attempt=0; $attempt -lt 100; ++$attempt) {
+        $popup = [KernUi]::GetLastActivePopup($window)
+        if ($popup -ne $window -and [KernUi]::IsWindowVisible($popup) -and
+            [KernUi]::GetDlgItem($popup,2102) -ne [IntPtr]::Zero) { return $popup }
+        Start-Sleep -Milliseconds 50
+    }
+    throw 'Missing link editor'
+}
+function Close-LinkEditor([IntPtr]$popup,[int]$button) {
+    if (![KernUi]::PostMessageW($popup,0x111,[IntPtr]$button,[IntPtr]::Zero)) { throw 'Link response failed' }
+    # EndDialog returns before the owner resumes and applies the change.
+    for ($i=0; $i -lt 100; ++$i) {
+        if (![KernUi]::IsWindowVisible($popup)) { [KernUi]::Send($window,0,0); return }
+        Start-Sleep -Milliseconds 50
+    }
+    $front = [KernUi]::GetLastActivePopup($window)
+    throw "Link editor did not close on $button. Current popup $([KernUi]::Read($front)), address $([KernUi]::Read([KernUi]::GetDlgItem($popup,2102)))"
+}
+function Test-Links {
+    Enter-Text 'Label'
+    Invoke-MenuItem 207
+    if (![KernUi]::PostMessageW($window,0x111,[IntPtr]306,[IntPtr]::Zero)) { throw 'Image picker failed' }
+    for ($attempt=0; $attempt -lt 120; ++$attempt) {
+        $picker = [KernUi]::GetLastActivePopup($window)
+        if ($picker -ne $window -and [KernUi]::IsWindowVisible($picker) -and
+            [KernUi]::Read($picker) -eq 'Insert image') { break }
+        Start-Sleep -Milliseconds 100
+    }
+    if ($attempt -eq 120) { throw 'Missing native image picker' }
+    [void][KernUi]::PostMessageW($picker,0x10,[IntPtr]::Zero,[IntPtr]::Zero)
+    for ($attempt=0; $attempt -lt 120 -and [KernUi]::IsWindowVisible($picker); ++$attempt) {
+        Start-Sleep -Milliseconds 50
+    }
+    if ($attempt -eq 120) { throw 'Image picker did not close' }
+    [KernUi]::Send($window,0,0)
+    $dlg = Open-LinkEditor
+    if ([KernUi]::IsWindowVisible([KernUi]::GetDlgItem($dlg,2103))) { throw 'Can remove an absent link' }
+    [KernUi]::Fill($dlg,2102,'https://example.org')
+    Close-LinkEditor $dlg 1
+    Invoke-MenuItem 103
+    Assert-Document '[Label](https://example.org)'
+    Invoke-MenuItem 207
+    $dlg = Open-LinkEditor
+    if (![KernUi]::IsWindowVisible([KernUi]::GetDlgItem($dlg,2103))) { throw 'Missing remove action' }
+    [KernUi]::Fill($dlg,2101,'Changed')
+    Close-LinkEditor $dlg 1
+    Invoke-MenuItem 103
+    Assert-Document '[Changed](https://example.org)'
+    Invoke-MenuItem 207
+    $dlg = Open-LinkEditor
+    [KernUi]::Fill($dlg,2102,'cancelled')
+    Close-LinkEditor $dlg 2
+    Invoke-MenuItem 103
+    Assert-Document '[Changed](https://example.org)'
+    Invoke-MenuItem 207
+    Close-LinkEditor (Open-LinkEditor) 2103
+    Invoke-MenuItem 103
+    Assert-Document 'Changed'
+    Invoke-MenuItem 201
+    Invoke-MenuItem 103
+    Assert-Document '[Changed](https://example.org)'
+    Invoke-MenuItem 207
+    Enter-Text '![Alt](picture.png)'
+    Invoke-MenuItem 207
+    $dlg = Open-LinkEditor
+    [KernUi]::Fill($dlg,2101,'An image')
+    [KernUi]::Fill($dlg,2102,'Photos/My picture.png')
+    Close-LinkEditor $dlg 1
+    Invoke-MenuItem 103
+    Assert-Document '![An image](<Photos/My picture.png>)'
+    Invoke-MenuItem 207
+    Write-Host 'Link and image edits verified'
 }
 $path = Join-Path $artifacts 'sample.md'
 $sample = @'
@@ -382,6 +474,7 @@ try {
         Assert-Document $table
         Invoke-MenuItem 207
     }
+    if ($CheckLinks) { Test-Links }
     Enter-Text '- [x] first'
     [KernUi]::Send($window,0x100,13)
     Enter-Text 'second'

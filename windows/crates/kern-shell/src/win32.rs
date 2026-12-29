@@ -88,6 +88,7 @@ use crate::PlatformMetrics;
 
 mod context;
 mod find;
+mod links;
 mod typography;
 
 /// Everything the window procedure owns.
@@ -1408,6 +1409,7 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
                 InvalidateRect(hwnd, ptr::null(), 0);
             }
             Effect::ChooseFont => typography::choose(hwnd),
+            Effect::EditLink(draft) => links::edit(hwnd, draft),
             Effect::SaveConfig(config) => {
                 // A later config write also contains the current font size.
                 typography::drop_pending(hwnd);

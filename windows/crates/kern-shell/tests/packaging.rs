@@ -576,6 +576,22 @@ fn packaging_script_verifies_the_version_resource() {
 }
 
 #[test]
+fn package_requires_current_window_resources_before_staging() {
+    let script = read("scripts/package-windows.ps1");
+    let checks = script.split_once("$stageDir = ").unwrap().0;
+    let rc = active_rc();
+    assert!(checks.contains("[KernResources]::FindResourceW"));
+    for resource in ["id=101; kind=14", "id=1; kind=24", "id=210; kind=5"] {
+        assert!(checks.contains(resource));
+    }
+    assert!(rc.contains("210 DIALOGEX"));
+    assert!(read("crates/kern-shell/src/win32/links.rs").contains("210usize as *const u16"));
+    for id in ["2101", "2102", "2103"] {
+        assert!(rc.contains(id));
+    }
+}
+
+#[test]
 fn x64_package_checks_the_machine_and_visual_cpp_runtime_before_staging() {
     let config = read(".cargo/config.toml");
     assert!(config.contains("[target.x86_64-pc-windows-msvc]"));

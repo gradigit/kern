@@ -41,6 +41,10 @@ use crate::overlay::ListItem;
 /// shortcut uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Action {
+    /// Insert or edit link.
+    EditLink,
+    /// Insert image.
+    InsertImage,
     /// Zoom in.
     ZoomIn,
     /// Zoom out.
@@ -89,7 +93,7 @@ impl Action {
     /// A new variant is a compile error in [`id`](Self::id) and in the app's
     /// dispatch; its membership here, and the order against `COMMANDS`, are
     /// kept honest by the registry test rather than by the compiler.
-    pub const ALL: [Action; 20] = [
+    pub const ALL: [Action; 22] = [
         Action::New,
         Action::OpenFile,
         Action::Save,
@@ -106,6 +110,8 @@ impl Action {
         Action::ZoomOut,
         Action::ResetZoom,
         Action::ChooseFont,
+        Action::EditLink,
+        Action::InsertImage,
         Action::Settings,
         Action::ClearRecents,
         Action::ClosePicker,
@@ -135,6 +141,8 @@ impl Action {
             Action::ZoomOut => "view.zoom-out",
             Action::ResetZoom => "view.zoom-reset",
             Action::ChooseFont => "view.font",
+            Action::EditLink => "format.link",
+            Action::InsertImage => "format.image",
             Action::Settings => "app.settings",
             Action::ClearRecents => "app.clear-recents",
             Action::ClosePicker => "app.close-picker",
@@ -287,6 +295,18 @@ pub const COMMANDS: &[Command] = &[
         action: Action::ChooseFont,
         label: "Choose font",
         detail: Some("Ctrl+Shift+F"),
+        when: |_| true,
+    },
+    Command {
+        action: Action::EditLink,
+        label: "Insert or edit link",
+        detail: Some("Ctrl+K"),
+        when: |_| true,
+    },
+    Command {
+        action: Action::InsertImage,
+        label: "Insert image",
+        detail: Some("Ctrl+Shift+I"),
         when: |_| true,
     },
     Command {
@@ -563,6 +583,8 @@ mod tests {
                 (Action::ZoomOut, true),
                 (Action::ResetZoom, true),
                 (Action::ChooseFont, true),
+                (Action::EditLink, true),
+                (Action::InsertImage, true),
                 (Action::Settings, true),
                 (
                     Action::ClearRecents,

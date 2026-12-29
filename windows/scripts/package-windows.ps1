@@ -14,7 +14,7 @@
 
     The exe's version resource is verified before zipping: build.rs only
     warns when no resource compiler is found, and a package without the
-    manifest, icon and version info must fail the step instead of being
+    manifest, icon, link dialog and version info must fail the step instead of being
     uploaded silently.
 
 .PARAMETER InstallerCompiler
@@ -98,9 +98,23 @@ foreach ($required in @($exe, $license, $readme, $usage, $limitations)) {
     if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "missing $required" }
 }
 
-# The version resource is the proof that kern.rc was actually embedded. It is
-# what a Windows user sees in file properties, and it is the only resource a
-# portal script can check without mt.exe.
+# A same-version binary from a stale build can have an earlier resource
+# file. Map the EXE as data, without running any of its code.
+if (!('KernResources' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class KernResources {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+    public static extern IntPtr LoadLibraryExW(string name, IntPtr file, uint flags);
+    [DllImport("kernel32.dll", ExactSpelling=true)]
+    public static extern IntPtr FindResourceW(IntPtr module, IntPtr name, IntPtr type);
+    [DllImport("kernel32.dll")]
+    public static extern bool FreeLibrary(IntPtr module);
+}
+'@
+}
 $versionInfo = (Get-Item -LiteralPath $exe).VersionInfo
 if ($versionInfo.ProductName -ne 'Kern') {
     throw "kern-shell.exe has no Kern version resource (ProductName '$($versionInfo.ProductName)'): it was built without a resource compiler"
@@ -108,6 +122,22 @@ if ($versionInfo.ProductName -ne 'Kern') {
 if (($versionInfo.FileVersion -ne $version -and $versionInfo.FileVersion -ne "$version.0") -or
     $versionInfo.ProductVersion -ne $version) {
     throw "kern-shell.exe file/product version '$($versionInfo.FileVersion)' / '$($versionInfo.ProductVersion)' does not match the crate version $version"
+}
+
+$resources = [KernResources]::LoadLibraryExW((Get-Item -LiteralPath $exe).FullName,[IntPtr]::Zero,2)
+if ($resources -eq [IntPtr]::Zero) { throw 'Could not read Kern resources' }
+try {
+    foreach ($entry in @(
+        @{ name='application icon'; id=101; kind=14 },
+        @{ name='manifest'; id=1; kind=24 },
+        @{ name='link editor'; id=210; kind=5 }
+    )) {
+        if ([KernResources]::FindResourceW($resources, [IntPtr]$entry.id, [IntPtr]$entry.kind) -eq [IntPtr]::Zero) {
+            throw "Missing $($entry.name) resource in kern-shell.exe. Rebuild from windows with a clean target directory."
+        }
+    }
+} finally {
+    [void][KernResources]::FreeLibrary($resources)
 }
 
 # -SkipBuild can select an older executable or one built outside windows\.

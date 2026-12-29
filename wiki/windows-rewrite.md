@@ -3,7 +3,7 @@ type: decision
 title: Windows Rewrite Stack Decision
 description: The shipped Rust, Win32, DirectWrite, GDI and pulldown-cmark stack and the original Windows design proposal.
 tags: [windows, rust, directwrite, architecture, decision]
-timestamp: 2026-12-27
+timestamp: 2026-12-29
 status: stable
 ---
 # Windows Rewrite Stack Decision
@@ -19,6 +19,8 @@ The [interactive layout](../windows/crates/kern-layout/src/engine/viewport.rs) s
 The [interactive index](../windows/crates/kern-core/src/block_index/pages.rs) splits constructs over 32,768 Unicode scalar values into literal pages. Source view also packs short lines into pages above that size. Hard line edges come from the rope. Ordinary interior edits can keep adjacent pages and their hashes. A change that can close a code fence must go through the scanner. [Tests](../windows/crates/kern-shell/tests/oversized_blocks.rs) compare the resulting constructs, raw bytes and grapheme boundaries with a fresh scan. The strict parser and its [differential oracle](../windows/crates/kern-core/tests/block_differential.rs) retain their original block boundaries.
 
 [DirectWrite](../windows/crates/kern-shell/src/dwrite_com.rs) shares a bounded layout cache between shaping and paint. The [retained frame](../windows/crates/kern-shell/src/win32.rs) uses the bitmap target's own memory DC for the background and text. [Windows pixel tests](../windows/crates/kern-shell/src/win32/tests.rs) compare incremental paint against a fresh frame. A [paint plan comparison](../windows/crates/kern-shell/src/paint.rs) limits repaint to changed rows when the frame permits. The [automation provider](../windows/crates/kern-shell/src/uia.rs) publishes a shared rope snapshot and [visible text geometry](../windows/crates/kern-shell/src/a11y/visible.rs). A client asking for the whole Value can still require a contiguous document.
+
+The [native link and image editor](../windows/crates/kern-shell/src/win32/links.rs) adds dedicated controls alongside Markdown editing. [Dialog replies](../windows/crates/kern-shell/src/app/links.rs) must still refer to the same document, revision and selection. The [parser](../windows/crates/kern-core/src/inline.rs) supplies the label's source range so an address edit keeps formatting and literal brackets. [Tests](../windows/crates/kern-shell/tests/link_editing.rs) cover Unicode, references, undo, and stale replies. The [Windows UI test](../windows/scripts/test-ui-windows.ps1) uses `-CheckLinks` to interact with actual controls and verify saved Markdown.
 
 [Image loading](../windows/crates/kern-shell/src/image.rs) takes bounded local bytes. PNG decoding expands the channels in place. [Windows codecs](../windows/crates/kern-shell/src/image/wic.rs) accept JPEG, GIF, TIFF and BMP signatures, using the first frame and applying camera orientation. [Blit cache](../windows/crates/kern-shell/src/image/raster.rs) entries hold only weak references to source images. The [Windows script](../windows/scripts/test-ui-windows.ps1) accepts `-CheckImages` to exercise all five codecs on synthetic examples.
 

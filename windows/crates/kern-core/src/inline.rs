@@ -373,6 +373,9 @@ pub enum LinkTarget {
 pub struct LinkInfo {
     /// Full source range of the construct, same as its node's range.
     pub range: Range<usize>,
+    /// Source between the label brackets or autolink angle brackets.
+    /// Includes any nested Markdown, unlike the flattened `text`.
+    pub label: Range<usize>,
     /// Where it points.
     pub target: LinkTarget,
     /// Display text of the construct: the link label or image alt text,
@@ -1315,6 +1318,7 @@ fn build_parse(
                 let idx = map[old];
                 links.push(LinkInfo {
                     range: nodes[idx].range.clone(),
+                    label: link_label(idx, &nodes),
                     target,
                     text: subtree_text(idx, &nodes, source, start_byte),
                 });
@@ -1325,6 +1329,7 @@ fn build_parse(
             if let Some(target) = frame.link.take() {
                 links.push(LinkInfo {
                     range: nodes[idx].range.clone(),
+                    label: link_label(idx, &nodes),
                     target,
                     text: subtree_text(idx, &nodes, source, start_byte),
                 });
@@ -1337,6 +1342,26 @@ fn build_parse(
         nodes,
         links,
     }
+}
+
+/// Link content and direct descendants end at the final label character.
+/// Only escape nodes can occur in the destination or a reference suffix,
+/// and those have no content. Scanning for a closing bracket would misread
+/// literal brackets inside code, HTML, escapes, and nested images.
+fn link_label(idx: usize, nodes: &[InlineNode]) -> Range<usize> {
+    let link = &nodes[idx];
+    let start = link.range.start + if link.kind == InlineKind::Image { 2 } else { 1 };
+    let mut end = (&link.content)
+        .into_iter()
+        .next_back()
+        .map_or(start, |r| r.end);
+    for &child in &link.children {
+        let node = &nodes[child];
+        if node.kind != InlineKind::Escape || !node.content.is_empty() {
+            end = end.max(node.range.end);
+        }
+    }
+    start..end
 }
 
 /// Shift a local range by the block's document byte offset.
@@ -1928,6 +1953,25 @@ mod tests {
     // -----------------------------------------------------------------------
     // Link targets
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn label_sources_use_the_parser_at_nonzero_absolute_offsets() {
+        for (text, label) in [
+            ("[**강조**](url)", "**강조**"),
+            ("[`]`](url)", "`]`"),
+            (r"[last\]](a\*b)", r"last\]"),
+            ("<user@example.org>", "user@example.org"),
+            ("[![Alt](img.jpg)](url)", "![Alt](img.jpg)"),
+            ("![a [b]](url)", "a [b]"),
+            ("![](img)", ""),
+            (r#"[](foo "a\*b")"#, ""),
+            (r#"[a <b title="]">](foo "a\*b")"#, r#"a <b title="]">"#),
+        ] {
+            let parsed = parse_inline_tree_in_block(text, 27);
+            let at = &parsed.links[0].label;
+            assert_eq!(&text[at.start - 27..at.end - 27], label, "{text}");
+        }
+    }
 
     #[test]
     fn inline_link_keeps_destination_and_title() {
