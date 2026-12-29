@@ -94,6 +94,7 @@ use crate::layout::{
 };
 use crate::metrics::{MockMetrics, ShapeStyle, TextMetrics};
 
+mod table_scroll;
 mod viewport;
 pub use viewport::EditorLayout;
 
@@ -739,6 +740,8 @@ pub struct LayoutEngine<M: TextMetrics = MockMetrics> {
     /// A change of editor presentation also changes the task display map.
     presentation_dirty: bool,
     document_options: kern_core::DocumentOptions,
+    /// Only tables that have been scrolled carry a horizontal offset.
+    table_offsets: HashMap<u64, f32>,
     width: f32,
     /// Horizontal inset of the content column *at the last sync*: every
     /// materialized line starts at this x and was wrapped at
@@ -841,6 +844,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
             metrics_dirty: false,
             presentation_dirty: false,
             document_options: index.options(),
+            table_offsets: HashMap::new(),
             width: f32::NAN,
             inset,
             requested_inset: inset,
@@ -897,6 +901,9 @@ impl<M: TextMetrics> LayoutEngine<M> {
     fn sync_options(&mut self, index: &BlockIndex) {
         if self.document_options != index.options() {
             self.document_options = index.options();
+            if !index.options().horizontal_tables {
+                self.table_offsets.clear();
+            }
             if self.metrics.document_layout() && !index.is_source() {
                 self.presentation_dirty = true;
                 self.metrics_dirty = true;
@@ -2981,6 +2988,12 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         let display_base = self.engine.display_counts.prefix(block);
         let top = self.line_top(block, local);
         let end = self.line_end(block, local);
+        let left = self.engine.inset
+            + self
+                .engine
+                .metrics
+                .block_indent(slot.containers.len(), self.content_width());
+        let table = self.table_at(slot, left);
         Some(LineBox {
             block,
             line: local,
@@ -2990,13 +3003,9 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
                 ..source_base + slot_line.content_source.end,
             content_display: display_base + slot_line.content_display.start
                 ..display_base + slot_line.content_display.end,
-            x: self.engine.inset
-                + self
-                    .engine
-                    .metrics
-                    .block_indent(slot.containers.len(), self.content_width()),
+            x: left - table.map_or(0., |t| t.offset),
             y: top,
-            width: slot_line.width,
+            width: table.map_or(slot_line.width, |t| t.content_width),
             height: end - top,
             baseline: slot_line.baseline,
         })
@@ -3391,6 +3400,17 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         let line_index = self.line_at_y(point.y)?;
         let line = self.local_line(line_index)?;
         let slot = self.slot(line.block)?;
+        let mut point = point;
+        if let Some(t) = self.table_at(
+            slot,
+            self.engine.inset
+                + self
+                    .engine
+                    .metrics
+                    .block_indent(slot.containers.len(), self.content_width()),
+        ) {
+            point.x = point.x.clamp(t.left, t.right());
+        }
         if let Some(offset) = slot
             .atoms
             .grid()

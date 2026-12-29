@@ -1,6 +1,8 @@
 # Event log
 
 ## 2026-12-29
+* **Windows**: Scroll wide tables independently
+  - [Layout and tests](windows-rewrite.md#shipped-implementation) keep wrapping by default and add a table scrollbar in Editing settings. [Native input references](raw/windows-2026-12-29-table-input.txt).
 * **Windows**: Edit individual formula terms through rendered Find
   - [Math token correspondence](../windows/crates/kern-core/src/math/mapping.rs) and [Windows behavior choices](windows-rewrite.md#shipped-implementation) for Find, startup and wide tables.
 * **Windows**: Move large Find jobs off the Windows message thread

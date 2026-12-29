@@ -38,6 +38,7 @@ fn tasks_honor_disabled_extensions() {
         document: DocumentOptions {
             ordered_tasks: false,
             heading_checkboxes: false,
+            ..Default::default()
         },
         ..Default::default()
     };

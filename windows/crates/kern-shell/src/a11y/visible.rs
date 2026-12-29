@@ -121,6 +121,7 @@ impl VisibleText {
                 let Some(dividers) = layout.table_dividers(line.block) else {
                     continue;
                 };
+                let view = layout.table_viewport(line.block);
                 for cell in cells {
                     let start = y + (cell.line.y - line.y);
                     let end = (start + cell.line.height).min(bottom);
@@ -129,6 +130,23 @@ impl VisibleText {
                     }
                     let left = cell.column.checked_sub(1).map_or(0., |c| dividers[c]);
                     let right = dividers.get(cell.column).copied().unwrap_or(line.width);
+                    let (lo, hi) = view.map_or((line.x + left, line.x + right), |v| {
+                        ((line.x + left).max(v.left), (line.x + right).min(v.right()))
+                    });
+                    if hi <= lo {
+                        continue;
+                    }
+                    // Keep one stop on each side of the viewport for
+                    // pointer affinity at a partially visible cluster.
+                    let mut stops = cell.stops.stops();
+                    if view.is_some() {
+                        let a = stops
+                            .partition_point(|s| s.x + cell.line.x < lo)
+                            .saturating_sub(1);
+                        let b = (stops.partition_point(|s| s.x + cell.line.x <= hi) + 1)
+                            .min(stops.len());
+                        stops = &stops[a..b];
+                    }
                     rows.push(Row {
                         range: cell.line.source,
                         rect: Rect::new(
@@ -137,10 +155,14 @@ impl VisibleText {
                             cell.line.width,
                             end - start.max(top),
                         ),
-                        region: Rect::new(line.x + left, top, right - left, bottom - top),
-                        stops: cell.stops.stops().to_vec(),
+                        region: Rect::new(lo, top, hi - lo, bottom - top),
+                        stops: stops.to_vec(),
                     });
                 }
+            } else if layout.table_viewport(line.block).is_some() {
+                // A scrollable table with no cell lines here is its hidden
+                // Markdown alignment rule. It has no visible text range.
+                continue;
             } else if let Some(stops) = state.line_stops(i) {
                 let rect = Rect::new(line.x, top, line.width, bottom - top);
                 rows.push(Row {
@@ -152,6 +174,13 @@ impl VisibleText {
             }
         }
         let caret = state.caret_rect().and_then(|mut rect| {
+            if layout
+                .block_at_source(state.caret().offset)
+                .and_then(|i| layout.table_viewport(i))
+                .is_some_and(|v| rect.x < v.left || rect.x >= v.right())
+            {
+                return None;
+            }
             rect.y -= viewport.top;
             let top = rect.y.max(0.);
             let height = rect.bottom().min(viewport.height) - top;
@@ -195,7 +224,7 @@ impl VisibleText {
         }) else {
             return self.caret.map_or(0, |(at, _)| at);
         };
-        let x = x - row.rect.x;
+        let x = x.clamp(row.region.x, row.region.right()) - row.rect.x;
         row.stops
             .iter()
             .min_by(|a, b| (a.x - x).abs().total_cmp(&(b.x - x).abs()))
@@ -211,19 +240,21 @@ impl VisibleText {
         let mut rectangles = Vec::new();
         for row in &self.rows {
             if bytes.is_empty() && (row.range.start..=row.range.end).contains(&bytes.start) {
-                rectangles.push(Rect::new(
-                    row.x(bytes.start, false),
-                    row.rect.y,
-                    1.,
-                    row.rect.height,
-                ));
+                let x = row.x(bytes.start, false);
+                if x < row.region.x || x > row.region.right() {
+                    continue;
+                }
+                rectangles.push(Rect::new(x, row.rect.y, 1., row.rect.height));
                 break;
             }
             if row.range.start >= bytes.end || bytes.start >= row.range.end {
                 continue;
             }
-            let left = row.x(bytes.start, false).max(0.);
-            let right = row.x(bytes.end, true).min(self.width);
+            let left = row.x(bytes.start, false).max(row.region.x).max(0.);
+            let right = row
+                .x(bytes.end, true)
+                .min(row.region.right())
+                .min(self.width);
             if right > left {
                 rectangles.push(Rect::new(left, row.rect.y, right - left, row.rect.height));
             }
@@ -286,6 +317,38 @@ mod tests {
                 _ => assert_eq!(rects[0].y, top),
             }
         }
+    }
+
+    #[test]
+    fn an_overflowing_table_clips_its_bounds_and_hit_tests_the_panned_cells() {
+        let raw = format!(
+            "| A | B |\n|---|---|\n| start {} | 한글 |\n",
+            "long ".repeat(40)
+        );
+        let mut app = crate::App::from_text(
+            crate::TabbedMetrics::new(MockMetrics::monospace(), 4).with_document_layout(),
+            &raw,
+            340.,
+            720.,
+        );
+        let mut options = app.state().index().options();
+        options.horizontal_tables = true;
+        app.state_mut().set_document_options(options);
+        let t = app.state().layout().table_viewport(0).unwrap();
+        let start = raw.find("start").unwrap();
+        let end = raw.find("한글").unwrap();
+        let before = VisibleText::capture(app.state());
+        assert!(before.rectangles(end..end + 6).is_empty());
+        assert_eq!(before.rectangles(start..start + 5).len(), 1);
+        app.state_mut().pan_table(0, t.extent());
+        let view = VisibleText::capture(app.state());
+        assert!(view.rectangles(start..start + 5).is_empty());
+        assert!(view
+            .rectangles(0..raw.len())
+            .iter()
+            .all(|r| r.x >= t.left && r.right() <= t.right() + 0.01));
+        let rect = view.rectangles(end..end + 6)[0];
+        assert_eq!(view.hit(rect.x, rect.y + 2.), end);
     }
 
     #[test]

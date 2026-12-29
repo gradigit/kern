@@ -261,6 +261,65 @@ function Open-Settings {
     }
     throw 'Missing native Settings dialog'
 }
+function Set-HorizontalTables([bool]$enabled) {
+    $settings=Open-Settings
+    [KernUi]::Choose($settings,2201,1)
+    $box=[KernUi]::GetDlgItem($settings,2411)
+    if (![KernUi]::IsWindowVisible($box)) { throw 'Missing table overflow control' }
+    [KernUi]::Send($box,0xf5,0)
+    if ([bool](Read-TestPreferences).horizontal_tables -ne $enabled) { throw 'Table overflow setting was not saved' }
+    [KernUi]::Send($settings,0x111,1)
+}
+function Test-TableScroll([string]$expected) {
+    $editor=[KernUi]::ActiveEditor($window)
+    $bounds=New-Object KernUi+Rect
+    if (![KernUi]::GetWindowRect($editor,[ref]$bounds)) { throw 'Missing editor bounds' }
+    # Preserve the caret in the final cell. It should scroll into view
+    # initially and return to the same position after Shift+wheel.
+    Set-HorizontalTables $true
+    [KernUi]::Send($window,0x100,9)
+    Save-Frame 'table-right'
+    Assert-AccessibleDocument 'table-right' $expected '' ($expected.Replace("`r",'').Length - 2)
+    $point=(($bounds.top+18) -shl 16) -bor (($bounds.left+180) -band 0xffff)
+    [KernUi]::SendAt($editor,0x20e,(-2400 -shl 16),$point)
+    Save-Frame 'table-left'
+    [KernUi]::SendAt($editor,0x20a,((-2400 -shl 16) -bor 4),$point)
+    Save-Frame 'table-shift'
+    $a=[Drawing.Bitmap]::new((Join-Path $artifacts 'table-right.png'))
+    $b=[Drawing.Bitmap]::new((Join-Path $artifacts 'table-left.png'))
+    $c=[Drawing.Bitmap]::new((Join-Path $artifacts 'table-shift.png'))
+    try {
+        # A DirectWrite bitmap target bypasses the GDI clip. Check both
+        # margins on the rendered window, including the scrolled edge.
+        $frame=New-Object KernUi+Rect
+        if (![KernUi]::GetWindowRect($window,[ref]$frame)) { throw 'Missing frame' }
+        $left=$bounds.left-$frame.left
+        $top=$bounds.top-$frame.top
+        $right=$bounds.right-$frame.left
+        $dpi=[KernUi]::GetDpiForWindow($editor)/96.0
+        $bg=$a.GetPixel($left+2,$top+2).ToArgb()
+        for($y=$top+4;$y -lt $top+120*$dpi;$y+=2) {
+            for($i=3;$i -le 30;$i+=3) {
+                if ($a.GetPixel($left+$i,$y).ToArgb() -ne $bg -or
+                    $b.GetPixel($right-[int](19*$dpi)-$i,$y).ToArgb() -ne $bg) {
+                    throw "Text escaped the wide table viewport at $i, $y"
+                }
+            }
+        }
+        $moved=0
+        $restored=0
+        for($y=53;$y -lt 178;$y+=2){
+            for($x=24;$x -lt $a.Width-40;$x+=2){
+                $p=$a.GetPixel($x,$y).ToArgb()
+                if ($p -ne $b.GetPixel($x,$y).ToArgb()) { ++$moved }
+                if ($p -ne $c.GetPixel($x,$y).ToArgb()) { ++$restored }
+            }
+        }
+        if ($moved -lt 100 -or $restored -gt 100) { throw "Horizontal wheel failed ($moved changed, $restored after return)" }
+    } finally { $a.Dispose(); $b.Dispose(); $c.Dispose() }
+    Set-HorizontalTables $false
+    Assert-Document $expected
+}
 function Test-EditorPreferences([IntPtr]$dialog) {
     [KernUi]::Choose($dialog,2309,1)
     $prefs = Read-TestPreferences
@@ -762,6 +821,7 @@ try {
         Invoke-MenuItem 103
         Assert-Document $edited
         Assert-AccessibleDocument 'wrapped-table-edit' $edited '' ($edited.Replace("`r",'').Length - 5)
+        Test-TableScroll $edited
         if (![KernUi]::SetWindowPos($window,[IntPtr]::Zero,0,0,$width,$height,22)) { throw 'Table restore failed' }
         Invoke-MenuItem 207
     }

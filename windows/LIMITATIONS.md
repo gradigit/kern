@@ -9,9 +9,11 @@ source, including syntax hidden in the rendered view. See the
 - **Formatting and blocks.** Headings, quotes, list markers, task boxes,
   rules, tables and fenced code have native presentation. Inline
   formatting shortcuts operate on a single line. Tables with consistent
-  separators wrap within columns. Large tables use equal widths across
-  pages. Irregular rows, more than 64 separators or insufficient space
-  for an indivisible character can fall back to editable Markdown.
+  separators wrap within columns by default. Large wrapped tables use
+  equal widths across pages. With horizontal scrolling enabled, column
+  widths can expand as more rows or images load. Irregular rows can fall
+  back to editable Markdown. In wrap mode this can also happen for more
+  than 64 separators or insufficient space for an indivisible character.
   Top-level grids support keyboard navigation and row insertion. Code colors use a lexical
   pass on recognized fences. A token crossing a page boundary or
   using language-specific syntax may lose its color. Callouts style one quoted paragraph and preserve fold markers

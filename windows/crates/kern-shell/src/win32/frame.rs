@@ -347,6 +347,7 @@ unsafe fn activate(window: HWND, previous: Option<HWND>, changed: bool) {
         with_host(editor, |h| {
             h.buffer = BackBuffer::new();
             h.text_target = None;
+            h.table_target = None;
             h.last_double = None;
             h.surrogate = None;
         });
@@ -871,7 +872,7 @@ unsafe extern "system" fn frame_proc(
         // along direct messages to the frame from desktop automation too.
         WM_CHAR | WM_KEYDOWN | WM_CUT | WM_COPY | WM_PASTE | WM_VSCROLL | WM_ENTERSIZEMOVE
         | WM_EXITSIZEMOVE => SendMessageW(editor, message, wp, lp),
-        WM_MOUSEWHEEL => SendMessageW(editor, message, wp, lp),
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => SendMessageW(editor, message, wp, lp),
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_LBUTTONDBLCLK => {
             let (x, y) = mouse_position(lp);
             if sidebar::mouse(window, message, x as i32, y as i32) {

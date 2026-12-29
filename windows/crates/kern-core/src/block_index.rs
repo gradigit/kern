@@ -225,6 +225,9 @@ pub struct DocumentOptions {
     pub ordered_tasks: bool,
     /// Render checkboxes at the start of ATX headings.
     pub heading_checkboxes: bool,
+    /// Allow a wide table to use its natural column widths. The layout
+    /// supplies a horizontal viewport for that table alone.
+    pub horizontal_tables: bool,
 }
 
 impl Default for DocumentOptions {
@@ -232,6 +235,7 @@ impl Default for DocumentOptions {
         Self {
             ordered_tasks: true,
             heading_checkboxes: true,
+            horizontal_tables: false,
         }
     }
 }

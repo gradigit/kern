@@ -975,9 +975,34 @@ impl Painter for GdiPainter<'_> {
                 }) {
                     continue;
                 }
+                let saved_font = selected;
+                let clip = if let Some((left, right)) = line.clip {
+                    let level = SaveDC(self.dc);
+                    if level != 0 {
+                        IntersectClipRect(
+                            self.dc,
+                            left.round() as i32,
+                            0,
+                            right.round() as i32,
+                            height,
+                        );
+                    }
+                    level
+                } else {
+                    0
+                };
                 let y = line.y.round() as i32;
                 for marker in &line.markers {
                     match marker {
+                        BlockPaint::TableBar { track, thumb } => {
+                            let band = pixel_rect(*track);
+                            FillRect(self.dc, &band, brushes.surface);
+                            let mut grip = pixel_rect(*thumb);
+                            let pad = ((grip.bottom - grip.top) / 4).max(1);
+                            grip.top += pad;
+                            grip.bottom -= pad;
+                            FillRect(self.dc, &grip, brushes.marker);
+                        }
                         BlockPaint::TableRow {
                             rect,
                             dividers,
@@ -1403,6 +1428,10 @@ impl Painter for GdiPainter<'_> {
                         bottom: (caret.y + caret.height).round() as i32,
                     };
                     FillRect(self.dc, &rect, brushes.caret);
+                }
+                if clip != 0 {
+                    RestoreDC(self.dc, clip);
+                    selected = saved_font;
                 }
             }
             if let Some(strip) = &plan.find {

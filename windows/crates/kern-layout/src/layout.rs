@@ -921,12 +921,24 @@ impl AtomCache {
                 baseline,
             });
         }
+        if table
+            .grid
+            .horizontal
+            .as_ref()
+            .is_some_and(|h| h.last && (h.paged || table.grid.width > width))
+        {
+            lines.last_mut()?.height += crate::table::overflow::bar_height(metrics);
+        }
         self.grid.get_or_init(|| std::rc::Rc::new(table.grid));
         Some(lines)
     }
 
     pub(crate) fn grid(&self) -> Option<&crate::table::Grid> {
         self.grid.get().map(AsRef::as_ref)
+    }
+
+    pub(crate) fn grid_mut(&mut self) -> Option<&mut crate::table::Grid> {
+        self.grid.get_mut().and_then(std::rc::Rc::get_mut)
     }
 
     pub(crate) fn table_width(&self) -> Option<f32> {

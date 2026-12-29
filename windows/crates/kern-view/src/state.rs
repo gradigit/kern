@@ -1795,7 +1795,25 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// returns whether the scroll offset changed.
     fn follow_caret(&mut self) -> bool {
         let before = self.scroll;
+        let mut panned = false;
         if let Some(rect) = self.rect_of(self.caret) {
+            if self.index.options().horizontal_tables {
+                if let Some(block) = self.layout().block_at_source(self.caret.offset) {
+                    if let Some(view) = self.layout().table_viewport(block) {
+                        let margin = self.metrics().line_height().min(view.width * 0.2);
+                        let delta = if rect.x < view.left {
+                            rect.x - view.left - margin
+                        } else if rect.x + rect.width > view.right() {
+                            rect.x + rect.width - view.right() + margin
+                        } else {
+                            0.
+                        };
+                        if delta != 0. {
+                            panned = self.pan_table(block, delta);
+                        }
+                    }
+                }
+            }
             if rect.y < self.scroll {
                 self.scroll = rect.y;
             } else if rect.bottom() > self.scroll + self.viewport_height {
@@ -1803,7 +1821,12 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             }
         }
         self.clamp_scroll();
-        self.scroll != before
+        panned || self.scroll != before
+    }
+
+    /// Pan one overflowing table independently from vertical scrolling.
+    pub fn pan_table(&mut self, block: usize, delta: f32) -> bool {
+        self.engine.pan_table(&self.index, block, delta)
     }
 
     // -- motions -----------------------------------------------------------

@@ -961,6 +961,7 @@ pub struct DwriteTextSink<'a> {
     /// tabs with.
     tabs: TabbedMetrics<DirectWriteMetrics>,
     target: &'a mut Option<DwriteTarget>,
+    table_target: &'a mut Option<DwriteTarget>,
     pub(crate) failed: bool,
     width: i32,
     height: i32,
@@ -972,6 +973,7 @@ impl<'a> DwriteTextSink<'a> {
     pub fn new(
         text: &'a DirectWriteMetrics,
         target: &'a mut Option<DwriteTarget>,
+        table_target: &'a mut Option<DwriteTarget>,
         width: i32,
         height: i32,
         tab_width: usize,
@@ -980,6 +982,7 @@ impl<'a> DwriteTextSink<'a> {
             text,
             tabs: TabbedMetrics::new(text.clone(), tab_width),
             target,
+            table_target,
             failed: false,
             width,
             height,
@@ -1007,8 +1010,38 @@ impl LineTextSink for DwriteTextSink<'_> {
         // SAFETY: the HDC is the painter's live device context, cast to the
         // same handle type the DirectWrite interop takes.
         let hdc = HDC(dc);
-        let Some(target) = ensure_target(self.target, self.text, hdc, self.width, self.height)
-        else {
+        // IDWriteBitmapRenderTarget draws directly into its bitmap,
+        // bypassing the GDI clip. For a table row use a bounded band and
+        // blit only the visible pixels. Ordinary text stays on the frame DC.
+        let (left, base, width, buffer) = if let Some((a, b)) = line.clip {
+            let left = (a.round() as i32).max(0);
+            let width = (b.round() as i32).min(self.width) - left;
+            if width <= 0 {
+                return true;
+            }
+            let height = (bottom - top).max(1);
+            let capacity = self
+                .table_target
+                .as_ref()
+                .filter(|t| t.width == width)
+                .map_or(0, |t| t.height)
+                .max(height)
+                .max(64);
+            (
+                left,
+                top,
+                width,
+                ensure_target(self.table_target, self.text, hdc, width, capacity),
+            )
+        } else {
+            (
+                0,
+                0,
+                self.width,
+                ensure_target(self.target, self.text, hdc, self.width, self.height),
+            )
+        };
+        let Some(target) = buffer else {
             return false;
         };
         // SAFETY: the memory DC belongs to the target and the frame DC is
@@ -1021,11 +1054,11 @@ impl LineTextSink for DwriteTextSink<'_> {
                 && BitBlt(
                     memory,
                     0,
-                    top,
-                    self.width,
+                    top - base,
+                    width,
                     height,
                     Some(hdc),
-                    0,
+                    left,
                     top,
                     SRCCOPY,
                 )
@@ -1042,8 +1075,8 @@ impl LineTextSink for DwriteTextSink<'_> {
                         RunPiece::Text(piece) => {
                             let draw = PieceDraw {
                                 piece,
-                                x,
-                                cell_top: line.y,
+                                x: x - left as f32,
+                                cell_top: line.y - base as f32,
                                 line_baseline: line.baseline,
                                 style: run.style,
                                 shape: run.shape,
@@ -1070,8 +1103,8 @@ impl LineTextSink for DwriteTextSink<'_> {
                     for label in &diagram.labels {
                         let draw = PieceDraw {
                             piece: &label.text,
-                            x: label.x,
-                            cell_top: label.y,
+                            x: label.x - left as f32,
+                            cell_top: label.y - base as f32,
                             line_baseline: line.baseline,
                             style: Style::DiagramLabel { edge: label.edge },
                             shape: if label.mono {
@@ -1101,13 +1134,13 @@ impl LineTextSink for DwriteTextSink<'_> {
             drawn
                 && BitBlt(
                     hdc,
-                    0,
+                    left,
                     top,
-                    self.width,
+                    width,
                     height,
                     Some(memory),
                     0,
-                    top,
+                    top - base,
                     SRCCOPY,
                 )
                 .is_ok()

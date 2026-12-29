@@ -92,4 +92,5 @@ pub use replay::{
 pub use stops::{LineSegment, LineStop, LineStops, StopAffinity};
 pub use summary::HeightSummary;
 pub use table::cells::CellLine;
+pub use table::overflow::TableViewport;
 pub use utf16::{clusters_from_utf16, clusters_from_utf16_with, ClusterError, Utf16Cluster};

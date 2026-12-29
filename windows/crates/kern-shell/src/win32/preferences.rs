@@ -27,7 +27,7 @@ thread_local! {
 
 const PAGES: &[(&str, std::ops::RangeInclusive<i32>)] = &[
     ("Appearance", 2300..=2313),
-    ("Editing", 2400..=2410),
+    ("Editing", 2400..=2411),
     ("Attachments", 2500..=2510),
     ("Markdown export", 2600..=2607),
 ];
@@ -53,6 +53,7 @@ const HIT: i32 = 2407;
 const ORDERED: i32 = 2408;
 const HEADINGS: i32 = 2409;
 const AUTOSAVE: i32 = 2410;
+const WIDE_TABLES: i32 = 2411;
 const REMOTE: i32 = 2500;
 const MERMAID: i32 = 2503;
 const CLI: i32 = 2505;
@@ -310,6 +311,7 @@ unsafe fn refresh(dialog: HWND) {
         (NPX, c.official_mermaid.use_npx),
         (ORDERED, c.ordered_tasks),
         (HEADINGS, c.heading_checkboxes),
+        (WIDE_TABLES, c.horizontal_tables),
     ] {
         send(dialog, id, BM_SETCHECK, checked as usize, 0);
     }
@@ -403,6 +405,7 @@ unsafe fn changed(dialog: HWND, id: i32) {
         }
         ORDERED => config.ordered_tasks = checked(),
         HEADINGS => config.heading_checkboxes = checked(),
+        WIDE_TABLES => config.horizontal_tables = checked(),
         AUTOSAVE => config.autosave = checked(),
         REMOTE => config.remote_images = checked(),
         CLI | PUPPETEER => {
@@ -540,8 +543,8 @@ unsafe extern "system" fn dialog_proc(dialog: HWND, msg: u32, wp: WPARAM, lp: LP
                     changed(dialog, id)
                 }
                 CLI | PUPPETEER if code == EN_KILLFOCUS => changed(dialog, id),
-                CHOOSE | IMPORT | SIDEBAR | ORDERED | HEADINGS | AUTOSAVE | REMOTE | RESET
-                | NPX | CLEAR
+                CHOOSE | IMPORT | SIDEBAR | ORDERED | HEADINGS | WIDE_TABLES | AUTOSAVE
+                | REMOTE | RESET | NPX | CLEAR
                     if code == 0 =>
                 {
                     changed(dialog, id)

@@ -138,6 +138,7 @@ pub use export::{ExportStyle, MarkdownExport};
 mod files;
 mod links;
 mod search;
+mod table_scroll;
 use crate::encoding::{
     decode_file_owned, detect_line_ending, encode, encode_buffer, normalize_line_endings,
     DecodedFile, Encoding, FileMeta,
@@ -194,6 +195,15 @@ pub enum Event {
     },
     /// A wheel scroll in pixels; positive scrolls down.
     Wheel(f32),
+    /// Horizontal wheel movement over a table, in client pixels.
+    PanTable {
+        /// Pointer x within the document window.
+        x: f32,
+        /// Pointer y within the document window.
+        y: f32,
+        /// Signed movement, positive toward the right.
+        delta: f32,
+    },
     /// A mouse event in client coordinates.
     Mouse(MouseEvent),
     /// A click on the source offset `offset` with `modifiers`.
@@ -341,6 +351,7 @@ impl Event {
             Event::DpiChanged(_) => "dpi_changed",
             Event::Resize { .. } => "resize",
             Event::Wheel(_) => "wheel",
+            Event::PanTable { .. } => "pan_table",
             Event::Mouse(_) => "mouse",
             Event::LinkClick { .. } => "link_click",
             Event::Clipboard(_) => "clipboard",
@@ -816,6 +827,7 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
     latin1_fits: Cell<Option<(u64, bool)>>,
     /// The selection anchor a drag extends from; set by a mouse press.
     drag_anchor: Option<kern_view::Caret>,
+    table_drag: Option<table_scroll::Drag>,
     /// The scrollbar metrics last reported to the host, so an effect carries
     /// only changes.
     reported_scroll: Option<ScrollMetrics>,
@@ -1110,6 +1122,7 @@ impl<M: TextMetrics + Clone> App<M> {
             status_message: None,
             latin1_fits: Cell::new(None),
             drag_anchor: None,
+            table_drag: None,
             reported_scroll,
             find: None,
             last_query: String::new(),
@@ -1924,6 +1937,7 @@ impl<M: TextMetrics + Clone> App<M> {
                 | Event::ImagesReady
                 | Event::FindReady
                 | Event::Wheel(_)
+                | Event::PanTable { .. }
                 | Event::ScrollBar(_)
                 | Event::Resize { .. }
                 | Event::DpiChanged(_)
@@ -2051,6 +2065,7 @@ impl<M: TextMetrics + Clone> App<M> {
                     effects.push(Effect::Repaint);
                 }
             }
+            Event::PanTable { x, y, delta } => self.pan_at(x, y, delta, &mut effects),
             Event::Wheel(delta) => {
                 let outcome = self.state.apply(Command::Scroll(delta));
                 self.note_outcome(outcome, &mut effects);
@@ -2442,7 +2457,8 @@ impl<M: TextMetrics + Clone> App<M> {
                 self.state.refresh_widgets(crate::image::is_web_widget);
             }
         }
-        let search_changed = config.document_options() != self.config.document_options()
+        let search_changed = config.ordered_tasks != self.config.ordered_tasks
+            || config.heading_checkboxes != self.config.heading_checkboxes
             || config.source_mode != self.config.source_mode;
         self.state.set_document_options(config.document_options());
         if config.source_mode != self.config.source_mode {
@@ -2815,6 +2831,9 @@ impl<M: TextMetrics + Clone> App<M> {
     /// anchor), a drag extends from the press, a double click selects a word
     /// and a triple click a line.
     fn handle_mouse(&mut self, mouse: MouseEvent, effects: &mut Vec<Effect>) {
+        if self.table_mouse(mouse, effects) {
+            return;
+        }
         // Bottom chrome owns its bands, top to bottom: the find strip (when
         // open) and the status row. A click there never reaches the document -
         // hit testing clamps any y to the nearest line, so without this guard a
@@ -3047,7 +3066,12 @@ impl<M: TextMetrics + Clone> App<M> {
         if point.y < line.y || point.y >= line.y + line.height {
             return None;
         }
-        if point.x < line.x || point.x > line.x + line.width {
+        if point.x < line.x
+            || point.x > line.x + line.width
+            || layout
+                .table_viewport(line.block)
+                .is_some_and(|v| point.x < v.left || point.x >= v.right())
+        {
             return None;
         }
         if let Some(mut cells) = layout.cell_lines(line_index) {
@@ -5111,7 +5135,8 @@ impl<M: TextMetrics + Clone> App<M> {
         // Anchoring bars to the hidden '>' alone loses wrapped continuations.
         let path = block.container_path();
         if callout.is_none() && !path.is_empty() {
-            let step = (line.x - self.state.inset()).max(0.0) / path.len() as f32;
+            let left = layout.table_viewport(line.block).map_or(line.x, |t| t.left);
+            let step = (left - self.state.inset()).max(0.0) / path.len() as f32;
             for (depth, level) in path.iter().enumerate() {
                 if level.kind != kern_core::ContainerKind::BlockQuote || step < 1.0 {
                     continue;
@@ -5297,7 +5322,18 @@ impl<M: TextMetrics + Clone> App<M> {
             let y = self.state.line_y(row.y) - top;
             let caret = caret.filter(|c| c.y < y + row.height && c.bottom() > y);
             let piece = composition.as_ref().filter(|p| p.line == index);
-            let markers = self.block_markers(&row, y);
+            let mut markers = self.block_markers(&row, y);
+            let table = layout.table_viewport(row.block);
+            let clip = table.map(|t| (t.left, t.right()));
+            if let Some(t) = table.and_then(|_| layout.table_bar(index)) {
+                let (track, thumb) = t.scrollbar(y + row.height);
+                for marker in &mut markers {
+                    if let BlockPaint::TableRow { rect, .. } = marker {
+                        rect.height = (rect.height - t.bar_height).max(0.);
+                    }
+                }
+                markers.push(BlockPaint::TableBar { track, thumb });
+            }
             let mut draw = |line: &kern_layout::LineBox,
                             stops: Option<&LineStops>,
                             mut markers: Vec<BlockPaint>,
@@ -5319,7 +5355,14 @@ impl<M: TextMetrics + Clone> App<M> {
                         });
                         next_selection += 1;
                     }
-                    if y >= viewport.height || y + line.height <= 0. {
+                    if y >= viewport.height
+                        || y + line.height <= 0.
+                        || clip.is_some_and(|(left, right)| {
+                            (line.x + line.width < left || line.x > right)
+                                && caret.is_none()
+                                && !composing
+                        })
+                    {
                         return;
                     }
                 }
@@ -5337,6 +5380,7 @@ impl<M: TextMetrics + Clone> App<M> {
                     markers.push(BlockPaint::Equation(rect));
                 }
                 lines.push(LinePaint {
+                    clip,
                     line: index,
                     markers,
                     x: line.x,
@@ -5366,6 +5410,7 @@ impl<M: TextMetrics + Clone> App<M> {
                 } in formulas.rows
                 {
                     lines.push(LinePaint {
+                        clip,
                         line: index,
                         markers: Vec::new(),
                         x: run.x,
@@ -5430,6 +5475,7 @@ impl<M: TextMetrics + Clone> App<M> {
                 lines.insert(
                     at,
                     LinePaint {
+                        clip: None,
                         line: layout.line_count(),
                         markers: Vec::new(),
                         x: inset,
@@ -6067,6 +6113,7 @@ fn modal_captures(event: &Event) -> bool {
             | Event::LinkClick { .. }
             | Event::LinkEdited(_, _)
             | Event::Wheel(_)
+            | Event::PanTable { .. }
             | Event::ScrollBar(_)
             | Event::Copy
             | Event::Cut

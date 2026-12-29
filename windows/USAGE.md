@@ -186,6 +186,13 @@ next and previous cells. Home and End follow the current wrapped line.
 Enter adds a row below the current one. Tab in the final cell adds a row at
 the end. Switch to source view to edit column delimiters directly.
 
+For wide tables, open **Settings** and choose **Editing**. Turn on **Scroll
+wide tables horizontally** to keep the columns at their natural width.
+Point at a table and use a horizontal wheel, a sideways touchpad gesture,
+or hold Shift while scrolling vertically. You can also drag the bar under
+the table. Each table scrolls independently. Moving the caret to another
+cell brings it into view. Turn the setting off to wrap cells again.
+
 Add a language name to a fenced block for syntax colors. Supported tags
 include Rust, Swift, Python, JavaScript, TypeScript, C++, SQL, JSON, YAML,
 HTML and PowerShell. Use **Copy** in a top-level block's header to copy only its body.
@@ -269,8 +276,8 @@ Under **Appearance**, choose an installed font or set a centered column.
 The slider adjusts its maximum width from 560 to 1,400 logical pixels.
 Kern remembers your preferred width when you switch to full width.
 
-**Editing** includes the Markdown view, tab stops, task controls and
-autosave. The view setting applies to open documents and future sessions.
+**Editing** includes the Markdown view, tab stops, task controls, table overflow
+and autosave. The view setting applies to open documents and future sessions.
 Changes apply immediately. Click **Done** or press Escape to close.
 **Restore defaults** resets preferences and keeps the recent file list.
 

@@ -239,6 +239,8 @@ pub struct Config {
     pub ordered_tasks: bool,
     /// Treat a checkbox prefix inside a heading as a toggle.
     pub heading_checkboxes: bool,
+    /// Keep wide table columns at natural width and scroll the table horizontally.
+    pub horizontal_tables: bool,
     /// Recently opened or saved files, most recent first (quick open's list).
     ///
     /// Stored as display strings (a path that is not valid Unicode is stored
@@ -283,6 +285,7 @@ impl Config {
         kern_core::DocumentOptions {
             ordered_tasks: self.ordered_tasks,
             heading_checkboxes: self.heading_checkboxes,
+            horizontal_tables: self.horizontal_tables,
         }
     }
 }
@@ -313,6 +316,7 @@ impl Default for Config {
             checkbox_hit_target: CheckboxHitTarget::default(),
             ordered_tasks: true,
             heading_checkboxes: true,
+            horizontal_tables: false,
             recent_files: Vec::new(),
         }
     }
@@ -579,6 +583,7 @@ impl Config {
         field!("checkbox_hit_target", config.checkbox_hit_target);
         field!("ordered_tasks", config.ordered_tasks);
         field!("heading_checkboxes", config.heading_checkboxes);
+        field!("horizontal_tables", config.horizontal_tables);
         field!("recent_files", config.recent_files);
         config
     }

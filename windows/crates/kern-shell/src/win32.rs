@@ -67,9 +67,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_CREATE, WM_CUT, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
     WM_GETOBJECT, WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_PASTE, WM_QUERYENDSESSION,
-    WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WM_VSCROLL, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW, WS_VSCROLL,
+    WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_PASTE,
+    WM_QUERYENDSESSION, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_TIMER, WM_VSCROLL,
+    WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VSCROLL,
 };
 
 use crate::app::{
@@ -118,6 +118,8 @@ struct Host {
     /// DirectWrite's paint target for the buffer, kept across paints and
     /// recreated only on resize (or dropped when the backend falls back).
     text_target: Option<crate::dwrite_com::DwriteTarget>,
+    /// A small reusable band for runs clipped to a horizontal table viewport.
+    table_target: Option<crate::dwrite_com::DwriteTarget>,
     /// The IME message state: which character messages are IME echoes.
     ime: ImeState,
     /// High surrogate of an astral character split across two `WM_CHAR`s.
@@ -556,8 +558,40 @@ unsafe extern "system" fn wndproc(
             change_dpi(hwnd, dpi);
             0
         }
-        WM_MOUSEWHEEL => {
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
             let delta = (wparam >> 16) as i16;
+            const MK_SHIFT: usize = 4;
+            if message == WM_MOUSEHWHEEL || wparam & (MK_SHIFT | 8) == MK_SHIFT {
+                let (x, y) = mouse_position(lparam);
+                let mut pt = POINT {
+                    x: x as i32,
+                    y: y as i32,
+                };
+                if ScreenToClient(hwnd, &mut pt) != 0 {
+                    let (x, y) = (pt.x as f32, pt.y as f32);
+                    if let Some(height) = with_host(hwnd, |host| {
+                        host.app
+                            .over_wide_table(x, y)
+                            .then(|| host.app.state().metrics().line_height())
+                    })
+                    .flatten()
+                    {
+                        let sign = if message == WM_MOUSEHWHEEL { 1. } else { -1. };
+                        dispatch(
+                            hwnd,
+                            Event::PanTable {
+                                x,
+                                y,
+                                delta: sign * f32::from(delta) / WHEEL_DELTA as f32 * 3. * height,
+                            },
+                        );
+                        return 0;
+                    }
+                }
+                if message == WM_MOUSEHWHEEL {
+                    return 0;
+                }
+            }
             const MK_CONTROL: usize = 8;
             if wparam & MK_CONTROL != 0 && !modal_open(hwnd) {
                 typography::wheel(hwnd, delta);
@@ -985,6 +1019,7 @@ unsafe fn paint_frame(hwnd: HWND, dc: HDC, host: &mut Host) {
                 let mut sink = crate::dwrite_com::DwriteTextSink::new(
                     dwrite,
                     &mut host.text_target,
+                    &mut host.table_target,
                     width,
                     height,
                     tab_width,
@@ -1116,6 +1151,7 @@ unsafe fn attach_host(hwnd: HWND, loaded: crate::config::LoadedConfig) -> bool {
         brushes,
         buffer: BackBuffer::new(),
         text_target: None,
+        table_target: None,
         ime: ImeState::default(),
         surrogate: None,
         in_size_move: false,

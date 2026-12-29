@@ -18,7 +18,7 @@ fn use_window(index: &BlockIndex) -> bool {
 /// offscreen geometry is estimated until visited. Measuring an evicted
 /// block again preserves the prefix sums learned on its last visit.
 pub struct EditorLayout<M: TextMetrics> {
-    engine: LayoutEngine<M>,
+    pub(super) engine: LayoutEngine<M>,
     window: Option<Box<Window>>,
 }
 
@@ -305,8 +305,21 @@ impl<M: TextMetrics> EditorLayout<M> {
             engine.line_counts.set(at, slot.lines.len());
         };
         if let Some(window) = &mut self.window {
+            let mut grids = HashMap::new();
             for (&at, slot) in &mut window.slots {
+                let generation = slot.generation;
                 measure(at, slot);
+                if generation != slot.generation {
+                    if let Some(key) = slot.atoms.grid().and_then(|g| g.paged_key()) {
+                        grids.insert(key, at);
+                    }
+                }
+            }
+            for &at in grids.values() {
+                if let Some(mut slot) = window.slots.remove(&at) {
+                    window.align_paged_table(&mut slot, true);
+                    window.slots.insert(at, slot);
+                }
             }
         } else {
             for (at, slot) in engine.slots.iter_mut().enumerate() {
@@ -394,6 +407,40 @@ fn block_at(index: &BlockIndex, source: usize) -> usize {
 }
 
 impl Window {
+    /// Preserve a common column layout even when an attachment finishes
+    /// loading after one or more pages were measured.
+    fn align_paged_table(&mut self, slot: &mut BlockSlot, refresh: bool) {
+        let Some(grid) = slot.atoms.grid_mut() else {
+            return;
+        };
+        let Some(key) = grid.paged_key() else {
+            return;
+        };
+        let mut publish = refresh;
+        for other in self
+            .slots
+            .values()
+            .filter_map(|s| s.atoms.grid())
+            .filter(|g| g.paged_key() == Some(key))
+        {
+            grid.widen_to(other);
+            if !refresh {
+                // Existing peers already share the same column widths.
+                publish = grid.width > other.width + 0.001;
+                break;
+            }
+        }
+        if publish {
+            for other in self
+                .slots
+                .values_mut()
+                .filter_map(|s| s.atoms.grid_mut())
+                .filter(|g| g.paged_key() == Some(key))
+            {
+                other.widen_to(grid);
+            }
+        }
+    }
     fn load<M: TextMetrics>(
         &mut self,
         engine: &mut LayoutEngine<M>,
@@ -406,7 +453,7 @@ impl Window {
         let source = index
             .block_byte_range(at)
             .expect("index and layout in sync");
-        let slot = build_slot(
+        let mut slot = build_slot(
             &mut engine.inline_cache,
             index,
             at,
@@ -422,6 +469,7 @@ impl Window {
             &mut SyncStats::default(),
             &mut self.scratch,
         );
+        self.align_paged_table(&mut slot, false);
         engine.heights.update(at, slot.height);
         engine.line_counts.set(at, slot.lines.len());
         engine.display_counts.set(at, slot.map.display_len());

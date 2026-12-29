@@ -354,6 +354,13 @@ pub enum BlockPaint {
         /// The Markdown alignment row leaves a small gap under the header.
         divider: bool,
     },
+    /// Local horizontal scroll bar beneath a wide table.
+    TableBar {
+        /// Full clickable band.
+        track: Rect,
+        /// Draggable portion.
+        thumb: Rect,
+    },
     /// One visual slice of a quote, including wrapped continuations.
     Quote {
         /// Vertical rule along the left margin, one per quote depth.
@@ -368,6 +375,8 @@ pub enum BlockPaint {
 /// One visible line of the plan.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LinePaint {
+    /// Horizontal clipping edges in client pixels for a scrolled table.
+    pub clip: Option<(f32, f32)>,
     /// Flat layout line index.
     pub line: usize,
     /// Visible replacements for hidden block markers.

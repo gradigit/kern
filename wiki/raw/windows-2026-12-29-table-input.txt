@@ -1,0 +1,13 @@
+Kern on Windows, 2026-12-29 (KST)
+Primary references read for independent wide table input.
+
+Microsoft WM_MOUSEHWHEEL
+https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-mousehwheel
+The signed high word is positive toward the right. A wheel detent is 120 units. Use the signed screen coordinates in lParam, including on monitors left of the primary. The application handles fractional movement directly and consumes this message in the document window.
+
+Microsoft WM_MOUSEWHEEL
+https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-mousewheel
+Positive vertical values indicate rolling away from the user. Kern maps a negative vertical detent with MK_SHIFT to rightward movement only over an overflowing table. This Shift gesture is a Kern choice. Ctrl continues to control zoom.
+
+Native Windows verification
+The 580-pixel window in scripts/test-ui-windows.ps1 -CheckRich uses a horizontal wheel message followed by a Shift+vertical message. In the first DirectWrite test a clipped GDI grid still let glyphs paint into both margins. The revised renderer stages clipped cell text in a reusable bitmap band. The script samples both margins and checks the first and final views match on return. Both DirectWrite and GDI passed on Windows 11 build 22631 at 96 DPI.

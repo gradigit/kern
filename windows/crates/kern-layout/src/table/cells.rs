@@ -119,6 +119,10 @@ impl Grid {
     pub(crate) fn heap_bytes(&self) -> usize {
         std::mem::size_of_val(self)
             + std::mem::size_of_val(&*self.dividers)
+            + self
+                .horizontal
+                .as_ref()
+                .map_or(0, |h| h.align.capacity() * std::mem::size_of::<f32>())
             + self.wrapped.capacity() * std::mem::size_of::<Vec<CellLine>>()
             + self
                 .wrapped
@@ -222,6 +226,7 @@ pub(super) fn wrapped(
     let super::ColumnSpec {
         first,
         paged,
+        horizontal,
         depth,
         left,
         align,
@@ -260,7 +265,9 @@ pub(super) fn wrapped(
     let pad = (em * 0.25)
         .min(width / (align.len() as f32 * 12.0))
         .max(1.0);
-    let columns = if paged {
+    let columns = if horizontal.is_some() {
+        full
+    } else if paged {
         // Widths must be independent of which subset of rows is resident.
         let stride = width / align.len() as f32 - 2. * pad;
         if !stride.is_finite() || minimum.iter().any(|&w| w > stride) {
@@ -361,7 +368,12 @@ pub(super) fn wrapped(
     }
     Some(Table {
         grid: Grid {
-            width: right.min(width),
+            width: if horizontal.is_some() {
+                right
+            } else {
+                right.min(width)
+            },
+            horizontal,
             dividers: dividers.into(),
             wrapped,
         },

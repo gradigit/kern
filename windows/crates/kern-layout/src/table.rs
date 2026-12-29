@@ -1,7 +1,9 @@
 //! Shape each row once. Tables with room use separator advances to align
 //! cells. Constrained tables wrap the same clusters inside each column.
 pub(crate) mod cells;
+pub(crate) mod overflow;
 use kern_core::{DisplayKind, DisplayMap, StyleSet};
+use overflow::Horizontal;
 
 use crate::layout::{display_line_atoms, Atom, AtomKind};
 use crate::{ShapeStyle, TextMetrics};
@@ -20,6 +22,7 @@ pub(crate) struct Grid {
     pub width: f32,
     pub dividers: std::rc::Rc<[f32]>,
     wrapped: Vec<Vec<cells::CellLine>>,
+    pub(crate) horizontal: Option<Horizontal>,
 }
 
 pub(crate) struct Table {
@@ -30,6 +33,7 @@ pub(crate) struct Table {
 struct ColumnSpec<'a> {
     first: bool,
     paged: bool,
+    horizontal: Option<Horizontal>,
     depth: usize,
     left: usize,
     align: &'a [f32],
@@ -88,7 +92,7 @@ pub(crate) fn aligned_rows<M: TextMetrics>(
             }
             let column = pipes.len();
             if column == widths.len() {
-                if !rows.is_empty() || column >= 64 {
+                if !rows.is_empty() || (column >= 64 && !index.options().horizontal_tables) {
                     return None;
                 }
                 widths.push(0.0);
@@ -176,6 +180,12 @@ pub(crate) fn aligned_rows<M: TextMetrics>(
             ColumnSpec {
                 first,
                 paged,
+                horizontal: index.options().horizontal_tables.then(|| Horizontal {
+                    key: index.blocks()[index.logical_blocks(position).start].id,
+                    last: block.ends_block(),
+                    paged,
+                    align: if paged { align.clone() } else { Vec::new() },
+                }),
                 depth,
                 left,
                 align: &align,
@@ -222,6 +232,7 @@ pub(crate) fn aligned_rows<M: TextMetrics>(
             width: widest,
             dividers: dividers.into(),
             wrapped: Vec::new(),
+            horizontal: None,
         },
         rows,
     })

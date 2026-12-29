@@ -490,3 +490,29 @@ fn web_loading_defaults_off_and_never_turns_a_path_into_a_request() {
     let _ = app.paint_plan();
     assert_eq!(store.stats().misses, 0);
 }
+
+#[test]
+fn a_late_image_expands_the_same_column_on_other_resident_table_pages() {
+    let dir = image_dir("paged-table-async");
+    write_image(&dir, "wide.png", 480, 240, [77; 4]);
+    let source = format!(
+        "| Photo | Title |\n| --- | --- |\n| ![item](wide.png) | A photo |\n{}",
+        "| short | More |\n".repeat(2400)
+    );
+    let (mut app, _, notices) = background_app(&dir, &source);
+    let mut config = app.config().clone();
+    config.horizontal_tables = true;
+    app.handle(Event::SettingsChanged(config));
+    app.state_mut().set_viewport_height(3000.);
+    let _ = app.paint_plan();
+    let old = app.state().layout().table_dividers(1).unwrap()[0];
+    ready(&mut app, &notices);
+    let layout = app.state().layout();
+    let photo = layout.table_dividers(0).unwrap();
+    let more = layout.table_dividers(1).unwrap();
+    assert!(photo[0] > old + 100.);
+    assert_eq!(photo, more);
+    assert_eq!(layout.table_width(0), layout.table_width(1));
+    assert_eq!(app.text(), source);
+    assert!(!app.is_dirty());
+}

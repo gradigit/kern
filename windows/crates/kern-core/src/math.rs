@@ -1233,7 +1233,7 @@ mod tests {
         for formula in formulas {
             let once = normalize_latex(formula);
             let twice = normalize_latex(&once);
-            visit_latex(&formula, &once, |_, _| {});
+            visit_latex(formula, &once, |_, _| {});
             assert_eq!(once, twice, "{formula:?}");
         }
     }
