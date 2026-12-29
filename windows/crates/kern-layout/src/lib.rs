@@ -48,6 +48,7 @@
 
 #![forbid(unsafe_code)]
 
+mod bidi;
 mod engine;
 mod fallback;
 mod geometry;

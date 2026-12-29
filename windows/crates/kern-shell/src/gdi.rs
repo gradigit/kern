@@ -25,13 +25,14 @@ use kern_view::{CachingMetrics, TextMetrics};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject,
-    ExcludeClipRect, FillRect, GetDC, GetStockObject, GetTextExtentExPointW, GetTextExtentPoint32W,
-    GetTextMetricsW, IntersectClipRect, LineTo, MoveToEx, Polygon, Rectangle, ReleaseDC, RestoreDC,
-    RoundRect, SaveDC, SelectObject, SetBkMode, SetBrushOrgEx, SetDCBrushColor, SetDCPenColor,
-    SetStretchBltMode, SetTextColor, StretchDIBits, TextOutW, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    CLEARTYPE_QUALITY, DC_BRUSH, DC_PEN, DEFAULT_CHARSET, DIB_RGB_COLORS, FF_MODERN, FF_ROMAN,
-    FF_SWISS, FW_BOLD, FW_NORMAL, HALFTONE, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, PS_DOT, PS_SOLID,
-    SRCCOPY, TEXTMETRICW, TMPF_FIXED_PITCH, TRANSPARENT,
+    ExcludeClipRect, ExtTextOutW, FillRect, GetDC, GetStockObject, GetTextExtentExPointW,
+    GetTextExtentPoint32W, GetTextMetricsW, IntersectClipRect, LineTo, MoveToEx, Polygon,
+    Rectangle, ReleaseDC, RestoreDC, RoundRect, SaveDC, SelectObject, SetBkMode, SetBrushOrgEx,
+    SetDCBrushColor, SetDCPenColor, SetStretchBltMode, SetTextColor, StretchDIBits, TextOutW,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, DC_BRUSH, DC_PEN, DEFAULT_CHARSET,
+    DIB_RGB_COLORS, ETO_RTLREADING, FF_MODERN, FF_ROMAN, FF_SWISS, FW_BOLD, FW_NORMAL, HALFTONE,
+    HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, PS_DOT, PS_SOLID, SRCCOPY, TEXTMETRICW, TMPF_FIXED_PITCH,
+    TRANSPARENT,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 
@@ -1353,13 +1354,26 @@ impl Painter for GdiPainter<'_> {
                         )
                         .round() as i32;
                         let units: Vec<u16> = run.text.encode_utf16().collect();
-                        TextOutW(
-                            self.dc,
-                            run.x.round() as i32,
-                            draw_y,
-                            units.as_ptr(),
-                            units.len() as i32,
-                        );
+                        if run.shape.rtl {
+                            ExtTextOutW(
+                                self.dc,
+                                run.x.round() as i32,
+                                draw_y,
+                                ETO_RTLREADING,
+                                std::ptr::null(),
+                                units.as_ptr(),
+                                units.len() as u32,
+                                std::ptr::null(),
+                            );
+                        } else {
+                            TextOutW(
+                                self.dc,
+                                run.x.round() as i32,
+                                draw_y,
+                                units.as_ptr(),
+                                units.len() as i32,
+                            );
+                        }
                     }
                     // Diagram labels carry their own top edge (a diagram has
                     // many text lines inside one tall widget line).

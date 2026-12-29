@@ -300,6 +300,12 @@ pub(super) fn wrapped(
                         map.lines()[row].content_display.end,
                     ));
                 let content = &mut atoms[span];
+                if content
+                    .first()
+                    .is_some_and(|a| a.bidi.flow != crate::bidi::Flow::Plain)
+                {
+                    crate::bidi::resolve(content, map.source(), map.block().start);
+                }
                 for atom in content.iter_mut() {
                     if atom.kind == AtomKind::Math {
                         let entry = &map.entries()[map.entry_at_source(atom.source.start)?];

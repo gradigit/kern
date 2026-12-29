@@ -3262,14 +3262,16 @@ impl<M: TextMetrics + Clone> App<M> {
         let Some(offset) = layout.offset_at_point_with(point, Affinity::Before) else {
             return self.state.caret();
         };
-        if let Some(row) = layout
-            .line_at_y(point.y)
-            .filter(|&row| layout.cell_at(row, offset, Affinity::Before).is_some())
+        let row = layout.line_at_y(point.y);
+        if let Some(caret) = row.and_then(|r| self.state.directional_hit(r, offset, point)) {
+            return caret;
+        }
+        if let Some(row) =
+            row.filter(|&row| layout.cell_at(row, offset, Affinity::Before).is_some())
         {
             return self.state.caret_in_cell(row, offset, point.y);
         }
-        let at_line_start = layout
-            .line_at_y(point.y)
+        let at_line_start = row
             .and_then(|index| layout.line(index))
             // After selects the lower side of a soft wrap. On a collapsed
             // block marker it instead jumps over the whole hidden line
@@ -5774,6 +5776,16 @@ impl<M: TextMetrics + Clone> App<M> {
             // cluster). End: After - a match ending inside a shaped
             // cluster covers it whole, exactly like the caret cannot sit
             // inside one.
+            if stops.is_bidirectional() {
+                for x in stops.display_spans(start..end) {
+                    hits.push(HitSpan {
+                        x: line.x + x.start,
+                        width: x.end - x.start,
+                        active: active == Some(index),
+                    });
+                }
+                continue;
+            }
             let x0 = stops.x_at(start);
             let x1 = stops.x_at_with(end, Affinity::After);
             if x1 > x0 {
@@ -6319,8 +6331,8 @@ fn line_runs<M: TextMetrics + Clone>(
     let mut runs: Vec<TextRun> = Vec::new();
     let mut painted: Vec<ImagePaint> = Vec::new();
     let mut diagrams: Vec<DiagramPaint> = Vec::new();
-    let mut segments = stops.segment_iter().peekable();
-    while let Some(segment) = segments.next() {
+    let mut remaining = stops.stops();
+    while let Some(segment) = LineStops::take_segment(&mut remaining) {
         // The line owns its break in `display` but not in `content_display`:
         // the break segment has zero advance and is not drawn.
         if segment.display.start >= line.content_display.end {
@@ -6362,7 +6374,10 @@ fn line_runs<M: TextMetrics + Clone>(
                     } else {
                         Style::from_set(*styles)
                     },
-                    base.union(ShapeStyle::from_set(*styles)),
+                    ShapeStyle {
+                        rtl: segment.rtl,
+                        ..base.union(ShapeStyle::from_set(*styles))
+                    },
                 );
                 // One contiguous entry uses one style. Preserve the order
                 // of floating-point additions and the same join tolerance,
@@ -6370,18 +6385,30 @@ fn line_runs<M: TextMetrics + Clone>(
                 let mut end = segment.source.end;
                 if !code && !marker {
                     let limit = block_start + entry.source.end;
-                    while end < limit {
-                        let Some(next) = segments.next_if(|next| {
-                            next.source.start == end
-                                && next.source.end <= limit
-                                && next.display.start < line.content_display.end
-                                && next.display.end > line.content_display.start
-                                && (run.x + run.width - (start_x + next.x)).abs() < 0.05
-                        }) else {
+                    // All stops within this entry share a style. Walk
+                    // adjacent pen positions directly. A duplicate display
+                    // offset is hidden Markdown or a direction boundary.
+                    while let [a, b, ..] = remaining {
+                        if b.source > limit
+                            || a.display == b.display
+                            || a.display >= line.content_display.end
+                        {
                             break;
-                        };
-                        run.width += next.advance;
-                        end = next.source.end;
+                        }
+                        if segment.rtl {
+                            if b.x >= a.x || (run.x - (start_x + b.x + (a.x - b.x))).abs() >= 0.05 {
+                                break;
+                            }
+                            run.x = start_x + b.x;
+                            run.width += a.x - b.x;
+                        } else {
+                            if b.x < a.x || (run.x + run.width - (start_x + a.x)).abs() >= 0.05 {
+                                break;
+                            }
+                            run.width += b.x - a.x;
+                        }
+                        end = b.source;
+                        remaining = &remaining[1..];
                     }
                 }
                 run.text.push_str(&source[local..end - block_start]);
@@ -6718,7 +6745,13 @@ fn start_text(
     shape: ShapeStyle,
 ) -> &mut TextRun {
     let join = runs.last().is_some_and(|last| {
-        last.style == style && last.shape == shape && (last.x + last.width - x).abs() < 0.05
+        last.style == style
+            && last.shape == shape
+            && if shape.rtl {
+                (last.x - (x + advance)).abs() < 0.05
+            } else {
+                (last.x + last.width - x).abs() < 0.05
+            }
     });
     if !join {
         runs.push(TextRun {
@@ -6730,6 +6763,9 @@ fn start_text(
         });
     }
     let run = runs.last_mut().expect("new or continuing text run");
+    if shape.rtl {
+        run.x = x;
+    }
     run.width += advance;
     run
 }

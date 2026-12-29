@@ -3,7 +3,7 @@
 //! its tree directly. The native provider writes results into COM storage.
 
 use kern_core::TextBuffer;
-use kern_view::{EditorState, LineStop, Rect, TextMetrics};
+use kern_view::{EditorState, LineStop, LineStops, Rect, TextMetrics};
 use std::ops::Range;
 
 use super::TextSpan;
@@ -62,14 +62,15 @@ struct Row {
     rect: Rect,
     region: Rect,
     stops: Vec<LineStop>,
+    directional: bool,
 }
 
 impl Row {
     fn x(&self, byte: usize, end: bool) -> f32 {
-        if byte <= self.range.start {
+        if !self.directional && byte <= self.range.start {
             return self.rect.x;
         }
-        if byte >= self.range.end {
+        if !self.directional && byte >= self.range.end {
             return self.rect.right();
         }
         let next = self.stops.partition_point(|stop| stop.source < byte);
@@ -127,7 +128,8 @@ impl VisibleText {
                     }
                     // Keep one stop on each side of the viewport for
                     // pointer affinity at a partially visible cluster.
-                    let stops = if view.is_some() {
+                    let directional = cell.stops.is_bidirectional();
+                    let stops = if view.is_some() && !directional {
                         let stops = cell.stops.stops();
                         let a = stops
                             .partition_point(|s| s.x + cell.line.x < lo)
@@ -147,6 +149,7 @@ impl VisibleText {
                             end - start.max(top),
                         ),
                         region: Rect::new(lo, top, hi - lo, bottom - top),
+                        directional,
                         stops,
                     });
                 }
@@ -160,6 +163,7 @@ impl VisibleText {
                     range: line.source,
                     rect,
                     region: rect,
+                    directional: stops.is_bidirectional(),
                     stops: stops.into_stops(),
                 });
             }
@@ -216,6 +220,11 @@ impl VisibleText {
             return self.caret.map_or(0, |(at, _)| at);
         };
         let x = x.clamp(row.region.x, row.region.right()) - row.rect.x;
+        if row.directional {
+            if let Some(hit) = LineStops::hit_cluster(&row.stops, x) {
+                return hit.source;
+            }
+        }
         row.stops
             .iter()
             .min_by(|a, b| (a.x - x).abs().total_cmp(&(b.x - x).abs()))
@@ -239,6 +248,18 @@ impl VisibleText {
                 break;
             }
             if row.range.start >= bytes.end || bytes.start >= row.range.end {
+                continue;
+            }
+            if row.directional {
+                for span in LineStops::source_spans(&row.stops, bytes.clone()) {
+                    let left = (row.rect.x + span.start).max(row.region.x).max(0.);
+                    let right = (row.rect.x + span.end)
+                        .min(row.region.right())
+                        .min(self.width);
+                    if right > left {
+                        rectangles.push(Rect::new(left, row.rect.y, right - left, row.rect.height));
+                    }
+                }
                 continue;
             }
             let left = row.x(bytes.start, false).max(row.region.x).max(0.);
@@ -287,6 +308,29 @@ mod tests {
             std::mem::size_of::<TextBuffer>()
         );
         assert!(text.buffer.eq_str(raw));
+    }
+
+    #[test]
+    fn mixed_direction_ranges_keep_physical_edges_and_logical_offsets() {
+        let app = crate::App::from_text(
+            crate::TabbedMetrics::new(MockMetrics::monospace(), 4).with_document_layout(),
+            "ab אב cd\n\nالعربية 2026",
+            400.,
+            480.,
+        );
+        let view = VisibleText::capture(app.state());
+        let rects = view.rectangles(1..5);
+        assert_eq!(rects.len(), 2);
+        assert_eq!(rects[0].width, 16.);
+        assert_eq!(rects[1].width, 8.);
+        assert_eq!(view.hit(rects[1].right() - 1., rects[1].y + 1.), 3);
+        assert_eq!(view.hit(rects[1].x + 1., rects[1].y + 1.), 5);
+        let raw = app.text();
+        let start = raw.find('ا').unwrap();
+        let rect = view.rectangles(start..start + 2)[0];
+        assert_eq!(view.hit(rect.right() - 1., rect.y + 1.), start);
+        assert_eq!(view.hit(rect.x + 1., rect.y + 1.), start + 2);
+        assert_eq!(view.rectangles(0..raw.len()).len(), 2);
     }
 
     #[test]

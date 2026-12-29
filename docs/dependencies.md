@@ -39,6 +39,7 @@ dependency source of truth; update it with Cargo, not by hand.
 |---|---|---|---|
 | Text buffer | `ropey` 1.6.1 | Workspace pin with `default-features = false` so its line tree stays `\n`-only and matches Markdown line semantics. | `windows/Cargo.toml` |
 | Markdown parser | `pulldown-cmark` 0.13.6 | Vendored under `windows/vendor/pulldown-cmark` and redirected with `[patch.crates-io]`; only documented allocation-capacity tuning is patched. Workspace dependency disables the unused default `html` and `getopts` features. | `windows/Cargo.toml`, `windows/vendor/pulldown-cmark/PATCHES.md` |
+| Mixed-direction text | `unicode-bidi` 0.3.18 (MIT or Apache-2.0) | Resolve embedding levels in visible paragraphs. Reorder shaped clusters after wrapping. | `windows/crates/kern-layout/src/bidi.rs` |
 | Cursor and editing | `unicode-segmentation` 1.14 | Extended grapheme boundaries across UTF-8 rope chunks. | `windows/crates/kern-core/Cargo.toml` |
 | Find and replace | `unicode-normalization` 0.1.26, `memchr` 2.8 | Fold accents for matching and skip unmatched ASCII text in rope chunks. | `windows/crates/kern-view/Cargo.toml` |
 | Inline label folding | `unicase` 2.10 | Direct pin for case-insensitive reference-label matching. | `windows/crates/kern-core/Cargo.toml` |

@@ -43,8 +43,9 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_GLYPH_RUN, DWRITE_GLYPH_RUN_DESCRIPTION, DWRITE_LINE_METRICS, DWRITE_MEASURING_MODE,
-    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_STRIKETHROUGH, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_METRICS, DWRITE_UNDERLINE, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_READING_DIRECTION_RIGHT_TO_LEFT, DWRITE_STRIKETHROUGH,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+    DWRITE_UNDERLINE, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
 use windows::Win32::Graphics::Gdi::{BitBlt, HDC, SRCCOPY};
 use windows_sys::Win32::Graphics::Gdi::HDC as SysHdc;
@@ -86,11 +87,11 @@ const MAX_CACHED_RUN: usize = 2048;
 
 struct TextLayout {
     raw: IDWriteTextLayout,
-    paint_metrics: OnceCell<(f32, f32)>,
+    paint_metrics: OnceCell<(f32, f32, f32)>,
 }
 
 impl TextLayout {
-    fn baseline_and_advance(&self) -> Option<(f32, f32)> {
+    fn paint_geometry(&self) -> Option<(f32, f32, f32)> {
         if let Some(metrics) = self.paint_metrics.get() {
             return Some(*metrics);
         }
@@ -98,7 +99,11 @@ impl TextLayout {
         let mut metrics = DWRITE_TEXT_METRICS::default();
         // SAFETY: the out pointer is valid and the cached layout is live.
         unsafe { self.raw.GetMetrics(&mut metrics) }.ok()?;
-        let measured = (baseline, metrics.widthIncludingTrailingWhitespace);
+        // DirectWrite aligns the ink box. A trailing space on an RTL
+        // run extends to its physical left, outside that box. Account for
+        // this advance so that spaces remain between adjacent styled runs.
+        let advance = metrics.widthIncludingTrailingWhitespace;
+        let measured = (baseline, advance, (advance - metrics.width).max(0.));
         let _ = self.paint_metrics.set(measured);
         Some(measured)
     }
@@ -407,9 +412,20 @@ unsafe fn create_format(
             )
             .ok()?;
         format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP).ok()?;
-        format
-            .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)
-            .ok()?;
+        if style.rtl {
+            // A run's x is its physical left boundary, including RTL
+            // whitespace. Align the ink to zero and offset for trailing spaces when drawing.
+            format
+                .SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT)
+                .ok()?;
+            format
+                .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)
+                .ok()?;
+        } else {
+            format
+                .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)
+                .ok()?;
+        }
         format
             .SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)
             .ok()?;
@@ -955,7 +971,12 @@ fn draw_piece(
     // The layout's own baseline, not the format's: font fallback (CJK, emoji)
     // can give the run a taller first line, and the glyphs must still land on
     // the line's baseline.
-    let (baseline, advance) = layout.baseline_and_advance()?;
+    let (baseline, advance, trailing) = layout.paint_geometry()?;
+    let x = if draw.shape.rtl {
+        draw.x + trailing
+    } else {
+        draw.x
+    };
     let origin_y = crate::paint::baseline_top(draw.cell_top, draw.line_baseline, baseline);
     let color: Color = palette.run_color(draw.style, draw.shape);
     let mut renderers = target.renderers.borrow_mut();
@@ -978,7 +999,7 @@ fn draw_piece(
     };
     // SAFETY: the renderer owns its target and parameters for the call; the
     // layout and renderer are live.
-    unsafe { layout.raw.Draw(None, renderer, draw.x, origin_y) }.ok()?;
+    unsafe { layout.raw.Draw(None, renderer, x, origin_y) }.ok()?;
     Some(advance)
 }
 
@@ -1327,6 +1348,41 @@ mod tests {
     }
 
     #[test]
+    fn rtl_runs_anchor_physical_bounds_including_spaces() {
+        use windows::Win32::Graphics::DirectWrite::DWRITE_HIT_TEST_METRICS;
+        com();
+        let Some(text) = DwriteText::new(96, DEFAULT_FONT_SIZE) else {
+            return;
+        };
+        for s in ["שלום", " שלום ", "العربية", "، ", "(שלום)"] {
+            let style = ShapeStyle {
+                rtl: true,
+                ..ShapeStyle::REGULAR
+            };
+            let run = text.layout(s, style).unwrap();
+            let (_, width, trailing) = run.paint_geometry().unwrap();
+            let edge = |i, end| {
+                let (mut x, mut y) = (0., 0.);
+                let mut hit = DWRITE_HIT_TEST_METRICS::default();
+                // SAFETY: the offsets denote a character of this live run.
+                unsafe {
+                    run.raw
+                        .HitTestTextPosition(i, end, &mut x, &mut y, &mut hit)
+                }
+                .unwrap();
+                assert_eq!(hit.bidiLevel % 2, 1);
+                x + trailing
+            };
+            let right = edge(0, false);
+            let left = edge(s.encode_utf16().count() as u32 - 1, true);
+            assert!(
+                left.abs() < 0.1 && (right - width).abs() < 0.1,
+                "{s:?} left={left}, right={right}, width={width}"
+            );
+        }
+    }
+
+    #[test]
     fn layouts_are_reused_by_style_and_bounded() {
         com();
         let Some(text) = DwriteText::new(96, DEFAULT_FONT_SIZE) else {
@@ -1335,7 +1391,7 @@ mod tests {
         let run = text.layout("한글🙂 ", ShapeStyle::REGULAR).unwrap();
         let again = text.layout("한글🙂 ", ShapeStyle::REGULAR).unwrap();
         assert!(Rc::ptr_eq(&run, &again));
-        assert_eq!(run.baseline_and_advance(), again.baseline_and_advance());
+        assert_eq!(run.paint_geometry(), again.paint_geometry());
         let mono = text.layout("한글🙂 ", ShapeStyle::MONOSPACE).unwrap();
         assert!(!Rc::ptr_eq(&run, &mono));
         for i in 0..MAX_LAYOUTS + 10 {
@@ -1358,7 +1414,7 @@ mod tests {
             cache.entries.values().map(|e| e.len()).sum::<usize>()
         );
         // A paint already holding a layout can finish even after eviction.
-        assert!(run.baseline_and_advance().unwrap().1 > 0.);
+        assert!(run.paint_geometry().unwrap().1 > 0.);
     }
 
     #[test]

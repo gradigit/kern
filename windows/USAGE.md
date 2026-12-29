@@ -179,6 +179,12 @@ empty item to exit. In a code block it inserts one line break. Use
 `Shift+Enter` for a single line break anywhere. `Tab` and `Shift+Tab` also
 work across selected lines.
 
+Paragraphs beginning with a strong right-to-left character align to the
+right. Arabic, Hebrew, numbers and Latin text can share a line. Left and
+Right move the caret visually. Selection, copying, Backspace and Delete
+follow the order of the text in the document. Table columns keep their
+Markdown alignment.
+
 In the rendered view, copying the entire document exports Markdown using
 your export settings. For smaller selections, Copy and Cut put the visible
 text on the clipboard with formatting for apps that accept HTML. Use

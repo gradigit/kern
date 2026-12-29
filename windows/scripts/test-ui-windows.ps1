@@ -160,8 +160,12 @@ public static class KernUi {
     public static void SendAt(IntPtr h,uint msg,int wp,int lp) { Request(h,msg,wp,lp); }
     public static int Request(IntPtr h,uint msg,int wp,int lp) {
         IntPtr result;
-        if(SendMessageTimeoutW(h,msg,(IntPtr)wp,(IntPtr)lp,2,10000,out result)==IntPtr.Zero)
-            throw new Exception("Window did not answer message 0x"+msg.ToString("X")+", wParam="+wp+", error "+Marshal.GetLastWin32Error());
+        var start = System.Diagnostics.Stopwatch.GetTimestamp();
+        if(SendMessageTimeoutW(h,msg,(IntPtr)wp,(IntPtr)lp,2,10000,out result)==IntPtr.Zero) {
+            int code = Marshal.GetLastWin32Error();
+            var elapsed = (System.Diagnostics.Stopwatch.GetTimestamp()-start)*1000/System.Diagnostics.Stopwatch.Frequency;
+            throw new Exception("Window did not answer message 0x"+msg.ToString("X")+", wParam="+wp+", error "+code+", elapsed "+elapsed+" ms");
+        }
         return result.ToInt32();
     }
 }
@@ -210,7 +214,7 @@ function Invoke-CheckedTask([string]$frame = 'document') {
         throw 'Checked task missing in the captured frame'
     } finally { $image.Dispose() }
 }
-function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$selection = '', [int]$start = 0, [switch]$Exercise) {
+function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$selection = '', [int]$start = 0, [switch]$Exercise, [switch]$Directions) {
     if (!$UiaProbe) { return }
     # Rust writes UTF-8 to redirected stdout. Windows PowerShell 5.1
     # otherwise decodes native output through the current console code page.
@@ -218,6 +222,7 @@ function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$se
     $probeInfo.FileName = (Resolve-Path -LiteralPath $UiaProbe).ProviderPath
     $probeInfo.Arguments = [string]$window.ToInt64()
     if ($CheckGeometry) { $probeInfo.Arguments += ' --geometry' }
+    if ($Directions) { $probeInfo.Arguments += ' --directions' }
     if ($Exercise) { $probeInfo.Arguments += ' --exercise-accessibility' }
     $probeInfo.UseShellExecute = $false
     $probeInfo.CreateNoWindow = $true
@@ -236,7 +241,7 @@ function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$se
     [IO.File]::WriteAllText((Join-Path $artifacts "$name.txt"),$result)
     $expected = $expected.Replace("`r","")
     $end = $start + $selection.Length
-    if ($exit -or ($Exercise -and $result -notmatch 'Exercise=OK') -or $result -notmatch 'Probe=OK' -or ($CheckGeometry -and $result -notmatch 'Geometry=OK') -or
+    if ($exit -or ($Directions -and $result -notmatch 'Directions=OK') -or ($Exercise -and $result -notmatch 'Exercise=OK') -or $result -notmatch 'Probe=OK' -or ($CheckGeometry -and $result -notmatch 'Geometry=OK') -or
         $result -notmatch 'TextPattern2=OK' -or $result -match 'Pattern=ERR' -or
         !$result.Contains("Value=$expected ReadOnly=BOOL(0)") -or
         !$result.Contains("DocumentText.len=$($expected.Length) ") -or
@@ -699,6 +704,15 @@ try {
     }
     Assert-AccessibleDocument 'uia-open' $sample
     if ($CheckProduct -and $UiaProbe) {
+        $mixed = [IO.File]::ReadAllText((Join-Path $root 'crates\kern-shell\tests\common\directions.md'))
+        Assert-AccessibleDocument 'uia-bidi' $mixed -Directions
+        Save-Frame 'directions'
+        [KernUi]::Send($window,0x100,0x25)
+        Assert-AccessibleDocument 'uia-left' $mixed '' 1
+        [KernUi]::Send($window,0x100,0x27)
+        Assert-AccessibleDocument 'uia-right' $mixed
+        Invoke-MenuItem 201
+        Assert-AccessibleDocument 'uia-bidi-restored' $sample
         $chosen = [string][char]0xD55C + [char]::ConvertFromUtf32(0x1F642)
         $replacement = "**Kern** $chosen`n`n" + ("row`n`n" * 1300) + "outside`n`n" + ("tail`n`n" * 80) + 'end'
         if ($sample.Contains("`r`n")) { $replacement = $replacement.Replace("`n","`r`n") }
@@ -954,8 +968,16 @@ try {
     Assert-Document "**$text**"
     if (!$app.CloseMainWindow() -or !$app.WaitForExit(8000) -or $app.ExitCode -ne 0) { throw 'Unclean exit' }
     if (Test-Path (Join-Path $artifacts 'panic.log')) { throw 'Panic recorded' }
+} catch {
+    if ($app.HasExited) {
+        Write-Warning "Kern exited during the test with status $($app.ExitCode)"
+    } else {
+        $app.Refresh()
+        Write-Warning "Kern responding after failure = $($app.Responding)"
+    }
+    throw
 } finally {
-    if (!$app.HasExited) { $app.Kill() }
+    if (!$app.HasExited) { $app.Kill(); $app.WaitForExit() }
     $app.Dispose()
 }
 

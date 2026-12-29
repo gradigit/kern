@@ -230,6 +230,7 @@ fn reveal_key(
 /// the block, `y` at the block top.
 #[derive(Debug, Clone, PartialEq)]
 struct SlotLine {
+    flow: crate::bidi::Flow,
     source: Range<usize>,
     display: Range<usize>,
     content_source: Range<usize>,
@@ -2662,6 +2663,7 @@ fn slot_lines<M: TextMetrics>(
         let len = map.block().len();
         let (line_height, ascent) = metrics.line_geometry(metrics.line_height(), base, true, depth);
         lines.push(SlotLine {
+            flow: crate::bidi::Flow::Plain,
             source: 0..len,
             display: 0..0,
             content_source: 0..len,
@@ -2677,6 +2679,7 @@ fn slot_lines<M: TextMetrics>(
         if let Some(rows) = atoms.table_lines(map, metrics, width, index, position) {
             for row in rows {
                 lines.push(SlotLine {
+                    flow: crate::bidi::Flow::Plain,
                     source: row.source.start - block_start..row.source.end - block_start,
                     content_source: row.content_source.start - block_start
                         ..row.content_source.end - block_start,
@@ -2730,6 +2733,7 @@ fn slot_lines<M: TextMetrics>(
                 (height, ascent)
             };
             lines.push(SlotLine {
+                flow: wrapped.flow,
                 source: wrapped.source.start - block_start..wrapped.source.end - block_start,
                 display: wrapped.display.clone(),
                 content_source: wrapped.content_source.start - block_start
@@ -2979,6 +2983,16 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
         0..self.engine.display_counts.total()
     }
 
+    /// A cheap gate before collecting visual caret positions. A wrapped
+    /// table uses the direction of its individual cells.
+    pub fn is_bidirectional(&self, line: usize) -> bool {
+        let Some((block, local)) = self.locate(line) else {
+            return false;
+        };
+        self.slot(block)
+            .is_some_and(|s| s.lines[local].flow != crate::bidi::Flow::Plain)
+    }
+
     /// One visual line by flat index, in absolute document geometry.
     pub fn line(&self, line: usize) -> Option<LineBox> {
         let (block, local) = self.locate(line)?;
@@ -3003,7 +3017,12 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
                 ..source_base + slot_line.content_source.end,
             content_display: display_base + slot_line.content_display.start
                 ..display_base + slot_line.content_display.end,
-            x: left - table.map_or(0., |t| t.offset),
+            x: left
+                + slot_line.flow.offset(
+                    self.content_width() - (left - self.engine.inset),
+                    slot_line.width,
+                )
+                - table.map_or(0., |t| t.offset),
             y: top,
             width: table.map_or(slot_line.width, |t| t.content_width),
             height: end - top,
@@ -3192,6 +3211,11 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
             .rows(source.checked_sub(self.source_range(block).start)?)
     }
 
+    /// Skip the visual navigation walk altogether on ordinary LTR text.
+    pub fn has_directional_text(&self, block: usize) -> bool {
+        self.slot(block).is_some_and(|s| s.atoms.directional.get())
+    }
+
     /// True for a table with independently wrapped text in each column.
     pub fn table_wraps(&self, block: usize) -> bool {
         self.slot(block)
@@ -3265,6 +3289,15 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
             ),
             None => std::rc::Rc::new(Vec::new()),
         };
+        if slot.lines[local].flow != crate::bidi::Flow::Plain {
+            let stops = slot
+                .atoms
+                .stops(local, &atoms, &local_line, &self.engine.metrics, 0, 0);
+            return Some(stops.rebased(
+                self.source_range(block).start,
+                self.engine.display_counts.prefix(block),
+            ));
+        }
         Some(crate::LineStops::from_atoms(
             &atoms,
             &local_line,

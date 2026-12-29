@@ -30,6 +30,8 @@ pub struct ShapeStyle {
     pub math: bool,
     /// Display equation typeset at the attachment size.
     pub math_panel: bool,
+    /// Draw this resolved run right to left. The string stays in source order.
+    pub rtl: bool,
     /// Markdown heading level for a scaled document face, or zero for body text.
     pub heading: u8,
 }
@@ -43,6 +45,7 @@ impl ShapeStyle {
         monospace: false,
         math: false,
         math_panel: false,
+        rtl: false,
         heading: 0,
     };
 
@@ -98,6 +101,7 @@ impl ShapeStyle {
             monospace: styles.contains(StyleSet::CODE),
             math: styles.contains(StyleSet::MATH),
             math_panel: styles.contains(StyleSet::MATH_PANEL),
+            rtl: false,
             heading: 0,
         }
     }
@@ -138,6 +142,7 @@ impl ShapeStyle {
             monospace: self.monospace || other.monospace,
             math: self.math || other.math,
             math_panel: self.math_panel || other.math_panel,
+            rtl: self.rtl || other.rtl,
             heading: self.heading.max(other.heading),
         }
     }

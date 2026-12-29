@@ -708,7 +708,7 @@ impl<M: TextMetrics> LineBuilder<'_, M> {
                 display: wrapped.display.clone(),
                 content_source: wrapped.content_source.clone(),
                 content_display: wrapped.content_display.clone(),
-                x: self.inset,
+                x: self.inset + wrapped.flow.offset(self.width, wrapped.width),
                 y: 0.0,
                 width: wrapped.width,
                 height: wrapped.height,
@@ -722,6 +722,7 @@ impl<M: TextMetrics> LineBuilder<'_, M> {
 /// system (source ranges absolute to the document, display ranges as built).
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct WrappedLine {
+    pub(crate) flow: crate::bidi::Flow,
     pub(crate) source: Range<usize>,
     pub(crate) display: Range<usize>,
     pub(crate) content_source: Range<usize>,
@@ -819,6 +820,9 @@ pub(crate) fn wrap_display_line_into<M: TextMetrics>(
             (source_range, display_range)
         };
         wrapped.push(WrappedLine {
+            flow: atoms
+                .first()
+                .map_or(crate::bidi::Flow::Plain, |a| a.bidi.flow),
             source: source_range,
             display: display_range,
             content_source,
@@ -834,6 +838,7 @@ pub(crate) fn wrap_display_line_into<M: TextMetrics>(
 /// units).
 #[derive(Debug, Clone)]
 pub(crate) struct Atom {
+    pub(crate) bidi: crate::bidi::Embedding,
     pub(crate) source: Range<usize>,
     pub(crate) display: Range<usize>,
     /// Advance of the whole atom: the shaped cluster advance (the last cluster
@@ -869,6 +874,7 @@ pub(crate) enum AtomKind {
 /// caller-unique visual line key (stops).
 #[derive(Debug, Default)]
 pub(crate) struct AtomCache {
+    pub(crate) directional: std::cell::Cell<bool>,
     lines: std::cell::RefCell<std::collections::HashMap<usize, std::rc::Rc<Vec<Atom>>>>,
     stops: std::cell::RefCell<std::collections::HashMap<usize, crate::LineStops>>,
     pub(crate) formulas: crate::math::Formulas,
@@ -894,6 +900,9 @@ impl AtomCache {
         let mut lines = Vec::with_capacity(map.lines().len());
         for (i, row) in map.lines().iter().enumerate() {
             let (width, height, baseline) = if let Some(cells) = table.grid.cells(i) {
+                if cells.iter().any(|c| c.stops.is_bidirectional()) {
+                    self.directional.set(true);
+                }
                 let height = cells.iter().map(|c| c.line.bottom()).fold(0.0, f32::max);
                 (table.grid.width, height, cells[0].line.baseline)
             } else {
@@ -1000,6 +1009,7 @@ impl AtomCache {
 
     /// Drop every entry; the owner's lines are being re-wrapped or rebuilt.
     pub(crate) fn clear(&mut self) {
+        self.directional.set(false);
         self.lines.borrow_mut().clear();
         self.stops.borrow_mut().clear();
         self.grid.take();
@@ -1149,6 +1159,7 @@ fn display_line_atoms_into<M: TextMetrics>(
     fit: Option<(&AtomCache, f32)>,
 ) {
     let mut flowed = false;
+    let mut directional = false;
     atoms.clear();
     let content_source = &display_line.content_source;
     if content_source.is_empty() {
@@ -1176,6 +1187,7 @@ fn display_line_atoms_into<M: TextMetrics>(
                 let atom_start = atoms.len();
                 push_text_atoms(atoms, text, start, display, metrics, style, clusters);
                 if metrics.document_layout() && !text.is_ascii() {
+                    directional = directional || crate::bidi::needs_resolution(text);
                     merge_graphemes(text, start, atoms, atom_start);
                 }
                 let atom_end = atoms.len();
@@ -1204,6 +1216,7 @@ fn display_line_atoms_into<M: TextMetrics>(
                     advance: size.width,
                     widget_height: size.height,
                     kind: AtomKind::Widget,
+                    bidi: crate::bidi::Embedding::default(),
                     break_after: false,
                 });
             }
@@ -1229,6 +1242,7 @@ fn display_line_atoms_into<M: TextMetrics>(
                     advance,
                     widget_height: 0.0,
                     kind: AtomKind::Math,
+                    bidi: crate::bidi::Embedding::default(),
                     break_after: false,
                 };
                 if let Some((cache, width)) = fit.filter(|_| document) {
@@ -1243,6 +1257,7 @@ fn display_line_atoms_into<M: TextMetrics>(
                     advance: 0.0,
                     widget_height: 0.0,
                     kind: AtomKind::Hidden,
+                    bidi: crate::bidi::Embedding::default(),
                     break_after: false,
                 });
             }
@@ -1251,6 +1266,12 @@ fn display_line_atoms_into<M: TextMetrics>(
     }
     // Retain the exact atom sizes for caret and selection walks. Measuring
     // this line again without the available width would lose the wraps.
+    if directional {
+        crate::bidi::resolve(atoms, source, block_start);
+        if let Some((cache, _)) = fit {
+            cache.directional.set(true);
+        }
+    }
     if let Some((cache, _)) = fit.filter(|_| flowed) {
         if let Some(index) = map.line_of_source(display_line.source.start) {
             cache
@@ -1365,6 +1386,7 @@ pub(crate) fn push_text_atoms<M: TextMetrics>(
             advance,
             widget_height: 0.0,
             kind: if tab { AtomKind::Tab } else { AtomKind::Text },
+            bidi: crate::bidi::Embedding::default(),
             break_after: false,
         });
         display += units;

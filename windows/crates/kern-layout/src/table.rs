@@ -73,6 +73,9 @@ pub(crate) fn aligned_rows<M: TextMetrics>(
             ShapeStyle::REGULAR
         };
         let atoms = display_line_atoms(map, map.source(), line, metrics, style);
+        needs_cells |= atoms
+            .first()
+            .is_some_and(|a| a.bidi.flow != crate::bidi::Flow::Plain);
         let mut pipes = Vec::new();
         let mut cell = 0.0;
         for (idx, atom) in atoms.iter().enumerate() {

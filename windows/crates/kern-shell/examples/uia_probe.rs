@@ -75,6 +75,9 @@ fn main() -> windows::core::Result<()> {
         if std::env::args().any(|arg| arg == "--exercise-accessibility") {
             exercise_accessibility(&element)?;
         }
+        if std::env::args().any(|arg| arg == "--directions") {
+            exercise_directions(&element)?;
+        }
         println!("Name={:?}", element.CurrentName()?);
         println!("ControlType={:?}", element.CurrentControlType()?);
         println!(
@@ -193,6 +196,68 @@ fn main() -> windows::core::Result<()> {
         println!("Selection.Move(3)={:?}", range.Move(TextUnit_Character, 3)?);
         println!("Selection.Moved.Text={:?}", range.GetText(-1)?);
         println!("Probe=OK");
+    }
+    Ok(())
+}
+
+/// Exercise both reading directions against live COM ranges and the
+/// system's screen coordinates. Only invoked for the disposable sample.
+#[cfg(windows)]
+fn exercise_directions(
+    element: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+) -> windows::core::Result<()> {
+    use windows::core::BSTR;
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::System::Ole::{SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetUBound};
+    use windows::Win32::UI::Accessibility::{
+        IUIAutomationTextPattern, IUIAutomationValuePattern, TextPatternRangeEndpoint_End,
+        TextPatternRangeEndpoint_Start, UIA_TextPatternId, UIA_ValuePatternId,
+    };
+    // SAFETY: COM was initialized on this thread. Each array is owned
+    // by this caller, copied before destruction and never reused.
+    unsafe {
+        let value: IUIAutomationValuePattern = element.GetCurrentPatternAs(UIA_ValuePatternId)?;
+        assert!(value
+            .CurrentValue()?
+            .to_string()
+            .starts_with("# Field notes\n"));
+        let raw = include_str!("../tests/common/directions.md").replace('\r', "");
+        value.SetValue(&BSTR::from(raw))?;
+        let text: IUIAutomationTextPattern = element.GetCurrentPatternAs(UIA_TextPatternId)?;
+        let document = text.DocumentRange()?;
+        let first = document.FindText(&BSTR::from("ש"), false, false)?;
+        first.ScrollIntoView(true)?;
+        for (key, expected) in [("ש", 1), ("b א", 2), ("14:30", 1)] {
+            let found = document.FindText(&BSTR::from(key), false, false)?;
+            let rectangles = found.GetBoundingRectangles()?;
+            let n = SafeArrayGetUBound(rectangles, 1)? + 1;
+            let mut rect = [0_f64; 4];
+            if n >= 4 {
+                for (i, v) in rect.iter_mut().enumerate() {
+                    SafeArrayGetElement(rectangles, &(i as i32), (v as *mut f64).cast())?;
+                }
+            }
+            SafeArrayDestroy(rectangles)?;
+            assert_eq!(n, expected * 4, "{key:?} bounds");
+            if key == "ש" {
+                assert!(rect[2] > 3.);
+                for (x, offset) in [(rect[0] + 1., 1), (rect[0] + rect[2] - 1., 0)] {
+                    let point = POINT {
+                        x: x.round() as i32,
+                        y: (rect[1] + rect[3] * 0.5).round() as i32,
+                    };
+                    let at = text.RangeFromPoint(point)?;
+                    assert_eq!(offset_of(&document, &at)?, offset);
+                }
+            }
+        }
+        first.MoveEndpointByRange(
+            TextPatternRangeEndpoint_End,
+            &document,
+            TextPatternRangeEndpoint_Start,
+        )?;
+        first.Select()?;
+        println!("Directions=OK");
     }
     Ok(())
 }

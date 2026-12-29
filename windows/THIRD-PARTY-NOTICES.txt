@@ -76,6 +76,8 @@ typenum 1.20.1    MIT OR Apache-2.0
     https://crates.io/crates/typenum/1.20.1
 unicase 2.10.0    MIT OR Apache-2.0
     https://crates.io/crates/unicase/2.10.0
+unicode-bidi 0.3.18    MIT OR Apache-2.0
+    https://crates.io/crates/unicode-bidi/0.3.18
 unicode-ident 1.0.27    (MIT OR Apache-2.0) AND Unicode-3.0
     https://crates.io/crates/unicode-ident/1.0.27
 unicode-normalization 0.1.26    (MIT OR Apache-2.0) AND Unicode-3.0
@@ -380,6 +382,7 @@ DEALINGS IN THE SOFTWARE.
   png 0.17.16 (LICENSE-APACHE)
   smallvec 1.16.6 (LICENSE-APACHE)
   unicase 2.10.0 (LICENSE-APACHE)
+  unicode-bidi 0.3.18 (LICENSE-APACHE)
   unicode-normalization 0.1.26 (LICENSE-APACHE)
   unicode-segmentation 1.14.0 (LICENSE-APACHE)
   version_check 0.9.5 (LICENSE-APACHE)
@@ -2693,6 +2696,49 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 ========================================================================
+  unicode-bidi 0.3.18 (COPYRIGHT)
+
+This project is copyright 2015, The Servo Project Developers (given in the
+file AUTHORS).
+
+Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
+http://www.apache.org/licenses/LICENSE-2.0> or the MIT license <LICENSE-MIT or
+http://opensource.org/licenses/MIT>, at your option. All files in the project
+carrying such notice may not be copied, modified, or distributed except
+according to those terms.
+
+========================================================================
+  unicode-bidi 0.3.18 (LICENSE-MIT)
+  unicode-normalization 0.1.26 (LICENSE-MIT)
+  unicode-segmentation 1.14.0 (LICENSE-MIT)
+
+Copyright (c) 2015 The Rust Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+========================================================================
   unicode-ident 1.0.27 (LICENSE-UNICODE)
   unicode-normalization 0.1.26 (LICENSE-UNICODE)
 
@@ -2747,36 +2793,6 @@ license <LICENSE-MIT or http://opensource.org/licenses/MIT>,
 at your option. All files in the project carrying such
 notice may not be copied, modified, or distributed except
 according to those terms.
-
-========================================================================
-  unicode-normalization 0.1.26 (LICENSE-MIT)
-  unicode-segmentation 1.14.0 (LICENSE-MIT)
-
-Copyright (c) 2015 The Rust Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
 
 ========================================================================
   version_check 0.9.5 (LICENSE-MIT)

@@ -217,6 +217,8 @@ pub struct FixtureStyle {
     /// Standalone math attachment at a larger point size.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub math_panel: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rtl: bool,
     /// Heading level, zero for the original body-text fixtures.
     #[serde(default, skip_serializing_if = "body_style")]
     pub heading: u8,
@@ -237,6 +239,7 @@ impl FixtureStyle {
             math: self.math,
             math_panel: self.math_panel,
             heading: self.heading,
+            rtl: self.rtl,
         }
     }
 
@@ -250,6 +253,7 @@ impl FixtureStyle {
             math: style.math,
             math_panel: style.math_panel,
             heading: style.heading,
+            rtl: style.rtl,
         }
     }
 }

@@ -38,6 +38,7 @@ impl SearchSnapshot {
         (!cancelled()).then_some(document)
     }
 }
+mod bidi;
 mod rendered;
 mod table;
 mod typing;
@@ -2182,7 +2183,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 if layout.line_at_y(y) == Some(line_index) {
                     let point = Point::new(desired, y);
                     if let Some(source) = layout.offset_at_point_with(point, Affinity::Before) {
-                        let next = self.caret_in_cell(line_index, source, y);
+                        let next = self
+                            .directional_hit(line_index, source, point)
+                            .unwrap_or_else(|| self.caret_in_cell(line_index, source, y));
                         let current = cell.line.source;
                         if layout
                             .cell_at(line_index, next.offset, next.affinity)
@@ -2238,6 +2241,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let Some(source) = layout.offset_at_point_with(point, Affinity::Before) else {
             return caret;
         };
+        if let Some(caret) = self.directional_hit(target, source, point) {
+            return caret;
+        }
         if layout.cell_at(target, source, Affinity::Before).is_some() {
             return self.caret_in_cell(target, source, y);
         }
@@ -2290,6 +2296,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let Some(line) = self.layout().line_at_y(y) else {
             return Caret::new(source, Affinity::Before);
         };
+        if let Some(caret) = self.directional_hit(line, source, point) {
+            return caret;
+        }
         self.caret_on_line(
             source,
             line,
@@ -2420,9 +2429,13 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         // applied on that press.
         if !extend && !self.selection.is_collapsed() {
             let target = match motion {
-                Motion::Left
-                | Motion::WordLeft
-                | Motion::LineStart
+                Motion::Left | Motion::WordLeft => self
+                    .collapse_visually(false)
+                    .unwrap_or_else(|| self.selection.start()),
+                Motion::Right | Motion::WordRight => self
+                    .collapse_visually(true)
+                    .unwrap_or_else(|| self.selection.end()),
+                Motion::LineStart
                 | Motion::HardLineStart
                 | Motion::DocumentStart
                 | Motion::PageUp
@@ -2465,12 +2478,20 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         }
 
         let target = match motion {
-            Motion::Left => self.horizontal_step(previous, false),
-            Motion::Right => self.horizontal_step(previous, true),
+            Motion::Left => self
+                .visual_step(previous, false, false)
+                .unwrap_or_else(|| self.horizontal_step(previous, false)),
+            Motion::Right => self
+                .visual_step(previous, true, false)
+                .unwrap_or_else(|| self.horizontal_step(previous, true)),
             Motion::Up => self.move_line(previous, false),
             Motion::Down => self.move_line(previous, true),
-            Motion::WordLeft => self.caret_at_source(self.word_boundary(previous.offset, false)),
-            Motion::WordRight => self.caret_at_source(self.word_boundary(previous.offset, true)),
+            Motion::WordLeft => self.visual_step(previous, false, true).unwrap_or_else(|| {
+                self.caret_at_source(self.word_boundary(previous.offset, false))
+            }),
+            Motion::WordRight => self
+                .visual_step(previous, true, true)
+                .unwrap_or_else(|| self.caret_at_source(self.word_boundary(previous.offset, true))),
             Motion::LineStart => self.line_edge(previous, false, false),
             Motion::LineEnd => self.line_edge(previous, false, true),
             Motion::HardLineStart => self.line_edge(previous, true, false),
@@ -2650,6 +2671,17 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                         continue;
                     }
                     let display = map.source_range_to_display(source.clone(), Affinity::After);
+                    if cell.stops.is_bidirectional() {
+                        for x in cell.stops.display_spans(display) {
+                            out.push(LineSelection {
+                                line: index,
+                                source: source.clone(),
+                                x: cell.line.x - line.x + x.start,
+                                width: x.end - x.start,
+                            });
+                        }
+                        continue;
+                    }
                     let x0 = cell.stops.x_at(display.start);
                     let x1 = cell.stops.x_at_with(display.end, Affinity::After);
                     if x1 > x0 {
@@ -2658,6 +2690,20 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                             source,
                             x: cell.line.x - line.x + x0,
                             width: x1 - x0,
+                        });
+                    }
+                }
+                continue;
+            }
+            if layout.is_bidirectional(index) {
+                if let Some(stops) = layout.line_stops(index) {
+                    let source = range.start.max(line.source.start)..range.end.min(line.source.end);
+                    for x in LineStops::source_spans(stops.stops(), source.clone()) {
+                        out.push(LineSelection {
+                            line: index,
+                            source: source.clone(),
+                            x: x.start,
+                            width: x.end - x.start,
                         });
                     }
                 }

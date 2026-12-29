@@ -1,0 +1,218 @@
+2026-12-29 KST, Kern Windows port discussion
+Question about automatically right-aligning right-to-left paragraphs
+"tbh i dont care about arabic or hebrew but just choose a sensible default"
+
+Decision by the implementer
+Use the first strong character to set the default direction and natural
+alignment of a line. Respect table alignment. The Mac app delegates body
+paragraph styles to TextKit. KernApp/Sources/Editor/NativeMarkdownCodec.swift
+builds paragraph styles without explicitly setting a body language.
+The archived Apple guide describes a left default on OS X.
+
+References opened 2026-12-29
+Bidi order before and after wrapping, especially rules L1 through L4
+https://www.unicode.org/reports/tr9/
+https://docs.rs/unicode-bidi/latest/unicode_bidi/struct.BidiInfo.html
+Local Cargo package unicode-bidi 0.3.18, src/lib.rs (ParagraphBidiInfo)
+and src/char_data/tables.rs (Unicode 16 data), MIT OR Apache-2.0.
+
+Native layout, alignment and physical geometry
+https://learn.microsoft.com/en-us/windows/win32/directwrite/text-formatting-and-layout
+https://learn.microsoft.com/en-us/windows/win32/api/dwrite/nf-dwrite-idwritetextformat-setreadingdirection
+https://learn.microsoft.com/en-us/windows/win32/api/dwrite/nf-dwrite-idwritetextlayout-hittesttextposition
+https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-exttextoutw
+https://learn.microsoft.com/en-us/windows/win32/api/dwrite/ne-dwrite-dwrite_text_alignment
+https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPInternational/SupportingRight-To-LeftLanguages/SupportingRight-To-LeftLanguages.html
+
+DirectWrite on Windows 11 build 22631, 96 dpi, Segoe UI 16 px.
+HitTestTextPosition on " שלום " with trailing alignment initially returned
+left -4.3828125, right 41.140625, total advance 45.523438. DirectWrite
+leaves the final space outside its alignment width. Paint shifts RTL
+runs by widthIncludingTrailingWhitespace minus width.
+
+The release bi-b passed the spacing check and 10 consecutive repeats
+of test-ui-windows.ps1 -CheckProduct -CheckGeometry with the external
+probe. One earlier run on bi-a reported an unanswered Left arrow after
+the probe. No panic was recorded. The cause is unverified.
+Both versions read and hit-tested the two directions through UIA.
+
+Exploratory Linux paint diagnostics on this workstation under shared load.
+The control binary was the same release probe compiled at 35c4619
+before clipboard and bidi changes. 20 alternating pairs using MockMetrics
+at 996 x 764. Per round, 300 plans, scrolling 31 pixels every five frames.
+All times in the raw rows are averages per plan. No Windows input or
+device time. The candidate walks adjacent positions in a text run directly.
+count
+3789017 bytes 23 lines avg 62.1us 249 allocs 98041 bytes
+224000 bytes 32 lines avg 80.0us 146 allocs 156187 bytes
+300000 bytes 24 lines avg 76.2us 369 allocs 105305 bytes
+125000 bytes 36 lines avg 50.9us 222 allocs 63150 bytes
+base 125000 20 52.5 37.4 114.9
+base 224000 20 92.4 65.7 120.8
+base 300000 20 78.9 59.4 135.0
+base 3789017 20 75.0 51.8 151.0
+current 125000 20 52.55 38.2 71.9
+current 224000 20 65.55 56.1 102.2
+current 300000 20 66.35 51.0 96.0
+current 3789017 20 64.15 53.9 154.8
+
+current 3789017 bytes 23 lines avg 59.6us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 62.5us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 55.2us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 45.3us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 61.7us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 84.8us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 62.0us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 51.1us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 73.0us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 85.2us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 62.4us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 41.3us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 58.6us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 63.3us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 51.0us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 42.1us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 59.6us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 62.5us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 62.5us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 46.9us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 67.0us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 79.1us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 73.5us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 52.8us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 67.9us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 78.1us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 68.4us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 47.7us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 57.8us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 63.6us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 61.2us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 47.3us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 68.3us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 56.1us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 62.1us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 38.2us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 51.8us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 76.6us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 59.4us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 37.4us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 62.0us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 65.7us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 63.2us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 43.9us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 56.0us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 64.5us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 59.8us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 47.1us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 62.1us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 61.6us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 65.5us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 47.5us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 69.9us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 87.6us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 98.9us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 46.1us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 78.7us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 114.9us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 79.0us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 49.2us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 53.9us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 89.2us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 86.7us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 52.8us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 63.6us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 66.0us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 52.1us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 54.4us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 70.4us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 105.5us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 79.0us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 50.0us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 123.1us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 93.3us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 73.9us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 71.4us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 64.5us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 64.7us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 67.4us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 51.0us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 57.4us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 65.1us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 68.9us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 55.1us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 85.5us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 90.9us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 83.3us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 53.6us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 75.8us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 91.5us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 83.5us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 76.9us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 99.9us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 77.7us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 77.1us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 54.4us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 77.2us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 72.9us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 79.0us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 52.3us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 97.6us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 104.9us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 111.0us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 57.8us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 151.0us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 109.9us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 135.0us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 114.9us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 81.8us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 83.5us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 96.0us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 71.9us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 63.8us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 67.7us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 61.6us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 48.5us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 82.5us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 95.6us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 78.8us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 52.5us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 74.3us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 93.9us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 96.5us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 68.9us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 154.8us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 102.2us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 67.2us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 57.7us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 70.0us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 74.5us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 64.3us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 65.6us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 72.1us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 100.8us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 75.0us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 54.6us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 98.5us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 88.6us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 85.2us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 51.5us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 80.3us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 67.8us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 94.7us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 61.0us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 81.3us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 78.5us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 84.1us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 68.0us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 75.7us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 98.7us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 76.9us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 52.5us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 93.6us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 120.8us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 128.5us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 84.7us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 75.7us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 64.9us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 74.1us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 53.0us 0 allocs 0 bytes

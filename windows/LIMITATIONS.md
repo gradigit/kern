@@ -51,8 +51,10 @@ source, including syntax hidden in the rendered view. See the
   edit the full original. Official External requires a configured command
   or opt-in npx and a working browser for Mermaid CLI. A failed render
   keeps the native preview. See [Diagrams](USAGE.md#diagrams).
-- **Text direction.** The layout and caret model assume left-to-right
-  text. Visual bidirectional editing and RTL navigation are unsupported.
+- **Text direction.** The editor resolves direction for each hard line or
+  table cell. A page boundary within an exceptionally long physical line
+  starts a new direction context. Formatting changes can break cursive
+  joining across runs. The interface and table column order stay left to right.
 
 ## Files and desktop integration
 

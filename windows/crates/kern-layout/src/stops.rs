@@ -17,6 +17,7 @@ use std::ops::Range;
 
 use kern_core::Affinity;
 
+use crate::bidi::Flow;
 use crate::layout::{atom_advance, Atom, LineBox};
 use crate::metrics::TextMetrics;
 
@@ -66,6 +67,8 @@ pub struct LineStop {
 /// shaped clusters included.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LineSegment {
+    /// Logical order advances toward the left in this cluster.
+    pub rtl: bool,
     /// Source byte range of the segment.
     pub source: Range<usize>,
     /// Display range (UTF-16 units) of the segment; non-empty.
@@ -85,12 +88,14 @@ pub struct LineSegment {
 /// can hand out a value without copying the walk.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LineStops {
+    flow: Flow,
     stops: std::rc::Rc<Vec<LineStop>>,
 }
 
 impl Default for LineStops {
     fn default() -> Self {
         Self {
+            flow: Flow::Plain,
             stops: std::rc::Rc::new(Vec::new()),
         }
     }
@@ -107,8 +112,16 @@ impl LineStops {
             stop.display += display;
         }
         Self {
+            flow: self.flow,
             stops: std::rc::Rc::new(stops),
         }
+    }
+
+    pub fn is_bidirectional(&self) -> bool {
+        self.flow != Flow::Plain
+    }
+    pub fn is_rtl(&self) -> bool {
+        self.flow == Flow::Rtl
     }
 
     /// Diagnostic heap usage of the shared stop list.
@@ -178,7 +191,17 @@ impl LineStops {
             0.,
         );
         pending.emit(&mut stops);
+        let flow = atoms.first().map_or(Flow::Plain, |a| a.bidi.flow);
+        if flow != Flow::Plain {
+            stops = crate::bidi::position(
+                stops,
+                &atoms[first..first + count],
+                flow,
+                line.content_display.end + display_base,
+            );
+        }
         Self {
+            flow,
             stops: std::rc::Rc::new(stops),
         }
     }
@@ -233,7 +256,13 @@ impl LineStops {
         // one (the end of the cluster the offset is inside).
         let next = self.stops.partition_point(|stop| stop.display < display);
         match self.stops.get(next) {
-            Some(stop) if stop.display == display => stop.x,
+            Some(stop) if stop.display == display => {
+                if affinity == Affinity::After && stop.affinity == StopAffinity::Before {
+                    self.stops[next + 1].x
+                } else {
+                    stop.x
+                }
+            }
             next_stop => match affinity {
                 Affinity::Before => {
                     if next == 0 {
@@ -263,10 +292,41 @@ impl LineStops {
         .map(|stop| stop.source)
     }
 
+    /// Choose an edge of the actual cluster under the pointer. At a
+    /// direction change, multiple logical stops may share one screen x.
+    pub fn hit_cluster(stops: &[LineStop], x: f32) -> Option<LineStop> {
+        let mut best = None;
+        let mut distance = f32::INFINITY;
+        for pair in stops.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            if a.display == b.display || a.x == b.x {
+                continue;
+            }
+            let d = (a.x.min(b.x) - x).max(x - a.x.max(b.x)).max(0.);
+            if d < distance {
+                best = Some(if (x - a.x).abs() <= (x - b.x).abs() {
+                    a
+                } else {
+                    b
+                });
+                if d == 0. {
+                    break;
+                }
+                distance = d;
+            }
+        }
+        best
+    }
+
     /// Display offset of the stop nearest to `x`.
     ///
     /// Ties go to the earlier stop for `Before` and the later one for `After`.
     pub fn nearest_display(&self, x: f32, affinity: Affinity) -> Option<usize> {
+        if self.is_bidirectional() {
+            if let Some(stop) = Self::hit_cluster(self.stops(), x) {
+                return Some(stop.display);
+            }
+        }
         let mut best: Option<(usize, f32)> = None;
         for stop in self.stops.iter() {
             let distance = (stop.x - x).abs();
@@ -284,6 +344,63 @@ impl LineStops {
         best.map(|(display, _)| display)
     }
 
+    /// Visual rectangles occupied by a logical range in mixed text. Each
+    /// returned interval is relative to the line's left edge.
+    pub fn display_spans(&self, display: Range<usize>) -> Vec<Range<f32>> {
+        Self::spans(self.stops(), display, |s| s.display)
+    }
+
+    /// As above for source bytes. Accept a snapshot so accessibility can
+    /// share the same geometry without retaining live layout state.
+    pub fn source_spans(stops: &[LineStop], source: Range<usize>) -> Vec<Range<f32>> {
+        Self::spans(stops, source, |s| s.source)
+    }
+
+    fn spans(
+        stops: &[LineStop],
+        range: Range<usize>,
+        offset: impl Fn(&LineStop) -> usize,
+    ) -> Vec<Range<f32>> {
+        let mut result: Vec<Range<f32>> = Vec::new();
+        if range.is_empty() {
+            return result;
+        }
+        let start = stops
+            .partition_point(|s| offset(s) <= range.start)
+            .saturating_sub(1);
+        for pair in stops[start..].windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            if offset(a) >= range.end {
+                break;
+            }
+            if a.display == b.display || a.x == b.x {
+                continue;
+            }
+            let x = a.x.min(b.x)..a.x.max(b.x);
+            if let Some(last) = result.last_mut() {
+                if last.end == x.start {
+                    last.end = x.end;
+                    continue;
+                }
+                if last.start == x.end {
+                    last.start = x.start;
+                    continue;
+                }
+            }
+            result.push(x);
+        }
+        result.sort_unstable_by(|a, b| a.start.total_cmp(&b.start));
+        result.dedup_by(|curr, prev| {
+            if prev.end == curr.start {
+                prev.end = curr.end;
+                true
+            } else {
+                false
+            }
+        });
+        result
+    }
+
     /// Every drawable segment between consecutive stops, in display order.
     ///
     /// Groups of stops sharing one display offset collapse to their two edges
@@ -297,15 +414,35 @@ impl LineStops {
     /// Stream the same segments as [`Self::segments`] without allocating.
     /// Adjacent stops at a shared display offset describe hidden syntax.
     pub fn segment_iter(&self) -> impl DoubleEndedIterator<Item = LineSegment> + '_ {
-        self.stops.windows(2).filter_map(|pair| {
-            let (start, end) = (&pair[0], &pair[1]);
-            (start.display != end.display).then_some(LineSegment {
-                source: start.source..end.source,
-                display: start.display..end.display,
-                x: start.x,
-                advance: end.x - start.x,
-                widget_height: start.widget_height,
-            })
+        self.stops
+            .windows(2)
+            .filter_map(|pair| Self::segment(&pair[0], &pair[1]))
+    }
+
+    /// Consume one visible segment, leaving its end as the beginning
+    /// of the next cluster. A paint client can then scan a run of stops
+    /// directly without creating a segment for every individual glyph.
+    #[inline]
+    pub fn take_segment(rest: &mut &[LineStop]) -> Option<LineSegment> {
+        while let [start, end, ..] = rest {
+            let pair = Self::segment(start, end);
+            *rest = &rest[1..];
+            if pair.is_some() {
+                return pair;
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn segment(start: &LineStop, end: &LineStop) -> Option<LineSegment> {
+        (start.display != end.display).then_some(LineSegment {
+            source: start.source..end.source,
+            display: start.display..end.display,
+            rtl: end.x < start.x,
+            x: if end.x < start.x { end.x } else { start.x },
+            advance: (end.x - start.x).abs(),
+            widget_height: start.widget_height,
         })
     }
 }
@@ -451,18 +588,22 @@ mod tests {
             }
             assert_eq!(actual, expected);
             let walk = LineStops {
+                flow: Flow::Plain,
                 stops: std::rc::Rc::new(actual),
             };
             let shared = walk.clone();
             assert_eq!(walk.into_stops(), expected);
             {
                 let mut iter = shared.segment_iter();
+                let mut remaining = shared.stops();
                 for pair in expected.windows(2).filter(|p| p[0].display != p[1].display) {
                     let next = iter.next().unwrap();
+                    assert_eq!(LineStops::take_segment(&mut remaining), Some(next.clone()));
                     assert_eq!(next.source, pair[0].source..pair[1].source);
                     assert_eq!(next.widget_height, pair[0].widget_height);
                 }
                 assert_eq!(iter.next(), None);
+                assert_eq!(LineStops::take_segment(&mut remaining), None);
             }
             assert_eq!(shared.into_stops(), expected);
         }
