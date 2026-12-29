@@ -3,10 +3,16 @@
 //! a compact map back to source bytes at each change of offset.
 use super::{document, index::Matches, FindQuery, FindState};
 use kern_core::{
-    BlockIndex, DefinitionMap, DisplayKind, DisplayMap, InlineCache, Reveal, StyleSet, TextBuffer,
+    decoration::DocumentDecorator, BlockIndex, DefinitionMap, DisplayKind, DisplayMap, PieceKind,
+    StyleSet, TextBuffer,
 };
 use std::ops::Range;
+mod packed;
+use packed::{Markers, Parts};
+mod parallel;
 mod replacement;
+#[cfg(test)]
+mod tests;
 use replacement::Markup;
 
 /// A searchable snapshot. Construct once per revision, then reuse it across
@@ -20,13 +26,13 @@ pub struct SearchDocument {
 #[derive(Debug, Default, PartialEq)]
 struct Projection {
     text: String,
-    parts: Vec<Part>,
-    markup: Vec<Markup>,
+    parts: Parts,
+    markup: Markers,
 }
 
 /// Between these boundaries source bytes and display bytes advance together.
 /// A nonzero end denotes an atomic substitution with its own source extent.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
 struct Part {
     offset: usize,
     source: usize,
@@ -50,6 +56,79 @@ impl Projection {
             });
         }
         self.text.push_str(text);
+    }
+
+    /// Find only needs visible bytes and source ownership. Avoid UTF-16
+    /// line geometry, widget cloning and three rope seeks per block. Formula
+    /// blocks use the normal display path to share its line splitting rules.
+    fn read(
+        index: &BlockIndex,
+        definitions: &DefinitionMap,
+        positions: Range<usize>,
+        capacity: usize,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Option<Self> {
+        let mut scratch = Vec::new();
+        let mut view = Self {
+            text: String::with_capacity(capacity),
+            ..Self::default()
+        };
+        let mut decorator = DocumentDecorator::default();
+        let mut pieces = Vec::new();
+        let final_piece = positions.end == index.blocks().len();
+        let last = index.visit_block_sources(positions, |position, start, leading, source| {
+            if cancelled() {
+                return false;
+            }
+            let gap_start = start - leading.len();
+            for i in memchr::memchr2_iter(b'\r', b'\n', leading.as_bytes()) {
+                view.push(&leading[i..i + 1], gap_start + i, 0);
+            }
+            let range = start..start + source.len();
+            let parsed = decorator.block(index, position, start, source, definitions, &mut pieces);
+            let block = &index.blocks()[position];
+            let mut markup = block.shared_syntax();
+            let mut math = false;
+            for piece in &pieces {
+                match piece.kind {
+                    PieceKind::Hidden { .. } => markup = true,
+                    PieceKind::Text { styles } if styles.contains(StyleSet::MATH) => {
+                        markup = true;
+                        math = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if block.starts_block() && markup {
+                if let Some(tree) = index.shared_inline_tree(position, definitions) {
+                    Markup::extend(&mut view.markup, tree, &mut scratch);
+                } else {
+                    Markup::extend(&mut view.markup, &parsed, &mut scratch);
+                }
+            }
+            if math {
+                view.append(&DisplayMap::from_pieces(source, range, &pieces, 0));
+            } else {
+                for piece in &pieces {
+                    let at = piece.range.start;
+                    let end = piece.range.end;
+                    match piece.kind {
+                        PieceKind::Text { .. } => {
+                            view.push(&source[at - start..end - start], at, 0)
+                        }
+                        PieceKind::Widget { .. } => view.push("\u{fffc}", at, end),
+                        PieceKind::Hidden { .. } | PieceKind::HiddenBlock { .. } => {}
+                    }
+                }
+            }
+            true
+        })?;
+        if final_piece {
+            let buffer = index.text_buffer();
+            view.gap(buffer, last..buffer.len_bytes());
+        }
+        Some(view)
     }
 
     fn gap(&mut self, source: &TextBuffer, range: Range<usize>) {
@@ -106,34 +185,29 @@ impl Projection {
         matches: Matches,
         cancelled: &mut impl FnMut() -> bool,
     ) -> Option<Matches> {
-        if self.parts.is_empty()
-            || (self.parts.len() == 1 && self.parts[0].source == 0 && self.parts[0].atom_end == 0)
-        {
+        if matches.is_empty() || self.parts.identity() {
             return Some(matches);
         }
         let mut out = Matches::new(query.text.len());
-        let mut at = 0;
+        let mut offsets = self.parts.iter().peekable();
+        let mut part = offsets.next()?;
         for (n, range) in matches.iter_from(0).enumerate() {
             if n % 4096 == 0 && cancelled() {
                 return None;
             }
-            while self
-                .parts
-                .get(at + 1)
-                .is_some_and(|p| p.offset <= range.start)
-            {
-                at += 1;
+            while offsets.peek().is_some_and(|p| p.offset <= range.start) {
+                part = offsets.next()?;
             }
-            let a = &self.parts[at];
+            let a = part;
             let start = if a.atom_end > 0 {
                 a.source
             } else {
                 a.source + (range.start - a.offset)
             };
-            while self.parts.get(at + 1).is_some_and(|p| p.offset < range.end) {
-                at += 1;
+            while offsets.peek().is_some_and(|p| p.offset < range.end) {
+                part = offsets.next()?;
             }
-            let b = &self.parts[at];
+            let b = part;
             let end = if b.atom_end > 0 {
                 b.atom_end
             } else {
@@ -145,7 +219,7 @@ impl Projection {
                 range.start
             };
             let right = if b.atom_end > 0 {
-                self.parts.get(at + 1).map_or(self.text.len(), |p| p.offset)
+                offsets.peek().map_or(self.text.len(), |p| p.offset)
             } else {
                 range.end
             };
@@ -178,66 +252,27 @@ impl SearchDocument {
     pub fn build(
         index: &BlockIndex,
         definitions: Option<&DefinitionMap>,
-        mut cancelled: impl FnMut() -> bool,
+        cancelled: impl FnMut() -> bool,
     ) -> Option<Self> {
-        let source = index.text_buffer().clone();
         if index.is_source() {
-            return Some(Self::plain(source));
+            return Some(Self::plain(index.text_buffer().clone()));
         }
-        let mut view = Projection {
-            text: String::with_capacity(source.len_bytes()),
-            ..Projection::default()
-        };
-        let mut cache = InlineCache::with_capacity(1);
-        let mut cursor = 0;
-        for position in 0..index.blocks().len() {
-            if cancelled() {
-                return None;
-            }
-            let map = DisplayMap::build_with_definitions(
-                &mut cache,
-                index,
-                position,
-                Reveal::NONE,
-                0,
-                true,
-                definitions,
-            );
-            view.gap(&source, cursor..map.block().start);
-            if index.blocks()[position].starts_block()
-                && (index.blocks()[position].shared_syntax()
-                    || map.entries().iter().any(|e| {
-                        matches!(e.kind, DisplayKind::Hidden(None) | DisplayKind::Math { .. })
-                    }))
-            {
-                let definitions = definitions.unwrap_or_else(|| index.definitions());
-                if let Some(tree) = index.shared_inline_tree(position, definitions) {
-                    Markup::extend(&mut view.markup, tree);
-                } else {
-                    let parsed = cache.parse_tree_with_source(
-                        index,
-                        position,
-                        definitions,
-                        map.source(),
-                        map.block().start,
-                    );
-                    Markup::extend(&mut view.markup, &parsed);
-                }
-            }
-            view.append(&map);
-            cursor = map.block().end;
-        }
-        view.gap(&source, cursor..source.len_bytes());
-        let identity = view.text.len() == source.len_bytes()
-            && view.parts.len() <= 1
-            && view
-                .parts
-                .first()
-                .map_or(true, |p| p.atom_end == 0 && p.source == 0);
-        Some(Self {
+        let view = Projection::read(
+            index,
+            definitions.unwrap_or_else(|| index.definitions()),
+            0..index.blocks().len(),
+            index.text_buffer().len_bytes(),
+            cancelled,
+        )?;
+        Some(Self::from_projection(index.text_buffer().clone(), view))
+    }
+
+    fn from_projection(source: TextBuffer, view: Projection) -> Self {
+        let identity = view.text.len() == source.len_bytes() && view.parts.identity();
+        Self {
             source,
             visible: (!identity).then_some(view),
-        })
+        }
     }
 
     /// The original immutable Markdown text.
@@ -283,9 +318,7 @@ impl SearchDocument {
     /// Bytes retained for the display projection, excluding the shared rope.
     pub fn projection_bytes(&self) -> usize {
         self.visible.as_ref().map_or(0, |v| {
-            v.text.capacity()
-                + v.parts.capacity() * std::mem::size_of::<Part>()
-                + v.markup.capacity() * std::mem::size_of::<Markup>()
+            v.text.capacity() + v.parts.bytes.capacity() + v.markup.bytes.capacity()
         })
     }
 }

@@ -1,6 +1,8 @@
 # Event log
 
 ## 2026-12-29
+* **Windows**: Stream and compact Markdown Find positions
+  - [Search implementation and exploratory paired runs](windows-rewrite.md#shipped-implementation) cover source ownership, accent boundaries, worker joins and replacement. [The Windows driver](../windows/scripts/measure-windows.cs) now identifies the specific command and process state on a timeout.
 * **Windows**: Match font fallback, theme clearing and application menus
   - [Native typography and exit behavior](windows-rewrite.md#shipped-implementation) with [DirectWrite observations](raw/windows-2026-12-29-font-designs.txt).
 * **Windows**: Add opt-in sign-in and the notification icon

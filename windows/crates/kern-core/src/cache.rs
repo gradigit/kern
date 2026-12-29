@@ -129,21 +129,21 @@ fn cache_key(
 }
 
 /// Parse `block`'s inline tree from its extracted `source` (miss path).
-fn parse_block_tree(
+pub(crate) fn parse_block_tree(
     index: &BlockIndex,
     position: usize,
     source: &str,
     start_byte: usize,
     definitions: &crate::DefinitionMap,
     frames: &mut Vec<Frame>,
-) -> Arc<InlineParse> {
+) -> InlineParse {
     // Code blocks and thematic breaks have no inline Markdown: pulldown
     // only emits their text or rule event, never an inline construct.
     // (HtmlBlock is deliberately not skipped: the scanner's type-7
     // "complete tag alone" rule also accepts lines like `<a@b.c>` that
     // pulldown parses as an email autolink, so its inline parse can
     // still produce a link.)
-    Arc::new(match index.blocks()[position].leaf {
+    match index.blocks()[position].leaf {
         BlockKind::TextPage => index.page_tree(position, definitions),
         BlockKind::Table if index.interactive_syntax() => {
             crate::inline::parse_table_tree(source, start_byte, definitions, frames)
@@ -154,7 +154,7 @@ fn parse_block_tree(
         | BlockKind::IndentedCode
         | BlockKind::ThematicBreak => InlineParse::default(),
         _ => parse_inline_tree_in_block_with_scratch(source, start_byte, definitions, frames),
-    })
+    }
 }
 
 impl Default for InlineCache {
@@ -208,14 +208,14 @@ impl InlineCache {
         }
         self.misses += 1;
         let source = index.text_buffer().slice(block.range.clone());
-        let tree = parse_block_tree(
+        let tree = Arc::new(parse_block_tree(
             index,
             block_index,
             &source,
             start_byte,
             index.definitions(),
             &mut self.frames,
-        );
+        ));
         let spans: Arc<[InlineSpan]> = Arc::from(tree.spans.as_slice());
         self.insert_entry(key, tree, Some(Arc::clone(&spans)));
         spans
@@ -307,14 +307,14 @@ impl InlineCache {
                 &owned
             }
         };
-        let tree = parse_block_tree(
+        let tree = Arc::new(parse_block_tree(
             index,
             block_index,
             source,
             start_byte,
             definitions,
             &mut self.frames,
-        );
+        ));
         self.insert_entry(key, Arc::clone(&tree), None);
         Some(tree)
     }

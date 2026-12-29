@@ -42,6 +42,7 @@ use crate::buffer::TextBuffer;
 use crate::definitions::DefinitionMap;
 
 mod pages;
+pub(crate) use pages::has_markup;
 use pages::{Page, LITERAL_THRESHOLD};
 
 /// Kind of a block in the index.
@@ -428,6 +429,41 @@ impl BlockIndex {
     pub fn block_byte_range(&self, block_index: usize) -> Option<Range<usize>> {
         let block = self.blocks.get(block_index)?;
         Some(self.buffer.char_to_byte(block.range.start)..self.buffer.char_to_byte(block.range.end))
+    }
+
+    /// Visit blocks in source order with one seek into the rope. The
+    /// callback receives the block number, its absolute byte offset, the
+    /// gap since the previous block and the exact Markdown of this block.
+    /// A gap belongs to the following block even when starting partway
+    /// through the document. Returns the byte offset following the final
+    /// block, or `None` on invalid bounds or early termination.
+    pub fn visit_block_sources(
+        &self,
+        positions: Range<usize>,
+        mut visit: impl FnMut(usize, usize, &str, &str) -> bool,
+    ) -> Option<usize> {
+        let blocks = self.blocks.get(positions.clone())?;
+        let start = positions
+            .start
+            .checked_sub(1)
+            .map_or(0, |i| self.blocks[i].range.end);
+        let mut offset = self.buffer.char_to_byte(start);
+        if blocks.is_empty() {
+            return Some(offset);
+        }
+        let mut reader = BlockReader::new(&self.buffer, start);
+        let mut separator = String::new();
+        let mut scratch = String::new();
+        for (i, block) in positions.zip(blocks) {
+            let gap = reader.read_to(block.range.start, &mut separator);
+            offset += gap.len();
+            let text = reader.read_to(block.range.end, &mut scratch);
+            if !visit(i, offset, gap, text) {
+                return None;
+            }
+            offset += text.len();
+        }
+        Some(offset)
     }
 
     /// The document-scoped reference definitions of this index.
@@ -1005,6 +1041,36 @@ impl<'a> BlockReader<'a> {
             tail: &chunk[byte..],
             position: start,
         }
+    }
+
+    /// Most blocks and separators fit in the current leaf. Borrow that
+    /// slice and only copy when the parser needs a contiguous cross-leaf span.
+    fn read_to<'b>(&mut self, end: usize, scratch: &'b mut String) -> &'b str
+    where
+        'a: 'b,
+    {
+        let remaining = end - self.position;
+        if remaining == 0 {
+            return "";
+        }
+        if self.tail.is_empty() {
+            self.tail = self.chunks.next().expect("block ends within the buffer");
+        }
+        let bytes = ropey::str_utils::char_to_byte_idx(self.tail, remaining);
+        let (first, tail) = self.tail.split_at(bytes);
+        self.tail = tail;
+        if !tail.is_empty() {
+            self.position = end;
+            return first;
+        }
+        self.position += first.chars().count();
+        if self.position == end {
+            return first;
+        }
+        scratch.clear();
+        scratch.push_str(first);
+        self.until(end, |part| scratch.push_str(part));
+        scratch
     }
 
     fn until(&mut self, end: usize, mut visit: impl FnMut(&str)) {
@@ -2960,6 +3026,50 @@ mod tests {
             .map(|block| block.may_affect_definitions())
             .collect();
         assert_eq!(flags, vec![true, false, false, true, false]);
+    }
+
+    #[test]
+    fn source_walk_matches_independent_slices_after_edits_and_cancels() {
+        let md = format!(
+            "\r\n{}{}\n   \r\n",
+            "\n# 글 🗒️\n\n> quote\n\n  \n\tcode\r\n\n".repeat(140),
+            "aβ文".repeat(16000)
+        );
+        let mut index = BlockIndex::interactive_snapshot(TextBuffer::from_text(&md), false);
+        index.apply_edit(20..29, "*β*\n\n 🖌️");
+        let text = index.text_buffer().chunks().collect::<String>();
+        let n = index.blocks().len();
+        for range in [0..n, 1..20, n - 2..n, n..n, 0..0] {
+            let mut end = if range.start == 0 {
+                0
+            } else {
+                index.block_byte_range(range.start - 1).unwrap().end
+            };
+            let mut seen = range.clone();
+            let last = index.visit_block_sources(range, |i, at, gap, src| {
+                assert_eq!(Some(i), seen.next());
+                assert_eq!(index.block_byte_range(i), Some(at..at + src.len()));
+                assert_eq!(gap, &text[end..at]);
+                end = at + src.len();
+                assert_eq!(src, &text[at..end]);
+                true
+            });
+            assert_eq!(seen.next(), None);
+            assert_eq!(last, Some(end));
+        }
+        let mut visits = 0;
+        assert_eq!(
+            index.visit_block_sources(0..n, |_, _, _, _| {
+                visits += 1;
+                visits != 11
+            }),
+            None
+        );
+        assert_eq!(visits, 11);
+        assert_eq!(
+            index.visit_block_sources(n..n + 1, |_, _, _, _| panic!()),
+            None
+        );
     }
 
     #[test]

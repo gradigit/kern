@@ -57,7 +57,7 @@ impl Block {
     }
 }
 
-fn has_markup(text: &str) -> bool {
+pub(crate) fn has_markup(text: &str) -> bool {
     text.as_bytes().iter().any(|b| {
         matches!(
             *b,

@@ -1,27 +1,27 @@
 //! Compose a single source edit from any number of visible matches.
 //! Both the search result cursor and the syntax cursor only go forward.
-use super::SearchDocument;
+use super::{packed::MarkersIter, Markers, SearchDocument};
 use crate::{FindState, Replacement};
 use kern_core::{InlineKind, InlineParse, TextBuffer};
 use std::{cmp::Reverse, ops::Range};
 
 #[derive(Debug, PartialEq)]
 pub(super) struct Markup {
-    outer: Range<usize>,
-    body: Range<usize>,
-    escape: bool,
-    flanking: bool,
+    pub(super) outer: Range<usize>,
+    pub(super) body: Range<usize>,
+    pub(super) escape: bool,
+    pub(super) flanking: bool,
 }
 
 impl Markup {
-    pub(super) fn extend(out: &mut Vec<Self>, tree: &InlineParse) {
-        let first = out.len();
+    pub(super) fn extend(out: &mut Markers, tree: &InlineParse, scratch: &mut Vec<Self>) {
+        scratch.clear();
         for node in &tree.nodes {
             if node.kind == InlineKind::Image {
                 continue;
             }
             if let Some(body) = node.body_range(&tree.nodes) {
-                out.push(Self {
+                scratch.push(Self {
                     outer: node.range.clone(),
                     body,
                     escape: node.kind == InlineKind::Escape,
@@ -34,14 +34,17 @@ impl Markup {
         }
         // Nested nodes and a following escape may be in different arenas.
         // At the same byte the outermost pair must come first.
-        out[first..].sort_unstable_by_key(|n| (n.outer.start, Reverse(n.outer.end)));
+        scratch.sort_unstable_by_key(|n| (n.outer.start, Reverse(n.outer.end)));
+        for p in scratch {
+            out.push(p);
+        }
     }
 }
 
 struct Pairs<'a> {
     source: &'a TextBuffer,
-    remaining: &'a [Markup],
-    active: Vec<&'a Markup>,
+    remaining: std::iter::Peekable<MarkersIter<'a>>,
+    active: Vec<Markup>,
     close: Vec<Range<usize>>,
     open: Vec<Range<usize>>,
 }
@@ -56,14 +59,14 @@ impl Pairs<'_> {
         self.close.clear();
         self.open.clear();
         self.active.retain(|p| p.outer.end > range.start);
-        while let Some(pair) = self.remaining.first() {
+        while let Some(pair) = self.remaining.peek() {
             if pair.outer.start >= range.end {
                 break;
             }
+            let pair = self.remaining.next().unwrap();
             if pair.outer.end > range.start {
                 self.active.push(pair);
             }
-            self.remaining = &self.remaining[1..];
         }
         // Drop any wrapper that would be left empty. A replacement inside
         // a styled span inherits its opening style, including a link label.
@@ -197,7 +200,12 @@ impl SearchDocument {
         let mut patch = String::new();
         let mut pairs = Pairs {
             source: &self.source,
-            remaining: self.visible.as_ref().map_or(&[], |v| v.markup.as_slice()),
+            remaining: self
+                .visible
+                .as_ref()
+                .map(|v| v.markup.iter())
+                .unwrap_or_default()
+                .peekable(),
             active: Vec::new(),
             close: Vec::new(),
             open: Vec::new(),
@@ -269,7 +277,7 @@ impl SearchDocument {
                 pairs.close.clear();
                 pairs.open.clear();
                 hit
-            } else if pairs.remaining.is_empty() && pairs.active.is_empty() {
+            } else if pairs.remaining.peek().is_none() && pairs.active.is_empty() {
                 hit
             } else {
                 pairs.adjust(

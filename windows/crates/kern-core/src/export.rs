@@ -3,11 +3,11 @@
 //! renderer. Source outside the selected marker ranges is copied verbatim.
 use crate::{
     block_index::{fence_close, fence_open, parse_list_marker},
-    decoration::{apply_document_extensions, container_markers, decorate_block_with_source_into},
+    decoration::{container_markers, DocumentDecorator},
     Block, BlockIndex, BlockKind, BlockMarkerRole as Role, CalloutKind, ContainerKind,
-    DecorationPiece, DocumentOptions, InlineCache, PieceKind, Reveal, TextBuffer,
+    DecorationPiece, DocumentOptions, PieceKind, TextBuffer,
 };
-use std::{borrow::Cow, ops::Range};
+use std::ops::Range;
 
 /// Extension handling for the exported copy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -41,8 +41,6 @@ pub fn export_markdown(buffer: &TextBuffer, options: ExportOptions) -> String {
     // pages, but has only one pair of delimiters.
     let index =
         BlockIndex::from_buffer(buffer.clone(), false, 0, false).with_options(options.document);
-    let rope = buffer.snapshot();
-    let mut previous = 0;
     let mut output = String::with_capacity(buffer.len_bytes());
     let mut writer = Writer {
         options,
@@ -50,21 +48,22 @@ pub fn export_markdown(buffer: &TextBuffer, options: ExportOptions) -> String {
         offsets: Vec::new(),
         edits: Vec::new(),
         pieces: Vec::new(),
-        cache: InlineCache::with_capacity(1),
+        decorator: DocumentDecorator::default(),
     };
-    for (pos, block) in index.blocks().iter().enumerate() {
-        if previous < block.range.start {
-            writer.numbering.next.clear();
-            for chunk in rope.slice(previous..block.range.start).chunks() {
-                output.push_str(chunk);
+    let last = index
+        .visit_block_sources(0..index.blocks().len(), |pos, start, gap, raw| {
+            if !gap.is_empty() {
+                writer.numbering.next.clear();
+                output.push_str(gap);
             }
+            writer.block(&index, pos, start, raw, &mut output);
+            true
+        })
+        .expect("complete export pass");
+    if last < buffer.len_bytes() {
+        for chunk in buffer.snapshot().byte_slice(last..).chunks() {
+            output.push_str(chunk);
         }
-        let raw: Cow<'_, str> = rope.slice(block.range.clone()).into();
-        writer.block(&index, pos, &raw, &mut output);
-        previous = block.range.end;
-    }
-    for chunk in rope.slice(previous..).chunks() {
-        output.push_str(chunk);
     }
     output
 }
@@ -102,11 +101,11 @@ struct Writer {
     offsets: Vec<isize>,
     edits: Vec<(Range<usize>, String)>,
     pieces: Vec<DecorationPiece>,
-    cache: InlineCache,
+    decorator: DocumentDecorator,
 }
 
 impl Writer {
-    fn block(&mut self, index: &BlockIndex, pos: usize, raw: &str, out: &mut String) {
+    fn block(&mut self, index: &BlockIndex, pos: usize, start: usize, raw: &str, out: &mut String) {
         let block = &index.blocks()[pos];
         let path = block.container_path();
         self.offsets.resize(path.len(), 0);
@@ -127,20 +126,14 @@ impl Writer {
         let base = if matches!(block.leaf, BlockKind::AtxHeading(_) | BlockKind::Paragraph)
             && raw.as_bytes().contains(&b'[')
         {
-            let start = index.text_buffer().char_to_byte(block.range.start);
-            let defs = index.definitions();
-            decorate_block_with_source_into(
-                &mut self.cache,
+            self.decorator.block(
                 index,
                 pos,
-                start..start + raw.len(),
+                start,
                 raw,
-                Reveal::NONE,
-                defs,
-                defs.spans(),
+                index.definitions(),
                 &mut self.pieces,
             );
-            apply_document_extensions(index, pos, raw, start, defs, Reveal::NONE, &mut self.pieces);
             start
         } else {
             0

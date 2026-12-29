@@ -571,6 +571,60 @@ pub fn decorate_block_with_source_into(
     );
 }
 
+/// A single pass over the document, with no caret reveal. Reuse the
+/// parsing and decoration workspace without allocating a cache entry for
+/// every block or looking up a tree that will never be requested again.
+#[derive(Default)]
+pub struct DocumentDecorator {
+    frames: Vec<crate::inline::Frame>,
+    scratch: DecorationScratch,
+}
+
+impl DocumentDecorator {
+    /// Write the same pieces as the rendered desktop document. Use the
+    /// inline tree to associate hidden punctuation with its visible body.
+    /// `start` and `source` come from [`BlockIndex::visit_block_sources`].
+    pub fn block(
+        &mut self,
+        index: &BlockIndex,
+        position: usize,
+        start: usize,
+        source: &str,
+        definitions: &crate::DefinitionMap,
+        pieces: &mut Vec<DecorationPiece>,
+    ) -> InlineParse {
+        let tree = crate::cache::parse_block_tree(
+            index,
+            position,
+            source,
+            start,
+            definitions,
+            &mut self.frames,
+        );
+        decorate_block_with_parse_source_into(
+            index,
+            position,
+            &tree,
+            start..start + source.len(),
+            source,
+            Reveal::NONE,
+            definitions.spans(),
+            &mut self.scratch,
+            pieces,
+        );
+        apply_document_extensions(
+            index,
+            position,
+            source,
+            start,
+            definitions,
+            Reveal::NONE,
+            pieces,
+        );
+        tree
+    }
+}
+
 /// Shared body of the block decoration entry points: overlay block syntax on
 /// the inline decoration of `parse`.
 ///
@@ -998,6 +1052,10 @@ fn collect_claims(
             | BlockKind::HtmlBlock
             | BlockKind::ReferenceDefinition
     ) {
+        if containers.is_empty() {
+            make_disjoint_in_place(claims, events, active, joint);
+            return;
+        }
         let mut local = 0usize;
         while local < source.len() {
             let rest = &source[local..];

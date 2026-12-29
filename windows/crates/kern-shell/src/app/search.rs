@@ -66,7 +66,7 @@ impl Worker {
                             if stale() {
                                 continue;
                             }
-                            let Some(doc) = SearchDocument::build(&index, None, stale) else {
+                            let Some(doc) = SearchDocument::build_background(&index, stale) else {
                                 continue;
                             };
                             doc

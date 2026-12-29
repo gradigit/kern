@@ -662,6 +662,12 @@ pub(crate) fn parse_inline_tree_in_block_with_scratch(
     definitions: &DefinitionMap,
     frames: &mut Vec<Frame>,
 ) -> InlineParse {
+    // All inline node kinds require at least one of the opening bytes
+    // recognized by layout paging. Lists and headings still go through
+    // block decoration even when their bodies have no inline syntax.
+    if !crate::block_index::has_markup(source) {
+        return InlineParse::default();
+    }
     let callback = |link: BrokenLink<'_>| -> Option<(CowStr<'_>, CowStr<'_>)> {
         definitions
             .get(link.reference.as_ref())

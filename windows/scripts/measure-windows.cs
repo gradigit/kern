@@ -7,7 +7,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 
 public static class KernHostBench {
-    [DllImport("user32.dll")] static extern IntPtr SendMessageTimeoutW(
+    [DllImport("user32.dll",SetLastError=true)] static extern IntPtr SendMessageTimeoutW(
         IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp, uint flags, uint timeout, out IntPtr result);
     [DllImport("user32.dll")] static extern bool RedrawWindow(
         IntPtr hwnd, IntPtr rect, IntPtr region, uint flags);
@@ -58,7 +58,8 @@ public static class KernHostBench {
     static void Send(IntPtr h, uint msg, int wp) {
         IntPtr result;
         if (SendMessageTimeoutW(h,msg,(IntPtr)wp,IntPtr.Zero,2,90000,out result)==IntPtr.Zero)
-            throw new Exception("Window lost or unresponsive during message "+msg);
+            throw new Exception("Window lost or unresponsive during message 0x"+msg.ToString("X")+
+                                ", wParam="+wp+", Win32 error "+Marshal.GetLastWin32Error());
     }
     // Flush only the application's invalid region. The final synchronous
     // WM_NULL waits for the UI thread to finish drawing. This measures
@@ -203,6 +204,11 @@ public static class KernHostBench {
                 sample.ScrollP50Ms=Percentile(scroll,0.5);
                 sample.ScrollP95Ms=Percentile(scroll,0.95);
                 return sample;
+            } catch (Exception failure) {
+                app.Refresh();
+                string state = app.HasExited ? "exit "+app.ExitCode :
+                    "threads "+app.Threads.Count+", CPU "+app.TotalProcessorTime.TotalMilliseconds+" ms";
+                throw new Exception(build+" round "+round+" ("+state+"): "+failure.Message, failure);
             } finally {
                 if (!app.HasExited) { app.Kill(); app.WaitForExit(); }
             }

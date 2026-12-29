@@ -286,14 +286,16 @@ fn encode_range(dest: &mut Vec<u8>, gap: usize, width: usize, default: usize) {
         encode(dest, width);
     }
 }
-fn encode(dest: &mut Vec<u8>, mut value: usize) {
+#[inline]
+pub(super) fn encode(dest: &mut Vec<u8>, mut value: usize) {
     while value >= 128 {
         dest.push((value as u8) | 128);
         value >>= 7;
     }
     dest.push(value as u8);
 }
-fn decode(input: &mut &[u8]) -> usize {
+#[inline]
+pub(super) fn decode(input: &mut &[u8]) -> usize {
     let mut value = 0;
     let mut shift = 0;
     loop {
