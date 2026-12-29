@@ -2,7 +2,7 @@
 //! Keep only the latest request and result. Query changes reuse the same
 //! in-flight Markdown projection. Edits and view switches invalidate it.
 use super::*;
-use kern_core::{BlockIndex, DocumentOptions};
+use kern_view::SearchSnapshot;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     mpsc, Mutex,
@@ -15,9 +15,8 @@ type Notify = Arc<dyn Fn() + Send + Sync>;
 struct Request {
     number: usize,
     version: usize,
-    source: TextBuffer,
-    mode: bool,
-    options: DocumentOptions,
+    index: SearchSnapshot,
+    defer: bool,
     text: String,
 }
 struct Reply {
@@ -49,27 +48,30 @@ impl Worker {
                 let mut cache: Option<(usize, Arc<SearchDocument>)> = None;
                 while rx.recv().is_ok() {
                     let job = state.pending.lock().unwrap().take();
-                    let Some(job) = job else {
+                    let Some(mut job) = job else {
                         continue;
                     };
+                    // Superseded automatic refreshes should never compete
+                    // with a burst of edits. Explicit queries run immediately.
+                    while job.defer {
+                        match rx.recv_timeout(std::time::Duration::from_millis(16)) {
+                            Ok(()) => {
+                                if let Some(newer) = state.pending.lock().unwrap().take() {
+                                    job = newer;
+                                }
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => break,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        }
+                    }
                     let stale = || state.version.load(Ordering::Relaxed) != job.version;
                     if stale() {
                         continue;
                     }
                     if cache.as_ref().map(|(v, _)| *v) != Some(job.version) {
                         cache.take();
-                        let document = if job.mode {
-                            SearchDocument::plain(job.source)
-                        } else {
-                            let index = BlockIndex::interactive_snapshot(job.source, false)
-                                .with_options(job.options);
-                            if stale() {
-                                continue;
-                            }
-                            let Some(doc) = SearchDocument::build_background(&index, stale) else {
-                                continue;
-                            };
-                            doc
+                        let Some(document) = job.index.project(stale) else {
+                            continue;
                         };
                         cache = Some((job.version, Arc::new(document)));
                     }
@@ -125,11 +127,18 @@ impl Queue {
             worker.cancel();
         }
     }
-    fn start(&mut self, index: &BlockIndex, text: &str, stale: bool) -> bool {
+    fn start(
+        &mut self,
+        editor: &mut EditorState<impl TextMetrics + Clone>,
+        text: &str,
+        stale: bool,
+        refresh: bool,
+    ) -> bool {
         let Some(notify) = &self.notify else {
             return false;
         };
-        if index.text_buffer().len_bytes() < BACKGROUND_BYTES {
+        let size = editor.index().text_buffer().len_bytes();
+        if size < BACKGROUND_BYTES {
             self.close();
             return false;
         }
@@ -151,9 +160,8 @@ impl Queue {
         *shared.pending.lock().unwrap() = Some(Request {
             number,
             version,
-            source: index.text_buffer().clone(),
-            mode: index.is_source(),
-            options: index.options(),
+            index: editor.search_snapshot(),
+            defer: refresh && size >= 1024 * 1024,
             text: text.to_owned(),
         });
         shared.ready.lock().unwrap().take();
@@ -201,9 +209,12 @@ impl<M: TextMetrics + Clone> App<M> {
             return false;
         };
         if !self.desktop
-            || !self
-                .search
-                .start(self.state.index(), text, find.haystack_stale)
+            || !self.search.start(
+                &mut self.state,
+                text,
+                find.haystack_stale,
+                matches!(target, Target::Refresh(_)),
+            )
         {
             if find.pending.take().is_some() {
                 find.haystack_stale = true;

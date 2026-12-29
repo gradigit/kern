@@ -2458,8 +2458,7 @@ impl<M: TextMetrics + Clone> App<M> {
                 self.state.refresh_widgets(crate::image::is_web_widget);
             }
         }
-        let search_changed = config.ordered_tasks != self.config.ordered_tasks
-            || config.heading_checkboxes != self.config.heading_checkboxes
+        let search_changed = config.document_options() != self.config.document_options()
             || config.source_mode != self.config.source_mode;
         self.state.set_document_options(config.document_options());
         if config.source_mode != self.config.source_mode {

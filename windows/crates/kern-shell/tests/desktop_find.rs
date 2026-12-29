@@ -254,3 +254,37 @@ fn each_visible_match_in_a_fraction_can_be_edited_separately() {
     assert_eq!(app.text(), original);
     app.state().assert_invariants();
 }
+
+#[test]
+fn typing_during_projection_preserves_only_the_current_revision() {
+    use kern_shell::{MouseEvent, MouseKind};
+    let source = format!(
+        "begin here\n\n{}the end",
+        "**needle** [link](a) \n\n".repeat(52_000)
+    );
+    let (mut app, rx) = open_async(&source);
+    search(&mut app, "needle");
+    for kind in [MouseKind::Down, MouseKind::Up] {
+        app.handle(Event::Mouse(MouseEvent {
+            kind,
+            x: 12.,
+            y: 9.,
+            modifiers: Modifiers::NONE,
+        }));
+    }
+    for _ in 0..15 {
+        app.handle(Event::Text("needle ".into()));
+    }
+    let mut config = app.config().clone();
+    config.horizontal_tables = !config.horizontal_tables;
+    app.handle(Event::SettingsChanged(config));
+    collect(&mut app, &rx);
+    assert_eq!(app.find().unwrap().match_count(), 52_015);
+    // Each multi-character text commit has its own undo group.
+    for _ in 0..15 {
+        ctrl(&mut app, 'z');
+    }
+    collect(&mut app, &rx);
+    assert!(app.text() == source);
+    assert_eq!(app.find().unwrap().match_count(), 52_000);
+}

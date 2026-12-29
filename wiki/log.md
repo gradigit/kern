@@ -1,6 +1,8 @@
 # Event log
 
 ## 2026-12-29
+* **Windows**: Reuse the live block index without trapping the editor behind search readers
+  - [Revocation, input bursts and retained Find pixels](windows-rewrite.md#shipped-implementation) with [paired native measurements](windows-benchmark-harness.md#timing-the-application). A [test pauses a reader across an edit](../windows/crates/kern-view/tests/find.rs).
 * **Windows**: Bound repeated work on escaped Markdown
   - [Inline parser](../windows/crates/kern-core/src/inline.rs) now visits parser openings in sequence, excludes earlier escape leaves and checks visible parent ranges by position. [Local input, probe and raw timings](raw/windows-2026-12-29-inline-escapes.txt) include 24,000 links with both label and destination escapes. Tests compare the tree, span and full-scan answers.
 * **Windows**: Stream and compact Markdown Find positions

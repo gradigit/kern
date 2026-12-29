@@ -10,18 +10,36 @@ impl SearchDocument {
         index: &BlockIndex,
         cancelled: impl Fn() -> bool + Sync,
     ) -> Option<Self> {
+        Self::with_reader(|| Some(index), &cancelled)
+    }
+
+    pub(crate) fn with_reader<R: std::ops::Deref<Target = BlockIndex>>(
+        read: impl Fn() -> Option<R> + Sync,
+        cancelled: &(impl Fn() -> bool + Sync),
+    ) -> Option<Self> {
         const PER_THREAD: usize = 128 * 1024;
+        let index = read()?;
         let max = (index.text_buffer().len_bytes() / PER_THREAD).min(8);
         let lanes = if max < 2 || index.is_source() {
             1
         } else {
             std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).min(max))
         };
-        Self::split_build(index, lanes, &cancelled)
+        Self::sections(index, &read, lanes, cancelled)
     }
 
+    #[cfg(test)]
     pub(super) fn split_build(
         index: &BlockIndex,
+        lanes: usize,
+        cancelled: &(impl Fn() -> bool + Sync),
+    ) -> Option<Self> {
+        Self::sections(index, &|| Some(index), lanes, cancelled)
+    }
+
+    fn sections<R: std::ops::Deref<Target = BlockIndex>>(
+        index: R,
+        read: &(impl Fn() -> Option<R> + Sync),
         lanes: usize,
         cancelled: &(impl Fn() -> bool + Sync),
     ) -> Option<Self> {
@@ -30,10 +48,9 @@ impl SearchDocument {
             return None;
         }
         if lanes < 2 || index.is_source() || blocks.len() < 2 {
-            return Self::build(index, None, cancelled);
+            return Self::build(&index, None, cancelled);
         }
-        let defs = index.definitions();
-        let source = index.text_buffer();
+        let source = index.text_buffer().clone();
         let step = source.len_chars() / lanes;
         let mut cuts = Vec::with_capacity(lanes + 1);
         cuts.push(0);
@@ -44,7 +61,15 @@ impl SearchDocument {
             }
         }
         cuts.push(blocks.len());
+        // No reader should keep the live index pinned while starting
+        // threads, waiting for slower sections or joining their buffers.
+        drop(index);
         let project = |a: usize, b: usize| {
+            if cancelled() {
+                return None;
+            }
+            let index = read()?;
+            let blocks = index.blocks();
             let offset = |i: usize| {
                 if i == 0 {
                     0
@@ -52,13 +77,22 @@ impl SearchDocument {
                     source.char_to_byte(blocks[i - 1].range.end)
                 }
             };
-            Projection::read(index, defs, a..b, offset(b) - offset(a), cancelled)
+            Projection::read(
+                &index,
+                index.definitions(),
+                a..b,
+                offset(b) - offset(a),
+                cancelled,
+            )
         };
         // Run one section here too. Thread creation failures just assign
         // that slice to this worker. No partial document can escape.
         let sections = std::thread::scope(|scope| {
             let mut tasks = Vec::with_capacity(cuts.len() - 2);
             for pair in cuts[1..].windows(2) {
+                if cancelled() {
+                    return None;
+                }
                 let (a, b) = (pair[0], pair[1]);
                 let task = std::thread::Builder::new()
                     .name("Kern Find".into())
@@ -79,10 +113,7 @@ impl SearchDocument {
         if cancelled() {
             return None;
         }
-        Some(Self::from_projection(
-            source.clone(),
-            Projection::join(sections),
-        ))
+        Some(Self::from_projection(source, Projection::join(sections)))
     }
 }
 

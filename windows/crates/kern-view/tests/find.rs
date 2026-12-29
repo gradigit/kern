@@ -469,3 +469,54 @@ fn buffer_byte_helpers_validate_bounds_and_char_boundaries() {
         .expect("valid range");
     assert_eq!(prefix.slice(0..prefix.len_chars()), "aé中");
 }
+
+#[test]
+fn projection_reader_expires_on_edit_undo_redo_and_mode_switch() {
+    use kern_view::{Command, EditorState};
+    let mut editor = EditorState::from_text("Here **one**", 580., 320.);
+    let complete = editor.search_snapshot().project(|| false).unwrap();
+    for cmd in [Command::Insert("X".into()), Command::Undo, Command::Redo] {
+        let queued = editor.search_snapshot();
+        editor.apply(cmd);
+        assert!(queued.project(|| false).is_none());
+    }
+    let prior = editor.search_snapshot();
+    editor.set_source_mode(true);
+    assert!(prior.project(|| false).is_none());
+    let source = editor.search_snapshot().project(|| false).unwrap();
+    assert_eq!(source.search("**", || false).unwrap().match_count(), 2);
+    assert_eq!(complete.search("**", || false).unwrap().match_count(), 0);
+    assert_eq!(
+        complete.search("Here one", || false).unwrap().match_count(),
+        1
+    );
+}
+
+#[test]
+fn a_reader_stalled_inside_projection_cannot_block_writing() {
+    use kern_view::{Command, EditorState};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Barrier,
+    };
+    let mut editor = EditorState::from_text(&"a **word**\n\n".repeat(5000), 580., 320.);
+    let reader = editor.search_snapshot();
+    let gate = Arc::new(Barrier::new(2));
+    let writer = Arc::clone(&gate);
+    let task = std::thread::spawn(move || {
+        let once = AtomicBool::new(false);
+        reader.project(|| {
+            if !once.swap(true, Ordering::SeqCst) {
+                gate.wait();
+                gate.wait();
+            }
+            false
+        })
+    });
+    writer.wait();
+    editor.apply(Command::Insert("é".into()));
+    writer.wait();
+    assert!(task.join().unwrap().is_none());
+    let fresh = editor.search_snapshot().project(|| false).unwrap();
+    assert_eq!(fresh.search("éa", || false).unwrap().match_count(), 1);
+}

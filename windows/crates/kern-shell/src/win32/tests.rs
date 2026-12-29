@@ -527,6 +527,28 @@ fn retained_frame_equals_fresh_pixels_after_typing_and_undo() {
             let restored=capture(host);
             compare(&restored,&original,"undo left stale pixels");
         }).unwrap();
+        // A new query can leave every editor line untouched (two
+        // consecutive misses) or change only highlights and the caret.
+        for event in [
+            Event::FindOpen,
+            Event::FindQueryChanged("Kern".into()),
+            Event::FindQueryChanged("xxxx".into()),
+            Event::FindQueryChanged("xxxy".into()),
+            Event::FindQueryChanged("a".into()),
+            Event::FindNext,
+            Event::FindToggleReplace,
+            Event::FindReplaceChanged("edit".into()),
+            Event::FindReplaceOne,
+            Event::FindClose,
+        ] {
+            dispatch(hwnd, event);
+            with_host(hwnd, |host| {
+                let retained = capture(host);
+                host.buffer.frame = None;
+                compare(&retained, &capture(host), "stale Find pixels");
+            })
+            .unwrap();
+        }
         SelectObject(out, stock);
         DeleteObject(bitmap);
         DeleteDC(out);

@@ -48,7 +48,7 @@ impl Block {
     pub fn shared_syntax(&self) -> bool {
         self.page.is_some_and(|p| {
             p.markup()
-                || !self.containers.is_empty()
+                || self.containers.is_some()
                 || !matches!(
                     p.leaf,
                     BlockKind::Paragraph | BlockKind::SourceLine | BlockKind::IndentedCode
@@ -455,7 +455,7 @@ impl Scanner<'_> {
             leaf: BlockKind::SourceLine,
             start: region.start,
             end: region.end,
-            containers: Vec::new(),
+            containers: None,
             convergeable: region.start == 0,
             resume: None,
         });
@@ -536,7 +536,7 @@ impl Scanner<'_> {
                     start,
                     end,
                     containers: current.containers.clone(),
-                    convergeable: first && current.convergeable && current.containers.is_empty(),
+                    convergeable: first && current.convergeable && current.containers.is_none(),
                     resume: current.resume.take(),
                 },
                 Some(Page {

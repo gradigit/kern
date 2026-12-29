@@ -36,7 +36,7 @@
 //! exercise it with seeded random edits.
 
 use std::ops::Range;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crate::buffer::TextBuffer;
 use crate::definitions::DefinitionMap;
@@ -127,7 +127,7 @@ pub struct Block {
     /// already bytes of the slice.
     pub content_hash: u64,
     /// Container stack at the block's first line (outermost first).
-    containers: Vec<Container>,
+    containers: ContainerPath,
     /// The source slice contains `]:`, the closing marker of a reference
     /// definition.
     ///
@@ -151,7 +151,7 @@ impl Block {
     /// Empty for a top-level block; `[BlockQuote, List{..}]` for a list item
     /// inside a blockquote.
     pub fn container_path(&self) -> &[Container] {
-        &self.containers
+        self.containers.as_deref().unwrap_or_default()
     }
 
     /// Whether the block's source contains `]:` (see the field docs).
@@ -1004,7 +1004,7 @@ struct ResumeBlock {
     id: u64,
     kind: BlockKind,
     leaf: BlockKind,
-    containers: Vec<Container>,
+    containers: ContainerPath,
     convergeable: bool,
 }
 
@@ -1015,7 +1015,7 @@ struct Builder {
     leaf: BlockKind,
     start: usize,
     end: usize,
-    containers: Vec<Container>,
+    containers: ContainerPath,
     convergeable: bool,
     /// Scanner snapshot at the block's start line, when a checkpoint was due.
     resume: Option<Box<ResumeState>>,
@@ -1093,9 +1093,39 @@ impl<'a> BlockReader<'a> {
     }
 }
 
+// Only the scanner's open stack changes. Closed blocks and checkpoints
+// can share the exact same path, including both indents at each level.
+// No allocation for a top-level block or a hit in this small local cache.
+type ContainerPath = Option<Arc<[Container]>>;
+
+#[derive(Default)]
+struct Paths {
+    recent: [ContainerPath; 20],
+}
+
+impl Paths {
+    fn capture(&mut self, path: &[Container]) -> ContainerPath {
+        let last = path.last()?;
+        // Bucket by depth and last marker for alternating list/quote
+        // levels. Only an exact match can reuse the allocation.
+        let kind = match last.kind {
+            ContainerKind::BlockQuote => 0,
+            ContainerKind::List { ordered, task } => {
+                1 + usize::from(ordered) + 2 * usize::from(task)
+            }
+        };
+        let slot = &mut self.recent[(path.len() - 1) % 4 * 5 + kind];
+        if slot.as_deref() != Some(path) {
+            *slot = Some(Arc::from(path));
+        }
+        slot.clone()
+    }
+}
+
 struct Scanner<'a> {
     interactive: bool,
     reader: Option<BlockReader<'a>>,
+    paths: Paths,
     buffer: &'a TextBuffer,
     state: ScanState,
     blocks: Vec<Block>,
@@ -1136,6 +1166,7 @@ impl<'a> Scanner<'a> {
             buffer,
             interactive: false,
             reader: None,
+            paths: Paths::default(),
             state: ScanState {
                 containers,
                 leaf: Leaf::None,
@@ -1180,6 +1211,7 @@ impl<'a> Scanner<'a> {
             buffer,
             interactive: false,
             reader: None,
+            paths: Paths::default(),
             state: checkpoint.state,
             blocks: Vec::new(),
             convergeable: Vec::new(),
@@ -1358,7 +1390,7 @@ impl<'a> Scanner<'a> {
             leaf,
             start,
             end,
-            containers: self.state.containers.clone(),
+            containers: self.paths.capture(&self.state.containers),
             convergeable,
             resume,
         });
@@ -2336,7 +2368,11 @@ fn title_end(text: &str, close: u8) -> Option<usize> {
 }
 
 fn html_start(text: &str) -> Option<HtmlStart> {
-    let lower = text.to_ascii_lowercase();
+    // This runs on ordinary lines as well. Only a tag's short ASCII
+    // name needs a case-insensitive comparison.
+    if !text.starts_with('<') {
+        return None;
+    }
     if text.starts_with("<!--") {
         return Some(HtmlStart {
             end: HtmlEnd::Marker("-->"),
@@ -2361,37 +2397,39 @@ fn html_start(text: &str) -> Option<HtmlStart> {
             interrupts_paragraph: true,
         });
     }
-    for (tag, end) in [
-        ("<script", "</script>"),
-        ("<pre", "</pre>"),
-        ("<style", "</style>"),
-        ("<textarea", "</textarea>"),
-    ] {
-        if let Some(rest) = lower.strip_prefix(tag) {
-            // The tag name must end here (`<scriptx>` is not a script tag).
-            if matches!(rest.chars().next(), None | Some(' ' | '\t' | '>' | '/')) {
-                return Some(HtmlStart {
-                    end: HtmlEnd::Marker(end),
-                    interrupts_paragraph: true,
-                });
+    let (tag, after) = html_tag_name(text)?;
+    if matches!(
+        text.as_bytes().get(after),
+        None | Some(b' ' | b'\t' | b'>' | b'/')
+    ) {
+        if !text.starts_with("</") {
+            for (name, marker) in [
+                ("script", "</script>"),
+                ("pre", "</pre>"),
+                ("style", "</style>"),
+                ("textarea", "</textarea>"),
+            ] {
+                if tag.eq_ignore_ascii_case(name) {
+                    return Some(HtmlStart {
+                        end: HtmlEnd::Marker(marker),
+                        interrupts_paragraph: true,
+                    });
+                }
             }
         }
-    }
-    let (tag, after) = html_tag_name(&lower)?;
-    if HTML_BLOCK_TAGS.contains(&tag)
-        && matches!(
-            lower.as_bytes().get(after),
-            None | Some(b' ' | b'\t' | b'>' | b'/')
-        )
-    {
-        return Some(HtmlStart {
-            end: HtmlEnd::BlankLine,
-            interrupts_paragraph: true,
-        });
+        if HTML_BLOCK_TAGS
+            .iter()
+            .any(|name| tag.eq_ignore_ascii_case(name))
+        {
+            return Some(HtmlStart {
+                end: HtmlEnd::BlankLine,
+                interrupts_paragraph: true,
+            });
+        }
     }
     // Type 7: a complete open or closing tag alone on the line. It cannot
     // interrupt a paragraph.
-    if complete_tag_alone(text) {
+    if complete_tag_alone(text, after) {
         return Some(HtmlStart {
             end: HtmlEnd::BlankLine,
             interrupts_paragraph: false,
@@ -2429,10 +2467,7 @@ fn html_tag_name(text: &str) -> Option<(&str, usize)> {
 
 /// Whether the line is exactly one complete open or closing tag (plus
 /// trailing whitespace), ignoring `>` inside quoted attribute values.
-fn complete_tag_alone(text: &str) -> bool {
-    let Some((_, mut i)) = html_tag_name(text) else {
-        return false;
-    };
+fn complete_tag_alone(text: &str, mut i: usize) -> bool {
     let mut quote = None;
     while let Some(ch) = text[i..].chars().next() {
         match quote {
@@ -2456,7 +2491,14 @@ fn complete_tag_alone(text: &str) -> bool {
 
 fn html_ends(text: &str, end: HtmlEnd) -> bool {
     match end {
-        HtmlEnd::Marker(marker) => text.to_ascii_lowercase().contains(marker),
+        HtmlEnd::Marker(marker) if marker.starts_with("</") => {
+            text.match_indices("</").any(|(at, _)| {
+                text.as_bytes()
+                    .get(at..at + marker.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(marker.as_bytes()))
+            })
+        }
+        HtmlEnd::Marker(marker) => text.contains(marker),
         HtmlEnd::BlankLine => false,
     }
 }
@@ -2812,6 +2854,33 @@ mod tests {
     }
 
     #[test]
+    fn equal_paths_share_storage_and_same_bucket_paths_keep_every_indent() {
+        let idx = index("- one\n  - two\n- three\n");
+        let path = |n: usize| idx.blocks()[n].containers.as_ref().unwrap();
+        assert!(Arc::ptr_eq(path(0), path(2)));
+        assert_eq!(path(1).len(), 2);
+        let mut paths = Paths::default();
+        assert!(paths.capture(&[]).is_none());
+        for n in 1..=16 {
+            let mut path = vec![
+                Container {
+                    kind: ContainerKind::BlockQuote,
+                    content_indent: n,
+                    marker_indent: n + 1
+                };
+                n
+            ];
+            let old = paths.capture(&path).unwrap();
+            path[0].marker_indent += 3;
+            let updated = paths.capture(&path).unwrap();
+            assert_ne!(updated, old);
+            assert_eq!(&*updated, path.as_slice());
+            assert_eq!(old[0].marker_indent, n + 1);
+            assert!(Arc::ptr_eq(&updated, &paths.capture(&path).unwrap()));
+        }
+    }
+
+    #[test]
     fn nested_lists_record_their_container_stack() {
         let index = index("- one\n  - two\n- three\n");
         assert_eq!(kinds(&index), vec![BlockKind::UnorderedList; 3]);
@@ -2979,6 +3048,35 @@ mod tests {
             kinds(&quoted_destination),
             vec![BlockKind::ReferenceDefinition]
         );
+    }
+
+    #[test]
+    fn tag_names_ignore_ascii_case_and_only_matching_end_tags_terminate_raw_text() {
+        for name in HTML_BLOCK_TAGS {
+            for prefix in ["<", "</"] {
+                let s = format!("{prefix}{}> 한글", name.to_ascii_uppercase());
+                assert_eq!(html_start(&s), html_start(&s.to_ascii_lowercase()));
+                assert!(html_start(&s).is_some_and(|h| h.interrupts_paragraph));
+            }
+        }
+        for name in ["script", "style", "pre", "textarea"] {
+            let opener = format!("<{} a='음악 >'>", name.to_ascii_uppercase());
+            let html = html_start(&opener).unwrap();
+            assert!(!html_ends(&format!("</{name}x> </{name}"), html.end));
+            assert!(html_ends(
+                &format!("한국 </🦉> </{}> end", name.to_ascii_uppercase()),
+                html.end
+            ));
+            assert!(html_start(&format!("<{name}x> text")).is_none());
+        }
+        for (text, end) in [
+            ("<!--", "-->"),
+            ("<?", "?>"),
+            ("<![CDATA[", "]]>"),
+            ("<![cdata[", ">"),
+        ] {
+            assert_eq!(html_start(text).unwrap().end, HtmlEnd::Marker(end));
+        }
     }
 
     #[test]

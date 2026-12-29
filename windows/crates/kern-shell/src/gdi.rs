@@ -942,13 +942,18 @@ impl Painter for GdiPainter<'_> {
             if saved != 0 {
                 IntersectClipRect(self.dc, 0, 0, width, height);
                 if let Some((top, bottom)) = self.damage {
-                    let status = plan
-                        .status
+                    // The retained band is in document coordinates. Keep
+                    // both strips outside the excluded region so a count
+                    // or focus change can repaint without shaping any text.
+                    let chrome = plan
+                        .find
                         .as_ref()
-                        .map_or(height, |s| s.rect.y.round() as i32);
+                        .map(|s| s.y)
+                        .or_else(|| plan.status.as_ref().map(|s| s.rect.y))
+                        .map_or(height, |y| y.round() as i32);
                     ExcludeClipRect(self.dc, 0, 0, width, top);
-                    if bottom < status {
-                        ExcludeClipRect(self.dc, 0, bottom, width, status);
+                    if bottom < chrome {
+                        ExcludeClipRect(self.dc, 0, bottom, width, chrome);
                     }
                     damage = self.damage;
                 }

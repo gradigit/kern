@@ -32,6 +32,9 @@ public static class KernHostBench {
         public double TypeP50Ms { get; set; }
         public double TypeP95Ms { get; set; }
         public string QuerySamplesMs { get; set; }
+        public string OverlapSamplesMs { get; set; }
+        public double? OverlapP50Ms { get; set; }
+        public double? OverlapP95Ms { get; set; }
         public double? QueryP50Ms { get; set; }
         public double? QueryMaxMs { get; set; }
         public double? QueryToEditMs { get; set; }
@@ -55,9 +58,9 @@ public static class KernHostBench {
                 Build, Round, OpenMs, OpenPrivateBytes/1048576.0, TypeP50Ms, TypeP95Ms, ScrollP50Ms, ScrollP95Ms, SourceMs, RenderedMs);
         }
     }
-    static void Send(IntPtr h, uint msg, int wp) {
+    static void Send(IntPtr h, uint msg, int wp, int lp=0) {
         IntPtr result;
-        if (SendMessageTimeoutW(h,msg,(IntPtr)wp,IntPtr.Zero,2,90000,out result)==IntPtr.Zero)
+        if (SendMessageTimeoutW(h,msg,(IntPtr)wp,(IntPtr)lp,2,90000,out result)==IntPtr.Zero)
             throw new Exception("Window lost or unresponsive during message 0x"+msg.ToString("X")+
                                 ", wParam="+wp+", Win32 error "+Marshal.GetLastWin32Error());
     }
@@ -79,7 +82,7 @@ public static class KernHostBench {
     static string Series(double[] samples) {
         return String.Join(" ", Array.ConvertAll(samples, x => x.ToString("F5", System.Globalization.CultureInfo.InvariantCulture)));
     }
-    public static Sample Measure(string path, string build, string backend, int n, int round, bool referenceEdits, bool findEdits) {
+    public static Sample Measure(string path, string build, string backend, int n, int round, bool referenceEdits, bool findEdits, bool editDuringFind) {
         Sample sample = new Sample { Build=build, Round=round };
         string profile = Path.Combine(path,build+"-"+round);
         Directory.CreateDirectory(profile);
@@ -190,6 +193,38 @@ public static class KernHostBench {
                     Frame(h,0x111,201);
                     app.Refresh();
                     if(app.MainWindowTitle!=clean) throw new Exception("Cannot undo replacement");
+                }
+                if(editDuringFind) {
+                    // Start a search then type into the document while its
+                    // previous revision is being searched. A copy of the
+                    // entire index on each key would show up here.
+                    Frame(h,0x111,208);
+                    IntPtr editor=FindWindowExW(h,IntPtr.Zero,"KernDocumentWindow",null);
+                    IntPtr query=GetDlgItem(editor,1001);
+                    IntPtr close=GetDlgItem(editor,1005);
+                    if(query==IntPtr.Zero || close==IntPtr.Zero)
+                        throw new Exception("Cannot find the native Find controls");
+                    Send(query,0x102,'e');
+                    const int point=(155<<16)|105;
+                    Send(editor,0x201,1,point);
+                    Send(editor,0x202,0,point);
+                    double[] overlap=new double[n];
+                    for(int i=0;i<n;++i) {
+                        Thread.Sleep(4);
+                        overlap[i]=Frame(h,0x102,'a'+i%26);
+                    }
+                    app.Refresh();
+                    if(app.MainWindowTitle!="*"+clean || GetDlgItem(editor,1001)!=query)
+                        throw new Exception("Typing with Find open failed");
+                    sample.OverlapSamplesMs=Series(overlap);
+                    sample.OverlapP50Ms=Percentile(overlap,0.5);
+                    sample.OverlapP95Ms=Percentile(overlap,0.95);
+                    Send(close,0xF5,0);
+                    for (int i=0;i<n && app.MainWindowTitle!=clean;++i) {
+                        Frame(h,0x111,201);
+                        app.Refresh();
+                    }
+                    if(app.MainWindowTitle!=clean) throw new Exception("Cannot undo concurrent edits");
                 }
                 sample.PeakWorkingSet=app.PeakWorkingSet64;
                 sample.CpuMs=app.TotalProcessorTime.TotalMilliseconds;

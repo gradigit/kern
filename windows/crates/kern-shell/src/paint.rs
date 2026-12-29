@@ -447,6 +447,13 @@ pub struct FindStrip {
     pub status: Option<String>,
 }
 
+#[cfg(any(windows, test))]
+impl FindStrip {
+    fn geometry(&self) -> (f32, f32, bool) {
+        (self.y, self.height, self.replace_visible)
+    }
+}
+
 /// The settings sheet overlay drawn over the editor and the find strip.
 ///
 /// It is a pure overlay: the editor underneath keeps its layout and tiling,
@@ -732,8 +739,8 @@ impl PaintPlan {
         if self.width != old.width
             || self.height != old.height
             || self.palette != old.palette
-            || self.find.is_some()
-            || old.find.is_some()
+            || self.find.as_ref().map(FindStrip::geometry)
+                != old.find.as_ref().map(FindStrip::geometry)
             || self.overlay.is_some()
             || old.overlay.is_some()
             || self.sheet.is_some()
@@ -768,7 +775,7 @@ impl PaintPlan {
                 }
             }
             Redraw::Band(first.max(0), last)
-        } else if self.status != old.status {
+        } else if self.status != old.status || self.find != old.find {
             Redraw::Band(0, 0)
         } else {
             Redraw::Reuse
@@ -870,7 +877,19 @@ mod tests {
         status.status.as_mut().unwrap().items.clear();
         assert_eq!(status.redraw_from(&before), Redraw::Band(0, 0));
         app.handle(crate::Event::FindOpen);
-        assert_eq!(app.paint_plan().redraw_from(&before), Redraw::Full);
+        let open = app.paint_plan();
+        assert_eq!(open.redraw_from(&before), Redraw::Full);
+        assert_eq!(open.redraw_from(&open), Redraw::Reuse);
+        let mut count = open.clone();
+        count.find.as_mut().unwrap().status = Some("Searching…".to_owned());
+        assert_eq!(count.redraw_from(&open), Redraw::Band(0, 0));
+        count.lines[1].runs.clear();
+        assert_eq!(
+            count.redraw_from(&open),
+            Redraw::Band(count.lines[1].pixel_band().0, count.lines[1].pixel_band().1)
+        );
+        app.handle(crate::Event::FindToggleReplace);
+        assert_eq!(app.paint_plan().redraw_from(&open), Redraw::Full);
     }
 
     #[test]

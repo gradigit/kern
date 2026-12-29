@@ -10,6 +10,7 @@ param(
     [string]$Fixture,
     [switch]$ReferenceEdits,
     [switch]$FindEdits,
+    [switch]$EditDuringFind,
     [ValidateSet('directwrite','gdi')][string]$Backend = 'directwrite'
 )
 $ErrorActionPreference = 'Stop'
@@ -68,6 +69,7 @@ try {
         repeat = $Repeat
         referenceEdits = [bool]$ReferenceEdits
         findEdits = [bool]$FindEdits
+        editDuringFind = [bool]$EditDuringFind
         bytes = (Get-Item -LiteralPath $doc).Length
         sha256 = $before
         binaries = $hashes
@@ -80,7 +82,7 @@ try {
         $order = @($inputs.Keys)
         if ($round % 2 -eq 0) { [array]::Reverse($order) }
         foreach ($key in $order) {
-            $row = [KernHostBench]::Measure($scratch, $key, $Backend, $Steps, $round, [bool]$ReferenceEdits, [bool]$FindEdits)
+            $row = [KernHostBench]::Measure($scratch, $key, $Backend, $Steps, $round, [bool]$ReferenceEdits, [bool]$FindEdits, [bool]$EditDuringFind)
             $row | Export-Csv -NoTypeInformation -Encoding UTF8 -Append -LiteralPath $results
             Write-Host $row
         }

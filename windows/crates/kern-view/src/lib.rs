@@ -43,7 +43,7 @@ pub use find::{
 pub use format::InlineFormat;
 pub use history::{AppliedEdit, History};
 pub use input::{keymap, Key, KeyEvent, Modifiers};
-pub use state::{link_url, CompositionPaint, EditorState, LineSelection};
+pub use state::{link_url, CompositionPaint, EditorState, LineSelection, SearchSnapshot};
 
 pub use kern_core::{Affinity, BlockIndex, LinkInfo, LinkTarget, Reveal};
 pub use kern_layout::{

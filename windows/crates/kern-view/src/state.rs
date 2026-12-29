@@ -3,6 +3,11 @@
 
 use std::cell::RefCell;
 use std::ops::Range;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Weak,
+};
+use std::time::{Duration, Instant};
 
 use kern_core::{
     Affinity, BlockIndex, BlockKind, DefinitionMap, DisplayKind, DisplayMap, InlineCache, LinkInfo,
@@ -19,6 +24,20 @@ use crate::find::FindQuery;
 use crate::history::{AppliedEdit, EditRecord, GroupKind, History};
 use crate::paragraphs::EmptyRows;
 
+/// A single-use read of the editor's current index. Queued work holds
+/// only a weak pointer. A completed projection owns its rope independently.
+pub struct SearchSnapshot {
+    index: Weak<BlockIndex>,
+    cancelled: Arc<AtomicBool>,
+}
+impl SearchSnapshot {
+    /// Build an immutable search document if the revision is still current.
+    pub fn project(self, stale: impl Fn() -> bool + Sync) -> Option<crate::SearchDocument> {
+        let cancelled = || self.cancelled.load(Ordering::Acquire) || stale();
+        let document = crate::SearchDocument::with_reader(|| self.index.upgrade(), &cancelled)?;
+        (!cancelled()).then_some(document)
+    }
+}
 mod rendered;
 mod table;
 mod typing;
@@ -81,7 +100,8 @@ mod typing;
 /// place the caret in a gap; horizontal motion leads out of one.
 #[derive(Debug)]
 pub struct EditorState<M: TextMetrics = MockMetrics> {
-    index: BlockIndex,
+    search_reader: Option<Arc<AtomicBool>>,
+    index: Arc<BlockIndex>,
     engine: EditorLayout<M>,
     alternate: Option<Box<Projection<M>>>,
     width: f32,
@@ -136,7 +156,7 @@ pub struct EditorState<M: TextMetrics = MockMetrics> {
 /// to the live editor. The host does not pay for this on document open.
 #[derive(Debug)]
 struct Projection<M: TextMetrics> {
-    index: BlockIndex,
+    index: Arc<BlockIndex>,
     engine: EditorLayout<M>,
     definitions: DefinitionMap,
     empty_rows: EmptyRows,
@@ -258,7 +278,8 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         }
         let revealed_caret = caret.offset;
         let mut state = Self {
-            index,
+            search_reader: None,
+            index: Arc::new(index),
             engine,
             alternate: None,
             width,
@@ -295,11 +316,45 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         &self.index
     }
 
+    /// Let a background search borrow this revision. A queued request does
+    /// not pin the index. An edit revokes any readers before writing.
+    pub fn search_snapshot(&mut self) -> SearchSnapshot {
+        let cancelled = self
+            .search_reader
+            .get_or_insert_with(|| Arc::new(AtomicBool::new(false)));
+        SearchSnapshot {
+            index: Arc::downgrade(&self.index),
+            cancelled: Arc::clone(cancelled),
+        }
+    }
+
+    fn retire_search(&mut self) {
+        if let Some(cancelled) = self.search_reader.take() {
+            cancelled.store(true, Ordering::Release);
+            // In-flight readers stop between blocks. Give a large index a
+            // short chance to return to unique ownership. Never wait on a
+            // particular thread or a long-running parser.
+            if self.index.blocks().len() > 4096 && Arc::strong_count(&self.index) > 1 {
+                let start = Instant::now();
+                while Arc::strong_count(&self.index) > 1
+                    && start.elapsed() < Duration::from_micros(750)
+                {
+                    std::thread::yield_now();
+                }
+            }
+        }
+    }
+
+    fn write_index(&mut self) -> &mut BlockIndex {
+        self.retire_search();
+        Arc::make_mut(&mut self.index)
+    }
+
     /// Markdown index for navigation, including the alternate projection
     /// while viewing the unchanged source. Never returns an older revision.
     pub fn markdown_index(&self) -> Option<&BlockIndex> {
         if self.index.is_source() {
-            self.alternate.as_deref().map(|p| &p.index)
+            self.alternate.as_deref().map(|p| p.index.as_ref())
         } else {
             Some(&self.index)
         }
@@ -862,9 +917,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         if self.index.options() == options {
             return EditOutcome::default();
         }
-        self.index.set_options(options);
+        self.write_index().set_options(options);
         if let Some(other) = &mut self.alternate {
-            other.index.set_options(options);
+            Arc::make_mut(&mut other.index).set_options(options);
         }
         self.refresh_presentation()
     }
@@ -940,7 +995,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             );
             let definitions = index.cached_definitions().cloned().unwrap_or_default();
             Box::new(Projection {
-                index,
+                index: Arc::new(index),
                 engine,
                 definitions,
                 empty_rows: EmptyRows::default(),
@@ -948,6 +1003,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         });
         debug_assert_eq!(projection.index.is_source(), source);
         debug_assert_eq!(projection.index.revision(), self.index.revision());
+        self.retire_search();
         std::mem::swap(&mut self.index, &mut projection.index);
         std::mem::swap(&mut self.engine, &mut projection.engine);
         std::mem::swap(&mut self.definitions, &mut projection.definitions);
@@ -2778,7 +2834,8 @@ impl<M: TextMetrics + Clone> EditorState<M> {
 
         let caret_before = self.caret;
         let selection_before = self.selection;
-        self.index.apply_edit(char_range.clone(), replacement);
+        self.write_index()
+            .apply_edit(char_range.clone(), replacement);
         self.note_edit();
         if self.composition.take().is_some() {
             outcome.composition_changed = true;
@@ -3190,7 +3247,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         };
         for record in step.records.iter().rev() {
             let inserted = record.inserted.chars().count();
-            self.index
+            self.write_index()
                 .apply_edit(record.start..record.start + inserted, &record.removed);
             self.note_edit();
             self.last_edits.push(record.undone());
@@ -3215,7 +3272,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         };
         for record in &step.records {
             let removed = record.removed.chars().count();
-            self.index
+            self.write_index()
                 .apply_edit(record.start..record.start + removed, &record.inserted);
             self.note_edit();
             self.last_edits.push(record.redone());
