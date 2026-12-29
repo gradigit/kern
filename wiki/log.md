@@ -1,6 +1,8 @@
 # Event log
 
 ## 2026-12-29
+* **Windows**: Bound repeated work on escaped Markdown
+  - [Inline parser](../windows/crates/kern-core/src/inline.rs) now visits parser openings in sequence, excludes earlier escape leaves and checks visible parent ranges by position. [Local input, probe and raw timings](raw/windows-2026-12-29-inline-escapes.txt) include 24,000 links with both label and destination escapes. Tests compare the tree, span and full-scan answers.
 * **Windows**: Stream and compact Markdown Find positions
   - [Search implementation and exploratory paired runs](windows-rewrite.md#shipped-implementation) cover source ownership, accent boundaries, worker joins and replacement. [The Windows driver](../windows/scripts/measure-windows.cs) now identifies the specific command and process state on a timeout.
 * **Windows**: Match font fallback, theme clearing and application menus

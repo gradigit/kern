@@ -1,0 +1,60 @@
+Exploratory local parser diagnostics on 2026-12-29 KST
+Rust 1.94.0 x86_64 Linux (WSL), release using the workspace's vendored parser.
+One observation per input, uncontrolled concurrent work. No performance gate.
+Caller below used the same kern-core entry point for both builds.
+Columns give repeat count, case, source bytes, nodes, elapsed microseconds.
+
+16c3f12
+1000 plain 3000 1000 500
+1000 bold 3007 1001 600
+1000 mixed 13000 2000 1923
+1000 links 11000 3000 3481
+4000 plain 12000 4000 3917
+4000 bold 12007 4001 6225
+4000 mixed 52000 8000 20983
+4000 links 44000 12000 56109
+12000 plain 36000 12000 38141
+12000 bold 36007 12001 57722
+12000 mixed 156000 24000 263469
+12000 links 132000 36000 630247
+24000 plain 72000 24000 161738
+24000 bold 72007 24001 273815
+24000 mixed 312000 48000 1017725
+24000 links 264000 72000 2989634
+
+Indexed escape scan
+1000 plain 3000 1000 311
+1000 bold 3007 1001 284
+1000 mixed 13000 2000 904
+1000 links 11000 3000 1122
+4000 plain 12000 4000 586
+4000 bold 12007 4001 410
+4000 mixed 52000 8000 2326
+4000 links 44000 12000 3192
+12000 plain 36000 12000 1486
+12000 bold 36007 12001 1576
+12000 mixed 156000 24000 7001
+12000 links 132000 36000 15550
+24000 plain 72000 24000 1969
+24000 bold 72007 24001 2991
+24000 mixed 312000 48000 13853
+24000 links 264000 72000 21800
+
+Probe
+use kern_core::parse_inline_tree_in_block;
+use std::{hint::black_box,time::Instant};
+
+fn main() {
+    for n in [1000,4000,12000,24000] {
+        for (kind, s) in [
+            ("plain",r"\* ".repeat(n)),
+            ("bold",format!("**{}end**",r"\* ".repeat(n))),
+            ("mixed",r"**a \* b** c ".repeat(n)),
+            ("links",r"[x\!](c\() ".repeat(n))] {
+            let clock=Instant::now();
+            let tree=black_box(parse_inline_tree_in_block(&s,0));
+            let elapsed=clock.elapsed().as_micros();
+            println!("{n} {kind} {} {} {elapsed}",s.len(),tree.nodes.len());
+        }
+    }
+}

@@ -975,6 +975,10 @@ fn fold_frames_into<'a, F: BrokenLinkCallback<'a>>(
         }
         raw.truncate(write);
 
+        // The scan appends escape leaves. Only parser events can own
+        // an escape, so keep this prefix fixed even as frames grows.
+        let event_count = frames.len();
+        let mut parents = None;
         let bytes = source.as_bytes();
         let mut raw_idx = 0usize;
         let mut pos = 0usize;
@@ -988,7 +992,10 @@ fn fold_frames_into<'a, F: BrokenLinkCallback<'a>>(
             }
             if bytes[pos] == b'\\' && is_escapable(bytes[pos + 1]) {
                 let escape = pos..pos + 2;
-                let parent = innermost_frame(frames, &escape);
+                let events = &mut frames[..event_count];
+                let parent = parents
+                    .get_or_insert_with(|| EscapeCursor::new(events))
+                    .owner(events, &escape);
                 // The escaped character is renderable text only when it is
                 // real text of an enclosing construct. In a hidden marker
                 // (link/image destination, title, reference label) pulldown
@@ -1027,14 +1034,18 @@ fn fold_frames_into<'a, F: BrokenLinkCallback<'a>>(
 /// it overlaps a content range of the innermost frame or one of its ancestors.
 /// An escape inside a marker region overlaps no content and is not text.
 fn escape_is_text(frames: &[Frame], parent: Option<usize>, escape: &Range<usize>) -> bool {
-    let escaped = (escape.start + 1)..escape.end;
+    let byte = escape.start + 1;
     let mut current = parent;
     while let Some(idx) = current {
         let frame = &frames[idx];
-        if frame
-            .content
-            .iter()
-            .any(|content| content.start < escaped.end && escaped.start < content.end)
+        let ranges = &frame.content;
+        // Markdown only escapes ASCII. Test containment of that single
+        // byte in the sorted, merged text ranges of each ancestor.
+        if ranges.first.contains(&byte)
+            || ranges
+                .rest
+                .get(ranges.rest.partition_point(|r| r.end <= byte))
+                .is_some_and(|r| r.contains(&byte))
         {
             return true;
         }
@@ -1266,21 +1277,53 @@ fn pop_frame(frames: &[Frame], stack: &mut IndexStack, end: InlineKind) {
     );
 }
 
-/// The innermost frame whose full range contains `range`.
-///
-/// Event frames are pushed in opening order (a parent before its children),
-/// so the last non-escape frame containing `range` is the innermost one.
-fn innermost_frame(frames: &[Frame], range: &Range<usize>) -> Option<usize> {
-    let mut best = None;
-    for (idx, frame) in frames.iter().enumerate() {
-        if frame.kind != InlineKind::Escape
-            && frame.full.start <= range.start
-            && range.end <= frame.full.end
-        {
-            best = Some(idx);
+/// Both escapes and parser events arrive in source order. Visit each
+/// opening and closing boundary once, even in escape-heavy paragraphs.
+struct EscapeCursor {
+    next: usize,
+    active: IndexStack,
+    ordered: bool,
+}
+
+impl EscapeCursor {
+    fn new(events: &mut [Frame]) -> Self {
+        let ordered = events
+            .windows(2)
+            .all(|w| w[0].full.start <= w[1].full.start);
+        for frame in events {
+            if !frame.content.rest.is_empty() {
+                frame.content.shift_and_merge(0);
+            }
+        }
+        Self {
+            next: 0,
+            active: IndexStack::new(),
+            ordered,
         }
     }
-    best
+
+    fn owner(&mut self, events: &[Frame], range: &Range<usize>) -> Option<usize> {
+        if !self.ordered {
+            // Preserve opening-order precedence if the parser ever emits
+            // a nonmonotone offset (for instance after resolving a link).
+            return events
+                .iter()
+                .rposition(|f| f.full.start <= range.start && range.end <= f.full.end);
+        }
+        while self.next < events.len() && events[self.next].full.start <= range.start {
+            if range.end <= events[self.next].full.end {
+                self.active.push(self.next);
+            }
+            self.next += 1;
+        }
+        while let Some(top) = self.active.last() {
+            if range.end <= events[top].full.end {
+                return Some(top);
+            }
+            self.active.pop();
+        }
+        None
+    }
 }
 
 /// Write the parts of `full` not covered by any child range into `regions`.
@@ -1928,6 +1971,63 @@ mod tests {
         assert_eq!(span_text(source, &spans[0]), r"\*");
         assert_eq!(span_text(source, &spans[1]), r"\*");
         assert_valid(source, &spans);
+    }
+
+    #[test]
+    fn escape_owners_match_a_full_scan_of_nested_and_adjacent_events() {
+        let fragments = [
+            r"\* ",
+            r"**a \* _b \!_ \* end** ",
+            r#"[x \] word](a\(b\) "t\!") "#,
+            r"~~hello \& **text \_**~~ ",
+            r"![\*](x\(y\)) ",
+            r"`\`` [a](b) ",
+            r"[outer ![inner \*](pic\!)](link\!) ",
+            r"\! $x\_y$ \* ",
+            r"\\",
+        ];
+        for a in fragments {
+            for b in fragments {
+                let s = format!("{a} {b} {a} {b}");
+                let frames = fold_frames(&s, Parser::new_ext(&s, GFM_OPTIONS), None, true);
+                for leaf in frames.iter().filter(|f| f.kind == InlineKind::Escape) {
+                    let expected = frames.iter().rposition(|f| {
+                        f.kind != InlineKind::Escape
+                            && f.full.start <= leaf.full.start
+                            && leaf.full.end <= f.full.end
+                    });
+                    assert_eq!(leaf.parent, expected, "{s}");
+                    let mut parent = expected;
+                    let mut visible = expected.is_none();
+                    while let Some(id) = parent {
+                        let f = &frames[id];
+                        visible |= f.content.iter().any(|r| r.contains(&(leaf.full.start + 1)));
+                        parent = f.parent;
+                    }
+                    assert_eq!(!leaf.content.is_empty(), visible, "{s}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn many_escapes_stay_inside_bold_or_link_text_and_out_of_destinations() {
+        let n = 12000;
+        let source = format!("**{}end** {}", r"\! ".repeat(n), r"[x\!](c\() ".repeat(n));
+        let parsed = tree(&source);
+        let mut totals = [0; 3];
+        for leaf in parsed.nodes.iter().filter(|p| p.kind == InlineKind::Escape) {
+            let owner = &parsed.nodes[leaf.parent.unwrap()];
+            let bucket = match (owner.kind, leaf.content.is_empty()) {
+                (InlineKind::Strong, false) => 0,
+                (InlineKind::Link, false) => 1,
+                (InlineKind::Link, true) => 2,
+                pair => panic!("unexpected owner {pair:?}"),
+            };
+            totals[bucket] += 1;
+        }
+        assert_eq!(totals, [n; 3]);
+        assert_eq!(parsed.spans, spans(&source));
     }
 
     #[test]
