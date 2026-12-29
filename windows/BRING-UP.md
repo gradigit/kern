@@ -92,7 +92,7 @@ The probe is optional when testing a build without UI Automation.
 
 ```powershell
 $probe = '.\target\release\examples\uia_probe.exe'
-.\scripts\test-ui-windows.ps1 -UiaProbe $probe -IncludeFixtures -CheckGeometry -CheckProduct -CheckRich -CheckImages -CheckFiles -CheckLarge -CheckPreferences -CheckLinks -CheckTabs -CheckSidebar
+.\scripts\test-ui-windows.ps1 -UiaProbe $probe -IncludeFixtures -CheckGeometry -CheckProduct -CheckRich -CheckImages -CheckFiles -CheckLarge -CheckPreferences -CheckLinks -CheckTabs -CheckSidebar -CheckExport -CheckStartup
 $previous = $env:KERN_TEXT_BACKEND
 try {
     $env:KERN_TEXT_BACKEND = 'gdi'
@@ -237,6 +237,14 @@ In a scratch document:
       never overwritten.
 - [ ] Corrupt `config.json`: the app starts with defaults (and possibly a
       warning) instead of failing.
+
+- [ ] Enable **Startup > Keep running in background**. Close the last
+      window, open a document from Explorer, then try Exit from the
+      notification icon with an unsaved edit. Cancel should preserve it.
+      Check that sign-in starts only the icon. Turn the option off and
+      check that the next sign-in leaves Kern closed. The automated
+      `-CheckStartup` run exercises a redirected Startup folder, launch
+      arguments and notification callbacks without signing out.
 
 ## 9. Links and status line
 

@@ -58,7 +58,10 @@ source, including syntax hidden in the rendered view. See the
 
 - **Windows.** Tabs can be detached into new windows. There are no
   split views. Opening a file again in one process selects the existing
-  tab. Separate launches have independent documents. The outline is
+  tab. Separate launches have independent documents by default. With
+  background mode enabled, launches for the same profile open in the
+  running instance. Moving a portable copy can leave an outdated sign-in
+  shortcut. The outline is
   available in a resizable sidebar and a picker. DirectWrite supports the Windows font chooser for the body
   family and size. The GDI fallback keeps its fixed-width family.
   Themes apply to the document, sidebar and editor overlays. Windows

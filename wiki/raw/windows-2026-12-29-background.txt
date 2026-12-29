@@ -1,0 +1,32 @@
+Kern for Windows, 2026-12-29 KST
+The user opted into adding an optional background mode in the Paseo conversation about the Kern Windows rewrite. It starts disabled. A preference change is required to create the Startup item.
+
+Windows notification area and Explorer restart
+https://learn.microsoft.com/en-us/windows/win32/shell/notification-area
+https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shell_notifyiconw
+https://learn.microsoft.com/en-us/windows/win32/api/shellapi/ns-shellapi-notifyicondataw
+https://learn.microsoft.com/en-us/windows/win32/shell/taskbar
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-trackpopupmenu
+Shell_NotifyIconW adds an icon for a window and ID. Set the notification version after adding, recover it after TaskbarCreated, and remove it at shutdown. For a shortcut menu, make the window foreground and post a benign message afterward.
+
+Per-user Startup and shell links
+https://support.microsoft.com/en-us/windows/configure-startup-applications-in-windows-115a420a-0bff-4a6f-90e0-1934c844e473
+https://learn.microsoft.com/en-us/windows/win32/shell/links
+https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shgetknownfolderpath
+https://learn.microsoft.com/en-us/windows/win32/shell/knownfolderid
+Windows supports a shortcut in the per-user Startup folder. Resolve FOLDERID_Startup via SHGetKnownFolderPath. Kern uses IShellLinkW with a separate argument and checkable target. Redirecting APPDATA to a private profile confines tests to that directory.
+
+Handing a request to the running window
+https://learn.microsoft.com/en-us/windows/win32/dataxchg/wm-copydata
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-allowsetforegroundwindow
+WM_COPYDATA supplies bytes valid during the call. Copy paths before returning. Where Windows permits it, let the receiving process bring its own window to the foreground.
+
+Installer tools
+https://jrsoftware.org/isdl.php
+https://jrsoftware.org/inno-setup/downloads/verify
+https://jrsoftware.org/inno-setup/documentation/topic_technotes.htm
+https://jrsoftware.org/ishelp/topic_scriptevents.htm
+https://jrsoftware.org/ishelp/topic_consts.htm
+https://jrsoftware.org/ishelp/topic_isxfunc_createoleobject.htm
+Inno Setup 7.1.1 x64. Windows Get-AuthenticodeSignature returned Valid with Pyrsys B.V. as the signer on the downloaded compiler installer. Observed SHA-256 8A5A6711C3766A6E5FB74F280BA0E3551E719CE94538D901FDBD1F8F9920B3F0.
+Portable setup accepts /PORTABLE=1 /CURRENTUSER and an explicit directory. Creating the Inno help URL via an INI entry failed over a WSL share. The Kern uninstaller uses CurUninstallStepChanged, userstartup and CreateOleObject to verify the installed shortcut before removal.

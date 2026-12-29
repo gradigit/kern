@@ -1,5 +1,5 @@
 # Uninstall Kern for the current user: remove installed files, the Start
-# Menu shortcut, and the PATH entry. Only touches what install-windows.ps1 made.
+# Menu shortcut, a matching Startup shortcut and the PATH entry.
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File windows\scripts\uninstall-windows.ps1
@@ -18,6 +18,30 @@ if (!(Test-Path -LiteralPath $receipt -PathType Leaf)) {
 }
 $record = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json
 if ($record.destination -ne $Destination) { throw 'Install receipt does not match this folder' }
+
+# This optional shortcut is created by the running application. Match
+# both the file and the arguments before touching anything in Startup.
+$startup = if ($env:APPDATA -eq [Environment]::GetFolderPath('ApplicationData')) {
+    [Environment]::GetFolderPath('Startup')
+} else {
+    Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup'
+}
+if ($startup) {
+    $login = Join-Path $startup 'Kern (background).lnk'
+    if (Test-Path -LiteralPath $login -PathType Leaf) {
+        $shell = New-Object -ComObject WScript.Shell
+        try {
+            $link = $shell.CreateShortcut($login)
+            try {
+                if ($link.TargetPath -eq (Join-Path $Destination 'Kern.exe') -and $link.Arguments -ceq '--background') {
+                    Remove-Item -LiteralPath $login -Force
+                }
+            } finally { [Runtime.InteropServices.Marshal]::FinalReleaseComObject($link) | Out-Null }
+        } catch {
+            Write-Warning "Keeping Startup shortcut $login. $($_.Exception.Message)"
+        } finally { [Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell) | Out-Null }
+    }
+}
 
 # Use a fixed allowlist. Never take deletion paths from a writable receipt.
 foreach ($name in 'Kern.exe', 'USAGE.md', 'README.windows.md', 'LIMITATIONS.md', 'LICENSE') {

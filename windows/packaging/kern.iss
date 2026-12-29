@@ -96,3 +96,29 @@ begin
      FileExists(Folder + 'LICENSE') then
     Result := 'This folder already contains files with names used by Kern. Choose another installation folder to keep those files.';
 end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  FileName: String;
+  Shell, Link: Variant;
+begin
+  if CurUninstallStep <> usUninstall then
+    Exit;
+#ifdef KernSmokeTest
+  FileName := ExpandConstant('{app}\Kern (background).lnk');
+#else
+  FileName := ExpandConstant('{userstartup}\Kern (background).lnk');
+#endif
+  if not FileExists(FileName) then
+    Exit;
+  try
+    Shell := CreateOleObject('WScript.Shell');
+    Link := Shell.CreateShortcut(FileName);
+    if (CompareText(Link.TargetPath, ExpandConstant('{app}\{#AppExe}')) = 0) and
+       (Link.Arguments = '--background') then
+      if not DeleteFile(FileName) then
+        Log('Unable to remove the Kern Startup shortcut.');
+  except
+    Log('Keeping unrecognized Startup shortcut. ' + GetExceptionMessage);
+  end;
+end;

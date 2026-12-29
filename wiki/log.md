@@ -1,6 +1,8 @@
 # Event log
 
 ## 2026-12-29
+* **Windows**: Add opt-in sign-in and the notification icon
+  - [Desktop lifecycle and redirected profile tests](windows-rewrite.md#shipped-implementation) with [primary references](raw/windows-2026-12-29-background.txt).
 * **Windows**: Scroll wide tables independently
   - [Layout and tests](windows-rewrite.md#shipped-implementation) keep wrapping by default and add a table scrollbar in Editing settings. [Native input references](raw/windows-2026-12-29-table-input.txt).
 * **Windows**: Edit individual formula terms through rendered Find

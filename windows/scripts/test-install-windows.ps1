@@ -11,9 +11,32 @@ $exe = Join-Path $dest 'Kern.exe'
 $install = Join-Path $PSScriptRoot 'install-windows.ps1'
 $uninstall = Join-Path $PSScriptRoot 'uninstall-windows.ps1'
 $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+$profileDir = $dest + '.profile'
+$startup = Join-Path $profileDir 'Microsoft\Windows\Start Menu\Programs\Startup'
+$login = Join-Path $startup 'Kern (background).lnk'
+function Invoke-TestUninstall {
+    $original = $env:APPDATA
+    try {
+        $env:APPDATA = $profileDir
+        & $uninstall -Destination $dest
+    } finally { $env:APPDATA = $original }
+}
+function Add-TestShortcut([string]$arguments) {
+    [IO.Directory]::CreateDirectory($startup) | Out-Null
+    $shell = New-Object -ComObject WScript.Shell
+    try {
+        $link = $shell.CreateShortcut($login)
+        try {
+            $link.TargetPath = $exe
+            $link.Arguments = $arguments
+            $link.Save()
+        } finally { [Runtime.InteropServices.Marshal]::FinalReleaseComObject($link) | Out-Null }
+    } finally { [Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell) | Out-Null }
+    if (!(Test-Path -LiteralPath $login)) { throw 'Missing test shortcut' }
+}
 [IO.Directory]::CreateDirectory($dest) | Out-Null
 [IO.File]::WriteAllText($note, 'personal')
-& $uninstall -Destination $dest
+Invoke-TestUninstall
 & $install -Source $Source -Destination $dest -NoShortcut -NoPath
 & $install -Source $Source -Destination $dest -NoShortcut -NoPath
 if (!(Test-Path -LiteralPath $exe)) { throw 'Executable missing after upgrade' }
@@ -26,8 +49,9 @@ try {
     $refused = $true
 }
 if (!$refused) { throw 'Upgrade replaced a user-modified file' }
-& $uninstall -Destination $dest
-if ((Test-Path -LiteralPath $exe) -or [IO.File]::ReadAllText($note) -ne 'personal' -or
+Add-TestShortcut '--background'
+Invoke-TestUninstall
+if ((Test-Path -LiteralPath $login) -or (Test-Path -LiteralPath $exe) -or [IO.File]::ReadAllText($note) -ne 'personal' -or
     [IO.File]::ReadAllText($doc) -ne 'modified') { throw 'Incorrect uninstall contents' }
 if ($userPath -ne [Environment]::GetEnvironmentVariable('Path', 'User')) { throw 'Unexpected PATH change' }
 # A pre-receipt install has an older document of unknown ownership.
@@ -36,7 +60,10 @@ Copy-Item -LiteralPath (Join-Path $Source 'kern-shell.exe') -Destination $exe
 $backups = @(Get-ChildItem -LiteralPath $dest -Filter 'Kern-backup-*' -Directory)
 if ($backups.Count -ne 1) { throw 'Missing legacy backup' }
 $backupDoc = Join-Path $backups[0].FullName 'USAGE.md'
-& $uninstall -Destination $dest
+Add-TestShortcut 'personal.md'
+Invoke-TestUninstall
+if (!(Test-Path -LiteralPath $login)) { throw 'Uninstall removed an unrelated shortcut' }
+[IO.Directory]::Delete($profileDir, $true)
 if ([IO.File]::ReadAllText($backupDoc) -ne 'modified') { throw 'Legacy document was lost' }
 [IO.File]::Delete($backupDoc)
 [IO.Directory]::Delete($backups[0].FullName, $false)

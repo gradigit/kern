@@ -3,7 +3,7 @@
 //! watcher. Only the visible editor keeps a full-size drawing surface.
 use super::*;
 use crate::desktop::{group::Group, WindowCommand};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, COLOR_WINDOW, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -21,6 +21,7 @@ use windows_sys::Win32::UI::{
     },
 };
 
+pub(super) mod background;
 pub(super) mod sidebar;
 pub(super) mod strip;
 
@@ -31,6 +32,16 @@ thread_local! {
     // All frames and all their children live on the same UI thread. Take
     // only snapshots of handles across Windows calls that can deliver messages.
     static WINDOWS: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+    // The foreground launch and its first editor share one disk read.
+    static FIRST_SETTINGS: Cell<Option<crate::config::LoadedConfig>> = const {Cell::new(None)};
+}
+
+pub(super) fn document_settings() -> crate::config::LoadedConfig {
+    FIRST_SETTINGS.take().unwrap_or_else(|| {
+        config_path()
+            .map(|path| Config::load(&path))
+            .unwrap_or_default()
+    })
 }
 
 #[derive(Default)]
@@ -112,11 +123,32 @@ pub(super) unsafe fn run(paths: impl Iterator<Item = PathBuf>) {
         dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
         dwICC: ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES,
     });
-    let Some(window) = create(ptr::null_mut(), None) else {
-        return;
-    };
-    for path in paths {
-        open(window, path);
+    let paths = paths.collect::<Vec<_>>();
+    let settings = document_settings();
+    let login = paths.len() == 1 && paths[0].as_os_str() == background::LOGIN_ARGUMENT;
+    let launch =
+        background::launch(&paths, login, settings.config.keep_running).unwrap_or_else(|e| {
+            warning_box(
+                ptr::null_mut(),
+                &format!("Could not start Kern in the background.\n\n{e}"),
+            );
+            background::Launch::Normal
+        });
+    match launch {
+        background::Launch::Forwarded => return,
+        background::Launch::Hidden => {}
+        background::Launch::Normal => {
+            FIRST_SETTINGS.set(Some(settings));
+            let Some(window) = create(ptr::null_mut(), None) else {
+                background::stop();
+                return;
+            };
+            for path in paths {
+                if !login {
+                    open(window, path);
+                }
+            }
+        }
     }
     let mut message = MSG::default();
     while GetMessageW(&mut message, ptr::null_mut(), 0, 0) > 0 {
@@ -129,6 +161,7 @@ pub(super) unsafe fn run(paths: impl Iterator<Item = PathBuf>) {
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
+    background::stop();
 }
 
 // Intercept tab commands before TranslateMessage even when an EDIT field
@@ -740,7 +773,7 @@ unsafe extern "system" fn frame_proc(
                 frames.retain(|&h| h != window);
                 frames.is_empty()
             });
-            if last {
+            if last && !background::enabled() {
                 PostQuitMessage(0);
             }
         }
@@ -764,6 +797,10 @@ unsafe extern "system" fn frame_proc(
         }
         WM_COMMAND => {
             let id = wp & 0xffff;
+            if lp == 0 && id == crate::menu::EXIT && background::enabled() {
+                background::quit();
+                return 0;
+            }
             if let Some(action) = strip::action(id) {
                 command(window, action);
                 return 0;

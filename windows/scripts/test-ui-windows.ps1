@@ -1,7 +1,7 @@
 # GUI regression gate. Targets only the window this script creates.
 # No foreground keystrokes, user settings, or system clipboard are needed.
 [CmdletBinding()]
-param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct, [switch]$CheckRich, [switch]$CheckDiagrams, [switch]$CheckMath, [switch]$CheckImages, [switch]$CheckFiles, [switch]$CheckExport, [switch]$CheckLarge, [switch]$CheckPreferences, [switch]$CheckLinks, [switch]$CheckTabs, [switch]$CheckSidebar)
+param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct, [switch]$CheckRich, [switch]$CheckDiagrams, [switch]$CheckMath, [switch]$CheckImages, [switch]$CheckFiles, [switch]$CheckExport, [switch]$CheckLarge, [switch]$CheckPreferences, [switch]$CheckLinks, [switch]$CheckTabs, [switch]$CheckSidebar, [switch]$CheckStartup)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (!$Executable) { $Executable = Join-Path $root 'target\release\kern-shell.exe' }
@@ -21,6 +21,17 @@ public static class KernUi {
     [DllImport("user32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
     public static extern IntPtr FindWindowExW(IntPtr parent,IntPtr after,string name,string title);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint processId);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+    public static extern uint RegisterWindowMessageW(string name);
+    public static IntPtr Tray(int processId) {
+        var hwnd = IntPtr.Zero;
+        while((hwnd=FindWindowExW(IntPtr.Zero,hwnd,"KernBackgroundWindow",null))!=IntPtr.Zero) {
+            uint pid;
+            GetWindowThreadProcessId(hwnd,out pid);
+            if(pid==processId) return hwnd;
+        }
+        return IntPtr.Zero;
+    }
     public static IntPtr ActiveEditor(IntPtr frame) {
         var editor = IntPtr.Zero;
         while((editor=FindWindowExW(frame,editor,"KernDocumentWindow",null))!=IntPtr.Zero)
@@ -1491,4 +1502,121 @@ End of sample.
         }
     }
 }
+function Test-Startup {
+    # All writes, including the Startup shortcut, belong to this fresh
+    # profile. Never send messages to a window outside the launched PID.
+    $artifacts = Join-Path $artifacts 'startup'
+    $caller = Join-Path $artifacts 'other folder'
+    [IO.Directory]::CreateDirectory($caller) | Out-Null
+    [IO.File]::WriteAllText((Join-Path $caller 'forwarded file.md'),'Opened from Explorer')
+    $shortcut = Join-Path $artifacts 'Microsoft\Windows\Start Menu\Programs\Startup\Kern (background).lnk'
+    $info = New-Object Diagnostics.ProcessStartInfo
+    $info.FileName = (Resolve-Path -LiteralPath $Executable).ProviderPath
+    $info.WorkingDirectory = $artifacts
+    $info.UseShellExecute = $false
+    $info.EnvironmentVariables['APPDATA'] = $artifacts
+    $info.EnvironmentVariables['LOCALAPPDATA'] = $artifacts
+    $info.EnvironmentVariables['KERN_PANIC_LOG'] = Join-Path $artifacts 'panic.log'
+    function Wait-Frame {
+        for ($i=0; $i -lt 150; ++$i) {
+            if ($app.HasExited) { throw "Background app exited $($app.ExitCode)" }
+            $other = [KernUi]::OtherFrame([IntPtr]::Zero,$app.Id)
+            if ($other -ne [IntPtr]::Zero -and [KernUi]::ActiveEditor($other) -ne [IntPtr]::Zero) { return $other }
+            Start-Sleep -Milliseconds 60
+        }
+        throw 'No foreground window'
+    }
+    function Assert-Hidden {
+        if ($app.HasExited -or [KernUi]::Tray($app.Id) -eq [IntPtr]::Zero -or
+            [KernUi]::OtherFrame([IntPtr]::Zero,$app.Id) -ne [IntPtr]::Zero) { throw 'Expected only the tray' }
+    }
+    function Set-Background([bool]$enabled) {
+        $settings = Open-Settings
+        [KernUi]::Choose($settings,2201,4)
+        $box = [KernUi]::GetDlgItem($settings,2700)
+        if (![KernUi]::IsWindowVisible($box)) { throw 'Startup setting missing' }
+        [KernUi]::Send($box,0xf5,0)
+        if ([bool](Read-TestPreferences).keep_running -ne $enabled -or
+            (Test-Path -LiteralPath $shortcut) -ne $enabled -or
+            ([KernUi]::Tray($app.Id) -ne [IntPtr]::Zero) -ne $enabled) { throw 'Background state mismatch' }
+        if ($enabled) { Save-Frame 'settings-startup' $settings }
+        [KernUi]::Send($settings,0x111,1)
+    }
+    function Invoke-Launch([string]$arguments) {
+        $info.Arguments = $arguments
+        $info.WorkingDirectory = $caller
+        $other = [Diagnostics.Process]::Start($info)
+        try {
+            if (!$other.WaitForExit(8500) -or $other.ExitCode -ne 0) { throw "Second launch failed $arguments" }
+        } finally {
+            if (!$other.HasExited) { $other.Kill(); $other.WaitForExit() }
+            $other.Dispose()
+        }
+    }
+    $app = [Diagnostics.Process]::Start($info)
+    try {
+        $window = Wait-Frame
+        if ([KernUi]::Tray($app.Id) -ne [IntPtr]::Zero -or (Test-Path -LiteralPath $shortcut)) { throw 'Background enabled by default' }
+        Set-Background $true
+        $shell = New-Object -ComObject WScript.Shell
+        try {
+            $link = $shell.CreateShortcut($shortcut)
+            try {
+                if ($link.TargetPath -ne $info.FileName -or $link.Arguments -cne '--background') {
+                    throw "Wrong startup shortcut $($link.TargetPath) $($link.Arguments)"
+                }
+            } finally { [Runtime.InteropServices.Marshal]::FinalReleaseComObject($link) | Out-Null }
+        } finally { [Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell) | Out-Null }
+        $tray = [KernUi]::Tray($app.Id)
+        Close-OtherWindow $window
+        Assert-Hidden
+        [KernUi]::Send($tray,[KernUi]::RegisterWindowMessageW('TaskbarCreated'),0)
+        [KernUi]::SendAt($tray,0x802f,0,0x10400) # NOTIFYICON_VERSION_4, NIN_SELECT
+        $window = Wait-Frame
+        Close-OtherWindow $window
+        Invoke-Launch '"forwarded file.md"'
+        $window = Wait-Frame
+        Assert-WindowTitle 'forwarded file.md'
+        Enter-Text 'X'
+        Assert-WindowTitle '*forwarded file.md'
+        if (![KernUi]::PostMessageW($tray,0x111,[IntPtr]2902,[IntPtr]::Zero)) { throw 'Tray exit failed' }
+        Confirm-Unsaved 2
+        Assert-WindowTitle '*forwarded file.md'
+        Invoke-MenuItem 201
+        Assert-WindowTitle 'forwarded file.md'
+        Close-OtherWindow $window
+        Assert-Hidden
+        [KernUi]::Send($tray,0x111,2902)
+        if (!$app.WaitForExit(6000) -or $app.ExitCode -ne 0) { throw 'Tray exit left a process' }
+    } finally {
+        if (!$app.HasExited) { $app.Kill(); $app.WaitForExit() }
+        $app.Dispose()
+    }
+    $info.Arguments = '--background'
+    $info.WorkingDirectory = $artifacts
+    $app = [Diagnostics.Process]::Start($info)
+    try {
+        for ($n=0; $n -lt 150 -and !$app.HasExited; ++$n) {
+            if ([KernUi]::Tray($app.Id) -ne [IntPtr]::Zero) { break }
+            Start-Sleep -Milliseconds 60
+        }
+        Assert-Hidden
+        Invoke-Launch '--background'
+        Assert-Hidden
+        Invoke-Launch ''
+        $window = Wait-Frame
+        Close-OtherWindow $window
+        [KernUi]::Send([KernUi]::Tray($app.Id),0x111,2901)
+        $window = Wait-Frame
+        Set-Background $false
+        [KernUi]::Send($window,0x10,0)
+        if (!$app.WaitForExit(6000) -or $app.ExitCode -ne 0) { throw 'Disabling startup left a process' }
+    } finally {
+        if (!$app.HasExited) { $app.Kill(); $app.WaitForExit() }
+        $app.Dispose()
+    }
+    Invoke-Launch '--background'
+    if (Test-Path -LiteralPath (Join-Path $artifacts 'panic.log')) { throw 'Background failure logged' }
+}
+if ($CheckStartup) { Test-Startup }
 Write-Host 'UI TEST OK'

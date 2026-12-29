@@ -11,6 +11,12 @@ from that directory without a `RUSTFLAGS` override. The packaging script
 checks the executable's architecture and looks for Visual C++ runtime DLL
 names before staging, including when `-SkipBuild` is used.
 
+If background mode is enabled, choose **Exit** on the notification icon
+before upgrading or removing Kern. Both uninstallers remove the per-user
+`Kern (background).lnk` Startup shortcut only when its target and
+`--background` argument match this installation. The test scripts use
+private Startup directories.
+
 ## Portable ZIP and per-user installer
 
 ```powershell

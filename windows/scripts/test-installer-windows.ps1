@@ -71,8 +71,20 @@ foreach ($pass in 1,2) {
         }
     }
 }
+# KernSmokeTest redirects the Startup folder to this test installation.
+$login = Join-Path $dest 'Kern (background).lnk'
+$shell = New-Object -ComObject WScript.Shell
+try {
+    $link = $shell.CreateShortcut($login)
+    try {
+        $link.TargetPath = $target
+        $link.Arguments = '--background'
+        $link.Save()
+    } finally { [Runtime.InteropServices.Marshal]::FinalReleaseComObject($link) | Out-Null }
+} finally { [Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell) | Out-Null }
+if (!(Test-Path -LiteralPath $login)) { throw 'Missing test shortcut' }
 Invoke-SetupProcess (Join-Path $dest 'unins000.exe') '' 'uninstall.log'
-if ((Test-Path -LiteralPath $target) -or [IO.File]::ReadAllText($note) -ne 'personal') {
+if ((Test-Path -LiteralPath $login) -or (Test-Path -LiteralPath $target) -or [IO.File]::ReadAllText($note) -ne 'personal') {
     throw 'Uninstaller did not respect file ownership'
 }
 Write-Host 'INSTALLER TEST OK'

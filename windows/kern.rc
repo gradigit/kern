@@ -124,4 +124,7 @@ BEGIN
     COMBOBOX        2605, 204, 59, 181, 90, 0x00210003
     LTEXT           "File > Export Markdown creates a separate copy. Save and autosave keep your original Markdown.", 2606, 118, 90, 267, 27
     LTEXT           "Preserve keeps Kern syntax. Portable uses checkbox symbols in headings and numbered lists. Lint converts them to bullet tasks. Both Portable and Lint remove callout markers and keep the quoted text.", 2607, 118, 122, 267, 52
+
+    AUTOCHECKBOX    "&Keep running in background", 2700, 118, 12, 267, 13
+    LTEXT           "Start Kern when you sign in to Windows and keep it in the notification area when you close the last window. Open Kern from the tray icon or right-click the icon and choose Exit to quit.", 2701, 130, 32, 248, 64
 END

@@ -215,6 +215,9 @@ pub struct Config {
     pub reveal_syntax: bool,
     /// Save idle edits to an existing file after conflict checks.
     pub autosave: bool,
+    /// Opt into starting at sign-in and keeping the tray after all
+    /// document windows close.
+    pub keep_running: bool,
     /// Allow the editor to fetch HTTP(S) images in the current view.
     pub remote_images: bool,
     /// How to render Mermaid diagrams.
@@ -304,6 +307,7 @@ impl Default for Config {
             source_mode: false,
             reveal_syntax: false,
             autosave: false,
+            keep_running: false,
             remote_images: false,
             mermaid_mode: MermaidMode::Rich,
             mermaid_auto_ascii_threshold: 100,
@@ -565,6 +569,7 @@ impl Config {
         field!("source_mode", config.source_mode);
         field!("reveal_syntax", config.reveal_syntax);
         field!("autosave", config.autosave);
+        field!("keep_running", config.keep_running);
         field!("remote_images", config.remote_images);
         field!("mermaid_mode", config.mermaid_mode);
         field!("official_mermaid", config.official_mermaid);
@@ -875,6 +880,20 @@ mod tests {
         let (config, field_warnings) = config.normalized();
         warnings.extend(field_warnings);
         (config, warnings)
+    }
+
+    #[test]
+    fn background_startup_is_explicit_and_persisted() {
+        assert!(!Config::default().keep_running);
+        assert!(!parse("{}").0.keep_running);
+        assert!(!parse(r#"{"keep_running":"true"}"#).0.keep_running);
+        let (settings, warnings) = parse(r#"{"keep_running":true}"#);
+        assert!(settings.keep_running && warnings.is_empty());
+        assert!(
+            parse(&serde_json::to_string(&settings).unwrap())
+                .0
+                .keep_running
+        );
     }
 
     #[test]

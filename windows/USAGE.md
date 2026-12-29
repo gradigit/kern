@@ -11,7 +11,7 @@ Use the **File**, **Edit**, **Format**, **View**, **Go** and **Window** menus or
 
 With no path, Kern starts with an empty **untitled** document. It does not
 ask for a file to open. Use `Ctrl+O` or drop files onto the window.
-Each launch opens a separate window. Multiple paths on the command line
+By default, each launch opens a separate window. Multiple paths on the command line
 open in tabs. Opening a file reuses a fresh, empty tab. If you already have
 a document there, it stays open with its selection, scroll and undo history.
 
@@ -33,6 +33,20 @@ Upgrade using the same method. To switch methods, remove the previous
 copy first or choose a separate folder. Setup will leave a script
 installation and any conflicting personal files alone. The binaries are
 unsigned and Windows may ask for confirmation on first run.
+
+### Keeping Kern open at sign-in
+
+**Settings > Startup > Keep running in background** is off by default.
+When enabled, Windows starts Kern at sign-in with just a notification
+area icon. Closing the last window leaves the icon available. Open it
+to bring Kern back, or right-click and choose **Open Kern** or **Exit**.
+Exit checks all windows for unsaved changes. Cancelling keeps them open.
+
+A Start menu or Explorer launch now uses the running app. **Ctrl+N**
+still opens a new window. Turn the option off to remove Kern's Startup
+shortcut. Turn it off before moving a portable copy, and use **Exit**
+before upgrading or removing Kern. Windows can hide the icon in the
+notification area overflow or disable a Startup entry in Task Manager.
 
 ## Files
 

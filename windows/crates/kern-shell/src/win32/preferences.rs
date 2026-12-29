@@ -30,6 +30,7 @@ const PAGES: &[(&str, std::ops::RangeInclusive<i32>)] = &[
     ("Editing", 2400..=2411),
     ("Attachments", 2500..=2510),
     ("Markdown export", 2600..=2607),
+    ("Startup", 2700..=2701),
 ];
 
 // TBM_GETPOS is the WM_USER alias omitted by windows-sys.
@@ -53,6 +54,7 @@ const HIT: i32 = 2407;
 const ORDERED: i32 = 2408;
 const HEADINGS: i32 = 2409;
 const AUTOSAVE: i32 = 2410;
+const KEEP_RUNNING: i32 = 2700;
 const WIDE_TABLES: i32 = 2411;
 const REMOTE: i32 = 2500;
 const MERMAID: i32 = 2503;
@@ -307,6 +309,7 @@ unsafe fn refresh(dialog: HWND) {
     for (id, checked) in [
         (SIDEBAR, c.heading_outline),
         (AUTOSAVE, c.autosave),
+        (KEEP_RUNNING, c.keep_running),
         (REMOTE, c.remote_images),
         (NPX, c.official_mermaid.use_npx),
         (ORDERED, c.ordered_tasks),
@@ -315,6 +318,7 @@ unsafe fn refresh(dialog: HWND) {
     ] {
         send(dialog, id, BM_SETCHECK, checked as usize, 0);
     }
+    EnableWindow(GetDlgItem(dialog, KEEP_RUNNING), i32::from(!read_only));
     let note = if read_only {
         "Read-only settings. Changes apply until you exit.".to_owned()
     } else if let Some(name) = c
@@ -341,6 +345,7 @@ unsafe fn changed(dialog: HWND, id: i32) {
         return;
     };
     let row = || send(dialog, id, CB_GETCURSEL, 0, 0) as usize;
+    let previous = config.keep_running;
     let checked = || send(dialog, id, BM_GETCHECK, 0, 0) == 1;
     match id {
         THEME | IMPORT => {
@@ -407,6 +412,7 @@ unsafe fn changed(dialog: HWND, id: i32) {
         HEADINGS => config.heading_checkboxes = checked(),
         WIDE_TABLES => config.horizontal_tables = checked(),
         AUTOSAVE => config.autosave = checked(),
+        KEEP_RUNNING => config.keep_running = checked(),
         REMOTE => config.remote_images = checked(),
         CLI | PUPPETEER => {
             let options = &mut config.official_mermaid;
@@ -471,7 +477,27 @@ unsafe fn changed(dialog: HWND, id: i32) {
         }
         _ => return,
     }
-    dispatch(editor, Event::SettingsChanged(config));
+    if config.keep_running != previous {
+        if with_host(editor, |h| h.app.config_read_only()) != Some(false) {
+            config.keep_running = previous;
+        } else if let Err(e) = frame::background::change(&config) {
+            warning_box(
+                dialog,
+                &format!("Could not change background startup.\n\n{e}"),
+            );
+            if IsWindow(dialog) != 0 {
+                refresh(dialog);
+            }
+            return;
+        }
+    }
+    if config.keep_running != previous {
+        // change() committed both the shell link and the preferences.
+        // Update every tab without writing the same file again.
+        frame::settings(ptr::null_mut(), &config);
+    } else {
+        dispatch(editor, Event::SettingsChanged(config));
+    }
     if IsWindow(dialog) != 0 {
         refresh(dialog);
     }
@@ -543,8 +569,8 @@ unsafe extern "system" fn dialog_proc(dialog: HWND, msg: u32, wp: WPARAM, lp: LP
                     changed(dialog, id)
                 }
                 CLI | PUPPETEER if code == EN_KILLFOCUS => changed(dialog, id),
-                CHOOSE | IMPORT | SIDEBAR | ORDERED | HEADINGS | WIDE_TABLES | AUTOSAVE
-                | REMOTE | RESET | NPX | CLEAR
+                CHOOSE | IMPORT | KEEP_RUNNING | SIDEBAR | ORDERED | HEADINGS | WIDE_TABLES
+                | AUTOSAVE | REMOTE | RESET | NPX | CLEAR
                     if code == 0 =>
                 {
                     changed(dialog, id)

@@ -1067,10 +1067,7 @@ unsafe fn paint_frame(hwnd: HWND, dc: HDC, host: &mut Host) {
 unsafe fn create_host(hwnd: HWND) -> bool {
     // Settings load best-effort: a missing or malformed file is the defaults
     // (with a warning for the malformed one, shown once the window exists).
-    let loaded = config_path()
-        .map(|path| Config::load(&path))
-        .unwrap_or_default();
-    attach_host(hwnd, loaded)
+    attach_host(hwnd, frame::document_settings())
 }
 
 const FIND_READY: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 41;
