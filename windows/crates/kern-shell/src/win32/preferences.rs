@@ -27,7 +27,7 @@ thread_local! {
 const PAGES: &[(&str, std::ops::RangeInclusive<i32>)] = &[
     ("Appearance", 2300..=2313),
     ("Editing", 2400..=2410),
-    ("Attachments", 2500..=2501),
+    ("Attachments", 2500..=2503),
 ];
 
 // TBM_GETPOS is the WM_USER alias omitted by windows-sys.
@@ -52,6 +52,7 @@ const ORDERED: i32 = 2408;
 const HEADINGS: i32 = 2409;
 const AUTOSAVE: i32 = 2410;
 const REMOTE: i32 = 2500;
+const MERMAID: i32 = 2503;
 
 pub(super) unsafe fn translate(message: &MSG) -> bool {
     let dialog = DIALOG.get();
@@ -184,6 +185,7 @@ unsafe fn initialize(dialog: HWND) {
     for n in crate::MIN_FONT_SIZE as usize..=crate::MAX_FONT_SIZE as usize {
         options(dialog, SIZE, &[&format!("{n} px")]);
     }
+    options(dialog, MERMAID, &["Rich (native)", "ASCII (text)", "Auto"]);
     options(dialog, COLUMN, &["Full width", "Centered"]);
     send(dialog, WIDTH, TBM_SETRANGE, 1, 42 << 16);
     options(
@@ -235,6 +237,7 @@ unsafe fn refresh(dialog: HWND) {
             },
         ),
         (TABS, c.tab_width - crate::MIN_TAB_WIDTH),
+        (MERMAID, c.mermaid_mode as usize),
         (TASKS, usize::from(c.task_rendering == TaskRendering::Kern)),
         (
             HIT,
@@ -353,6 +356,13 @@ unsafe fn changed(dialog: HWND, id: i32) {
         HEADINGS => config.heading_checkboxes = checked(),
         AUTOSAVE => config.autosave = checked(),
         REMOTE => config.remote_images = checked(),
+        MERMAID => {
+            config.mermaid_mode = match row() {
+                1 => crate::MermaidMode::Ascii,
+                2 => crate::MermaidMode::Auto,
+                _ => crate::MermaidMode::Rich,
+            }
+        }
         _ => return,
     }
     dispatch(editor, Event::SettingsChanged(config));
@@ -406,7 +416,7 @@ unsafe extern "system" fn dialog_proc(dialog: HWND, msg: u32, wp: WPARAM, lp: LP
                         InvalidateRect(dialog, ptr::null(), 1);
                     }
                 }
-                THEME | FACE | SIZE | COLUMN | VIEW | TABS | TASKS | HIT
+                THEME | FACE | SIZE | COLUMN | VIEW | TABS | TASKS | HIT | MERMAID
                     if code == CBN_SELCHANGE =>
                 {
                     changed(dialog, id)

@@ -139,9 +139,24 @@ pub struct DiagramEdge {
     pub arrow: bool,
 }
 
-/// A parsed flowchart.
+/// Which native presentation the diagram body supports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiagramKind {
+    /// A graph with directional connectors.
+    Flowchart,
+    /// Lifelines and a series of messages in source order.
+    Sequence,
+    /// Present the body as text until an external renderer supplies pixels.
+    Source,
+}
+
+/// The graph plus its original body for text and external renderers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagram {
+    /// The native layout family.
+    pub kind: DiagramKind,
+    /// Original body for editor attachments. Empty for the standalone parser.
+    pub source: std::sync::Arc<str>,
     /// The declared flow direction.
     pub direction: Direction,
     /// Nodes in first-declaration order.
@@ -287,13 +302,18 @@ pub fn parse(source: &str) -> Result<Diagram, MermaidError> {
         return Err(MermaidError::MissingHeader);
     };
     Ok(Diagram {
+        kind: DiagramKind::Flowchart,
+        source: Default::default(),
         direction,
         nodes,
         edges,
     })
 }
 
-/// Header keywords of the Mermaid diagram kinds this renderer does not do.
+mod editor;
+pub use editor::parse_editor;
+
+/// Header keywords outside the flowchart grammar.
 const UNSUPPORTED_HEADERS: [&str; 19] = [
     "sequencediagram",
     "classdiagram",

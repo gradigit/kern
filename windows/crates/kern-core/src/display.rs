@@ -519,6 +519,7 @@ impl DisplayMap {
                     }
                     WidgetKind::Mermaid { diagram } => {
                         std::mem::size_of::<WidgetKind>()
+                            + diagram.source.len()
                             + diagram
                                 .nodes
                                 .iter()

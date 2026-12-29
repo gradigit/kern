@@ -1,7 +1,7 @@
 # GUI regression gate. Targets only the window this script creates.
 # No foreground keystrokes, user settings, or system clipboard are needed.
 [CmdletBinding()]
-param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct, [switch]$CheckRich, [switch]$CheckImages, [switch]$CheckFiles, [switch]$CheckLarge, [switch]$CheckPreferences, [switch]$CheckLinks, [switch]$CheckTabs, [switch]$CheckSidebar)
+param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct, [switch]$CheckRich, [switch]$CheckDiagrams, [switch]$CheckImages, [switch]$CheckFiles, [switch]$CheckLarge, [switch]$CheckPreferences, [switch]$CheckLinks, [switch]$CheckTabs, [switch]$CheckSidebar)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (!$Executable) { $Executable = Join-Path $root 'target\release\kern-shell.exe' }
@@ -1085,7 +1085,21 @@ function Assert-RasterFrame {
     } finally { $bitmap.Dispose() }
 }
 
-if ($IncludeFixtures -or $CheckImages -or $CheckLarge) {
+function Test-DiagramModes {
+    $dialog=Open-Settings
+    [KernUi]::Choose($dialog,2201,2)
+    foreach ($mode in 'ascii','auto','rich') {
+        $id = [Array]::IndexOf(@('rich','ascii','auto'),$mode)
+        [KernUi]::Choose($dialog,2503,$id)
+        if ((Read-TestPreferences).mermaid_mode -ne $mode) { throw "Mermaid mode $mode lost" }
+        Save-Frame "diagrams-$mode"
+    }
+    [KernUi]::Send($dialog,0x111,1)
+    if ((Get-FileHash (Join-Path $artifacts 'diagrams-rich.png')).Hash -eq
+        (Get-FileHash (Join-Path $artifacts 'diagrams-ascii.png')).Hash) { throw 'Mermaid renderer never changed' }
+}
+
+if ($IncludeFixtures -or $CheckImages -or $CheckLarge -or $CheckRich -or $CheckDiagrams) {
     $fixtures = Join-Path (Split-Path -Parent $root) 'test-fixtures'
     Copy-Item -LiteralPath (Join-Path $fixtures 'benchmark-test-image.png') -Destination $artifacts
     $cases = @(
@@ -1095,6 +1109,34 @@ if ($IncludeFixtures -or $CheckImages -or $CheckLarge) {
     )
     if (!$IncludeFixtures) { $cases = @() }
     if ($CheckImages) { New-RasterFixture; Test-WebImages; $cases = @('raster.md') + $cases }
+    if ($CheckRich -or $CheckDiagrams) {
+        $diagram = @'
+# Edit a document
+
+```mermaid
+sequenceDiagram
+    participant W as Writer
+    participant K as Kern
+    participant D as Disk
+    W->>+K: Type
+    K->>K: Layout
+    K->>D: Save
+    D-->>-K: Saved
+    K-->>W: Ready
+```
+
+```mermaid
+flowchart LR
+    A[Draft] --> B{Review}
+    B -->|Yes| C[Publish]
+    B -->|No| D[Revise]
+```
+
+End of sample.
+'@
+        [IO.File]::WriteAllText((Join-Path $artifacts 'diagrams.md'),$diagram)
+        $cases = @('diagrams.md') + $cases
+    }
     if ($CheckLarge) {
         # The first emoji straddles the normal page size. Keep every
         # generated file in this run's private artifacts directory.
@@ -1112,7 +1154,7 @@ if ($IncludeFixtures -or $CheckImages -or $CheckLarge) {
         # Exercise only the copied file. Navigation uses scrollbar requests
         # so no global keyboard state or physical mouse movement is needed.
         $file = Join-Path $artifacts $name
-        if ($name -notin @('raster.md','giant-line.md','giant-fence.md','giant-rich.md')) { Copy-Item -LiteralPath (Join-Path $fixtures $name) -Destination $file }
+        if ($name -notin @('diagrams.md','raster.md','giant-line.md','giant-fence.md','giant-rich.md')) { Copy-Item -LiteralPath (Join-Path $fixtures $name) -Destination $file }
         $hash = (Get-FileHash -LiteralPath $file).Hash
         $log = Join-Path $artifacts "$name-latency.csv"
         $info.Arguments = $name
@@ -1129,6 +1171,7 @@ if ($IncludeFixtures -or $CheckImages -or $CheckLarge) {
             $window = $app.MainWindowHandle
             Save-Frame "$name-top"
             if ($name -eq 'raster.md') { Assert-RasterFrame }
+            if ($name -eq 'diagrams.md') { Test-DiagramModes }
             [KernUi]::Send($window,0x115,7)
             Save-Frame "$name-end"
             [KernUi]::Send($window,0x115,6)

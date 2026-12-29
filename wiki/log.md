@@ -1,6 +1,8 @@
 # Event log
 
 ## 2026-12-29
+* **Windows**: Render Mermaid sequences and choose between native and text diagrams
+  - The [geometry tests](../windows/crates/kern-layout/tests/diagram_modes.rs) cover four flow directions, self-messages, Unicode, narrow views and guide clearance. The [editor parser](../windows/crates/kern-core/src/mermaid/editor.rs) checks all three sequence fixtures.
 * **Windows**: Load visible local and optional web images off the Windows UI thread
   - [Projection tests](../windows/crates/kern-shell/tests/images.rs) cover duplicate image references, undo coalescing, folder changes and scroll anchoring. [The native gate](../windows/scripts/test-ui-windows.ps1) checks opt-in, cancellation and opt-out with a loopback PNG.
 * **Windows**: Reuse Markdown references across edits in unrelated paragraphs

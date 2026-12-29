@@ -1063,7 +1063,11 @@ impl LineTextSink for DwriteTextSink<'_> {
                             cell_top: label.y,
                             line_baseline: line.baseline,
                             style: Style::DiagramLabel { edge: label.edge },
-                            shape: ShapeStyle::REGULAR,
+                            shape: if label.mono {
+                                ShapeStyle::MONOSPACE
+                            } else {
+                                ShapeStyle::REGULAR
+                            },
                         };
                         match draw_piece(target, self.text, &draw, palette) {
                             Some(_) => {}

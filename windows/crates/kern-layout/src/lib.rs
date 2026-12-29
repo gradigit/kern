@@ -75,8 +75,8 @@ pub use layout::{
     centered_inset, content_width, text_advance, BlockLayout, Layout, LineBox, Viewport,
 };
 pub use mermaid::{
-    layout_diagram, DiagramLayout, LabelLine, LaidOutEdge, LaidOutNode, MAX_DIAGRAM_HEIGHT,
-    MAX_DIAGRAM_WIDTH,
+    layout_diagram, layout_text_diagram, DiagramLayout, LabelLine, LaidOutEdge, LaidOutNode,
+    MAX_DIAGRAM_HEIGHT, MAX_DIAGRAM_WIDTH,
 };
 pub use metrics::{
     CacheCounts, CachingMetrics, Cluster, CountingMetrics, MockFlavor, MockMetrics, ShapeStyle,

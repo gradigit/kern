@@ -31,7 +31,11 @@
 //! The layout is pure: same diagram, same metrics, same width cap - same
 //! output. No hashing order, clock or environment is consulted.
 
-use kern_core::mermaid::{Diagram, EdgeStyle, NodeShape};
+mod sequence;
+mod text;
+pub use text::layout_text_diagram;
+
+use kern_core::mermaid::{Diagram, DiagramKind, EdgeStyle, NodeShape};
 
 use crate::geometry::{Point, Rect};
 use crate::metrics::{TextMetrics, WidgetSize};
@@ -121,6 +125,10 @@ pub struct DiagramLayout {
     pub nodes: Vec<LaidOutNode>,
     /// Edges in source order.
     pub edges: Vec<LaidOutEdge>,
+    /// Sequence lifelines, drawn before the messages.
+    pub guides: Vec<[Point; 2]>,
+    /// Free-standing lines in a text diagram or source panel.
+    pub text: Vec<LabelLine>,
 }
 
 impl DiagramLayout {
@@ -145,6 +153,11 @@ pub fn layout_diagram<M: TextMetrics + ?Sized>(
     } else {
         MAX_DIAGRAM_WIDTH
     };
+    match diagram.kind {
+        DiagramKind::Sequence => return sequence::layout(diagram, metrics, max_width),
+        DiagramKind::Source => return layout_text_diagram(diagram, metrics, max_width),
+        DiagramKind::Flowchart => {}
+    }
     let line_height = sanitized(metrics.line_height(), 1.0);
     let vertical = diagram.direction.is_vertical();
     let node_count = diagram.nodes.len();
@@ -153,13 +166,29 @@ pub fn layout_diagram<M: TextMetrics + ?Sized>(
     let mut label_lines: Vec<Vec<String>> = Vec::with_capacity(node_count);
     let mut sizes: Vec<(f32, f32)> = Vec::with_capacity(node_count);
     for node in &diagram.nodes {
-        let lines = wrap_label(metrics, &node.label, MAX_NODE_WIDTH - 2.0 * NODE_PAD_X);
+        let budget = (MAX_NODE_WIDTH - 2.0 * NODE_PAD_X)
+            / if node.shape == NodeShape::Diamond {
+                1.8
+            } else {
+                1.0
+            };
+        let lines = wrap_label(metrics, &node.label, budget);
         let text_width = lines
             .iter()
             .map(|line| text_advance(metrics, line))
             .fold(0.0f32, f32::max);
-        let width = (text_width + 2.0 * NODE_PAD_X).clamp(MIN_NODE_WIDTH, MAX_NODE_WIDTH);
-        let height = ((lines.len() as f32) * line_height + 2.0 * NODE_PAD_Y).max(MIN_NODE_HEIGHT);
+        // At a diamond's text corners both the horizontal and vertical
+        // insets matter. Fit a full text cell inside the sloping sides.
+        let diamond = node.shape == NodeShape::Diamond;
+        let width = if diamond {
+            1.8 * text_width + 2.0 * NODE_PAD_X
+        } else {
+            text_width + 2.0 * NODE_PAD_X
+        }
+        .clamp(MIN_NODE_WIDTH, MAX_NODE_WIDTH);
+        let height = (lines.len() as f32 * line_height * if diamond { 2.5 } else { 1.0 }
+            + 2.0 * NODE_PAD_Y)
+            .max(MIN_NODE_HEIGHT);
         label_lines.push(lines);
         sizes.push((width, height));
     }
@@ -431,6 +460,8 @@ pub fn layout_diagram<M: TextMetrics + ?Sized>(
         height: finite_or(height, MAX_DIAGRAM_HEIGHT),
         nodes,
         edges,
+        guides: Vec::new(),
+        text: Vec::new(),
     }
 }
 
@@ -1139,6 +1170,8 @@ mod tests {
     fn out_of_range_edge_endpoints_are_skipped_not_panicked() {
         // `Diagram` fields are public: a hand-built one can be inconsistent.
         let diagram = Diagram {
+            kind: kern_core::mermaid::DiagramKind::Flowchart,
+            source: "".into(),
             direction: Direction::TopDown,
             nodes: vec![text("A", "A")],
             edges: vec![edge(0, 5), edge(7, 0), edge(3, 3)],
@@ -1166,6 +1199,8 @@ mod tests {
         for _ in 0..200 {
             let node_count = 1 + rng.below(20);
             let mut diagram = Diagram {
+                kind: kern_core::mermaid::DiagramKind::Flowchart,
+                source: "".into(),
                 direction: [
                     Direction::TopDown,
                     Direction::BottomUp,

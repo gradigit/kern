@@ -112,6 +112,19 @@ pub enum CheckboxHitTarget {
     Marker,
 }
 
+/// Presentation of Mermaid fences in the rendered and hybrid views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum MermaidMode {
+    /// Native shapes and connectors.
+    #[default]
+    Rich,
+    /// A monospaced text diagram.
+    Ascii,
+    /// Use text for larger or more complex diagrams.
+    Auto,
+}
+
 /// The user settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -150,6 +163,10 @@ pub struct Config {
     pub autosave: bool,
     /// Allow the editor to fetch HTTP(S) images in the current view.
     pub remote_images: bool,
+    /// How to render Mermaid diagrams.
+    pub mermaid_mode: MermaidMode,
+    /// Minimum complexity at which Auto switches to text (minimum 30).
+    pub mermaid_auto_ascii_threshold: usize,
     /// Show the heading sidebar in documents with headings.
     pub heading_outline: bool,
     /// Use the GFM or Kern presentation of bullet list tasks.
@@ -208,6 +225,8 @@ impl Default for Config {
             reveal_syntax: false,
             autosave: false,
             remote_images: false,
+            mermaid_mode: MermaidMode::Rich,
+            mermaid_auto_ascii_threshold: 100,
             heading_outline: true,
             task_rendering: TaskRendering::default(),
             checkbox_hit_target: CheckboxHitTarget::default(),
@@ -462,6 +481,11 @@ impl Config {
         field!("reveal_syntax", config.reveal_syntax);
         field!("autosave", config.autosave);
         field!("remote_images", config.remote_images);
+        field!("mermaid_mode", config.mermaid_mode);
+        field!(
+            "mermaid_auto_ascii_threshold",
+            config.mermaid_auto_ascii_threshold
+        );
         field!("heading_outline", config.heading_outline);
         field!("task_rendering", config.task_rendering);
         field!("checkbox_hit_target", config.checkbox_hit_target);

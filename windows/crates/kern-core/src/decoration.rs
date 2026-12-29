@@ -199,7 +199,7 @@ pub enum WidgetKind {
         title: Option<String>,
         alt: String,
     },
-    /// A fenced `mermaid` code block rendered as a flowchart: the parsed
+    /// A fenced `mermaid` block rendered as one attachment. The parsed
     /// diagram the layout turns into geometry. The block's source stays the
     /// canonical text: it is shown again while the caret is on one of its
     /// lines and is never rewritten.
@@ -1477,13 +1477,15 @@ fn mermaid_block_widget(
         }
         text.push_str(content.trim_end());
     }
-    if text.len() > crate::mermaid::MAX_MERMAID_SOURCE {
-        return None;
-    }
-    let diagram = crate::mermaid::parse(&text).ok()?;
-    if diagram.nodes.is_empty() {
-        return None;
-    }
+    let diagram = if index.interactive_syntax() {
+        crate::mermaid::parse_editor(&text)?
+    } else {
+        let parsed = crate::mermaid::parse(&text).ok()?;
+        if parsed.nodes.is_empty() {
+            return None;
+        }
+        parsed
+    };
     Some(DecorationPiece {
         range: block_range.clone(),
         kind: PieceKind::Widget {

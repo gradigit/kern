@@ -105,4 +105,6 @@ BEGIN
 
     AUTOCHECKBOX    "Load images from the &web", 2500, 118, 12, 264, 13
     LTEXT           "Websites can see your IP address when an image loads. Local images always load from disk.", 2501, 130, 29, 244, 28
+    LTEXT           "&Mermaid diagrams", 2502, 118, 61, 81, 11
+    COMBOBOX        2503, 204, 58, 181, 80, 0x00210003
 END

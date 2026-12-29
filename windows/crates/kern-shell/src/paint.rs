@@ -283,6 +283,8 @@ pub struct DiagramLabelPaint {
     pub text: String,
     /// Whether this is an edge label (as opposed to a node label).
     pub edge: bool,
+    /// Use the editor's code face for the text renderer.
+    pub mono: bool,
 }
 
 /// One Mermaid diagram painted on a line: its cell, node boxes, edges and

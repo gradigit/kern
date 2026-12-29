@@ -1115,6 +1115,13 @@ impl<M: TextMetrics + Clone> App<M> {
         // built (or the app updates it on open/resize), so layout and paint
         // always decode at the same width.
         images.set_remote_loading(self.config.remote_images);
+        if images.set_diagram_mode(
+            self.config.mermaid_mode,
+            self.config.mermaid_auto_ascii_threshold,
+        ) {
+            self.state
+                .refresh_widgets(|widget| matches!(widget, WidgetKind::Mermaid { .. }));
+        }
         self.image_store = Some(images);
         self
     }
@@ -1740,6 +1747,10 @@ impl<M: TextMetrics + Clone> App<M> {
         // fallback when there is not - never a silent leftover theme.
         self.palette = Palette::resolve(&config, self.system_palette, self.custom_palette);
         if let Some(images) = &self.image_store {
+            if images.set_diagram_mode(config.mermaid_mode, config.mermaid_auto_ascii_threshold) {
+                self.state
+                    .refresh_widgets(|widget| matches!(widget, WidgetKind::Mermaid { .. }));
+            }
             if self.config.remote_images != config.remote_images {
                 images.set_remote_loading(config.remote_images);
                 self.state.refresh_widgets(crate::image::is_web_widget);
@@ -2374,6 +2385,10 @@ impl<M: TextMetrics + Clone> App<M> {
             effects,
         );
         if let Some(images) = &self.image_store {
+            if images.set_diagram_mode(config.mermaid_mode, config.mermaid_auto_ascii_threshold) {
+                self.state
+                    .refresh_widgets(|widget| matches!(widget, WidgetKind::Mermaid { .. }));
+            }
             if self.config.remote_images != config.remote_images {
                 images.set_remote_loading(config.remote_images);
                 self.state.refresh_widgets(crate::image::is_web_widget);
@@ -5975,9 +5990,20 @@ fn line_runs<M: TextMetrics + Clone>(
                     }
                 }
                 WidgetKind::Mermaid { diagram } => {
+                    let layout = images.map_or_else(
+                        || {
+                            std::rc::Rc::new(kern_layout::layout_diagram(
+                                diagram,
+                                state.metrics(),
+                                kern_layout::MAX_DIAGRAM_WIDTH,
+                            ))
+                        },
+                        |store| store.diagram_layout(state.metrics(), diagram),
+                    );
                     diagrams.push(diagram_paint(
                         state.metrics(),
-                        diagram,
+                        &layout,
+                        state.viewport_height(),
                         start_x + segment.x,
                         line_y,
                         segment.advance,
@@ -5995,13 +6021,13 @@ fn line_runs<M: TextMetrics + Clone>(
 /// the widget sized with, translated into window space.
 fn diagram_paint<M: TextMetrics>(
     metrics: &M,
-    diagram: &kern_core::mermaid::Diagram,
+    layout: &kern_layout::DiagramLayout,
+    viewport: f32,
     x: f32,
     y: f32,
     width: f32,
     height: f32,
 ) -> DiagramPaint {
-    let layout = kern_layout::layout_diagram(diagram, metrics, kern_layout::MAX_DIAGRAM_WIDTH);
     let cell = kern_view::Rect::new(x, y, width.max(0.0), height.max(0.0));
     let mut nodes = Vec::with_capacity(layout.nodes.len());
     let mut labels = Vec::new();
@@ -6025,7 +6051,62 @@ fn diagram_paint<M: TextMetrics>(
             push_diagram_label(&mut labels, metrics, x, y, label, remaining, false);
         }
     }
-    let mut edges = Vec::with_capacity(layout.edges.len());
+    let mut edges = Vec::with_capacity(layout.guides.len() + layout.edges.len());
+    for points in &layout.guides {
+        edges.push(DiagramEdgePaint {
+            points: points
+                .iter()
+                .map(|p| kern_layout::Point::new(x + p.x, y + p.y))
+                .collect(),
+            arrow: false,
+            dotted: true,
+            thick: false,
+        });
+    }
+    let mono = layout.nodes.is_empty();
+    let shape = if mono {
+        ShapeStyle::MONOSPACE
+    } else {
+        ShapeStyle::REGULAR
+    };
+    // A source panel can be many screens tall. Its labels are sorted
+    // by vertical position, so only shape the ones that can be painted.
+    let line_height = metrics.line_height();
+    let first = layout
+        .text
+        .partition_point(|label| y + label.y + line_height < 0.0);
+    for line in layout.text[first..]
+        .iter()
+        .take_while(|line| y + line.y <= viewport)
+    {
+        if line.text.is_empty() {
+            continue;
+        }
+        let max = (width - line.x).min(line.max_width).max(0.);
+        let shaped = metrics.shape_styled(&line.text, shape);
+        let (text, width) = if shaped.advance <= max + 0.05 {
+            (line.text.clone(), shaped.advance)
+        } else {
+            let mut advance = 0.0;
+            let mut end = 0;
+            for cluster in shaped.clusters {
+                if advance + cluster.advance > max + 0.05 {
+                    break;
+                }
+                advance += cluster.advance;
+                end = cluster.range.end;
+            }
+            (line.text.get(..end).unwrap_or_default().to_owned(), advance)
+        };
+        labels.push(DiagramLabelPaint {
+            x: x + line.x,
+            y: y + line.y,
+            width,
+            text,
+            edge: !mono,
+            mono,
+        });
+    }
     for edge in &layout.edges {
         edges.push(DiagramEdgePaint {
             points: edge
@@ -6087,6 +6168,7 @@ fn push_diagram_label<M: TextMetrics>(
         width: kern_layout::text_advance(metrics, &text, 0.0),
         text,
         edge,
+        mono: false,
     });
 }
 

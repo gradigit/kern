@@ -40,13 +40,14 @@ source, including syntax hidden in the rendered view. See the
   display. The GDI fallback uses Times New Roman for normalized formulas.
   Available symbols depend on installed fonts. The Markdown retains the
   full formula.
-- **Mermaid.** Native flowcharts cover `graph` and `flowchart` with
-  TD/TB, BT, LR or RL directions, rectangle, rounded and diamond nodes,
-  simple edges and `|label|` text. Limits are 4096 source bytes, 64 nodes,
-  128 edges and a 560 by 4096 pixel diagram. Wide flowcharts wrap labels
-  across lines. Dense or oversized graphs can shorten or omit labels.
-  Move into the block to edit its source. Other diagrams, subgraphs,
-  styling, unsupported shapes and edge forms remain code.
+- **Mermaid.** Native flowcharts support TD/TB, BT, LR and RL directions,
+  basic shapes and labeled connectors. Sequence diagrams show participants,
+  aliases, replies and self-messages. Rich diagrams draw at most 64 nodes and
+  128 edges. Groups, notes and styles may be omitted. Other diagram families
+  use source panels. Invalid flowcharts and very long fences can remain code.
+  The ASCII and Auto views can use a list of connections when the diagram
+  would not fit. Dense graphs can shorten labels. Use Markdown Source to
+  edit the full original.
 - **Text direction.** The layout and caret model assume left-to-right
   text. Visual bidirectional editing and RTL navigation are unsupported.
 

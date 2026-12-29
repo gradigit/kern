@@ -300,6 +300,14 @@ caret in place and shows a message.
 External links open only for `http`, `https` and `mailto`. Kern refuses
 `file:`, `javascript:` and relative file links. A plain click places the caret.
 
+## Diagrams
+
+Use **Settings → Attachments → Mermaid diagrams** to switch renderers.
+**Rich** draws native flowcharts and sequence diagrams. **ASCII** uses
+monospace text. **Auto** chooses text for complex diagrams. Other Mermaid
+families display their source. Choose **View → Markdown Source** to edit
+the fence directly. All views keep the same file and undo history.
+
 ## Mouse
 
 Click to place the caret, drag to select, `Shift+click` to extend,
@@ -325,7 +333,7 @@ box. Include the log file (and what you did) in a bug report.
 ## Known limitations
 
 Kern uses DirectWrite with a GDI fallback
-and supports local and opt-in web images (PNG, JPEG, BMP, GIF and TIFF), Unicode math and a Mermaid flowchart subset.
+and supports local and opt-in web images (PNG, JPEG, BMP, GIF and TIFF), Unicode math and native Mermaid diagrams.
 Other image formats use placeholders. Unsupported diagrams remain editable
 code. The read-only accessibility provider exposes document text, selection
 and caret. For rendering limits, keyboard layouts and testing scope, see

@@ -22,6 +22,7 @@
 //! visible images. Measurement reads memory and completed requests reflow
 //! their own attachments. Web images require a separate, opt-in setting.
 mod background;
+mod diagrams;
 
 pub(crate) fn is_web_widget(widget: &WidgetKind) -> bool {
     matches!(widget, WidgetKind::Image { destination, .. } if background::web(destination))
@@ -271,6 +272,7 @@ struct LaidOut {
 struct StoreInner {
     background: Option<background::Queue>,
     remote: bool,
+    diagrams: diagrams::Diagrams,
     dpi: u32,
     /// Directory of the open document: relative destinations resolve here.
     document_dir: Option<PathBuf>,
@@ -1150,11 +1152,9 @@ impl<M: TextMetrics + Clone> TextMetrics for ImageMetrics<M> {
     }
 
     fn widget_size(&self, widget: &WidgetKind) -> WidgetSize {
-        let WidgetKind::Image { .. } = widget else {
-            // A diagram is not an image: the base metrics size it from the
-            // deterministic Mermaid layout.
-            return self.base.widget_size(widget);
-        };
+        if let WidgetKind::Mermaid { diagram } = widget {
+            return self.images.diagram_layout(self, diagram).size();
+        }
         let lookup = self.images.lookup(widget);
         // Pin what layout measured: paint reads this snapshot, never a fresh
         // decode, so a file changing mid-frame cannot desync the cell.
