@@ -7,7 +7,8 @@
 //! {
 //!   "version": 1,
 //!   "theme": "dark",
-//!   "font_family": "Segoe UI",
+//!   "font_family": "System default",
+//!   "font_design": "system",
 //!   "font_size": 16.0,
 //!   "tab_width": 4,
 //!   "readable_width": null,
@@ -66,6 +67,52 @@ pub const CONFIG_VERSION: u32 = 1;
 
 /// The default DirectWrite body typeface.
 pub const DEFAULT_FONT_FAMILY: &str = "Segoe UI";
+
+/// Follow the chosen design instead of forcing a particular installed font.
+pub const SYSTEM_FONT: &str = "System default";
+
+/// Body design used when no explicit family resolves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum FontDesign {
+    /// The Windows document face.
+    #[default]
+    System,
+    /// A round-ended sans serif, when available.
+    Rounded,
+    /// The reading serif.
+    Serif,
+    /// Equal-width letters.
+    Monospaced,
+}
+
+impl FontDesign {
+    /// Resolve only when installing a font. Missing optional families follow
+    /// the same fallback as the Mac editor. The preference remains intact.
+    pub fn resolve(self, family: &str, mut installed: impl FnMut(&str) -> bool) -> &str {
+        if family != SYSTEM_FONT && (family == DEFAULT_FONT_FAMILY || installed(family)) {
+            return family;
+        }
+        let candidates: &[&'static str] = match self {
+            Self::System => &[],
+            Self::Rounded => &[
+                "Nunito",
+                "Varela Round",
+                "M PLUS Rounded 1c",
+                // DirectWrite groups the Bold face under the family name.
+                "Arial Rounded MT",
+                "Arial Rounded MT Bold",
+            ],
+            Self::Serif => &["Georgia", "Cambria", "Times New Roman"],
+            Self::Monospaced => &["Consolas", "Cascadia Mono", "Courier New"],
+        };
+        candidates
+            .iter()
+            .copied()
+            .find(|f| installed(f))
+            .unwrap_or(DEFAULT_FONT_FAMILY)
+    }
+}
 
 /// The default font size, in logical pixels at 96 DPI.
 pub const DEFAULT_FONT_SIZE: f32 = 16.0;
@@ -193,6 +240,8 @@ pub struct Config {
     /// Windows family for document text. Code and application controls
     /// have their own fonts.
     pub font_family: String,
+    /// When the family is automatic or missing, use this design.
+    pub font_design: FontDesign,
     /// The font size in logical pixels at 96 DPI.
     pub font_size: f32,
     /// The number of columns between tab stops.
@@ -299,7 +348,8 @@ impl Default for Config {
             version: CONFIG_VERSION,
             theme: ThemeChoice::default(),
             custom_theme: None,
-            font_family: DEFAULT_FONT_FAMILY.to_owned(),
+            font_family: SYSTEM_FONT.to_owned(),
+            font_design: FontDesign::default(),
             font_size: DEFAULT_FONT_SIZE,
             tab_width: DEFAULT_TAB_WIDTH,
             readable_width: None,
@@ -456,7 +506,7 @@ impl Config {
                 field: "font_family",
                 error: "Expected a horizontal Windows font family name".into(),
             });
-            config.font_family = DEFAULT_FONT_FAMILY.to_owned();
+            config.font_family = SYSTEM_FONT.to_owned();
         } else if face != config.font_family {
             config.font_family = face.to_owned();
         }
@@ -562,6 +612,7 @@ impl Config {
         field!("theme", config.theme);
         field!("custom_theme", config.custom_theme);
         field!("font_family", config.font_family);
+        field!("font_design", config.font_design);
         field!("font_size", config.font_size);
         field!("tab_width", config.tab_width);
         field!("readable_width", config.readable_width);
@@ -880,6 +931,36 @@ mod tests {
         let (config, field_warnings) = config.normalized();
         warnings.extend(field_warnings);
         (config, warnings)
+    }
+
+    #[test]
+    fn family_has_priority_and_design_fallback_keeps_the_user_choice() {
+        let (c, warnings) = parse(r#"{"font_family":"Unavailable","font_design":"serif"}"#);
+        assert!(warnings.is_empty());
+        let installed = |f: &str| matches!(f, "Georgia" | "Inter" | "Consolas" | "Nunito");
+        assert_eq!(c.font_design.resolve(&c.font_family, installed), "Georgia");
+        assert_eq!(c.font_family, "Unavailable");
+        assert_eq!(
+            FontDesign::Rounded.resolve(SYSTEM_FONT, |s| s == "Arial Rounded MT"),
+            "Arial Rounded MT"
+        );
+        for (design, face) in [
+            (FontDesign::System, "Segoe UI"),
+            (FontDesign::Serif, "Georgia"),
+            (FontDesign::Monospaced, "Consolas"),
+            (FontDesign::Rounded, "Nunito"),
+        ] {
+            assert_eq!(design.resolve(SYSTEM_FONT, installed), face);
+            assert_eq!(design.resolve("Inter", installed), "Inter");
+            assert_eq!(design.resolve("missing", |_| false), DEFAULT_FONT_FAMILY);
+        }
+        // Older installations store an explicit Windows family.
+        let old = parse(r#"{"font_family":"Segoe UI"}"#).0;
+        assert_eq!(
+            old.font_design.resolve(&old.font_family, installed),
+            DEFAULT_FONT_FAMILY
+        );
+        assert_eq!(parse(&serde_json::to_string(&c).unwrap()).0, c);
     }
 
     #[test]

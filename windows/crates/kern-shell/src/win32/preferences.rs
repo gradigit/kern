@@ -13,10 +13,10 @@ use windows_sys::Win32::{
         WindowsAndMessaging::{
             CreateDialogParamW, GetDlgItem, GetParent, IsChild, IsDialogMessageW, IsWindow,
             PostMessageW, SendMessageW, SetDlgItemTextW, SetForegroundWindow, BM_GETCHECK,
-            BM_SETCHECK, CBN_SELCHANGE, CB_ADDSTRING, CB_FINDSTRINGEXACT, CB_GETCURSEL,
-            CB_GETLBTEXT, CB_GETLBTEXTLEN, CB_SETCURSEL, EN_KILLFOCUS, LBN_SELCHANGE, LB_ADDSTRING,
-            LB_GETCURSEL, LB_SETCURSEL, SW_HIDE, WM_ACTIVATE, WM_HSCROLL, WM_INITDIALOG,
-            WM_NCDESTROY, WM_SETREDRAW,
+            BM_SETCHECK, CBN_KILLFOCUS, CBN_SELCHANGE, CB_ADDSTRING, CB_FINDSTRINGEXACT,
+            CB_GETCURSEL, CB_GETLBTEXT, CB_GETLBTEXTLEN, CB_LIMITTEXT, CB_SETCURSEL, EN_KILLFOCUS,
+            LBN_SELCHANGE, LB_ADDSTRING, LB_GETCURSEL, LB_SETCURSEL, SW_HIDE, WM_ACTIVATE,
+            WM_HSCROLL, WM_INITDIALOG, WM_NCDESTROY, WM_SETREDRAW,
         },
     },
 };
@@ -26,7 +26,7 @@ thread_local! {
 }
 
 const PAGES: &[(&str, std::ops::RangeInclusive<i32>)] = &[
-    ("Appearance", 2300..=2313),
+    ("Appearance", 2300..=2317),
     ("Editing", 2400..=2411),
     ("Attachments", 2500..=2510),
     ("Markdown export", 2600..=2607),
@@ -47,6 +47,10 @@ const COLUMN: i32 = 2309;
 const WIDTH: i32 = 2311;
 const WIDTH_LABEL: i32 = 2312;
 const SIDEBAR: i32 = 2313;
+const DESIGN: i32 = 2315;
+const CLEAR_THEME: i32 = 2316;
+// The typed text can differ from the currently selected combo row.
+const TYPED_FACE: i32 = -2;
 const VIEW: i32 = 2401;
 const TABS: i32 = 2403;
 const TASKS: i32 = 2405;
@@ -182,6 +186,23 @@ unsafe fn font_list(dialog: HWND) {
     }
     list.sort_by_cached_key(|face| face.to_lowercase());
     list.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    options(dialog, FACE, &[crate::config::SYSTEM_FONT]);
+    // Include the Mac choices even on Windows installations where these
+    // families are unavailable. A later install activates the preference.
+    for preset in [
+        "SF Pro Text",
+        "Inter",
+        "JetBrains Mono",
+        "Fira Code",
+        "Menlo",
+        "Source Serif 4",
+        "Atkinson Hyperlegible",
+    ] {
+        if !list.iter().any(|name| name.eq_ignore_ascii_case(preset)) {
+            options(dialog, FACE, &[preset]);
+        }
+    }
+    send(dialog, FACE, CB_LIMITTEXT, 31, 0);
     for face in list {
         options(dialog, FACE, &[&face]);
     }
@@ -196,6 +217,11 @@ unsafe fn initialize(dialog: HWND) {
         options(dialog, THEME, &[theme.label()]);
     }
     font_list(dialog);
+    options(
+        dialog,
+        DESIGN,
+        &["System", "Rounded", "Serif", "Monospaced"],
+    );
     options(
         dialog,
         DIALECT,
@@ -297,6 +323,11 @@ unsafe fn refresh(dialog: HWND) {
             (c.export_dialect == crate::ExportDialect::Gfm) as i32,
         );
     }
+    send(dialog, DESIGN, CB_SETCURSEL, c.font_design as usize, 0);
+    EnableWindow(
+        GetDlgItem(dialog, CLEAR_THEME),
+        i32::from(c.custom_theme.is_some()),
+    );
     select_label(dialog, FACE, &c.font_family);
     select_label(dialog, SIZE, &format!("{} px", c.font_size));
     let width = c.readable_width.unwrap_or(f32::from(c.centered_width));
@@ -331,6 +362,10 @@ unsafe fn refresh(dialog: HWND) {
             "Custom theme   {}",
             name.chars().take(48).collect::<String>().replace('&', "&&")
         )
+    } else if c.font_family != crate::config::SYSTEM_FONT
+        && send(dialog, NAV, LB_GETCURSEL, 0, 0) == 0
+    {
+        "Font design applies if the selected family is unavailable.".to_owned()
     } else {
         "Changes apply to all windows.".to_owned()
     };
@@ -372,6 +407,33 @@ unsafe fn changed(dialog: HWND, id: i32) {
             }
         }
         FACE => config.font_family = text(dialog, id),
+        TYPED_FACE => {
+            let face = links::field(dialog, FACE);
+            let face = face.trim();
+            let face = if face.is_empty() {
+                crate::config::SYSTEM_FONT
+            } else {
+                face
+            };
+            if face == config.font_family {
+                return;
+            }
+            config.font_family = face.to_owned();
+        }
+        DESIGN => {
+            config.font_design = match row() {
+                1 => crate::FontDesign::Rounded,
+                2 => crate::FontDesign::Serif,
+                3 => crate::FontDesign::Monospaced,
+                _ => crate::FontDesign::System,
+            }
+        }
+        CLEAR_THEME => {
+            config.custom_theme = None;
+            if config.theme == ThemeChoice::Custom {
+                config.theme = ThemeChoice::System;
+            }
+        }
         SIZE => {
             let label = text(dialog, id);
             let Some(n) = label.strip_suffix(" px").and_then(|v| v.parse().ok()) else {
@@ -530,6 +592,7 @@ unsafe extern "system" fn dialog_proc(dialog: HWND, msg: u32, wp: WPARAM, lp: LP
             1
         }
         WM_CLOSE => {
+            changed(dialog, TYPED_FACE);
             changed(dialog, CLI);
             DestroyWindow(dialog);
             1
@@ -549,6 +612,7 @@ unsafe extern "system" fn dialog_proc(dialog: HWND, msg: u32, wp: WPARAM, lp: LP
             match id {
                 1 | 2 => {
                     if id == 1 {
+                        changed(dialog, TYPED_FACE);
                         changed(dialog, CLI);
                     }
                     DestroyWindow(dialog);
@@ -558,19 +622,21 @@ unsafe extern "system" fn dialog_proc(dialog: HWND, msg: u32, wp: WPARAM, lp: LP
                     if n < PAGES.len() {
                         SendMessageW(dialog, WM_SETREDRAW, 0, 0);
                         page(dialog, n);
+                        refresh(dialog);
                         SendMessageW(dialog, WM_SETREDRAW, 1, 0);
                         InvalidateRect(dialog, ptr::null(), 1);
                     }
                 }
-                THEME | FACE | SIZE | COLUMN | VIEW | TABS | TASKS | HIT | MERMAID | DIALECT
-                | EXTENSIONS | NUMBERING
+                FACE if code == CBN_KILLFOCUS => changed(dialog, TYPED_FACE),
+                THEME | FACE | SIZE | DESIGN | COLUMN | VIEW | TABS | TASKS | HIT | MERMAID
+                | DIALECT | EXTENSIONS | NUMBERING
                     if code == CBN_SELCHANGE =>
                 {
                     changed(dialog, id)
                 }
                 CLI | PUPPETEER if code == EN_KILLFOCUS => changed(dialog, id),
-                CHOOSE | IMPORT | KEEP_RUNNING | SIDEBAR | ORDERED | HEADINGS | WIDE_TABLES
-                | AUTOSAVE | REMOTE | RESET | NPX | CLEAR
+                CHOOSE | IMPORT | CLEAR_THEME | KEEP_RUNNING | SIDEBAR | ORDERED | HEADINGS
+                | WIDE_TABLES | AUTOSAVE | REMOTE | RESET | NPX | CLEAR
                     if code == 0 =>
                 {
                     changed(dialog, id)

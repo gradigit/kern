@@ -14,10 +14,10 @@ use windows_sys::Win32::UI::{
     },
     Input::KeyboardAndMouse::{VK_F1, VK_F24},
     WindowsAndMessaging::{
-        GetAncestor, GetWindowPlacement, IsIconic, SendMessageW, SetForegroundWindow, SetParent,
-        SetWindowPlacement, GA_ROOT, GWL_STYLE, IDC_ARROW, SWP_FRAMECHANGED, SW_HIDE, SW_RESTORE,
-        WINDOWPLACEMENT, WM_MOVE, WM_NCDESTROY, WM_NOTIFY, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE,
-        WM_THEMECHANGED, WS_CHILD, WS_CLIPSIBLINGS,
+        GetAncestor, GetWindowPlacement, IsIconic, IsZoomed, SendMessageW, SetForegroundWindow,
+        SetParent, SetWindowPlacement, GA_ROOT, GWL_STYLE, IDC_ARROW, SWP_FRAMECHANGED, SW_HIDE,
+        SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WINDOWPLACEMENT, WM_MOVE, WM_NCDESTROY, WM_NOTIFY,
+        WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WS_CHILD, WS_CLIPSIBLINGS,
     },
 };
 
@@ -617,6 +617,21 @@ pub(super) unsafe fn command(window: HWND, action: WindowCommand) {
         WindowCommand::CloseWindow => {
             SendMessageW(window, WM_CLOSE, 0, 0);
         }
+        WindowCommand::Minimize => {
+            ShowWindow(window, SW_MINIMIZE);
+        }
+        WindowCommand::Maximize => {
+            if with_frame(window, |f| f.normal.is_none()) == Some(true) {
+                ShowWindow(
+                    window,
+                    if IsZoomed(window) != 0 {
+                        SW_RESTORE
+                    } else {
+                        SW_MAXIMIZE
+                    },
+                );
+            }
+        }
         WindowCommand::CopyPath | WindowCommand::OpenFolder | WindowCommand::RevealFile => {
             if let Some(path) = with_host(editor, |h| h.app.path().map(Path::to_path_buf)).flatten()
             {
@@ -797,7 +812,11 @@ unsafe extern "system" fn frame_proc(
         }
         WM_COMMAND => {
             let id = wp & 0xffff;
-            if lp == 0 && id == crate::menu::EXIT && background::enabled() {
+            if lp == 0 && id == crate::menu::ABOUT {
+                about::show(window);
+                return 0;
+            }
+            if lp == 0 && id == crate::menu::EXIT {
                 background::quit();
                 return 0;
             }

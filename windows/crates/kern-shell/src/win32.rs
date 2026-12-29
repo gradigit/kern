@@ -86,6 +86,7 @@ use crate::paint::{PaintPlan, Painter, Redraw};
 use crate::theme::Palette;
 use crate::PlatformMetrics;
 
+mod about;
 mod appearance;
 mod context;
 mod export;
@@ -225,18 +226,14 @@ unsafe fn install_menu(hwnd: HWND) {
         if *name == "&File"
             && (!frame::strip::add_path_items(popup)
                 || AppendMenuW(popup, MF_SEPARATOR, 0, ptr::null()) == 0
-                || AppendMenuW(
-                    popup,
-                    MF_STRING,
-                    crate::menu::EXIT,
-                    wide("E&xit\tAlt+F4").as_ptr(),
-                ) == 0)
+                || AppendMenuW(popup, MF_STRING, crate::menu::EXIT, wide("E&xit").as_ptr()) == 0)
         {
             DestroyMenu(bar);
             return;
         }
     }
-    if !frame::strip::add_window_menu(bar) || SetMenu(hwnd, bar) == 0 {
+    if !frame::strip::add_window_menu(bar) || !about::add_help_menu(bar) || SetMenu(hwnd, bar) == 0
+    {
         DestroyMenu(bar);
     }
 }
@@ -802,20 +799,22 @@ unsafe fn change_dpi(hwnd: HWND, dpi: u32) {
     // re-lays out and re-clamps. On failure keep the old font *and*
     // the old metrics - recording the new DPI while still measuring
     // with the old font would lie about the scale.
-    let (font_size, tab_width, family) = with_host(hwnd, |host| {
+    let (font_size, tab_width, family, design) = with_host(hwnd, |host| {
         (
             host.app.config().font_size,
             host.app.config().tab_width,
             host.app.config().font_family.clone(),
+            host.app.config().font_design,
         )
     })
     .unwrap_or((
         crate::config::DEFAULT_FONT_SIZE,
         crate::config::DEFAULT_TAB_WIDTH,
         crate::config::DEFAULT_FONT_FAMILY.to_owned(),
+        crate::FontDesign::System,
     ));
     if let Some(font) = GdiFont::new_for_dpi(dpi, font_size) {
-        let inner = crate::dwrite_com::platform_metrics_for(&font, tab_width, &family);
+        let inner = crate::dwrite_com::platform_metrics_for(&font, tab_width, &family, design);
         crate::dwrite_com::report_backend(inner.base().inner());
         // The app owns the metrics (and through them the font family
         // the painter draws with): there is no second host font to
@@ -1101,7 +1100,12 @@ unsafe fn attach_host(hwnd: HWND, loaded: crate::config::LoadedConfig) -> bool {
     images.set_dpi(GetDpiForWindow(hwnd));
     images.set_max_width(width);
     let metrics = crate::image::ImageMetrics::new(
-        crate::dwrite_com::platform_metrics_for(&font, config.tab_width, &config.font_family),
+        crate::dwrite_com::platform_metrics_for(
+            &font,
+            config.tab_width,
+            &config.font_family,
+            config.font_design,
+        ),
         images.clone(),
     );
     crate::dwrite_com::report_backend(metrics.base().base().inner());

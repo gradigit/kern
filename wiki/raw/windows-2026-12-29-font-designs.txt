@@ -1,0 +1,23 @@
+Kern for Windows, 2026-12-29 KST
+Primary references checked for the Windows body-font fallback.
+
+https://learn.microsoft.com/en-us/typography/fonts/windows_11_font_list
+https://learn.microsoft.com/en-us/typography/font-list/arial-rounded-mt
+https://learn.microsoft.com/en-us/windows/win32/api/dwrite/nf-dwrite-idwritefontcollection-findfamilyname
+https://learn.microsoft.com/en-us/windows/win32/api/dwrite/nf-dwrite-idwritefactory-getsystemfontcollection
+
+Windows includes Georgia and Consolas. The optional rounded family can have a different DirectWrite family name from the individual style.
+
+Observed on the native Windows host
+The ARLRDBD font file reported Arial Rounded MT Bold in a font file inspection. Windows Media Fonts.SystemFontFamilies reported Arial Rounded MT. The native GUI run initially fell back to Segoe UI. Repeating after adding Arial Rounded MT led to these changes in KERN_RENDER_LOG at 96 DPI, in settings test order. Recorded using scripts/test-ui-windows.ps1 with -CheckPreferences -CheckTabs -CheckStartup and the other desktop gates in BRING-UP.md.
+
+text-backend=directwrite paint=directwrite dpi=96 font-size=16 pixels=16 family=Segoe UI mono=Consolas line-height=21.28125 ascent=17.265625
+text-backend=directwrite paint=directwrite dpi=96 font-size=16 pixels=16 family=Arial Rounded MT mono=Consolas line-height=18.515625 ascent=15.140625
+text-backend=directwrite paint=directwrite dpi=96 font-size=16 pixels=16 family=Georgia mono=Consolas line-height=18.179688 ascent=14.671875
+text-backend=directwrite paint=directwrite dpi=96 font-size=16 pixels=16 family=Georgia mono=Consolas line-height=18.179688 ascent=14.671875
+text-backend=directwrite paint=directwrite dpi=96 font-size=16 pixels=16 family=Consolas mono=Consolas line-height=18.734375 ascent=14.71875
+text-backend=directwrite paint=directwrite dpi=96 font-size=16 pixels=16 family=Georgia mono=Consolas line-height=18.179688 ascent=14.671875
+text-backend=directwrite paint=directwrite dpi=96 font-size=16 pixels=16 family=Consolas mono=Consolas line-height=18.734375 ascent=14.71875
+text-backend=directwrite paint=directwrite dpi=96 font-size=16 pixels=16 family=Segoe UI mono=Consolas line-height=21.28125 ascent=17.265625
+text-backend=directwrite paint=directwrite dpi=96 font-size=16 pixels=16 family=Georgia mono=Consolas line-height=18.179688 ascent=14.671875
+text-backend=directwrite paint=directwrite dpi=96 font-size=16 pixels=16 family=Segoe UI mono=Consolas line-height=21.28125 ascent=17.265625

@@ -776,7 +776,10 @@ fn the_sheet_paints_as_an_overlay_without_breaking_editor_tiling() {
         ]
     );
     let values: Vec<&str> = sheet.rows.iter().map(|row| row.value.as_str()).collect();
-    assert_eq!(values, ["System", "16 px", "4 columns", "Off", "Segoe UI"]);
+    assert_eq!(
+        values,
+        ["System", "16 px", "4 columns", "Off", "System default"]
+    );
     assert_eq!(sheet.rows.iter().filter(|row| row.selected).count(), 1);
     assert_eq!(sheet.rows.iter().position(|row| row.selected), Some(0));
     assert!(!sheet.footer.is_empty());
@@ -857,7 +860,7 @@ fn the_sheet_does_not_shift_when_the_find_strip_opens() {
 /// The rows in sheet order, written out literally (not `SettingsRow::ALL`,
 /// which is part of the code under test through `SettingsRow::next`).
 const MODEL_FONTS: [&str; 6] = [
-    "Segoe UI",
+    "System default",
     "Georgia",
     "Cambria",
     "Calibri",
@@ -1379,7 +1382,7 @@ fn font_names_round_trip_and_fit_the_native_dialog_buffer() {
             ..Config::default()
         }
         .normalized();
-        assert_eq!(config.font_family, "Segoe UI");
+        assert_eq!(config.font_family, "System default");
         assert_eq!(config.font_size, 24.);
         assert_eq!(warnings.len(), 1);
     }

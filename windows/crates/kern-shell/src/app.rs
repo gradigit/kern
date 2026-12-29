@@ -2404,7 +2404,8 @@ impl<M: TextMetrics + Clone> App<M> {
         // layout-affecting: it changes the content inset and the wrap width.
         let metrics_changed = config.font_size != self.config.font_size
             || config.tab_width != self.config.tab_width
-            || config.font_family != self.config.font_family;
+            || config.font_family != self.config.font_family
+            || config.font_design != self.config.font_design;
         let readable_changed = config.readable_width != self.config.readable_width;
         let metrics = if metrics_changed {
             let Some(metrics) = self.state.metrics().with_config(&config) else {

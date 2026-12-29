@@ -273,7 +273,8 @@ pub(super) unsafe fn quit() {
         for frame in frames {
             DestroyWindow(frame);
         }
-        if windows().is_empty() {
+        // Without an icon, destroying the final frame already posts WM_QUIT.
+        if windows().is_empty() && enabled() {
             stop();
             PostQuitMessage(0);
         }

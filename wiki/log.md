@@ -1,6 +1,8 @@
 # Event log
 
 ## 2026-12-29
+* **Windows**: Match font fallback, theme clearing and application menus
+  - [Native typography and exit behavior](windows-rewrite.md#shipped-implementation) with [DirectWrite observations](raw/windows-2026-12-29-font-designs.txt).
 * **Windows**: Add opt-in sign-in and the notification icon
   - [Desktop lifecycle and redirected profile tests](windows-rewrite.md#shipped-implementation) with [primary references](raw/windows-2026-12-29-background.txt).
 * **Windows**: Scroll wide tables independently

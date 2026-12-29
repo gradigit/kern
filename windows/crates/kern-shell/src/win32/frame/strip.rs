@@ -57,6 +57,9 @@ const PATH_ITEMS: &[(usize, &str, WindowCommand)] = &[
     ),
 ];
 const WINDOW_MENU: &[(usize, &str, WindowCommand)] = &[
+    (606, "&Minimize", WindowCommand::Minimize),
+    (607, "Ma&ximize or Restore", WindowCommand::Maximize),
+    (608, "&Close Window\tAlt+F4", WindowCommand::CloseWindow),
     (601, "&Next Tab\tCtrl+Tab", WindowCommand::Next),
     (
         602,
@@ -73,9 +76,6 @@ const WINDOW_MENU: &[(usize, &str, WindowCommand)] = &[
 ];
 
 pub(super) fn action(id: usize) -> Option<WindowCommand> {
-    if id == crate::menu::EXIT {
-        return Some(WindowCommand::CloseWindow);
-    }
     if (611..=619).contains(&id) {
         return Some(WindowCommand::Select(id - 611));
     }
@@ -155,6 +155,7 @@ pub(super) unsafe fn menu_state(window: HWND, popup: HMENU) {
         enable(id, count > 1);
     }
     check(605, full);
+    enable(607, !full);
     let named = active(window)
         .and_then(|editor| with_host(editor, |h| h.app.path().is_some()))
         .unwrap_or(false);

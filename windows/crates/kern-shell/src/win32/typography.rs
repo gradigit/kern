@@ -80,10 +80,17 @@ pub(super) unsafe fn choose_for(hwnd: HWND, owner: HWND) {
             lfCharSet: DEFAULT_CHARSET,
             ..Default::default()
         };
-        for (dest, unit) in font.lfFaceName[..31]
-            .iter_mut()
-            .zip(config.font_family.encode_utf16())
-        {
+        let face = host
+            .app
+            .state()
+            .metrics()
+            .base()
+            .base()
+            .inner()
+            .dwrite()
+            .map(|m| m.family(kern_layout::ShapeStyle::REGULAR))
+            .unwrap_or(crate::config::DEFAULT_FONT_FAMILY);
+        for (dest, unit) in font.lfFaceName[..31].iter_mut().zip(face.encode_utf16()) {
             *dest = unit;
         }
         (font, config.font_size)

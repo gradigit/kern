@@ -146,6 +146,8 @@ public static class KernUi {
         if(SetText(control,12,IntPtr.Zero,text,2,5000,out result)==IntPtr.Zero ||
            result==IntPtr.Zero || Read(control)!=text) throw new Exception("Field did not accept the value");
     }
+    [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int w,int height,uint flags);
@@ -331,7 +333,49 @@ function Test-TableScroll([string]$expected) {
     Set-HorizontalTables $false
     Assert-Document $expected
 }
+function Test-About {
+    if (![KernUi]::PostMessageW($window,0x111,[IntPtr]900,[IntPtr]::Zero)) { throw 'Help menu failed' }
+    for ($i = 0; $i -lt 100; ++$i) {
+        $dialog = [KernUi]::GetLastActivePopup($window)
+        if ($dialog -ne $window -and [KernUi]::IsWindowVisible($dialog) -and
+            [KernUi]::GetDlgItem($dialog,2801) -ne [IntPtr]::Zero) { break }
+        Start-Sleep -Milliseconds 60
+    }
+    if ($i -eq 100 -or [KernUi]::Read($dialog) -ne 'About Kern') { throw 'No About dialog' }
+    $version = (Get-Item -LiteralPath $info.FileName).VersionInfo.ProductVersion
+    $label = [KernUi]::Read([KernUi]::GetDlgItem($dialog,2801))
+    if (!$version -or $label -notlike "Kern $version for Windows*") { throw "About $label vs $version" }
+    Save-Frame 'about' $dialog
+    [KernUi]::Send($dialog,0x111,1)
+}
 function Test-EditorPreferences([IntPtr]$dialog) {
+    [KernUi]::Face($dialog,'System default')
+    [KernUi]::Choose($dialog,2315,1)
+    if ((Read-TestPreferences).font_design -ne 'rounded') { throw 'No Rounded design' }
+    $report = Join-Path $artifacts 'appearance.log'
+    $backend = Get-Content -LiteralPath $report -Tail 1
+    if ($backend -like '*text-backend=directwrite*' -and $backend -like '*family=Segoe UI *' -and
+        (Test-Path -LiteralPath (Join-Path $env:WINDIR 'Fonts\ARLRDBD.TTF'))) {
+        throw "Rounded resolved to the default face $backend"
+    }
+    Save-Frame 'rounded'
+    [KernUi]::Choose($dialog,2315,2)
+    [KernUi]::Fill($dialog,2304,'Unavailable Kern Test')
+    [KernUi]::Send($dialog,0x111,((4 -shl 16) -bor 2304))
+    if ((Read-TestPreferences).font_family -ne 'Unavailable Kern Test') { throw 'Typed font preference missing' }
+    $backend = Get-Content -LiteralPath $report -Tail 1
+    if ($backend -like '*text-backend=directwrite*' -and $backend -notlike '*family=Georgia *') {
+        throw "Missing serif fallback $backend"
+    }
+    [KernUi]::Face($dialog,'Consolas')
+    $backend = Get-Content -LiteralPath $report -Tail 1
+    if ($backend -like '*text-backend=directwrite*' -and $backend -notlike '*family=Consolas *') {
+        throw "Explicit family was ignored $backend"
+    }
+    [KernUi]::Face($dialog,'System default')
+    [KernUi]::Choose($dialog,2315,3)
+    if ((Read-TestPreferences).font_design -ne 'monospaced') { throw 'No Monospaced design' }
+    [KernUi]::Choose($dialog,2315,0)
     [KernUi]::Choose($dialog,2309,1)
     $prefs = Read-TestPreferences
     if ($prefs.readable_width -ne 760) { throw 'Wrong centered default' }
@@ -561,6 +605,7 @@ $info.FileName = (Resolve-Path -LiteralPath $Executable).ProviderPath
 $info.UseShellExecute = $false
 $info.WorkingDirectory = $artifacts
 $info.Arguments = 'sample.md'
+$info.EnvironmentVariables['KERN_RENDER_LOG'] = Join-Path $artifacts 'appearance.log'
 $info.EnvironmentVariables['APPDATA'] = $artifacts
 # Isolate the CLI tests even if the calling environment has a real renderer.
 foreach ($key in @($info.EnvironmentVariables.Keys)) {
@@ -580,8 +625,8 @@ try {
     }
     if ($app.MainWindowTitle -ne 'sample.md - Kern') { throw "Unexpected title $($app.MainWindowTitle)" }
     $window = $app.MainWindowHandle
-    if ([KernUi]::GetMenuItemCount([KernUi]::GetMenu($window)) -ne 6) { throw 'Missing native menus' }
-    if ($CheckPreferences) { Test-Theme }
+    if ([KernUi]::GetMenuItemCount([KernUi]::GetMenu($window)) -ne 7) { throw 'Missing native menus' }
+    if ($CheckPreferences) { Test-About; Test-Theme }
     if ($CheckExport -or $CheckFiles) { Test-MarkdownExport }
     # The pixel tests look for the blue of the original Windows light theme.
     Invoke-MenuItem 830
@@ -952,6 +997,13 @@ function Test-Tabs {
             Invoke-MenuItem 830
             Invoke-MenuItem 602
             if (![KernUi]::CurrentTheme($window,830)) { throw 'Inactive page restored stale theme' }
+            Invoke-MenuItem 833
+            $settings = Open-Settings
+            [KernUi]::Send([KernUi]::GetDlgItem($settings,2316),0xf5,0)
+            [KernUi]::Send($settings,0x111,1)
+            $prefs = Read-TestPreferences
+            if ($prefs.custom_theme -or $prefs.theme -ne 'system' -or $prefs.font_size -ne 16 -or
+                ![KernUi]::CurrentTheme($window,800)) { throw 'Clear custom theme lost state' }
         }
         Invoke-MenuItem 207
         Enter-Text 'Edited one'
@@ -993,13 +1045,26 @@ function Test-Tabs {
         $other = Wait-OtherWindow
         Assert-WindowTitle 'first.md'
         if ([KernUi]::ActiveEditor($other) -ne $secondEditor) { throw 'Move recreated the editor' }
+        # File > Exit must preflight all windows and leave the first one
+        # open if a later document cancels.
+        if (![KernUi]::PostMessageW($window,0x111,[IntPtr]199,[IntPtr]::Zero)) { throw 'Exit failed' }
+        $firstWindow = $window
+        $window = $other
+        Confirm-Unsaved 2
+        Assert-WindowTitle '*second.md'
+        $window = $firstWindow
+        Assert-WindowTitle 'first.md'
         [KernUi]::Send($other,0x111,103)
         if ([IO.File]::ReadAllText($second) -cne 'Edited two') { throw 'Detached tab lost edits' }
         Close-OtherWindow $other
         Invoke-MenuItem 101
         $other = Wait-OtherWindow
         if ([KernUi]::Read($other) -ne 'Untitled - Kern') { throw 'Missing New Window' }
-        Close-OtherWindow $other
+        # A system key message with the Alt context bit, scoped to this window.
+        [KernUi]::SendAt($other,0x104,0x73,0x203e0001)
+        for ($i=0; $i -lt 100 -and [KernUi]::IsWindowVisible($other); ++$i) { Start-Sleep -Milliseconds 50 }
+        if ($i -eq 100 -or $app.HasExited) { throw 'Alt+F4 failed to close the second window' }
+        Assert-WindowTitle 'first.md'
         Invoke-MenuItem 108
         Assert-WindowTitle 'Untitled'
         if (![KernUi]::PathCommands($window,$false)) { throw 'Untitled document has File path commands' }
@@ -1019,7 +1084,16 @@ function Test-Tabs {
         Invoke-MenuItem 605
         [void][KernUi]::GetWindowRect($window,[ref]$restored)
         if (!$normal.Equals($restored)) { throw 'Full screen lost window placement' }
-        if (!$app.CloseMainWindow() -or !$app.WaitForExit(8000) -or $app.ExitCode -ne 0) { throw 'Tab exit failed' }
+        Invoke-MenuItem 607
+        if (![KernUi]::IsZoomed($window)) { throw 'Window failed to maximize' }
+        Invoke-MenuItem 607
+        if ([KernUi]::IsZoomed($window)) { throw 'Window failed to restore' }
+        Invoke-MenuItem 101
+        $other = Wait-OtherWindow
+        [KernUi]::Send($other,0x111,606)
+        if (![KernUi]::IsIconic($other)) { throw 'Window failed to minimize' }
+        Invoke-MenuItem 199
+        if (!$app.WaitForExit(8000) -or $app.ExitCode -ne 0) { throw 'Tab exit failed' }
         if (Test-Path (Join-Path $artifacts 'panic.log')) { throw 'Panic in tab loop' }
         Write-Host 'Window and tab lifecycles verified'
     } finally {

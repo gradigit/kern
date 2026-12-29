@@ -49,7 +49,7 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Gdi::{BitBlt, HDC, SRCCOPY};
 use windows_sys::Win32::Graphics::Gdi::HDC as SysHdc;
 
-use crate::config::Config;
+use crate::config::{Config, FontDesign};
 use crate::dwrite::{shaped_run_from_clusters, DwriteCluster};
 use crate::gdi::{colorref, wide, GdiFont, GdiMetrics, LineTextSink};
 use crate::metrics::{ConfigMetrics, TabbedMetrics};
@@ -172,10 +172,10 @@ impl DwriteText {
     /// `CoInitializeEx` at startup); DirectWrite creation is otherwise plain
     /// COM.
     fn new(dpi: u32, font_size: f32) -> Option<Self> {
-        Self::with_family(dpi, font_size, PROPORTIONAL_FAMILY)
+        Self::with_family(dpi, font_size, PROPORTIONAL_FAMILY, FontDesign::System)
     }
 
-    fn with_family(dpi: u32, font_size: f32, family: &str) -> Option<Self> {
+    fn with_family(dpi: u32, font_size: f32, family: &str, design: FontDesign) -> Option<Self> {
         // SAFETY: DWrite creation is a plain COM call with no Rust-side
         // preconditions; every returned object is owned by the result.
         unsafe {
@@ -187,6 +187,28 @@ impl DwriteText {
             let rendering_params = factory.CreateRenderingParams().ok()?;
             let pixels =
                 crate::paint::scale_for_dpi(font_size.round().max(1.0) as i32, dpi).max(1) as f32;
+            // Resolve before creating formats. An unknown family is otherwise
+            // silently substituted by DirectWrite. Skip enumeration entirely
+            // for the default design and reuse one collection for fallbacks.
+            let mut collection = None;
+            let family = design.resolve(family, |face| {
+                if collection.is_none()
+                    && factory
+                        .GetSystemFontCollection(&mut collection, false)
+                        .is_err()
+                {
+                    return false;
+                }
+                let Some(fonts) = &collection else {
+                    return false;
+                };
+                let mut index = 0;
+                let mut found = windows::core::BOOL::default();
+                fonts
+                    .FindFamilyName(PCWSTR(wide(face).as_ptr()), &mut index, &mut found)
+                    .is_ok()
+                    && found.as_bool()
+            });
             let regular = create_format(&factory, ShapeStyle::REGULAR, pixels, family)?;
             let (line_height, ascent) = vertical_metrics(&factory, &regular)?;
             let mut formats = HashMap::new();
@@ -464,8 +486,8 @@ impl DirectWriteMetrics {
         })
     }
 
-    fn with_family(dpi: u32, font_size: f32, family: &str) -> Option<Self> {
-        DwriteText::with_family(dpi, font_size, family).map(|text| Self {
+    fn with_family(dpi: u32, font_size: f32, family: &str, design: FontDesign) -> Option<Self> {
+        DwriteText::with_family(dpi, font_size, family, design).map(|text| Self {
             text: Rc::new(text),
         })
     }
@@ -696,8 +718,15 @@ impl ConfigMetrics for FallbackMetrics {
         let dwrite = if self.forced_gdi {
             None
         } else {
-            attempt(|| DirectWriteMetrics::with_family(dpi, config.font_size, &config.font_family))
-                .into_primary()
+            attempt(|| {
+                DirectWriteMetrics::with_family(
+                    dpi,
+                    config.font_size,
+                    &config.font_family,
+                    config.font_design,
+                )
+            })
+            .into_primary()
         };
         let configured = Self {
             gdi,
@@ -728,7 +757,7 @@ pub fn platform_metrics(
     font: &GdiFont,
     tab_width: usize,
 ) -> TabbedMetrics<kern_view::CachingMetrics<FallbackMetrics>> {
-    platform_metrics_for(font, tab_width, PROPORTIONAL_FAMILY)
+    platform_metrics_for(font, tab_width, PROPORTIONAL_FAMILY, FontDesign::System)
 }
 
 /// Build the document metrics at startup or after a monitor change.
@@ -736,13 +765,14 @@ pub(crate) fn platform_metrics_for(
     font: &GdiFont,
     tab_width: usize,
     family: &str,
+    design: FontDesign,
 ) -> TabbedMetrics<kern_view::CachingMetrics<FallbackMetrics>> {
     let gdi = font.metrics();
     let forced_gdi = std::env::var_os(TEXT_BACKEND_ENV).is_some_and(|value| value == "gdi");
     let dwrite = if forced_gdi {
         None
     } else {
-        attempt(|| DirectWriteMetrics::with_family(font.dpi(), font.font_size(), family))
+        attempt(|| DirectWriteMetrics::with_family(font.dpi(), font.font_size(), family, design))
             .into_primary()
     };
     TabbedMetrics::new(
@@ -1349,7 +1379,8 @@ mod tests {
         com();
         for dpi in [96, 144, 192] {
             let default = DirectWriteMetrics::new(dpi, 16.).unwrap();
-            let serif = DirectWriteMetrics::with_family(dpi, 16., "Georgia").unwrap();
+            let serif =
+                DirectWriteMetrics::with_family(dpi, 16., "Georgia", FontDesign::System).unwrap();
             assert_eq!(serif.family(ShapeStyle::BOLD), "Georgia");
             assert_eq!(serif.family(ShapeStyle::MONOSPACE), MONOSPACE_FAMILY);
             let math = ShapeStyle::from_set(kern_core::StyleSet::MATH);

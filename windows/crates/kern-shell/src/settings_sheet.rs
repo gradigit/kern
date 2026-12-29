@@ -36,7 +36,7 @@ pub const READABLE_WIDTH_PRESETS: [Option<f32>; 4] = [None, Some(640.0), Some(80
 
 /// Common document faces reachable without a native dialog.
 pub const FONT_PRESETS: [&str; 6] = [
-    "Segoe UI",
+    crate::config::SYSTEM_FONT,
     "Georgia",
     "Cambria",
     "Calibri",

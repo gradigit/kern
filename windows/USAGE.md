@@ -15,6 +15,11 @@ By default, each launch opens a separate window. Multiple paths on the command l
 open in tabs. Opening a file reuses a fresh, empty tab. If you already have
 a document there, it stays open with its selection, scroll and undo history.
 
+The **Window** menu lets you minimize, maximize or restore the current
+window. `Alt+F4` closes the window. **File > Exit** checks unsaved
+documents in every window before quitting. **Help > About Kern** shows
+the current version and processor architecture.
+
 ### Installing
 
 - **Setup** installs `Kern.exe` for your account, adds a Start menu shortcut
@@ -286,7 +291,14 @@ the numeric keypad also work with Ctrl. Choose Font uses the Windows font
 dialog. Body text and headings use the selected family. Source view and
 code keep their monospace font.
 
-Under **Appearance**, choose an installed font or set a centered column.
+Under **Appearance**, select **System default** in Font family to use the
+Font design setting. System uses Segoe UI. Serif and Monospaced prefer
+Georgia and Consolas. Rounded tries installed rounded fonts and falls back
+to Segoe UI if none are available. Choose or type a specific font family
+to override the design. Kern remembers unavailable families and uses the
+design until that font is available.
+
+Choose **Centered** under Editor width to limit the text column.
 The slider adjusts its maximum width from 560 to 1,400 logical pixels.
 Kern remembers your preferred width when you switch to full width.
 
@@ -305,7 +317,9 @@ Changing the theme in one document updates the other tabs and windows.
 To use a custom theme, choose **Import Theme JSON…** and pick a UTF-8 file
 of at most 64,000 bytes. Kern stores the settings locally. The file can
 then move or be removed. Selecting **Custom** later restores the colors.
-Font overrides apply once, on import.
+Font overrides apply once, on import. **Clear custom** removes the stored
+theme and keeps your current font. If the imported theme is active,
+clearing it also selects the System theme.
 
 ```json
 {

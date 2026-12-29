@@ -77,19 +77,23 @@ BEGIN
     DEFPUSHBUTTON   "Done", 1, 323, 208, 62, 18
 
     LTEXT           "Color &theme", 2300, 118, 14, 81, 11
-    COMBOBOX        2301, 204, 11, 115, 160, 0x00210003
-    PUSHBUTTON      "&Import...", 2302, 325, 10, 60, 17
-    LTEXT           "&Font family", 2303, 118, 38, 81, 11
-    COMBOBOX        2304, 204, 35, 115, 140, 0x00210003
-    PUSHBUTTON      "C&hoose...", 2305, 325, 34, 60, 17
-    LTEXT           "Font &size", 2306, 118, 62, 81, 11
-    COMBOBOX        2307, 204, 59, 181, 130, 0x00210003
-    LTEXT           "Editor &width", 2308, 118, 86, 81, 11
-    COMBOBOX        2309, 204, 83, 181, 80, 0x00210003
-    LTEXT           "Ma&ximum width", 2310, 118, 110, 81, 11
-    CONTROL         "Maximum width", 2311, "msctls_trackbar32", 0x50010010, 201, 106, 136, 19
-    RTEXT           "760 px", 2312, 342, 110, 43, 11
-    AUTOCHECKBOX    "Show the heading side&bar", 2313, 118, 140, 244, 13
+    COMBOBOX        2301, 204, 11, 181, 160, 0x00210003
+    LTEXT           "Custom theme", 2317, 118, 35, 81, 11
+    PUSHBUTTON      "&Import JSON...", 2302, 204, 31, 86, 17
+    PUSHBUTTON      "Clear c&ustom", 2316, 296, 31, 89, 17
+    LTEXT           "&Font family", 2303, 118, 56, 81, 11
+    COMBOBOX        2304, 204, 53, 115, 140, 0x00210042
+    PUSHBUTTON      "C&hoose...", 2305, 325, 52, 60, 17
+    LTEXT           "Font desig&n", 2314, 118, 77, 81, 11
+    COMBOBOX        2315, 204, 74, 181, 90, 0x00210003
+    LTEXT           "Font &size", 2306, 118, 98, 81, 11
+    COMBOBOX        2307, 204, 95, 181, 130, 0x00210003
+    LTEXT           "Editor &width", 2308, 118, 119, 81, 11
+    COMBOBOX        2309, 204, 116, 181, 80, 0x00210003
+    LTEXT           "Ma&ximum width", 2310, 118, 140, 81, 11
+    CONTROL         "Maximum width", 2311, "msctls_trackbar32", 0x50010010, 201, 136, 136, 19
+    RTEXT           "760 px", 2312, 342, 140, 43, 11
+    AUTOCHECKBOX    "Show the heading side&bar", 2313, 118, 161, 244, 13
 
     LTEXT           "Markdown &view", 2400, 118, 14, 81, 11
     COMBOBOX        2401, 204, 11, 181, 80, 0x00210003
@@ -127,4 +131,17 @@ BEGIN
 
     AUTOCHECKBOX    "&Keep running in background", 2700, 118, 12, 267, 13
     LTEXT           "Start Kern when you sign in to Windows and keep it in the notification area when you close the last window. Open Kern from the tray icon or right-click the icon and choose Exit to quit.", 2701, 130, 32, 248, 64
+END
+
+221 DIALOGEX 0, 0, 254, 110
+STYLE 0x80C808C0
+CAPTION "About Kern"
+FONT 9, "Segoe UI"
+BEGIN
+    ICON            IDI_KERN, 2800, 12, 14, 26, 26
+    LTEXT           "Kern", 2801, 46, 12, 196, 12
+    LTEXT           "Native Markdown editor", 2802, 46, 27, 196, 11
+    LTEXT           "Copyright (C) 2026 Kern contributors", 2803, 46, 49, 196, 11
+    LTEXT           "Licensed under Apache 2.0", 2804, 46, 63, 196, 11
+    DEFPUSHBUTTON   "OK", 1, 182, 82, 60, 17
 END

@@ -15,7 +15,7 @@
 //! Everything here is pure and tested on every host; the COM provider
 //! ([`crate::uia`], Windows only) is a thin layer over it.
 
-#[cfg(any(windows, test))]
+#[cfg(any(all(windows, feature = "uia"), test))]
 pub(crate) mod visible;
 
 use std::ops::Range;

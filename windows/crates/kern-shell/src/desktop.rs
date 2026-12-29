@@ -38,6 +38,10 @@ pub enum WindowCommand {
     Select(usize),
     /// Close a window with all its documents.
     CloseWindow,
+    /// Send this window to the taskbar.
+    Minimize,
+    /// Toggle the Windows maximized placement.
+    Maximize,
     /// Copy the active file's full path to the clipboard.
     CopyPath,
     /// Select the active file in Explorer.

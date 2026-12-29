@@ -64,10 +64,10 @@ pub use app::{
 pub use commands::{available, command_for, Action, Command, CommandContext, COMMANDS};
 pub use config::{
     config_path, config_path_for, recent_key, CheckboxHitTarget, Config, ConfigWarning,
-    ExportDialect, ExtensionExport, LoadedConfig, MermaidMode, OfficialMermaid, OrderedNumbering,
-    Platform, TaskRendering, CONFIG_DIR_NAME, CONFIG_DIR_NAME_WINDOWS, CONFIG_FILE_NAME,
-    CONFIG_VERSION, DEFAULT_FONT_SIZE, DEFAULT_TAB_WIDTH, MAX_FONT_SIZE, MAX_RECENT_FILES,
-    MAX_TAB_WIDTH, MIN_FONT_SIZE, MIN_TAB_WIDTH,
+    ExportDialect, ExtensionExport, FontDesign, LoadedConfig, MermaidMode, OfficialMermaid,
+    OrderedNumbering, Platform, TaskRendering, CONFIG_DIR_NAME, CONFIG_DIR_NAME_WINDOWS,
+    CONFIG_FILE_NAME, CONFIG_VERSION, DEFAULT_FONT_SIZE, DEFAULT_TAB_WIDTH, MAX_FONT_SIZE,
+    MAX_RECENT_FILES, MAX_TAB_WIDTH, MIN_FONT_SIZE, MIN_TAB_WIDTH,
 };
 pub use encoding::{
     decode, decode_file, decode_file_owned, detect_line_ending, encode, encode_with_encoding,

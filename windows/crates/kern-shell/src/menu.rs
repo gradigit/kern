@@ -6,6 +6,7 @@ use kern_view::{Key, KeyEvent, Modifiers};
 // Exit is appended by the host without a Ctrl accelerator. Keep it in
 // the same ID space as the commands and check the whole set for collisions.
 pub(crate) const EXIT: usize = 199;
+pub(crate) const ABOUT: usize = 900;
 pub(crate) const EXPORT: usize = 113;
 
 pub(crate) struct Item {
@@ -125,7 +126,7 @@ mod tests {
 
     #[test]
     fn each_menu_entry_dispatches_one_real_shortcut() {
-        let mut seen = HashSet::from([EXIT, EXPORT]);
+        let mut seen = HashSet::from([EXIT, EXPORT, ABOUT]);
         for (_, items) in MENUS {
             for item in *items {
                 assert!(seen.insert(item.id));

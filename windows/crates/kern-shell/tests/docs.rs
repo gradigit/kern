@@ -4,7 +4,7 @@
 //! The checks derive from the code, not from copies of the keymap:
 //!
 //! - every chord written in the docs parses and is handled (or is a known
-//!   mouse gesture / modal-context chord),
+//!   system shortcut, mouse gesture or modal-context chord),
 //! - every binding reachable with Ctrl has at least one documented chord,
 //! - every palette command's advertised shortcut is documented,
 //! - the rows of the shortcut tables describe the action they run,
@@ -169,10 +169,15 @@ fn documented_chords(markdown: &str) -> BTreeSet<String> {
 /// Assert every chord-looking span in `markdown` is a real binding.
 ///
 /// A misspelled or invented chord must fail, not be skipped: only the named
-/// mouse gestures and the modal-context chords are exempt from the global
+/// Windows system shortcut, mouse gestures and modal chords are exempt from the global
 /// keymap lookup.
 fn check_chords(markdown: &str, name: &str) {
     for span in backticked(markdown) {
+        // Windows delivers Alt+F4 via DefWindowProc and WM_SYSCOMMAND.
+        // The native Test-Tabs gate verifies that it closes just one frame.
+        if span == "Alt+F4" {
+            continue;
+        }
         let (mods, key) = split_chord(span).unwrap_or((Modifiers::NONE, span));
         if let Some(number) = key.strip_prefix('F').and_then(|v| v.parse::<u8>().ok()) {
             assert!(
