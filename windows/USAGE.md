@@ -342,8 +342,9 @@ Kern sends the diagram body to the configured program in a temporary
 file. It reuses successful renders in
 `%LOCALAPPDATA%\Kern\OfficialMermaidRenderer`. **Clear cache** removes
 saved diagram PNGs. Open previews remain visible. The default renderer
-timeout is 30 seconds. The [dependency notes](../docs/dependencies.md)
-list environment overrides.
+timeout is 30 seconds. Use `KERN_OFFICIAL_MERMAID_RENDERER_COMMAND` to override the command,
+`KERN_OFFICIAL_MERMAID_PUPPETEER_CONFIG_FILE` for the JSON file and
+`KERN_OFFICIAL_MERMAID_CACHE_DIR` for the cache folder.
 
 ## Mouse
 

@@ -166,12 +166,11 @@ pub fn layout_diagram<M: TextMetrics + ?Sized>(
     let mut label_lines: Vec<Vec<String>> = Vec::with_capacity(node_count);
     let mut sizes: Vec<(f32, f32)> = Vec::with_capacity(node_count);
     for node in &diagram.nodes {
-        let budget = (MAX_NODE_WIDTH - 2.0 * NODE_PAD_X)
-            / if node.shape == NodeShape::Diamond {
-                1.8
-            } else {
-                1.0
-            };
+        // Only the editor presentation adds space for the sloping edges.
+        // Standalone parser clients keep the original fixed node metrics.
+        let diamond = node.shape == NodeShape::Diamond
+            && (metrics.document_layout() || !diagram.source.is_empty());
+        let budget = (MAX_NODE_WIDTH - 2.0 * NODE_PAD_X) / if diamond { 1.8 } else { 1.0 };
         let lines = wrap_label(metrics, &node.label, budget);
         let text_width = lines
             .iter()
@@ -179,7 +178,6 @@ pub fn layout_diagram<M: TextMetrics + ?Sized>(
             .fold(0.0f32, f32::max);
         // At a diamond's text corners both the horizontal and vertical
         // insets matter. Fit a full text cell inside the sloping sides.
-        let diamond = node.shape == NodeShape::Diamond;
         let width = if diamond {
             1.8 * text_width + 2.0 * NODE_PAD_X
         } else {

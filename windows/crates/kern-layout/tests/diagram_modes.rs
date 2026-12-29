@@ -93,3 +93,13 @@ fn all_directions_and_cycles_have_bounded_text_layout() {
         }
     }
 }
+
+#[test]
+fn diamond_padding_belongs_to_editor_presentation() {
+    let source = "flowchart TD\nA{Decision?}";
+    let font = MockMetrics::monospace();
+    let standard = layout_diagram(&kern_core::parse_mermaid(source).unwrap(), &font, 560.);
+    let editor = layout_diagram(&parse_editor(source).unwrap(), &font, 560.);
+    assert!(editor.nodes[0].rect.height > standard.nodes[0].rect.height);
+    assert!(editor.nodes[0].rect.width > standard.nodes[0].rect.width);
+}

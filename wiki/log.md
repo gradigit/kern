@@ -1,6 +1,8 @@
 # Event log
 
 ## 2026-12-29
+* **Windows**: Keep the standalone layout comparison and portable guide intact
+  - [Decision-node geometry](../windows/crates/kern-layout/tests/diagram_modes.rs) reserves label clearances in editor diagrams only. [The original layout comparison](../windows/crates/kern-layout/tests/wrap_equivalence.rs) and [packaged link check](../windows/crates/kern-shell/tests/docs.rs) pass with unchanged reference data.
 * **Windows**: Preserve source on Save and offer conversion in File → Export Markdown
   - [Decision](raw/windows-2026-12-29-save-policy.txt) · [format choices](../windows/USAGE.md#exporting-a-markdown-copy) · [snapshot, encoding and open-file checks](../windows/crates/kern-shell/tests/file_lifecycle.rs)
 * **Windows**: Added the optional official Mermaid renderer with cached PNGs
