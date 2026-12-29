@@ -2,9 +2,24 @@
 //! embedder still uses the App event API and its in-place New prompt.
 use kern_view::{Key, KeyEvent, Modifiers};
 
+/// The Windows F3 family. Ctrl seeds from the document selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FindCommand {
+    /// Find next.
+    Next,
+    /// Find previous.
+    Previous,
+    /// Find next selected.
+    NextSelection,
+    /// Find previous selected.
+    PreviousSelection,
+}
+
 /// An action owned by the top-level window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowCommand {
+    /// Navigate literal search results in the active editor.
+    Find(FindCommand),
     /// Create a new, separate window with an untitled document.
     NewWindow,
     /// Add an untitled document to this window.
@@ -41,6 +56,12 @@ pub fn function_shortcut(number: u8, mods: Modifiers) -> Option<WindowCommand> {
         return None;
     }
     match number {
+        3 => Some(WindowCommand::Find(match (mods.ctrl, mods.shift) {
+            (false, false) => FindCommand::Next,
+            (false, true) => FindCommand::Previous,
+            (true, false) => FindCommand::NextSelection,
+            (true, true) => FindCommand::PreviousSelection,
+        })),
         4 if mods == Modifiers::CTRL => Some(WindowCommand::CloseTab),
         6 if !mods.ctrl => Some(WindowCommand::CyclePane),
         11 if mods == Modifiers::NONE => Some(WindowCommand::FullScreen),
@@ -156,6 +177,22 @@ mod tests {
         assert!(group.active().is_none());
         group.push(6);
         assert_eq!(group.active(), Some(6));
+    }
+
+    #[test]
+    fn function_keys_follow_windows_find_commands_without_eating_altgr() {
+        for (mods, command) in [
+            (Modifiers::NONE, FindCommand::Next),
+            (Modifiers::SHIFT, FindCommand::Previous),
+            (Modifiers::CTRL, FindCommand::NextSelection),
+            (Modifiers::CTRL_SHIFT, FindCommand::PreviousSelection),
+        ] {
+            assert_eq!(
+                function_shortcut(3, mods),
+                Some(WindowCommand::Find(command))
+            );
+            assert!(function_shortcut(3, Modifiers { alt: true, ..mods }).is_none());
+        }
     }
 
     #[test]

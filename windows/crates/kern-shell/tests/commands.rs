@@ -59,6 +59,10 @@ fn action_of(id: &str) -> Option<Action> {
         "file.save-as" => Action::SaveAs,
         "file.export-markdown" => Action::ExportMarkdown,
         "edit.find" => Action::Find,
+        "edit.find-next" => Action::FindNext,
+        "edit.find-previous" => Action::FindPrevious,
+        "edit.find-next-selected" => Action::FindNextSelection,
+        "edit.find-previous-selected" => Action::FindPreviousSelection,
         "edit.replace" => Action::Replace,
         "app.quick-open" => Action::QuickOpen,
         "app.outline" => Action::Outline,
@@ -363,6 +367,10 @@ fn query_for(action: Action) -> &'static str {
         Action::SaveAs => "save as",
         Action::ExportMarkdown => "export markdown",
         Action::Find => "find",
+        Action::FindNext => "find next",
+        Action::FindPrevious => "find previous",
+        Action::FindNextSelection => "find next selected",
+        Action::FindPreviousSelection => "find previous selected",
         Action::Replace => "replace",
         Action::QuickOpen => "quick open",
         Action::Outline => "outline",
@@ -438,7 +446,11 @@ fn every_action_dispatches_to_its_entry_point() {
             Action::ExportMarkdown => {
                 assert!(effects.contains(&Effect::ExportDialog), "{effects:?}")
             }
-            Action::Find => {
+            Action::Find
+            | Action::FindNext
+            | Action::FindPrevious
+            | Action::FindNextSelection
+            | Action::FindPreviousSelection => {
                 assert!(app.find().is_some(), "the find strip opened");
                 assert!(
                     !app.find().unwrap().replace_visible(),
@@ -985,7 +997,11 @@ fn seeded_randomized_palette_events_keep_invariants() {
                     Action::SaveAs => {
                         assert!(effects.contains(&Effect::SaveAsDialog), "{context}")
                     }
-                    Action::Find => {
+                    Action::Find
+                    | Action::FindNext
+                    | Action::FindPrevious
+                    | Action::FindNextSelection
+                    | Action::FindPreviousSelection => {
                         assert!(app.find().is_some(), "{context}: Find opens the strip")
                     }
                     Action::Replace => assert!(

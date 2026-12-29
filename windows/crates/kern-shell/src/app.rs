@@ -242,6 +242,8 @@ pub enum Event {
     /// Replace every match with the replacement text, as one undo step
     /// (Alt+A). Refused with a strip message when the match list is capped.
     FindReplaceAll,
+    /// Use an F3 keyboard, Edit menu or command palette action.
+    FindCommand(crate::desktop::FindCommand),
     /// Select the next match, wrapping (Enter).
     FindNext,
     /// Select the previous match, wrapping (Shift+Enter).
@@ -351,6 +353,7 @@ impl Event {
             Event::FindReplaceChanged(_) => "find_replace_changed",
             Event::FindReplaceOne => "find_replace_one",
             Event::FindReplaceAll => "find_replace_all",
+            Event::FindCommand(_) => "find_command",
             Event::FindNext => "find_next",
             Event::FindPrev => "find_prev",
             Event::Save => "save",
@@ -802,6 +805,8 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
     reported_scroll: Option<ScrollMetrics>,
     /// The find bar, when open.
     find: Option<FindBar>,
+    /// In-memory query for the current document while the strip is closed.
+    last_query: String,
     /// The settings sheet, when open.
     sheet: Option<SettingsSheet>,
     /// The one list-overlay slot: quick open, the outline or the command
@@ -1090,6 +1095,7 @@ impl<M: TextMetrics + Clone> App<M> {
             drag_anchor: None,
             reported_scroll,
             find: None,
+            last_query: String::new(),
             sheet: None,
             picker: Picker::default(),
             pending_config_save: None,
@@ -1236,6 +1242,7 @@ impl<M: TextMetrics + Clone> App<M> {
             self.config.reveal_syntax,
         );
         self.find = None;
+        self.last_query = String::new();
         // The list-overlay picker's purpose is fulfilled by an open, whoever
         // requested it; a stale overlay must not outlive its document.
         self.picker.overlay.cancel();
@@ -2059,6 +2066,7 @@ impl<M: TextMetrics + Clone> App<M> {
             Event::FindReplaceChanged(text) => self.set_find_replace(text, &mut effects),
             Event::FindReplaceOne => self.replace_one(&mut effects),
             Event::FindReplaceAll => self.replace_all(&mut effects),
+            Event::FindCommand(command) => self.find_command(command, &mut effects),
             Event::FindNext => self.find_step(true, &mut effects),
             Event::FindPrev => self.find_step(false, &mut effects),
             Event::GoToHeading(source) => {
@@ -3235,6 +3243,55 @@ impl<M: TextMetrics + Clone> App<M> {
 
     /// Open the find bar, optionally with the replacement row shown.
     fn open_find_with(&mut self, replace_visible: bool, effects: &mut Vec<Effect>) {
+        self.focus_search(replace_visible, true, effects);
+    }
+
+    /// F3 is anchored at the end of the current selection. Shift+F3
+    /// searches backward from its start, even after a reverse drag.
+    fn find_command(&mut self, command: crate::desktop::FindCommand, effects: &mut Vec<Effect>) {
+        use crate::desktop::FindCommand::*;
+        let next = matches!(command, Next | NextSelection);
+        let selection = self.state.selection().range();
+        let selected = matches!(command, NextSelection | PreviousSelection);
+        let empty_query = self
+            .find
+            .as_ref()
+            .map_or_else(|| self.last_query.is_empty(), |f| f.query().is_empty());
+        self.focus_search(false, selected || empty_query, effects);
+        let Some(find) = &mut self.find else {
+            return;
+        };
+        find.status = None;
+        find.last_replacement = None;
+        find.anchor_pending = false;
+        let hit = if next {
+            find.state.next_from(selection.end)
+        } else {
+            find.state.prev_from(selection.start)
+        };
+        if let Some(hit) = hit {
+            self.select_source_range(hit);
+            effects.push(Effect::Repaint);
+        }
+    }
+
+    fn focus_search(
+        &mut self,
+        replace_visible: bool,
+        use_selection: bool,
+        effects: &mut Vec<Effect>,
+    ) {
+        let mut query = std::mem::take(&mut self.last_query);
+        if use_selection && !self.state.selection().range().is_empty() {
+            query = self.state.selected_source();
+        }
+        self.present_search(replace_visible, effects);
+        if !query.is_empty() && self.find.as_ref().is_some_and(|f| f.query() != query) {
+            self.set_find_query(query, effects);
+        }
+    }
+
+    fn present_search(&mut self, replace_visible: bool, effects: &mut Vec<Effect>) {
         if self.find.is_some() {
             self.find_focus_with(replace_visible, effects);
             return;
@@ -3375,6 +3432,7 @@ impl<M: TextMetrics + Clone> App<M> {
             self.state.selection()
         };
         self.state.set_selection(selection);
+        self.last_query = find.state.into_query().text;
         effects.push(Effect::Repaint);
     }
 
@@ -4201,6 +4259,16 @@ impl<M: TextMetrics + Clone> App<M> {
             Action::SaveAs => self.run_shell_action(ShellAction::SaveAs, effects),
             Action::ExportMarkdown => effects.push(Effect::ExportDialog),
             Action::Find => self.run_shell_action(ShellAction::Find, effects),
+            Action::FindNext => self.find_command(crate::desktop::FindCommand::Next, effects),
+            Action::FindPrevious => {
+                self.find_command(crate::desktop::FindCommand::Previous, effects)
+            }
+            Action::FindNextSelection => {
+                self.find_command(crate::desktop::FindCommand::NextSelection, effects)
+            }
+            Action::FindPreviousSelection => {
+                self.find_command(crate::desktop::FindCommand::PreviousSelection, effects)
+            }
             Action::Replace => self.show_replace(effects),
             Action::QuickOpen => self.run_shell_action(ShellAction::QuickOpen, effects),
             Action::Outline => self.run_shell_action(ShellAction::Outline, effects),
@@ -4310,6 +4378,7 @@ impl<M: TextMetrics + Clone> App<M> {
             self.config.reveal_syntax,
         );
         self.find = None;
+        self.last_query = String::new();
         // The picker's purpose is fulfilled by a new document, like an open.
         self.picker.overlay.cancel();
         self.latin1_fits.set(None);
@@ -5843,6 +5912,7 @@ fn modal_captures(event: &Event) -> bool {
             | Event::FindReplaceChanged(_)
             | Event::FindReplaceOne
             | Event::FindReplaceAll
+            | Event::FindCommand(_)
             | Event::FindNext
             | Event::FindPrev
     )

@@ -19,3 +19,7 @@ Explorer focus uses Ctrl+Shift+E. Ctrl+B toggles the sidebar. Copy path needs a 
 
 Decision
 Kern keeps Ctrl+B for Bold, Ctrl+K for Link, Ctrl+Shift+C for Copy as Markdown, Ctrl+Shift+O for the heading picker and Ctrl+Shift+R for caret reveal. Ctrl+Shift+B toggles the persistent heading list. Ctrl+Shift+E shows the file in Explorer. The mnemonic Ctrl+Shift+L (location) and Ctrl+Shift+D (directory) are Kern defaults. F6 or Shift+F6 moves between panes. See windows/USAGE.md, windows/crates/kern-shell/src/desktop.rs and windows/crates/kern-shell/src/app.rs.
+
+Microsoft, Default keyboard shortcuts in Visual Studio for Windows, Edit section. Opened 2026-12-29 KST.
+https://learn.microsoft.com/en-us/visualstudio/ide/default-keyboard-shortcuts-in-visual-studio?view=vs-2022
+The F3 and Shift+F3 shortcuts move through matches. Ctrl+F3 and Ctrl+Shift+F3 use the selection in the corresponding direction.

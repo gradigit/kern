@@ -253,6 +253,12 @@ impl FindState {
         &self.query
     }
 
+    /// Retain the query on closing search, without keeping any results or
+    /// cloning the text.
+    pub fn into_query(self) -> FindQuery {
+        self.query
+    }
+
     /// Every match of the current query, in document order (capped).
     pub fn matches(&self) -> &[Range<usize>] {
         &self.matches

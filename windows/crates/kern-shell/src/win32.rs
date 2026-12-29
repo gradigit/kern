@@ -212,6 +212,10 @@ unsafe fn install_menu(hwnd: HWND) {
                 return;
             }
         }
+        if *name == "&Edit" && !frame::strip::add_find_items(popup) {
+            DestroyMenu(bar);
+            return;
+        }
         if *name == "&View" && !appearance::add(popup) {
             DestroyMenu(bar);
             return;
@@ -1160,7 +1164,7 @@ unsafe fn dispatch(hwnd: HWND, event: Event) {
 unsafe fn dispatch_inner(hwnd: HWND, event: Event, zoom: bool) {
     let quiet = matches!(&event, Event::FileTick | Event::ImagesReady);
     let activate_find = match &event {
-        Event::FindOpen | Event::FindToggleReplace => true,
+        Event::FindOpen | Event::FindToggleReplace | Event::FindCommand(_) => true,
         Event::Key(key) => {
             key.key == Key::Tab
                 || matches!(

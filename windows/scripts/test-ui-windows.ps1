@@ -668,6 +668,27 @@ try {
     Invoke-MenuItem 201
     Invoke-MenuItem 103
     Assert-Document $sample
+    if ($CheckProduct) {
+        # Send F3 through the real message pump without injecting any
+        # keystrokes into other applications. Verify the selection via UIA.
+        if (![KernUi]::PostMessageW($editor,0x100,[IntPtr]0x72,[IntPtr]1)) { throw 'F3 failed' }
+        for ($i=0; $i -lt 150; ++$i) {
+            $query = [KernUi]::GetDlgItem($editor,1001)
+            if ($query -ne [IntPtr]::Zero -and [KernUi]::IsWindowVisible($query) -and [KernUi]::Read($query) -eq 'first') { break }
+            Start-Sleep -Milliseconds 20
+        }
+        if ($i -eq 150) { throw 'Find did not reopen with its last query' }
+        $at = $sample.Replace("`r",'').IndexOf('first')
+        Assert-AccessibleDocument 'uia-f3' $sample 'first' $at
+        foreach ($command in 211,212,213,210) { Invoke-MenuItem $command }
+        Assert-AccessibleDocument 'uia-find-selection' $sample 'first' $at
+        [KernUi]::SendAt($query,0xB1,0,-1)
+        foreach ($c in 'the'.ToCharArray()) { [KernUi]::Send($query,0x102,[int]$c) }
+        if (![KernUi]::PostMessageW($query,0x100,[IntPtr]0x72,[IntPtr]1)) { throw 'F3 in Find field failed' }
+        Start-Sleep -Milliseconds 100
+        Assert-AccessibleDocument 'uia-find-focus' $sample 'the' ($sample.Replace("`r",'').IndexOf('the changes'))
+        [KernUi]::Send($query,0x100,27)
+    }
     foreach ($screen in [Windows.Forms.Screen]::AllScreens) {
         $area = $screen.WorkingArea
         if (![KernUi]::SetWindowPos($window,[IntPtr]::Zero,$area.Left+20,$area.Top+20,900,700,20)) { throw 'Move failed' }

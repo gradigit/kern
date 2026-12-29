@@ -65,6 +65,14 @@ pub enum Action {
     ExportMarkdown,
     /// Open the find bar.
     Find,
+    /// Find next.
+    FindNext,
+    /// Find previous.
+    FindPrevious,
+    /// Find next selected.
+    FindNextSelection,
+    /// Find previous selected.
+    FindPreviousSelection,
     /// Open the find bar's replacement row.
     Replace,
     /// Open quick open.
@@ -97,13 +105,17 @@ impl Action {
     /// A new variant is a compile error in [`id`](Self::id) and in the app's
     /// dispatch; its membership here, and the order against `COMMANDS`, are
     /// kept honest by the registry test rather than by the compiler.
-    pub const ALL: [Action; 24] = [
+    pub const ALL: [Action; 28] = [
         Action::New,
         Action::OpenFile,
         Action::Save,
         Action::SaveAs,
         Action::ExportMarkdown,
         Action::Find,
+        Action::FindNext,
+        Action::FindPrevious,
+        Action::FindNextSelection,
+        Action::FindPreviousSelection,
         Action::Replace,
         Action::QuickOpen,
         Action::Outline,
@@ -137,6 +149,10 @@ impl Action {
             Action::SaveAs => "file.save-as",
             Action::ExportMarkdown => "file.export-markdown",
             Action::Find => "edit.find",
+            Action::FindNext => "edit.find-next",
+            Action::FindPrevious => "edit.find-previous",
+            Action::FindNextSelection => "edit.find-next-selected",
+            Action::FindPreviousSelection => "edit.find-previous-selected",
             Action::Replace => "edit.replace",
             Action::QuickOpen => "app.quick-open",
             Action::Outline => "app.outline",
@@ -243,6 +259,30 @@ pub const COMMANDS: &[Command] = &[
         action: Action::Find,
         label: "Find",
         detail: Some("Ctrl+F"),
+        when: |context| context.has_document,
+    },
+    Command {
+        action: Action::FindNext,
+        label: "Find next",
+        detail: Some("F3"),
+        when: |context| context.has_document,
+    },
+    Command {
+        action: Action::FindPrevious,
+        label: "Find previous",
+        detail: Some("Shift+F3"),
+        when: |context| context.has_document,
+    },
+    Command {
+        action: Action::FindNextSelection,
+        label: "Find next selected",
+        detail: Some("Ctrl+F3"),
+        when: |context| context.has_document,
+    },
+    Command {
+        action: Action::FindPreviousSelection,
+        label: "Find previous selected",
+        detail: Some("Ctrl+Shift+F3"),
         when: |context| context.has_document,
     },
     Command {
@@ -487,6 +527,10 @@ mod tests {
             Action::SaveAs,
             Action::ExportMarkdown,
             Action::Find,
+            Action::FindNext,
+            Action::FindPrevious,
+            Action::FindNextSelection,
+            Action::FindPreviousSelection,
             Action::Replace,
             Action::Outline,
             Action::ToggleSource,
@@ -595,6 +639,10 @@ mod tests {
                 (Action::SaveAs, context.has_document),
                 (Action::ExportMarkdown, context.has_document),
                 (Action::Find, context.has_document),
+                (Action::FindNext, context.has_document),
+                (Action::FindPrevious, context.has_document),
+                (Action::FindNextSelection, context.has_document),
+                (Action::FindPreviousSelection, context.has_document),
                 (Action::Replace, context.has_document),
                 (Action::QuickOpen, true),
                 (Action::Outline, context.has_document),

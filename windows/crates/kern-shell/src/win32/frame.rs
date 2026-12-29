@@ -590,6 +590,7 @@ pub(super) unsafe fn command(window: HWND, action: WindowCommand) {
             }
         }
         WindowCommand::CyclePane => sidebar::cycle(window, editor),
+        WindowCommand::Find(command) => dispatch(editor, Event::FindCommand(command)),
         WindowCommand::FullScreen => full_screen(window),
         WindowCommand::Next | WindowCommand::Previous | WindowCommand::Select(_) => {
             select(window, action)

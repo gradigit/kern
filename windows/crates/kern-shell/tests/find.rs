@@ -507,3 +507,81 @@ fn opening_another_document_closes_the_find_bar() {
     assert_eq!(app.state().viewport_height(), 120.0 - app.status_height());
     assert_eq!(app.text(), "another document");
 }
+
+#[test]
+fn f3_uses_both_selection_ends_wraps_and_keeps_queries_local_to_the_document() {
+    use kern_shell::desktop::FindCommand::*;
+    let mut app = app_with("α one ⛵ one α one", 480., 300.);
+    let positions: Vec<_> = app
+        .text()
+        .match_indices("one")
+        .map(|(at, _)| at..at + 3)
+        .collect();
+    let select = |i: usize| {
+        Selection::new(
+            Caret::before(positions[i].end),
+            Caret::after(positions[i].start),
+        )
+    };
+    app.state_mut().set_selection(select(1));
+    for (cmd, index) in [
+        (NextSelection, 2),
+        (Next, 0),
+        (Previous, 2),
+        (PreviousSelection, 1),
+        (Next, 2),
+    ] {
+        app.handle(Event::FindCommand(cmd));
+        assert_eq!(app.find().unwrap().query(), "one");
+        assert_eq!(app.state().selection().range(), positions[index]);
+        assert!(app.find_focused());
+    }
+    app.handle(Event::FindClose);
+    assert_eq!(app.state().selection().range(), positions[1]);
+    app.state_mut()
+        .set_selection(Selection::caret(Caret::before(0)));
+    app.handle(Event::FindCommand(Previous));
+    assert_eq!(app.state().selection().range(), positions[2]);
+    app.handle(Event::FindClose);
+    app.open_text("unrelated.md".into(), "one two");
+    app.handle(Event::FindCommand(Next));
+    assert_eq!(app.find().unwrap().query(), "");
+    assert!(app.state().selection().range().is_empty());
+}
+
+#[test]
+fn find_and_replace_seed_the_selection_and_escape_restores_the_direction() {
+    for key in ['f', 'h'] {
+        let mut app = app_with("🇰🇷 one 한글", 480., 250.);
+        let end = app.text().len();
+        let selection = Selection::new(Caret::before(end), Caret::after(end - 6));
+        app.state_mut().set_selection(selection);
+        let original = app.state().selection();
+        key_with(&mut app, Key::Char(key), Modifiers::CTRL);
+        assert_eq!(app.find().unwrap().query(), "한글");
+        assert_eq!(app.find().unwrap().match_count(), 1);
+        assert_eq!(app.find().unwrap().replace_visible(), key == 'h');
+        app.handle(Event::FindClose);
+        assert_eq!(app.state().selection(), original);
+    }
+}
+
+#[test]
+fn find_shortcuts_leave_the_palette_in_charge_and_never_replace_text() {
+    use kern_shell::desktop::FindCommand::*;
+    let source = "yes and yes";
+    let mut app = app_with(source, 480., 220.);
+    app.handle(Event::CommandPaletteRequested);
+    app.handle(Event::FindCommand(Next));
+    assert!(app.picker_open() && app.find().is_none());
+    app.handle(Event::OverlayCancel);
+    app.handle(Event::FindOpen);
+    app.handle(Event::FindQueryChanged("yes".into()));
+    app.handle(Event::FindToggleReplace);
+    app.handle(Event::FindReplaceChanged("no".into()));
+    app.handle(Event::FindCommand(Previous));
+    assert_eq!(app.state().selection().range(), 8..11);
+    assert_eq!(app.find().unwrap().replace(), "no");
+    assert_eq!(app.text(), source);
+    assert!(!app.is_dirty());
+}

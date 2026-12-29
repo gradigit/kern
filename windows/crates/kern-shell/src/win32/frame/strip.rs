@@ -17,6 +17,28 @@ const FILE: &[(usize, &str, WindowCommand)] = &[
     (ADD, "New &Tab\tCtrl+T", WindowCommand::NewTab),
     (CLOSE, "&Close Tab\tCtrl+W", WindowCommand::CloseTab),
 ];
+const FIND_ITEMS: &[(usize, &str, WindowCommand)] = &[
+    (
+        210,
+        "Find &Next\tF3",
+        WindowCommand::Find(crate::desktop::FindCommand::Next),
+    ),
+    (
+        211,
+        "Find Pre&vious\tShift+F3",
+        WindowCommand::Find(crate::desktop::FindCommand::Previous),
+    ),
+    (
+        212,
+        "Find Next &Selected\tCtrl+F3",
+        WindowCommand::Find(crate::desktop::FindCommand::NextSelection),
+    ),
+    (
+        213,
+        "Find P&revious Selected\tCtrl+Shift+F3",
+        WindowCommand::Find(crate::desktop::FindCommand::PreviousSelection),
+    ),
+];
 const PATH_ITEMS: &[(usize, &str, WindowCommand)] = &[
     (
         110,
@@ -60,8 +82,15 @@ pub(super) fn action(id: usize) -> Option<WindowCommand> {
     FILE.iter()
         .chain(WINDOW_MENU)
         .chain(PATH_ITEMS)
+        .chain(FIND_ITEMS)
         .find(|item| item.0 == id)
         .map(|item| item.2)
+}
+
+pub(in crate::win32) unsafe fn add_find_items(menu: HMENU) -> bool {
+    FIND_ITEMS
+        .iter()
+        .all(|(id, label, _)| AppendMenuW(menu, MF_STRING, *id, wide(label).as_ptr()) != 0)
 }
 
 pub(in crate::win32) unsafe fn add_file_items(menu: HMENU) -> bool {
@@ -317,7 +346,12 @@ mod tests {
     #[test]
     fn native_commands_never_shadow_an_editor_command() {
         let mut ids = std::collections::HashSet::new();
-        for (id, _, expected) in FILE.iter().chain(WINDOW_MENU).chain(PATH_ITEMS) {
+        for (id, _, expected) in FILE
+            .iter()
+            .chain(WINDOW_MENU)
+            .chain(PATH_ITEMS)
+            .chain(FIND_ITEMS)
+        {
             assert!(ids.insert(*id));
             assert_eq!(action(*id), Some(*expected));
         }

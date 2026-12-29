@@ -197,11 +197,16 @@ To edit the fence itself, reveal the Markdown or switch to source view.
 |---|---|
 | `Ctrl+F` | Find (opens the strip and focuses the query) |
 | `Ctrl+H` | Find and replace |
+| `F3` / `Shift+F3` | Next / previous match, even after closing Find |
+| `Ctrl+F3` / `Ctrl+Shift+F3` | Search forward / backward for the selected text |
 | `Enter` / `Shift+Enter` | Next / previous match (wraps) - in the query field |
 | `Enter` | In the replacement field: replace the current match |
 | `Tab` | Switch between the query and replacement fields |
 | `Alt+R` | Replace the current match |
 | `Alt+A` | Replace all (one undo step) |
+
+Select text before opening Find or Replace to use it as the query. Each tab
+remembers its last query until you close the document.
 
 The native Find and Replace fields support mouse selection, clipboard,
 undo and IME input. Type a query with an uppercase letter for a case-sensitive

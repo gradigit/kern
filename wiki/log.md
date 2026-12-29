@@ -1,6 +1,8 @@
 # Event log
 
 ## 2026-12-29
+* **Windows**: Find keyboard navigation
+  - [Windows Find](windows-rewrite.md#shipped-implementation) supports the [F3 command family](../windows/USAGE.md#find-and-replace), selection seeding and per-document search recall.
 * **Windows**: Wrapped and centered equations
   - [Windows rendering](windows-rewrite.md#shipped-implementation) keeps long formulas intact in prose and tables and gives standalone equations independent baselines. [Usage](../windows/USAGE.md#equations).
 * **Windows**: Keep the standalone layout comparison and portable guide intact
