@@ -28,6 +28,12 @@ public static class KernHostBench {
         public double FirstCharMs { get; set; }
         public double TypeP50Ms { get; set; }
         public double TypeP95Ms { get; set; }
+        public double? EnterMs { get; set; }
+        public double? UndoEnterMs { get; set; }
+        public double? OpenBracketMs { get; set; }
+        public double? CloseBracketMs { get; set; }
+        public double? ColonMs { get; set; }
+        public double? UndoColonMs { get; set; }
         public double ScrollP50Ms { get; set; }
         public double ScrollP95Ms { get; set; }
         public double BottomMs { get; set; }
@@ -64,7 +70,7 @@ public static class KernHostBench {
     static string Series(double[] samples) {
         return String.Join(" ", Array.ConvertAll(samples, x => x.ToString("F5", System.Globalization.CultureInfo.InvariantCulture)));
     }
-    public static Sample Measure(string path, string build, string backend, int n, int round) {
+    public static Sample Measure(string path, string build, string backend, int n, int round, bool referenceEdits) {
         Sample sample = new Sample { Build=build, Round=round };
         string profile = Path.Combine(path,build+"-"+round);
         Directory.CreateDirectory(profile);
@@ -105,6 +111,28 @@ public static class KernHostBench {
                     app.Refresh();
                 }
                 if (app.MainWindowTitle!=clean) throw new Exception("Undo failed");
+                if (referenceEdits) {
+                    sample.EnterMs=Frame(h,0x100,13);
+                    app.Refresh();
+                    if (app.MainWindowTitle!="*"+clean) throw new Exception("Enter had no effect");
+                    sample.UndoEnterMs=Frame(h,0x111,201);
+                    app.Refresh();
+                    if (app.MainWindowTitle!=clean) throw new Exception("Undo Enter failed");
+                    // Type and undo each character separately. The bracket
+                    // and colon must never combine to form a new definition.
+                    foreach(char c in "[]:") {
+                        double elapsed=Frame(h,0x102,c);
+                        if(c=='[') sample.OpenBracketMs=elapsed;
+                        if(c==']') sample.CloseBracketMs=elapsed;
+                        if(c==':') sample.ColonMs=elapsed;
+                        app.Refresh();
+                        if (app.MainWindowTitle!="*"+clean) throw new Exception("No edit for "+c);
+                        elapsed=Frame(h,0x111,201);
+                        if(c==':') sample.UndoColonMs=elapsed;
+                        app.Refresh();
+                        if(app.MainWindowTitle!=clean) throw new Exception("Cannot undo "+c);
+                    }
+                }
                 for (int i=0;i<n;++i) scroll[i]=Frame(h,0x115,3); // Page down
                 sample.BottomMs=Frame(h,0x115,7);
                 Frame(h,0x115,6); // Top

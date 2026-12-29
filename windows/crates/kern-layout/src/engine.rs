@@ -146,27 +146,6 @@ pub fn definitions_map_stamp(definitions: &DefinitionMap) -> u64 {
     hash
 }
 
-/// Conservative fold of the block context that can hold a definition.
-///
-/// Folds `(block id, content hash)` over every block whose source text
-/// contains `]:` (a definition's closing marker) or `[` (a label opener), in
-/// document order. This is the engine's *refresh trigger* for the retained
-/// map, not the identity of the definitions: the markers are necessary but not
-/// sufficient (a definition can live in a paragraph block, so block kind is
-/// not a sound test), and the fold cannot prove that no definition appeared.
-/// It only decides when to rebuild the map; [`definitions_map_stamp`] is what
-/// slots compare.
-fn definition_context_stamp(index: &BlockIndex) -> u64 {
-    let mut hash = FNV_OFFSET;
-    for block in index.blocks() {
-        if block.may_affect_definitions() {
-            hash = fold_u64(hash, block.id);
-            hash = fold_u64(hash, block.content_hash);
-        }
-    }
-    hash
-}
-
 /// Hash of the definition spans intersecting `block`, relative to the block
 /// start.
 ///
@@ -302,11 +281,6 @@ struct BlockSlot {
     lines: Vec<SlotLine>,
     /// Exact `f64` sum of the original line heights.
     height: f64,
-    /// The block's text may take part in a reference definition (it contains
-    /// `]:` or an unmatched `[`, see [`Block::may_affect_definitions`]); cached so
-    /// a sync only
-    /// rescans changed blocks.
-    affects_definitions: bool,
     /// Rebuild generation: bumped whenever the slot is re-laid out, stable
     /// when reused. Two snapshots can compare it to prove identity.
     generation: u64,
@@ -789,11 +763,7 @@ pub struct LayoutEngine<M: TextMetrics = MockMetrics> {
     /// Lazy char shifts for suffix block char ranges.
     char_shifts: RangeShifts,
     definitions_stamp: u64,
-    /// Context fold the retained map was last reconciled against (see
-    /// [`definition_context_stamp`]).
-    definitions_context: u64,
-    /// Retained definitions map: refreshed only when the stamp changes, so a
-    /// rebuild never forces a full definition parse.
+    /// Shared resolution in current document coordinates.
     definitions: DefinitionMap,
     /// Retained inline-parse cache: undo restores identical keys, so it turns
     /// undo/redo rebuilds into hits, and a rebuild of the same block at
@@ -816,7 +786,6 @@ pub struct LayoutEngine<M: TextMetrics = MockMetrics> {
     scratch_old: Vec<Option<BlockSlot>>,
     scratch_heights: Vec<f64>,
     scratch_candidates: Vec<Option<usize>>,
-    scratch_flags: Vec<bool>,
     scratch_shifts: Vec<isize>,
 }
 
@@ -859,10 +828,9 @@ impl<M: TextMetrics> LayoutEngine<M> {
 
     fn empty(index: &BlockIndex, metrics: M, inset: f32) -> Self {
         let inset = sanitized_inset(inset);
-        let definitions_context = definition_context_stamp(index);
         // No `]:` marker anywhere proves there is no definition: skip the
         // full-document definition parse.
-        let definitions = if definitions_context == FNV_OFFSET {
+        let definitions = if !index.has_definition_candidates() {
             DefinitionMap::new()
         } else {
             index.definitions().clone()
@@ -884,7 +852,6 @@ impl<M: TextMetrics> LayoutEngine<M> {
             source_shifts: RangeShifts::default(),
             char_shifts: RangeShifts::default(),
             definitions_stamp,
-            definitions_context,
             definitions,
             inline_cache: InlineCache::default(),
             // The retained map is already current for this index: the first
@@ -898,7 +865,6 @@ impl<M: TextMetrics> LayoutEngine<M> {
             scratch_old: Vec::new(),
             scratch_heights: Vec::new(),
             scratch_candidates: Vec::new(),
-            scratch_flags: Vec::new(),
             scratch_shifts: Vec::new(),
         }
     }
@@ -1079,7 +1045,6 @@ impl<M: TextMetrics> LayoutEngine<M> {
         stats.scratch = self.scratch_old.capacity() * std::mem::size_of::<Option<BlockSlot>>()
             + self.scratch_heights.capacity() * std::mem::size_of::<f64>()
             + self.scratch_candidates.capacity() * std::mem::size_of::<Option<usize>>()
-            + self.scratch_flags.capacity() * std::mem::size_of::<bool>()
             + self.scratch_shifts.capacity() * std::mem::size_of::<isize>();
         stats.inline_cache_entries = self.inline_cache.len();
         stats.definitions = self.definitions.heap_bytes();
@@ -1166,10 +1131,8 @@ impl<M: TextMetrics> LayoutEngine<M> {
     /// ([`DefinitionMap::rebase`]) and passes it here, so a block edit never
     /// forces [`BlockIndex::definitions`] to rebuild the whole map.
     ///
-    /// The engine still detects definition changes with its definition
-    /// context fold: when that changed (a definition may have been added,
-    /// removed or edited), `definitions` is ignored and the map is rebuilt
-    /// from the index - the one case where a rebuild is required. Otherwise
+    /// When the index signals a possible definition change, or the caller
+    /// skipped a revision, the engine uses the current index's map. Otherwise
     /// `definitions` replaces the engine's retained map when the two differ
     /// (positions included), and the sync proceeds with it.
     pub fn sync_with_definitions(
@@ -1255,45 +1218,6 @@ impl<M: TextMetrics> LayoutEngine<M> {
         let mut window_start = range.start.min(new_len);
         let mut window_end = range.end;
 
-        // Definition context: a block in the window that may hold a definition
-        // can change the document-wide fold. Outside the window the retained
-        // slots correspond to the new blocks one-to-one (prefix) or by the net
-        // shift (suffix), so the fold reads their cached flags instead of
-        // rescanning text.
-        let mut relevant = false;
-        for block in &blocks[window_start..window_end] {
-            if block.may_affect_definitions() {
-                relevant = true;
-                break;
-            }
-        }
-        if !relevant {
-            for position in window_start..old_suffix_start.min(old_len) {
-                if self.slots[position].affects_definitions {
-                    relevant = true;
-                    break;
-                }
-            }
-        }
-        let context_stamp = if relevant {
-            let mut stamp = FNV_OFFSET;
-            for (position, block) in blocks.iter().enumerate() {
-                let flag = if position < window_start {
-                    self.slots[position].affects_definitions
-                } else if position >= window_end {
-                    self.slots[(position as isize - shift) as usize].affects_definitions
-                } else {
-                    block.may_affect_definitions()
-                };
-                if flag {
-                    stamp = fold_u64(stamp, block.id);
-                    stamp = fold_u64(stamp, block.content_hash);
-                }
-            }
-            stamp
-        } else {
-            self.definitions_context
-        };
         // A caller-supplied map that is merely the retained one rebased by
         // this edit is not a difference. `kern-view` rebases (or rebuilds) its
         // map after every edit and hands it in, so comparing it directly with
@@ -1324,7 +1248,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
             None => false,
         };
         let (definitions_stamp, definitions_changed) =
-            self.reconcile_definitions(index, context_stamp, external_definitions);
+            self.reconcile_definitions(index, external_definitions);
         stats.definitions_changed = definitions_changed;
         if definitions_changed || external_differs {
             // Every reuse key embeds the definitions stamp (and the overlap is
@@ -1502,11 +1426,6 @@ impl<M: TextMetrics> LayoutEngine<M> {
             } else {
                 let old_lines = self.slots[position].lines.len();
                 let old_display = self.slots[position].map.display_len();
-                let affects = if same_content {
-                    self.slots[position].affects_definitions
-                } else {
-                    block.may_affect_definitions()
-                };
                 stats.blocks_rebuilt += 1;
                 stats.lines_removed += old_lines;
                 let new_slot = build_slot(
@@ -1517,7 +1436,6 @@ impl<M: TextMetrics> LayoutEngine<M> {
                     if key.is_some() { reveal } else { Reveal::NONE },
                     key,
                     definitions_stamp,
-                    affects,
                     overlap,
                     &self.definitions,
                     &self.metrics,
@@ -1552,7 +1470,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
         }
 
         // Positions with no old counterpart (the reparse inserted blocks).
-        for (position, block) in blocks.iter().enumerate().take(suffix_new).skip(phase_a_end) {
+        for position in phase_a_end..suffix_new {
             debug_assert!(shift > 0, "inserted positions only exist when growing");
             let source = index
                 .block_byte_range(position)
@@ -1568,7 +1486,6 @@ impl<M: TextMetrics> LayoutEngine<M> {
                 if key.is_some() { reveal } else { Reveal::NONE },
                 key,
                 definitions_stamp,
-                block.may_affect_definitions(),
                 overlap,
                 &self.definitions,
                 &self.metrics,
@@ -1635,7 +1552,6 @@ impl<M: TextMetrics> LayoutEngine<M> {
                 let source = self.slots[position].source.clone();
                 let key = reveal_key(index, position, &source, text_bytes, reveal);
                 let old_lines = self.slots[position].lines.len();
-                let affects = self.slots[position].affects_definitions;
                 let overlap = self.slots[position].definition_overlap;
                 stats.blocks_rebuilt += 1;
                 stats.lines_removed += old_lines;
@@ -1647,7 +1563,6 @@ impl<M: TextMetrics> LayoutEngine<M> {
                     if key.is_some() { reveal } else { Reveal::NONE },
                     key,
                     definitions_stamp,
-                    affects,
                     overlap,
                     &self.definitions,
                     &self.metrics,
@@ -1696,7 +1611,6 @@ impl<M: TextMetrics> LayoutEngine<M> {
             }
             let old_lines = slot.lines.len();
             let old_display = slot.map.display_len();
-            let affects = slot.affects_definitions;
             let overlap = slot.definition_overlap;
             let source_shift = self.source_shifts.shift_at(position);
             let char_shift = self.char_shifts.shift_at(position);
@@ -1716,7 +1630,6 @@ impl<M: TextMetrics> LayoutEngine<M> {
                 if key.is_some() { reveal } else { Reveal::NONE },
                 key,
                 definitions_stamp,
-                affects,
                 overlap,
                 &self.definitions,
                 &self.metrics,
@@ -1894,7 +1807,6 @@ impl<M: TextMetrics> LayoutEngine<M> {
             }
             let old_lines = self.slots[position].lines.len();
             let old_display = self.slots[position].map.display_len();
-            let affects = self.slots[position].affects_definitions;
             let overlap = self.slots[position].definition_overlap;
             let definitions_stamp = self.slots[position].definitions_stamp;
             stats.blocks_rebuilt += 1;
@@ -1907,7 +1819,6 @@ impl<M: TextMetrics> LayoutEngine<M> {
                 if key.is_some() { reveal } else { Reveal::NONE },
                 key,
                 definitions_stamp,
-                affects,
                 overlap,
                 &self.definitions,
                 &self.metrics,
@@ -2183,47 +2094,10 @@ impl<M: TextMetrics> LayoutEngine<M> {
                 expand(low, high + 1, &mut window_start, &mut window_end);
             }
 
-            // A definition-relevant block in the window may change the
-            // definition context. The fold is order-dependent, so it is
-            // recomputed exactly when that may have happened; blocks outside
-            // the window keep their (id, content hash).
-            let mut relevant = false;
-            for (position, block) in new_blocks
-                .iter()
-                .enumerate()
-                .take(window_end)
-                .skip(window_start.min(window_end))
-            {
-                let slot = &self.slots[position];
-                let same = slot.id == block.id && slot.content_hash == block.content_hash;
-                if slot.affects_definitions || (!same && block.may_affect_definitions()) {
-                    relevant = true;
-                    break;
-                }
-            }
-            let context_stamp = if relevant {
-                let mut stamp = FNV_OFFSET;
-                for (position, block) in new_blocks.iter().enumerate() {
-                    let slot = &self.slots[position];
-                    let flag = if slot.id == block.id && slot.content_hash == block.content_hash {
-                        slot.affects_definitions
-                    } else {
-                        block.may_affect_definitions()
-                    };
-                    if flag {
-                        stamp = fold_u64(stamp, block.id);
-                        stamp = fold_u64(stamp, block.content_hash);
-                    }
-                }
-                stamp
-            } else {
-                // Nothing in the window can change it.
-                self.definitions_context
-            };
             let external_differs =
                 external_definitions.is_some_and(|external| *external != self.definitions);
             let (definitions_stamp, definitions_changed) =
-                self.reconcile_definitions(index, context_stamp, external_definitions);
+                self.reconcile_definitions(index, external_definitions);
             stats.definitions_changed = definitions_changed;
             self.last_revision = index.revision();
             if definitions_changed || external_differs {
@@ -2420,11 +2294,6 @@ impl<M: TextMetrics> LayoutEngine<M> {
                         effective_reveal,
                         key,
                         definitions_stamp,
-                        if same_content {
-                            self.slots[position].affects_definitions
-                        } else {
-                            block.may_affect_definitions()
-                        },
                         overlap,
                         &self.definitions,
                         &self.metrics,
@@ -2507,30 +2376,8 @@ impl<M: TextMetrics> LayoutEngine<M> {
         let mut new_slots = std::mem::take(&mut self.slots);
         old_slots.extend(new_slots.drain(..).map(Some));
 
-        // Definition context: fold (id, content hash) over every block that may
-        // hold a definition. The marker flag is kept on the slot while content
-        // is unchanged and recomputed from the text only for changed blocks.
-        let mut context_stamp = FNV_OFFSET;
-        let mut definition_flags = std::mem::take(&mut self.scratch_flags);
-        definition_flags.clear();
-        for position in 0..new_len {
-            let block = &new_blocks[position];
-            let flag = match candidates[position]
-                .and_then(|old_position| old_slots[old_position].as_ref())
-            {
-                Some(slot) if slot.id == block.id && slot.content_hash == block.content_hash => {
-                    slot.affects_definitions
-                }
-                _ => block.may_affect_definitions(),
-            };
-            if flag {
-                context_stamp = fold_u64(context_stamp, block.id);
-                context_stamp = fold_u64(context_stamp, block.content_hash);
-            }
-            definition_flags.push(flag);
-        }
         let (definitions_stamp, definitions_changed) =
-            self.reconcile_definitions(index, context_stamp, external_definitions);
+            self.reconcile_definitions(index, external_definitions);
         stats.definitions_changed = definitions_changed;
         self.last_revision = index.revision();
 
@@ -2648,7 +2495,6 @@ impl<M: TextMetrics> LayoutEngine<M> {
                             effective_reveal,
                             key,
                             definitions_stamp,
-                            definition_flags[position],
                             overlap,
                             &self.definitions,
                             &self.metrics,
@@ -2669,7 +2515,6 @@ impl<M: TextMetrics> LayoutEngine<M> {
                         effective_reveal,
                         key,
                         definitions_stamp,
-                        definition_flags[position],
                         overlap,
                         &self.definitions,
                         &self.metrics,
@@ -2737,61 +2582,38 @@ impl<M: TextMetrics> LayoutEngine<M> {
         self.scratch_old = old_slots;
         self.scratch_heights = heights;
         self.scratch_candidates = candidates;
-        self.scratch_flags = definition_flags;
         stats
     }
 
     /// Reconcile the retained definition map with the document and return the
     /// new `(stamp, changed)`.
     ///
-    /// `context_stamp` is the fold over every block that may hold a definition
-    /// (see [`definition_context_stamp`]). The map is rebuilt only when that
-    /// context changed, mirrored from a caller-supplied map when one is given,
-    /// and otherwise kept in current coordinates by rebasing it across a single
-    /// non-structural edit (or refreshed when that is not possible).
+    /// The index already compared candidates across the changed blocks.
+    /// A caller-supplied map may deliberately differ, but an edit near
+    /// definition syntax always takes the index's own current resolution.
+    /// Multiple edits without a sync have no single rebase envelope.
     fn reconcile_definitions(
         &mut self,
         index: &BlockIndex,
-        context_stamp: u64,
         external_definitions: Option<&DefinitionMap>,
     ) -> (u64, bool) {
-        if context_stamp != self.definitions_context {
-            // The definition context changed: rebuild the retained map (and
-            // with it the stamp slots key on).
-            self.definitions = if context_stamp == FNV_OFFSET {
-                DefinitionMap::new()
-            } else {
+        let edits = index.revision().wrapping_sub(self.last_revision);
+        let refresh = edits > 1 || (edits == 1 && index.last_definition_context_changed());
+        if refresh
+            || (edits == 1
+                && external_definitions.is_none()
+                && !self.definitions.rebase_index(index))
+        {
+            self.definitions = if index.has_definition_candidates() {
                 index.definitions().clone()
+            } else {
+                DefinitionMap::new()
             };
         } else if let Some(external) = external_definitions {
-            // The caller keeps this map rebased against the document; mirror
-            // it (only when it differs) so a later plain sync starts from the
-            // same state.
             if *external != self.definitions {
-                self.definitions = external.clone();
-            }
-        } else if index.revision() != self.last_revision {
-            // Plain sync after an edit: keep the retained map in current
-            // coordinates. Only one edit with a known, non-structural envelope
-            // can be rebased exactly; several edits or an edit carrying a line
-            // break may have restructured blocks anywhere, so refresh.
-            let rebased = index.revision() == self.last_revision.wrapping_add(1)
-                && index.last_edit().is_some_and(|edit| {
-                    if edit.changes_line_structure() {
-                        return false;
-                    }
-                    let delta = edit.delta();
-                    self.definitions.rebase(edit.byte_range.clone(), delta)
-                });
-            if !rebased {
-                self.definitions = if context_stamp == FNV_OFFSET {
-                    DefinitionMap::new()
-                } else {
-                    index.definitions().clone()
-                };
+                self.definitions.clone_from(external);
             }
         }
-        self.definitions_context = context_stamp;
         let definitions_stamp = definitions_map_stamp(&self.definitions);
         let changed = definitions_stamp != self.definitions_stamp;
         self.definitions_stamp = definitions_stamp;
@@ -2952,7 +2774,6 @@ fn build_slot<M: TextMetrics>(
     reveal: Reveal,
     reveal_key: Option<RevealKey>,
     definitions_stamp: u64,
-    affects_definitions: bool,
     definition_overlap: u64,
     definitions: &DefinitionMap,
     metrics: &M,
@@ -3001,7 +2822,6 @@ fn build_slot<M: TextMetrics>(
         map,
         atoms,
         height: slot_height(&lines),
-        affects_definitions,
         lines,
         generation,
     }

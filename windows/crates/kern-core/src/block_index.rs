@@ -137,9 +137,8 @@ pub struct Block {
     /// The block may take part in a reference definition: it contains `]:`,
     /// or an unmatched `[` that can pair with a closer in a later block.
     ///
-    /// Cached at block construction (the scanner already has the content
-    /// slice for the hash) so layout's definition-context fold never has to
-    /// re-slice and rescan every block of the document.
+    /// Cached alongside the content hash so consumers can inspect the
+    /// block without collecting its rope slice.
     definition_relevant: bool,
     physical_lines: u32,
     page: Option<Page>,
@@ -160,6 +159,9 @@ impl Block {
             && matches!(
                 self.semantic_leaf(),
                 BlockKind::Paragraph | BlockKind::ReferenceDefinition
+                    // A multiline label can be consumed before a following
+                    // setext or table delimiter promotes the paragraph.
+                    | BlockKind::SetextHeading(_) | BlockKind::Table
             )
     }
 
@@ -384,8 +386,8 @@ impl BlockIndex {
         self.definition_candidates != 0
     }
 
-    /// Did the last reparse change the ordered sequence of (id, hash)
-    /// pairs for blocks that could affect reference label resolution?
+    /// Can the last edit change a definition, including a label, title
+    /// or continuation living in a different block from its closing `]:`?
     pub fn last_definition_context_changed(&self) -> bool {
         self.definition_context_changed
     }
@@ -740,8 +742,37 @@ impl BlockIndex {
                     new.id = old.id;
                 }
             }
+        } else {
+            // Splitting or joining paragraphs can change the number of
+            // blocks scanned since the checkpoint. Preserve the identities
+            // of the untouched edges too, including reference owners.
+            let old = &self.blocks[from_idx..suffix_start];
+            let same = |a: &Block, b: &Block| {
+                a.page.is_none()
+                    && b.page.is_none()
+                    && a.leaf == b.leaf
+                    && a.containers == b.containers
+                    && a.content_hash == b.content_hash
+            };
+            for (old, new) in old.iter().zip(&mut new_blocks) {
+                if old.range.end > start || old.range != new.range || !same(old, new) {
+                    break;
+                }
+                new.id = old.id;
+            }
+            for (old, new) in old.iter().rev().zip(new_blocks.iter_mut().rev()) {
+                if old.range.start < end
+                    || old.range.start.saturating_add_signed(delta) != new.range.start
+                    || old.range.len() != new.range.len()
+                    || !same(old, new)
+                {
+                    break;
+                }
+                new.id = old.id;
+            }
         }
         let old_blocks = &self.blocks[from_idx..suffix_start];
+        let had_candidates = self.has_definition_candidates();
         self.definition_candidates -= old_blocks
             .iter()
             .filter(|b| b.definition_candidate())
@@ -750,11 +781,18 @@ impl BlockIndex {
             .iter()
             .filter(|b| b.definition_candidate())
             .count();
-        let context = |b: &Block| b.may_affect_definitions().then_some((b.id, b.content_hash));
-        self.definition_context_changed = old_blocks
-            .iter()
-            .filter_map(context)
-            .ne(new_blocks.iter().filter_map(context));
+        // Even an edit isolated by blank lines can, for example, open a
+        // fence that swallows later definitions. Compare the candidates
+        // inside the whole reparse, including their parsing context.
+        let candidates_changed = (had_candidates || self.has_definition_candidates())
+            && old_blocks
+                .iter()
+                .filter(|b| b.definition_candidate())
+                .map(candidate_key)
+                .ne(new_blocks
+                    .iter()
+                    .filter(|b| b.definition_candidate())
+                    .map(candidate_key));
         self.next_id = self.next_id.max(next_id);
         self.blocks.splice(from_idx..suffix_start, new_blocks);
         self.convergeable
@@ -768,6 +806,9 @@ impl BlockIndex {
                 block.range.end = (block.range.end as isize + delta) as usize;
             }
         }
+        self.definition_context_changed = candidates_changed
+            || (self.has_definition_candidates()
+                && edit_near_definition(&self.blocks, &self.buffer, start..new_end));
         // The document changed: any cached definition map is stale.
         self.definitions.take();
         self.revision += 1;
@@ -779,6 +820,51 @@ impl BlockIndex {
             inserted: replacement.to_string(),
         });
     }
+}
+
+fn candidate_key(block: &Block) -> (u64, u64, BlockKind, &[Container]) {
+    (
+        block.id,
+        block.content_hash,
+        block.semantic_leaf(),
+        block.container_path(),
+    )
+}
+
+/// A reference definition can span several parser blocks, but cannot
+/// cross an empty line. Gaps between complete indexed blocks are blank
+/// lines. Only an *untouched* gap can isolate a candidate: a newline in
+/// the replacement itself cannot be used as evidence about the old text.
+/// All blocks outside the reparse already matched the scanner on resume.
+fn edit_near_definition(blocks: &[Block], buffer: &TextBuffer, edit: Range<usize>) -> bool {
+    // Whitespace on a partly edited line can belong to a label or title.
+    // Only count *complete* unedited lines as separating blank lines.
+    let mut left = buffer
+        .line_to_char(buffer.char_to_line(edit.start))
+        .unwrap_or(0);
+    let at = blocks.partition_point(|b| b.range.end <= left);
+    for block in blocks[..at].iter().rev() {
+        if block.range.end < left {
+            break;
+        }
+        if block.definition_candidate() {
+            return true;
+        }
+        left = block.range.start;
+    }
+    let mut right = buffer
+        .line_to_char(buffer.char_to_line(edit.end) + 1)
+        .unwrap_or_else(|| buffer.len_chars());
+    for block in &blocks[at..] {
+        if block.range.start > right {
+            break;
+        }
+        if block.definition_candidate() {
+            return true;
+        }
+        right = right.max(block.range.end);
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -2085,7 +2171,9 @@ fn scan_destination(text: &str) -> Option<&str> {
             while let Some(&byte) = bytes.get(i) {
                 match byte {
                     b' ' | b'\t' | b'\n' | b'\r' => break,
-                    b'\\' => {
+                    // A trailing backslash is literal, as is one
+                    // before whitespace or any non-punctuation byte.
+                    b'\\' if bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) => {
                         i += 2;
                         continue;
                     }

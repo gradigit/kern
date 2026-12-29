@@ -8,6 +8,7 @@ param(
     [ValidateRange(1,1000)][int]$Steps = 32,
     [ValidateRange(1,20)][int]$Repeat = 1,
     [string]$Fixture,
+    [switch]$ReferenceEdits,
     [ValidateSet('directwrite','gdi')][string]$Backend = 'directwrite'
 )
 $ErrorActionPreference = 'Stop'
@@ -36,9 +37,17 @@ try {
     $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $Fixture).ProviderPath)
     $stream = [IO.File]::Create($doc)
     try {
+        if ($ReferenceEdits) {
+            $prefix = [Text.Encoding]::UTF8.GetBytes("Text at the caret.`n`nA [reference][kern-bench] in use.`n`n")
+            $stream.Write($prefix,0,$prefix.Length)
+        }
         for ($i = 0; $i -lt $Repeat; ++$i) {
             if ($i) { $stream.WriteByte(10) }
             $stream.Write($bytes, 0, $bytes.Length)
+        }
+        if ($ReferenceEdits) {
+            $suffix = [Text.Encoding]::UTF8.GetBytes("`n`n[kern-bench]: /notes`n")
+            $stream.Write($suffix,0,$suffix.Length)
         }
     } finally { $stream.Dispose() }
     $before = (Get-FileHash -LiteralPath $doc).Hash
@@ -52,6 +61,7 @@ try {
         backendRequested = $Backend
         fixture = [IO.Path]::GetFileName($Fixture)
         repeat = $Repeat
+        referenceEdits = [bool]$ReferenceEdits
         bytes = (Get-Item -LiteralPath $doc).Length
         sha256 = $before
         binaries = $hashes
@@ -64,7 +74,7 @@ try {
         $order = @($inputs.Keys)
         if ($round % 2 -eq 0) { [array]::Reverse($order) }
         foreach ($key in $order) {
-            $row = [KernHostBench]::Measure($scratch, $key, $Backend, $Steps, $round)
+            $row = [KernHostBench]::Measure($scratch, $key, $Backend, $Steps, $round, [bool]$ReferenceEdits)
             $row | Export-Csv -NoTypeInformation -Encoding UTF8 -Append -LiteralPath $results
             Write-Host $row
         }

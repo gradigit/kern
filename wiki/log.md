@@ -1,6 +1,8 @@
 # Event log
 
 ## 2026-12-29
+* **Windows**: Reuse Markdown references across edits in unrelated paragraphs
+  - The [block scanner](../windows/crates/kern-core/src/block_index.rs) keeps untouched reference owners across paragraph splits and handles a trailing backslash safely. [Generated edits](../windows/crates/kern-core/tests/definition_edits.rs) compare the cached map with independent resolution. See [Windows measurements](raw/windows-2026-12-29-references-runs.csv) and [conditions](raw/windows-2026-12-29-references-environment.json).
 * **Windows**: Provide modeless native Settings and Mac task rendering preferences.
   - [Appearance and Editing](../windows/kern.rc) cover installed fonts, centered width, projections, task presentation and hit targets. [Tests](../windows/crates/kern-shell/tests/document_layout.rs) exercise typing, undo and switching to a retained sparse view. The [native suite](../windows/scripts/test-ui-windows.ps1) drives the dialog controls.
 * **Windows**: Port the 29 named themes and JSON importer and follow Windows system colors.

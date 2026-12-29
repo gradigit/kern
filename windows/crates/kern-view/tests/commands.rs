@@ -219,6 +219,36 @@ fn claimed_block_edit_does_not_rebuild_the_definition_map() {
     );
 }
 
+#[test]
+fn brackets_and_line_breaks_far_from_definitions_reuse_the_map_even_on_undo() {
+    for command in [
+        Command::Insert("[".to_string()),
+        Command::Insert("]".to_string()),
+        Command::Insert(":".to_string()),
+        Command::Enter,
+        Command::Insert("\n\n".to_string()),
+        Command::Insert("한글 [a]".to_string()),
+    ] {
+        for source in [
+            "alpha beta\n\nsee [a]\n\n[a]: /url\n",
+            "[a]: /url\n\nalpha beta\n\nsee [a]\n",
+        ] {
+            let mut state = state(source);
+            state.set_caret(Caret::before(source.find("beta").unwrap()));
+            for step in [command.clone(), Command::Undo, Command::Redo] {
+                state.apply(step);
+                assert!(
+                    state.index().cached_definitions().is_none(),
+                    "{command:?} {:?}",
+                    state.text()
+                );
+                common::assert_layout_is_fresh(&state);
+                assert_valid(&state);
+            }
+        }
+    }
+}
+
 /// F-TR-006: opening a document with no definition marker must not force the
 /// full-document definition parse the engine's fast path skips.
 #[test]

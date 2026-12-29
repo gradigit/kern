@@ -1325,26 +1325,14 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// Keep the retained definitions map in the document's current
     /// coordinates after one primitive edit.
     ///
-    /// The map is rebased by the edit envelope; when the edit may have
-    /// changed a definition itself (it carries definition syntax, or a `[`
-    /// opener, or restructures lines) it is marked invalid and the next use
-    /// rebuilds it from the index.
+    /// The index knows whether the edit is isolated from definitions.
+    /// Keep using the rebased map even for Enter and bracket keystrokes
+    /// in unrelated paragraphs.
     fn note_edit(&mut self) {
         self.alternate = None;
-        if self.index.is_source() || !self.definitions_valid {
-            return;
+        if !self.index.is_source() && self.definitions_valid {
+            self.definitions_valid = self.definitions.rebase_index(&self.index);
         }
-        if !self.index.has_definition_candidates() {
-            if !self.definitions.is_empty() {
-                self.definitions = DefinitionMap::new();
-            }
-            return;
-        }
-        let Some(edit) = self.index.last_edit() else {
-            self.definitions_valid = false;
-            return;
-        };
-        self.definitions_valid = self.definitions.rebase_edit(edit);
     }
 
     /// Sync the layout with the caret revealed.

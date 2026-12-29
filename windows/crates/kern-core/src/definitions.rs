@@ -145,9 +145,9 @@ impl DefinitionMap {
     /// Every definition contains the `]:` marker of its label line, inside one
     /// block, so a document where no block carries it has no definitions and
     /// skips the whole-document parse. The marker must also sit in a block
-    /// whose leaf can hold paragraph content: pulldown only recognizes a
-    /// definition at a paragraph start, never inside code, HTML, a heading,
-    /// a table or a thematic break. A code fence that merely mentions `]:`
+    /// whose leaf can hold paragraph content, including paragraphs the block
+    /// scanner tentatively promoted to a setext heading or table before the
+    /// complete label was resolved. A code fence that merely mentions `]:`
     /// (a Python type annotation, a slice expression) therefore does not
     /// trigger a whole-document parse.
     pub fn from_index(index: &BlockIndex) -> Self {
@@ -318,6 +318,22 @@ impl DefinitionMap {
         self.identity
     }
 
+    /// Keep the previous revision's map when the incremental parser proves
+    /// that the edit did not change definition syntax. Unlike `rebase_edit`,
+    /// this can certify newlines and punctuation outside a reference block.
+    pub fn rebase_index(&mut self, index: &BlockIndex) -> bool {
+        if !index.has_definition_candidates() {
+            if !self.is_empty() {
+                *self = Self::new();
+            }
+            return true;
+        }
+        !index.last_definition_context_changed()
+            && index
+                .last_edit()
+                .is_some_and(|edit| self.rebase(edit.byte_range.clone(), edit.delta()))
+    }
+
     /// Move reference spans through one plain-text edit. A false result
     /// requires resolving the current index again. The caller must also
     /// reject a change to the index's definition context.
@@ -369,7 +385,7 @@ impl DefinitionMap {
     ///   turns a line into one, a fence that swallows one). Rebase does not
     ///   re-parse, so it cannot see that; a caller that needs a complete map
     ///   must invalidate on edits that may restructure the document (the
-    ///   layout engine's definition-context fold does exactly that).
+    ///   index supplies this check for [`rebase_index`](Self::rebase_index)).
     /// - [`Definition::block_index`]/[`Definition::block_id`] are build-time
     ///   attribution and keep the values they had when the map was built
     ///   (they are diagnostic; resolution uses the label only).

@@ -159,16 +159,7 @@ impl<M: TextMetrics> EditorLayout<M> {
             .filter(|_| single)
             .unwrap_or(0..0);
         if edited {
-            // A reference can span multiple blocks. Recheck the whole
-            // definition context when its labels or spans might be affected.
-            let context = if !single || index.last_definition_context_changed() {
-                definition_context_stamp(index)
-            } else {
-                engine.definitions_context
-            };
-            stats.definitions_changed = engine
-                .reconcile_definitions(index, context, Some(definitions))
-                .1;
+            stats.definitions_changed = engine.reconcile_definitions(index, Some(definitions)).1;
         }
         engine.width = width;
         engine.inset = engine.requested_inset;
@@ -374,7 +365,6 @@ impl Window {
             engine.last_reveal,
             reveal_key(index, at, &source, engine.text_bytes, engine.last_reveal),
             engine.definitions_stamp,
-            index.blocks()[at].may_affect_definitions(),
             definition_overlap(engine.definitions.spans(), &source),
             &engine.definitions,
             &engine.metrics,

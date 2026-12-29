@@ -122,11 +122,10 @@ impl HeadingIndex {
             (incremental, self.source.as_mut(), current.last_edit())
         {
             source.apply_edit(edit.char_range.clone(), &edit.inserted);
-            if source.last_definition_context_changed()
-                || self
-                    .source_definitions
-                    .get_mut()
-                    .is_some_and(|defs| !defs.rebase_edit(edit))
+            if self
+                .source_definitions
+                .get_mut()
+                .is_some_and(|defs| !defs.rebase_index(source))
             {
                 self.source_definitions.take();
             }
