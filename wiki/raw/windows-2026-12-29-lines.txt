@@ -1,0 +1,79 @@
+2026-12-29 KST, WSL x86_64 Linux, Ryzen 7 7800X3D. Exploratory only.
+User request to pause the current effort
+"can we checkpoint and merge everything for now"
+
+kern-core/tests/fixture_line_perf.rs, native-editor-benchmark.md.
+100 insert/query/remove cycles in the debug test executable per row.
+The initial workspace pass under load had 100 cycles in 10.385363 ms.
+The original test passed 12 times in isolation. The buffer change
+retains the original 8 ms threshold. Direct rerun of the changed test
+reported 2.218973 ms. System load varied substantially so no controlled
+speed claim is supported. The table below retains the outliers too.
+The two debug binaries correspond to before and after the line lookup
+and discard changes. They ran 32 times each in alternating order.
+Their medians in microseconds per cycle were 37.5955 and 34.898.
+
+start 100 edit+line-query cycles on 3781193 chars: 3.195921ms (31.959µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 2.411423ms (24.114µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 5.269738ms (52.697µs per cycle)
+start 100 edit+line-query cycles on 3781193 chars: 4.732497ms (47.324µs per cycle)
+start 100 edit+line-query cycles on 3781193 chars: 3.717778ms (37.177µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 6.776665ms (67.766µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 2.732714ms (27.327µs per cycle)
+start 100 edit+line-query cycles on 3781193 chars: 3.854313ms (38.543µs per cycle)
+start 100 edit+line-query cycles on 3781193 chars: 5.892352ms (58.923µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 6.491227ms (64.912µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 3.161085ms (31.61µs per cycle)
+start 100 edit+line-query cycles on 3781193 chars: 3.732805ms (37.328µs per cycle)
+start 100 edit+line-query cycles on 3781193 chars: 3.059075ms (30.59µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 2.915226ms (29.152µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 10.663181ms (106.631µs per cycle)
+start 100 edit+line-query cycles on 3781193 chars: 3.145748ms (31.457µs per cycle)
+start 100 edit+line-query cycles on 3781193 chars: 2.97078ms (29.707µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 2.673834ms (26.738µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 11.197695ms (111.976µs per cycle)
+start 100 edit+line-query cycles on 3781193 chars: 11.576074ms (115.76µs per cycle)
+start 100 edit+line-query cycles on 3781193 chars: 3.83441ms (38.344µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 13.591284ms (135.912µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 13.911578ms (139.115µs per cycle)
+start 100 edit+line-query cycles on 3781193 chars: 8.152206ms (81.522µs per cycle)
+start 100 edit+line-query cycles on 3781193 chars: 3.495388ms (34.953µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 3.474848ms (34.748µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 13.219132ms (132.191µs per cycle)
+start 100 edit+line-query cycles on 3781193 chars: 4.599446ms (45.994µs per cycle)
+start 100 edit+line-query cycles on 3781193 chars: 3.245008ms (32.45µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 3.929582ms (39.295µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 2.754972ms (27.549µs per cycle)
+start 100 edit+line-query cycles on 3781193 chars: 3.123873ms (31.238µs per cycle)
+start 100 edit+line-query cycles on 3781193 chars: 2.610372ms (26.103µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 9.994206ms (99.942µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 2.718639ms (27.186µs per cycle)
+start 100 edit+line-query cycles on 3781193 chars: 5.27199ms (52.719µs per cycle)
+start 100 edit+line-query cycles on 3781193 chars: 9.682443ms (96.824µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 4.127259ms (41.272µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 4.202529ms (42.025µs per cycle)
+start 100 edit+line-query cycles on 3781193 chars: 3.022713ms (30.227µs per cycle)
+start 100 edit+line-query cycles on 3781193 chars: 2.976576ms (29.765µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 2.246391ms (22.463µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 13.50464ms (135.046µs per cycle)
+start 100 edit+line-query cycles on 3781193 chars: 8.177469ms (81.774µs per cycle)
+start 100 edit+line-query cycles on 3781193 chars: 14.106633ms (141.066µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 3.504885ms (35.048µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 3.379711ms (33.797µs per cycle)
+start 100 edit+line-query cycles on 3781193 chars: 3.236538ms (32.365µs per cycle)
+start 100 edit+line-query cycles on 3781193 chars: 3.786371ms (37.863µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 5.669584ms (56.695µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 2.434273ms (24.342µs per cycle)
+start 100 edit+line-query cycles on 3781193 chars: 3.179406ms (31.794µs per cycle)
+start 100 edit+line-query cycles on 3781193 chars: 4.702194ms (47.021µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 2.957071ms (29.57µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 2.608909ms (26.089µs per cycle)
+start 100 edit+line-query cycles on 3781193 chars: 5.938356ms (59.383µs per cycle)
+start 100 edit+line-query cycles on 3781193 chars: 3.447908ms (34.479µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 3.45082ms (34.508µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 2.811202ms (28.112µs per cycle)
+start 100 edit+line-query cycles on 3781193 chars: 3.03723ms (30.372µs per cycle)
+start 100 edit+line-query cycles on 3781193 chars: 4.500938ms (45.009µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 2.570297ms (25.702µs per cycle)
+current 100 edit+line-query cycles on 3781193 chars: 4.985354ms (49.853µs per cycle)
+start 100 edit+line-query cycles on 3781193 chars: 9.370375ms (93.703µs per cycle)

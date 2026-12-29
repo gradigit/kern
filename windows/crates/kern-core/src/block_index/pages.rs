@@ -357,7 +357,7 @@ impl BlockIndex {
     /// if the edit changed an outer grapheme boundary.
     pub(super) fn repage_source(&mut self, chars: Range<usize>, replacement: &str, delta: isize) {
         let old_len = self.buffer.len_chars();
-        self.buffer.remove(chars.clone());
+        self.buffer.discard(chars.clone());
         self.buffer.insert(chars.start, replacement);
         let new_len = self.buffer.len_chars();
         self.definition_context_changed = false;
@@ -415,8 +415,7 @@ fn page_end(buffer: &TextBuffer, start: usize, end: usize) -> usize {
         return end;
     }
     let target = start + PAGE_CHARS;
-    let line = buffer.char_to_line(target);
-    let boundary = buffer.line_to_char(line).unwrap_or(start);
+    let boundary = buffer.line_start_at(target);
     if boundary > start {
         return boundary;
     }
@@ -433,6 +432,7 @@ fn page_end(buffer: &TextBuffer, start: usize, end: usize) -> usize {
     let mut split = buffer.byte_to_char(next).min(end);
     // Keep a line terminator with the text that precedes it.
     if split < end {
+        let line = buffer.char_to_line(target);
         if let Some(line_end) = buffer.line_to_char(line + 1) {
             if line_end <= split + 2
                 && line_end <= end

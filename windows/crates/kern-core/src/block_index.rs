@@ -664,7 +664,7 @@ impl BlockIndex {
             (0, None)
         };
 
-        self.buffer.remove(start..end);
+        self.buffer.discard(start..end);
         self.buffer.insert(start, replacement);
         let new_end = start + inserted;
 

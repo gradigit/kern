@@ -36,6 +36,15 @@ pub struct TextBuffer {
     rope: Rope,
 }
 
+// A line normally fits in the leaf containing its preceding newline.
+// Keep a borrowed prefix so string-only readers need no scalar-count pass.
+struct LineHead<'a> {
+    base: usize,
+    prefix: &'a str,
+    text: &'a str,
+    next_byte: Option<usize>,
+}
+
 impl TextBuffer {
     /// Create an empty buffer.
     pub fn new() -> Self {
@@ -210,9 +219,17 @@ impl TextBuffer {
         if start == end {
             return String::new();
         }
-        let removed = self.rope.slice(start..end).to_string();
-        self.rope.remove(start..end);
+        let removed = self.slice(start..end);
+        self.discard(start..end);
         removed
+    }
+
+    /// Delete an already bounded range when the caller has captured the
+    /// original bytes for history. No second allocation on replacement.
+    pub(crate) fn discard(&mut self, chars: Range<usize>) {
+        if !chars.is_empty() {
+            self.rope.remove(chars);
+        }
     }
 
     /// Get the char at `char_idx`, if it exists.
@@ -316,7 +333,32 @@ impl TextBuffer {
         let len = self.rope.len_chars();
         let start = range.start.min(len);
         let end = range.end.min(len).max(start);
+        if start == end {
+            return String::new();
+        }
         self.rope.slice(start..end).to_string()
+    }
+
+    /// Seek once to the leaf holding the line start. This workspace builds
+    /// Ropey with LF-only line breaks, including when the line ends in CRLF.
+    fn line_head(&self, line: usize) -> Option<LineHead<'_>> {
+        if line >= self.len_lines() {
+            return None;
+        }
+        let (chunk, byte, base, first) = self.rope.chunk_at_line_break(line);
+        let (prefix, suffix) =
+            chunk.split_at(ropey::str_utils::line_to_byte_idx(chunk, line - first));
+        let next = byte + chunk.len();
+        let (text, next_byte) = match suffix.split_once('\n') {
+            Some((before, _)) => (before, None),
+            None => (suffix, (next < self.len_bytes()).then_some(next)),
+        };
+        Some(LineHead {
+            base,
+            prefix,
+            text,
+            next_byte,
+        })
     }
 
     /// Content of `line`, excluding its line break (and a trailing `\r` for
@@ -332,18 +374,19 @@ impl TextBuffer {
     /// The incremental scanner uses this for short reparses. A full scan
     /// streams chunks instead of repeatedly looking up individual lines.
     pub fn line_into(&self, line: usize, out: &mut String) -> bool {
-        // Read the rope's line directly. Computing a character range first
-        // would traverse the tree again for the trailing CR and the slice.
-        let Some(slice) = self.rope.get_line(line) else {
+        let Some(head) = self.line_head(line) else {
             return false;
         };
         out.clear();
-        out.reserve(slice.len_bytes());
-        for chunk in slice.chunks() {
-            out.push_str(chunk);
-        }
-        if out.ends_with('\n') {
-            out.pop();
+        out.push_str(head.text);
+        if let Some(next) = head.next_byte {
+            for chunk in self.rope.chunks_at_byte(next).0 {
+                if let Some((tail, _)) = chunk.split_once('\n') {
+                    out.push_str(tail);
+                    break;
+                }
+                out.push_str(chunk);
+            }
         }
         if out.ends_with('\r') {
             out.pop();
@@ -355,6 +398,18 @@ impl TextBuffer {
     pub(crate) fn chunks_at(&self, start: usize) -> (ropey::iter::Chunks<'_>, usize) {
         let (chunks, _, first, _) = self.rope.chunks_at_char(start);
         (chunks, start - first)
+    }
+
+    /// Start of the physical line containing a known character position.
+    /// A backwards search in the current leaf usually avoids a second seek.
+    pub(crate) fn line_start_at(&self, char_idx: usize) -> usize {
+        let (chunk, _, first_char, first_line) = self.rope.chunk_at_char(char_idx);
+        let byte = ropey::str_utils::char_to_byte_idx(chunk, char_idx - first_char);
+        if let Some((_, body)) = chunk[..byte].rsplit_once('\n') {
+            char_idx - body.chars().count()
+        } else {
+            self.rope.line_to_char(first_line)
+        }
     }
 
     /// Line containing `char_idx` (clamped to the last line).
@@ -373,10 +428,12 @@ impl TextBuffer {
     /// Always agrees with [`line`](Self::line): `slice(line_range(i))` equals
     /// `line(i)`.
     pub fn line_range(&self, line: usize) -> Option<Range<usize>> {
-        if line >= self.rope.len_lines() {
-            return None;
+        let head = self.line_head(line)?;
+        let start = head.base + head.prefix.chars().count();
+        if head.next_byte.is_none() {
+            let text = head.text.strip_suffix('\r').unwrap_or(head.text);
+            return Some(start..start + text.chars().count());
         }
-        let start = self.rope.line_to_char(line);
         let mut end = if line + 1 < self.rope.len_lines() {
             // The next line starts right after this line's `\n`.
             self.rope.line_to_char(line + 1) - 1
@@ -723,6 +780,36 @@ mod tests {
             let saved = out.clone();
             assert!(!buffer.line_into(buffer.len_lines(), &mut out));
             assert_eq!(out, saved);
+        }
+    }
+
+    #[test]
+    fn line_starts_and_content_match_flat_text_after_edits_at_leaf_boundaries() {
+        let mut buffer = TextBuffer::from_text(&"a🙂\r\n\n中\rb\nfoo bar\t\n".repeat(830));
+        for n in [0, 1, 2, 3, 64, 480, 960, 1024, 1536, 4000] {
+            let chunk_start = buffer.rope.chunk_at_char(n).2;
+            buffer.insert(
+                chunk_start,
+                &format!("{}\r\n\n{}\r", "한".repeat(n), "Z".repeat(n % 13)),
+            );
+            if n > 0 {
+                buffer.discard(chunk_start..chunk_start + 1);
+            }
+            let flat = buffer.rope.to_string();
+            let mut start = 0;
+            for (line, raw) in flat.split('\n').enumerate() {
+                let body = raw.strip_suffix('\r').unwrap_or(raw);
+                let end = start + raw.chars().count();
+                assert_eq!(buffer.line(line).as_deref(), Some(body));
+                assert_eq!(
+                    buffer.line_range(line),
+                    Some(start..start + body.chars().count())
+                );
+                for target in [start, start + (end - start) / 2, end] {
+                    assert_eq!(buffer.line_start_at(target), start);
+                }
+                start = end + 1;
+            }
         }
     }
 

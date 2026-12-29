@@ -94,6 +94,8 @@ The [shell](../windows/crates/kern-shell/src/app.rs) starts in rendered mode. Th
 
 [Windows packages](../windows/packaging/README.md) include [crate notices](../windows/THIRD-PARTY-NOTICES.txt) and the [toolchain's standard library notices](../windows/scripts/rust-notices.ps1). [Refresh the crate list](../windows/scripts/gen-notices.py) after changing dependencies. `cargo tree` selects normal and build dependencies for `kern-shell` on x64 MSVC. Using workspace metadata alone would include optional and test-only crates. The [CI job](../.github/workflows/windows.yml) checks the generated text.
 
+[Line reads](../windows/crates/kern-core/src/buffer.rs) use the leaf containing the previous newline, with a chunk iterator for lines crossing that leaf. Ropey must retain the LF-only configuration in [Cargo.toml](../windows/Cargo.toml). The [block index](../windows/crates/kern-core/src/block_index.rs) and [source pages](../windows/crates/kern-core/src/block_index/pages.rs) discard an already captured deletion without copying the removed text again. See the [timing gate](../windows/crates/kern-core/tests/fixture_line_perf.rs) and [exploratory runs](raw/windows-2026-12-29-lines.txt).
+
 ## Review notes for the Windows editor
 
 - For an edit that works in a command test but fails at the keyboard, trace the [native virtual keys and message routing](../windows/crates/kern-shell/src/win32.rs), [menu shortcuts](../windows/crates/kern-shell/src/menu.rs) and [native search fields](../windows/crates/kern-shell/src/win32/find.rs). A focused search field owns its selection and undo. The [host regressions](../windows/crates/kern-shell/src/win32/tests.rs) exercise that distinction.
