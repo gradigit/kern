@@ -61,6 +61,8 @@ pub enum Action {
     Save,
     /// Ask the host for a path and save there.
     SaveAs,
+    /// Export a separately formatted Markdown copy.
+    ExportMarkdown,
     /// Open the find bar.
     Find,
     /// Open the find bar's replacement row.
@@ -95,11 +97,12 @@ impl Action {
     /// A new variant is a compile error in [`id`](Self::id) and in the app's
     /// dispatch; its membership here, and the order against `COMMANDS`, are
     /// kept honest by the registry test rather than by the compiler.
-    pub const ALL: [Action; 23] = [
+    pub const ALL: [Action; 24] = [
         Action::New,
         Action::OpenFile,
         Action::Save,
         Action::SaveAs,
+        Action::ExportMarkdown,
         Action::Find,
         Action::Replace,
         Action::QuickOpen,
@@ -132,6 +135,7 @@ impl Action {
             Action::OpenFile => "file.open",
             Action::Save => "file.save",
             Action::SaveAs => "file.save-as",
+            Action::ExportMarkdown => "file.export-markdown",
             Action::Find => "edit.find",
             Action::Replace => "edit.replace",
             Action::QuickOpen => "app.quick-open",
@@ -227,6 +231,12 @@ pub const COMMANDS: &[Command] = &[
         action: Action::SaveAs,
         label: "Save as",
         detail: Some("Ctrl+Shift+S"),
+        when: |context| context.has_document,
+    },
+    Command {
+        action: Action::ExportMarkdown,
+        label: "Export Markdown",
+        detail: None,
         when: |context| context.has_document,
     },
     Command {
@@ -475,6 +485,7 @@ mod tests {
         };
         for action in [
             Action::SaveAs,
+            Action::ExportMarkdown,
             Action::Find,
             Action::Replace,
             Action::Outline,
@@ -582,6 +593,7 @@ mod tests {
                     context.has_document && (context.is_dirty || !context.has_path),
                 ),
                 (Action::SaveAs, context.has_document),
+                (Action::ExportMarkdown, context.has_document),
                 (Action::Find, context.has_document),
                 (Action::Replace, context.has_document),
                 (Action::QuickOpen, true),

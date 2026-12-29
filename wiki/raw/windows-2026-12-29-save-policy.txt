@@ -1,0 +1,13 @@
+Kern Windows port conversation, 2026-12-29 KST
+Question to the maintainer
+Mac Kern can normalize bullet markers and list numbering when it saves rendered Markdown. Windows currently keeps the exact source, including those choices. Your porting instructions ask me to check before a difference that affects saved files. Which behavior should Windows use?
+
+Options
+Keep Save source-preserving and put Mac-style conversion in Export Markdown
+Match Mac by applying the selected Markdown conversion on Save
+
+The maintainer's reply
+what do you think? you decide best option
+
+Implementation decision by the assistant
+Keep Save, Save As and autosave source-preserving. Put the selected conversions in File → Export Markdown. This keeps deliberate formatting and unrelated lines out of version-control changes.

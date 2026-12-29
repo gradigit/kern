@@ -57,17 +57,17 @@ pub use a11y::{
 };
 pub use app::{
     link_click_opens, link_policy, link_scheme, link_scheme_allowed, open_url_for, shell_shortcut,
-    App, CompositionEvent, ConfirmChoice, CutTarget, Discard, Effect, Event, FindBar, FindField,
-    LinkChange, LinkDraft, LinkPolicy, MouseEvent, MouseKind, PickerPage, ScrollBarEvent,
-    ScrollMetrics, ShellAction, ALLOWED_LINK_SCHEMES,
+    App, CompositionEvent, ConfirmChoice, CutTarget, Discard, Effect, Event, ExportStyle, FindBar,
+    FindField, LinkChange, LinkDraft, LinkPolicy, MarkdownExport, MouseEvent, MouseKind,
+    PickerPage, ScrollBarEvent, ScrollMetrics, ShellAction, ALLOWED_LINK_SCHEMES,
 };
 pub use commands::{available, command_for, Action, Command, CommandContext, COMMANDS};
 pub use config::{
     config_path, config_path_for, recent_key, CheckboxHitTarget, Config, ConfigWarning,
-    LoadedConfig, MermaidMode, OfficialMermaid, Platform, TaskRendering, CONFIG_DIR_NAME,
-    CONFIG_DIR_NAME_WINDOWS, CONFIG_FILE_NAME, CONFIG_VERSION, DEFAULT_FONT_SIZE,
-    DEFAULT_TAB_WIDTH, MAX_FONT_SIZE, MAX_RECENT_FILES, MAX_TAB_WIDTH, MIN_FONT_SIZE,
-    MIN_TAB_WIDTH,
+    ExportDialect, ExtensionExport, LoadedConfig, MermaidMode, OfficialMermaid, OrderedNumbering,
+    Platform, TaskRendering, CONFIG_DIR_NAME, CONFIG_DIR_NAME_WINDOWS, CONFIG_FILE_NAME,
+    CONFIG_VERSION, DEFAULT_FONT_SIZE, DEFAULT_TAB_WIDTH, MAX_FONT_SIZE, MAX_RECENT_FILES,
+    MAX_TAB_WIDTH, MIN_FONT_SIZE, MIN_TAB_WIDTH,
 };
 pub use encoding::{
     decode, decode_file, decode_file_owned, detect_line_ending, encode, encode_with_encoding,

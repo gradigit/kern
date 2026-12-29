@@ -1,6 +1,8 @@
 # Event log
 
 ## 2026-12-29
+* **Windows**: Preserve source on Save and offer conversion in File → Export Markdown
+  - [Decision](raw/windows-2026-12-29-save-policy.txt) · [format choices](../windows/USAGE.md#exporting-a-markdown-copy) · [snapshot, encoding and open-file checks](../windows/crates/kern-shell/tests/file_lifecycle.rs)
 * **Windows**: Added the optional official Mermaid renderer with cached PNGs
   - [Settings](../windows/USAGE.md#diagrams) and [cache tests](../windows/crates/kern-shell/src/image/official.rs) cover activation, width changes, cancellation and failed output.
 * **Windows**: Render Mermaid sequences and choose between native and text diagrams

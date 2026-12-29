@@ -144,6 +144,41 @@ pub struct OfficialMermaid {
     pub timeout_seconds: u32,
 }
 
+/// Format of a Markdown export. Save always preserves the original source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ExportDialect {
+    /// GitHub Flavored Markdown.
+    #[default]
+    Gfm,
+    /// Kern bullet markers, spacing and task styles.
+    Kern,
+}
+
+/// Treatment of Kern extensions when exporting GFM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ExtensionExport {
+    /// Keep Kern extension markers.
+    #[default]
+    Preserve,
+    /// Use Unicode checkboxes in ordered tasks and headings.
+    Portable,
+    /// Use bullet tasks for ordered tasks and headings.
+    Lint,
+}
+
+/// Numbering for ordinary ordered lists in an exported copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum OrderedNumbering {
+    /// Count from each list's initial marker.
+    #[default]
+    GfmDefault,
+    /// Retain the numbers entered in the editor.
+    PreserveTyped,
+}
+
 /// The user settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -188,6 +223,12 @@ pub struct Config {
     pub mermaid_auto_ascii_threshold: usize,
     /// Command and cache settings for the official Mermaid renderer.
     pub official_mermaid: Box<OfficialMermaid>,
+    /// Defaults for File → Export Markdown.
+    pub export_dialect: ExportDialect,
+    /// How GFM export treats Kern extension syntax.
+    pub gfm_extension_export_strategy: ExtensionExport,
+    /// How ordered lists are numbered during export.
+    pub ordered_list_numbering: OrderedNumbering,
     /// Show the heading sidebar in documents with headings.
     pub heading_outline: bool,
     /// Use the GFM or Kern presentation of bullet list tasks.
@@ -223,6 +264,21 @@ pub struct Config {
 }
 
 impl Config {
+    /// Snapshot the conversion options for the exported copy.
+    pub fn export_options(&self) -> kern_core::ExportOptions {
+        use kern_core::ExportStyle;
+        kern_core::ExportOptions {
+            style: match (self.export_dialect, self.gfm_extension_export_strategy) {
+                (ExportDialect::Kern, _) => ExportStyle::Kern,
+                (_, ExtensionExport::Preserve) => ExportStyle::Gfm,
+                (_, ExtensionExport::Portable) => ExportStyle::Portable,
+                (_, ExtensionExport::Lint) => ExportStyle::Lint,
+            },
+            preserve_numbers: self.ordered_list_numbering == OrderedNumbering::PreserveTyped,
+            document: self.document_options(),
+        }
+    }
+
     pub(crate) fn document_options(&self) -> kern_core::DocumentOptions {
         kern_core::DocumentOptions {
             ordered_tasks: self.ordered_tasks,
@@ -249,6 +305,9 @@ impl Default for Config {
             mermaid_mode: MermaidMode::Rich,
             mermaid_auto_ascii_threshold: 100,
             official_mermaid: Box::default(),
+            export_dialect: ExportDialect::default(),
+            gfm_extension_export_strategy: ExtensionExport::default(),
+            ordered_list_numbering: OrderedNumbering::default(),
             heading_outline: true,
             task_rendering: TaskRendering::default(),
             checkbox_hit_target: CheckboxHitTarget::default(),
@@ -505,6 +564,12 @@ impl Config {
         field!("remote_images", config.remote_images);
         field!("mermaid_mode", config.mermaid_mode);
         field!("official_mermaid", config.official_mermaid);
+        field!("export_dialect", config.export_dialect);
+        field!(
+            "gfm_extension_export_strategy",
+            config.gfm_extension_export_strategy
+        );
+        field!("ordered_list_numbering", config.ordered_list_numbering);
         field!(
             "mermaid_auto_ascii_threshold",
             config.mermaid_auto_ascii_threshold

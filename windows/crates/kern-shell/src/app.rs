@@ -131,6 +131,8 @@ use crate::commands::{self, Action, CommandContext};
 use crate::config::{
     recent_key, Config, ConfigWarning, LoadedConfig, CONFIG_VERSION, MAX_RECENT_FILES,
 };
+mod export;
+pub use export::{ExportStyle, MarkdownExport};
 mod files;
 mod links;
 use crate::encoding::{
@@ -267,6 +269,8 @@ pub enum Event {
     OpenDiscarding(PathBuf),
     /// Ask the host for a path to save to (Ctrl+Shift+S, or Save with no path).
     SaveAsRequested,
+    /// Ask the host to export a separate Markdown copy.
+    ExportRequested,
     /// The save-as dialog returned: a path, or `None` when cancelled.
     SaveAsPath(Option<PathBuf>),
     /// Start a new untitled document (Ctrl+N), asking first when the current
@@ -361,6 +365,7 @@ impl Event {
             Event::Open(_) => "open",
             Event::OpenDiscarding(_) => "open_discarding",
             Event::SaveAsRequested => "save_as_requested",
+            Event::ExportRequested => "export_requested",
             Event::SaveAsPath(_) => "save_as_path",
             Event::New => "new",
             Event::NewConfirmed(_) => "new_confirmed",
@@ -672,6 +677,8 @@ pub enum Effect {
     OpenDialog,
     /// Show the save-as dialog; the host returns [`Event::SaveAsPath`].
     SaveAsDialog,
+    /// Pick a new destination for an immutable, converted snapshot.
+    ExportDialog,
     /// Set the window title.
     SetTitle(String),
     /// Show a message to the user.
@@ -2166,6 +2173,7 @@ impl<M: TextMetrics + Clone> App<M> {
             Event::Open(path) => self.open_or_confirm(path, &mut effects),
             Event::OpenDiscarding(path) => self.load_path(&path, &mut effects),
             Event::SaveAsRequested => effects.push(Effect::SaveAsDialog),
+            Event::ExportRequested => effects.push(Effect::ExportDialog),
             Event::SaveAsPath(path) => match path {
                 Some(path) => match &mut self.pending_save {
                     // A write is in flight: queue the path. The document never
@@ -4191,6 +4199,7 @@ impl<M: TextMetrics + Clone> App<M> {
             Action::OpenFile => self.run_shell_action(ShellAction::Open, effects),
             Action::Save => self.run_shell_action(ShellAction::Save, effects),
             Action::SaveAs => self.run_shell_action(ShellAction::SaveAs, effects),
+            Action::ExportMarkdown => effects.push(Effect::ExportDialog),
             Action::Find => self.run_shell_action(ShellAction::Find, effects),
             Action::Replace => self.show_replace(effects),
             Action::QuickOpen => self.run_shell_action(ShellAction::QuickOpen, effects),

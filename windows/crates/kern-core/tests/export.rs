@@ -1,0 +1,196 @@
+//! Compatibility examples follow NativeMarkdownCodecOptionsTests and
+//! NativeMarkdownCodecCalloutTests in the macOS suite.
+use kern_core::{export_markdown, DocumentOptions, ExportOptions, ExportStyle::*, TextBuffer};
+
+fn render(text: &str, style: kern_core::ExportStyle) -> String {
+    let buffer = TextBuffer::from_text(text);
+    let result = export_markdown(
+        &buffer,
+        ExportOptions {
+            style,
+            ..Default::default()
+        },
+    );
+    assert!(buffer.eq_str(text), "export edited the source buffer");
+    result
+}
+
+#[test]
+fn mac_task_and_heading_examples() {
+    let text = "1. [ ] one\n2. [x] two\n\n## [x] Heading\n";
+    assert_eq!(render(text, Gfm), text);
+    assert_eq!(
+        render(text, Portable),
+        "1. ☐ one\n2. ☑ two\n\n## ☑ Heading\n"
+    );
+    assert_eq!(
+        render(text, Lint),
+        "- [ ] 1. one\n- [x] 2. two\n\n- [x] Heading\n"
+    );
+    assert_eq!(render("## [X] 한글 ###\n", Lint), "- [x] 한글\n");
+}
+
+#[test]
+fn tasks_honor_disabled_extensions() {
+    let text = "1. [X] one\n\n## [ ] Heading\n";
+    let options = ExportOptions {
+        style: Lint,
+        document: DocumentOptions {
+            ordered_tasks: false,
+            heading_checkboxes: false,
+        },
+        ..Default::default()
+    };
+    assert_eq!(export_markdown(&TextBuffer::from_text(text), options), text);
+}
+
+#[test]
+fn ordered_runs_restart_after_a_numbered_task_and_a_blank_line() {
+    let text = "1. one\n5. five\n8. [ ] task\n7. seven\n7. eight\n\n5. five";
+    assert_eq!(
+        render(text, Gfm),
+        "1. one\n2. five\n8. [ ] task\n7. seven\n8. eight\n\n5. five"
+    );
+    assert_eq!(
+        export_markdown(
+            &TextBuffer::from_text(text),
+            ExportOptions {
+                preserve_numbers: true,
+                ..Default::default()
+            }
+        ),
+        text
+    );
+    assert_eq!(
+        render("> 4. one\n> 9. two\n3. outside\n", Gfm),
+        "> 4. one\n> 5. two\n3. outside\n"
+    );
+}
+
+#[test]
+fn unnumbered_items_and_standalone_checkboxes_follow_the_dialect() {
+    let text = "+   one\n* two\n* [X] checked\n\n[ ] standalone\n[] next\n";
+    assert_eq!(
+        render(text, Gfm),
+        "- one\n- two\n- [x] checked\n\n- [ ] standalone\n- [ ] next\n"
+    );
+    assert_eq!(
+        render(text, Kern),
+        "+   one\n* two\n* [x] checked\n\n[ ] standalone\n[ ] next\n"
+    );
+}
+
+#[test]
+fn list_continuations_and_nested_lists_keep_their_depth_when_width_changes() {
+    let text = "9. start\n2. later\n   wrapped\n   1. inner\n   1. more\n4. end\n";
+    assert_eq!(
+        render(text, Gfm),
+        "9. start\n10. later\n    wrapped\n    1. inner\n    2. more\n11. end\n"
+    );
+    assert_eq!(
+        render("*   top\n    + inner\n    + next\n* end", Gfm),
+        "- top\n  - inner\n  - next\n- end"
+    );
+}
+
+#[test]
+fn callout_aliases_fold_suffix_and_quoted_body() {
+    let text = "> [!danger]+ Stop\n> Body `203.0.113.0/29`.\n";
+    for style in [Portable, Lint] {
+        assert_eq!(render(text, style), "> Stop\n> Body `203.0.113.0/29`.\n");
+    }
+    for style in [Kern, Gfm] {
+        assert_eq!(
+            render(text, style),
+            "> [!CAUTION]+ Stop\n> Body `203.0.113.0/29`.\n"
+        );
+    }
+}
+
+#[test]
+fn protected_syntax_and_unrelated_bytes_survive_export() {
+    let text="\n[x] reference\n\n[x]: https://example.org\n\n\\[x] escaped\n\n    * [x] code\n\n<div>\n1. [ ] html\n</div>\n\n```md\n## [ ] Heading\n* [X] item\n```\n\n| Task |\n| --- |\n| [x] done |\n\n";
+    for style in [Gfm, Portable, Lint, Kern] {
+        assert_eq!(render(text, style), text);
+    }
+    let line = "* appears on a literal code line\n".repeat(2500);
+    let text = format!("~~~md\n{line}```\n~~~\n");
+    let output = render(&text, Gfm);
+    assert!(output.starts_with("````md\n"));
+    assert!(output.contains(&line));
+    assert!(output.ends_with("\n```\n````\n"));
+    assert_eq!(render(&text, Kern), text);
+}
+
+#[test]
+fn fences_and_breaks_are_converted_only_when_unambiguous() {
+    assert_eq!(
+        render("  * * *  \n\n___\n\n~~~rs\nlet x = 1;\n~~~\n", Gfm),
+        "---\n\n___\n\n```rs\nlet x = 1;\n```\n"
+    );
+    for text in [
+        "~~~lang`x\nsample\n~~~\n",
+        "~~~\n* text\nend~~~",
+        "~~~\n~~~ is literal\n",
+    ] {
+        assert_eq!(render(text, Gfm), text);
+    }
+}
+
+#[test]
+fn empty_and_unicode_documents_round_trip() {
+    for text in ["", "\n \n\t\n", "재미있는 글\n\n表\n==\n", "☑\n\n💬\n\n"] {
+        assert_eq!(render(text, Gfm), text);
+    }
+}
+
+#[test]
+fn generated_nested_prefixes_keep_every_content_line_and_unicode_scalar() {
+    use kern_core::rng::SplitMix64;
+    let mut rng = SplitMix64::new(0x5845_504f_5254);
+    let prefixes = [
+        "*  ", "  + ", "+  ", "\t", "- ", "9. ", "1. ", "  7) ", "999. ", "   ", "> ", ">   ",
+        " >", "## ", "", "~~", "    ", " -   ", "\t> ",
+    ];
+    let parts = [
+        "",
+        "[x] ",
+        "[X] ",
+        "[] ",
+        "[ ] ",
+        "[!note] ",
+        "[!TIP]+ ",
+        "\\[x] ",
+        "`[x]` ",
+        "* [x] ",
+        "[x](file) ",
+        "```",
+        "\t",
+        "~~~",
+        "## ",
+    ];
+    for _ in 0..128 {
+        let mut source = String::new();
+        for i in 0..32 {
+            if rng.below(4) == 0 {
+                source.push('\n');
+            }
+            for _ in 0..rng.below(4) {
+                source.push_str(prefixes[rng.below(prefixes.len())]);
+            }
+            source.push_str(parts[rng.below(parts.len())]);
+            source.push_str(&format!("한글{i} Ω💬\n"));
+        }
+        for style in [Kern, Gfm, Portable, Lint] {
+            let output = render(&source, style);
+            assert_eq!(output.lines().count(), source.lines().count());
+            for (before, after) in source.lines().zip(output.lines()) {
+                assert_eq!(
+                    before.split_once('한').map(|(_, s)| s),
+                    after.split_once('한').map(|(_, s)| s),
+                    "{before:?} {after:?}"
+                );
+            }
+        }
+    }
+}

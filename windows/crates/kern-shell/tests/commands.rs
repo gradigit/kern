@@ -57,6 +57,7 @@ fn action_of(id: &str) -> Option<Action> {
         "file.open" => Action::OpenFile,
         "file.save" => Action::Save,
         "file.save-as" => Action::SaveAs,
+        "file.export-markdown" => Action::ExportMarkdown,
         "edit.find" => Action::Find,
         "edit.replace" => Action::Replace,
         "app.quick-open" => Action::QuickOpen,
@@ -303,6 +304,7 @@ fn the_palette_lists_the_commands_available_in_the_current_context() {
         // even though the document is clean.
         "Save",
         "Save as",
+        "Export Markdown",
         "Find",
         "Replace",
         "Quick open",
@@ -359,6 +361,7 @@ fn query_for(action: Action) -> &'static str {
         // Save ranks before Save as (same match start, shorter label).
         Action::Save => "save",
         Action::SaveAs => "save as",
+        Action::ExportMarkdown => "export markdown",
         Action::Find => "find",
         Action::Replace => "replace",
         Action::QuickOpen => "quick open",
@@ -432,6 +435,9 @@ fn every_action_dispatches_to_its_entry_point() {
                 "{effects:?}"
             ),
             Action::SaveAs => assert!(effects.contains(&Effect::SaveAsDialog), "{effects:?}"),
+            Action::ExportMarkdown => {
+                assert!(effects.contains(&Effect::ExportDialog), "{effects:?}")
+            }
             Action::Find => {
                 assert!(app.find().is_some(), "the find strip opened");
                 assert!(
@@ -973,6 +979,9 @@ fn seeded_randomized_palette_events_keep_invariants() {
                         )),
                         "{context}"
                     ),
+                    Action::ExportMarkdown => {
+                        assert!(effects.contains(&Effect::ExportDialog), "{context}")
+                    }
                     Action::SaveAs => {
                         assert!(effects.contains(&Effect::SaveAsDialog), "{context}")
                     }

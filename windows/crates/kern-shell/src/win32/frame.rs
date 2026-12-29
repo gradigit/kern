@@ -251,6 +251,14 @@ unsafe fn documents(window: HWND) -> Vec<HWND> {
     with_frame(window, |f| f.group.items.clone()).unwrap_or_default()
 }
 
+pub(super) unsafe fn open_paths() -> Vec<PathBuf> {
+    windows()
+        .into_iter()
+        .flat_map(|w| documents(w))
+        .filter_map(|page| with_host(page, |h| h.app.path().map(Path::to_path_buf)).flatten())
+        .collect()
+}
+
 fn normalized(path: &Path) -> PathBuf {
     if path.is_absolute() {
         return path.to_owned();

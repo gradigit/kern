@@ -1142,6 +1142,12 @@ fn definition_line_range(buffer: &TextBuffer, span: &Range<usize>) -> Range<usiz
     span.start..buffer.char_to_byte(end)
 }
 
+/// First byte after any enclosing quote or list prefix. Exports need
+/// this on closing fence lines, whose indent can differ from the opener.
+pub(crate) fn content_start(line: &str, containers: &[Container]) -> usize {
+    container_prefix_claims(line, 0, containers, 0, &mut Vec::new())
+}
+
 /// Marker spans in one physical line, in byte offsets relative to that line.
 /// Editing uses the same prefix rules as decoration, even while the caret
 /// reveals the syntax as ordinary text.

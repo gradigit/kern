@@ -13,6 +13,7 @@ pub mod cache;
 pub mod decoration;
 pub mod definitions;
 pub mod display;
+pub mod export;
 pub mod inline;
 pub mod math;
 pub mod mermaid;
@@ -31,6 +32,7 @@ pub use decoration::{
 };
 pub use definitions::{normalize_label, Definition, DefinitionMap};
 pub use display::{Affinity, DisplayEntry, DisplayKind, DisplayLine, DisplayMap, LineBreak};
+pub use export::{export_markdown, ExportOptions, ExportStyle};
 pub use inline::{
     parse_inline_tree, parse_inline_tree_in_block, parse_inline_tree_in_block_with,
     parse_inline_tree_with, parse_inlines, parse_inlines_in_block, parse_inlines_in_block_with,

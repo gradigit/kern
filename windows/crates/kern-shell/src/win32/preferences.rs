@@ -29,6 +29,7 @@ const PAGES: &[(&str, std::ops::RangeInclusive<i32>)] = &[
     ("Appearance", 2300..=2313),
     ("Editing", 2400..=2410),
     ("Attachments", 2500..=2510),
+    ("Markdown export", 2600..=2607),
 ];
 
 // TBM_GETPOS is the WM_USER alias omitted by windows-sys.
@@ -59,6 +60,9 @@ const PUPPETEER: i32 = 2507;
 const NPX: i32 = 2508;
 const CLEAR: i32 = 2509;
 const STATUS: i32 = 2510;
+const DIALECT: i32 = 2601;
+const EXTENSIONS: i32 = 2603;
+const NUMBERING: i32 = 2605;
 const CACHE_CLEARED: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 39;
 
 pub(super) unsafe fn translate(message: &MSG) -> bool {
@@ -189,6 +193,17 @@ unsafe fn initialize(dialog: HWND) {
         options(dialog, THEME, &[theme.label()]);
     }
     font_list(dialog);
+    options(
+        dialog,
+        DIALECT,
+        &["GitHub Flavored Markdown", "Kern Markdown"],
+    );
+    options(dialog, EXTENSIONS, &["Preserve", "Portable", "Lint"]);
+    options(
+        dialog,
+        NUMBERING,
+        &["Sequential (GFM)", "Keep typed numbers"],
+    );
     for n in crate::MIN_FONT_SIZE as usize..=crate::MAX_FONT_SIZE as usize {
         options(dialog, SIZE, &[&format!("{n} px")]);
     }
@@ -254,6 +269,9 @@ unsafe fn refresh(dialog: HWND) {
         ),
         (TABS, c.tab_width - crate::MIN_TAB_WIDTH),
         (MERMAID, c.mermaid_mode as usize),
+        (DIALECT, c.export_dialect as usize),
+        (EXTENSIONS, c.gfm_extension_export_strategy as usize),
+        (NUMBERING, c.ordered_list_numbering as usize),
         (TASKS, usize::from(c.task_rendering == TaskRendering::Kern)),
         (
             HIT,
@@ -269,6 +287,12 @@ unsafe fn refresh(dialog: HWND) {
         if links::field(dialog, id) != *value {
             SetDlgItemTextW(dialog, id, wide(value).as_ptr());
         }
+    }
+    for id in [2602, EXTENSIONS, 2607] {
+        EnableWindow(
+            GetDlgItem(dialog, id),
+            (c.export_dialect == crate::ExportDialect::Gfm) as i32,
+        );
     }
     select_label(dialog, FACE, &c.font_family);
     select_label(dialog, SIZE, &format!("{} px", c.font_size));
@@ -413,6 +437,27 @@ unsafe fn changed(dialog: HWND, id: i32) {
             }
             return;
         }
+        DIALECT => {
+            config.export_dialect = if row() == 1 {
+                crate::ExportDialect::Kern
+            } else {
+                crate::ExportDialect::Gfm
+            }
+        }
+        EXTENSIONS => {
+            config.gfm_extension_export_strategy = match row() {
+                1 => crate::ExtensionExport::Portable,
+                2 => crate::ExtensionExport::Lint,
+                _ => crate::ExtensionExport::Preserve,
+            }
+        }
+        NUMBERING => {
+            config.ordered_list_numbering = if row() == 1 {
+                crate::OrderedNumbering::PreserveTyped
+            } else {
+                crate::OrderedNumbering::GfmDefault
+            }
+        }
         MERMAID => {
             config.mermaid_mode = match row() {
                 1 => crate::MermaidMode::Ascii,
@@ -488,7 +533,8 @@ unsafe extern "system" fn dialog_proc(dialog: HWND, msg: u32, wp: WPARAM, lp: LP
                         InvalidateRect(dialog, ptr::null(), 1);
                     }
                 }
-                THEME | FACE | SIZE | COLUMN | VIEW | TABS | TASKS | HIT | MERMAID
+                THEME | FACE | SIZE | COLUMN | VIEW | TABS | TASKS | HIT | MERMAID | DIALECT
+                | EXTENSIONS | NUMBERING
                     if code == CBN_SELCHANGE =>
                 {
                     changed(dialog, id)

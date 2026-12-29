@@ -88,6 +88,7 @@ use crate::PlatformMetrics;
 
 mod appearance;
 mod context;
+mod export;
 mod find;
 mod frame;
 mod links;
@@ -168,6 +169,7 @@ pub fn run() {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         frame::run(paths);
+        export::collect(ptr::null_mut(), true);
     }
 }
 
@@ -191,6 +193,17 @@ unsafe fn install_menu(hwnd: HWND) {
         }
         for item in *items {
             if AppendMenuW(popup, MF_STRING, item.id, wide(&item.label()).as_ptr()) == 0 {
+                DestroyMenu(bar);
+                return;
+            }
+            if item.id == 104
+                && AppendMenuW(
+                    popup,
+                    MF_STRING,
+                    crate::menu::EXPORT,
+                    wide("Export &Markdown...").as_ptr(),
+                ) == 0
+            {
                 DestroyMenu(bar);
                 return;
             }
@@ -235,6 +248,10 @@ unsafe extern "system" fn wndproc(
 ) -> LRESULT {
     const CHECK_FILE_TIMER: usize = 0x4649;
     match message {
+        export::READY => {
+            export::collect(hwnd, false);
+            0
+        }
         IMAGES_READY => {
             dispatch(hwnd, Event::ImagesReady);
             0
@@ -244,6 +261,7 @@ unsafe extern "system" fn wndproc(
             0
         }
         WM_TIMER if wparam == CHECK_FILE_TIMER => {
+            export::collect(hwnd, false);
             // The window owns its timer. No timer callback holds the host
             // across a modal call and DestroyWindow retires the timer.
             if !frame::closing(hwnd)
@@ -269,6 +287,10 @@ unsafe extern "system" fn wndproc(
         WM_INITMENUPOPUP if lparam >> 16 == 0 => {
             context::refresh(hwnd, wparam as _);
             appearance::state(hwnd, wparam as _);
+            0
+        }
+        WM_COMMAND if lparam == 0 && wparam == crate::menu::EXPORT => {
+            dispatch(hwnd, Event::ExportRequested);
             0
         }
         WM_COMMAND if lparam == 0 && wparam == crate::menu::EXIT => {
@@ -1305,11 +1327,19 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
             Effect::OpenPath(path) => {
                 frame::open_path(hwnd, Some(path));
             }
+            Effect::ExportDialog => export::start(hwnd),
             Effect::SaveAsDialog => {
                 let current =
                     with_host(hwnd, |host| host.app.path().map(Path::to_path_buf)).flatten();
-                match save_file_dialog(hwnd, current.as_deref()) {
-                    Ok(path) => dispatch(hwnd, Event::SaveAsPath(path)),
+                match write_dialog(hwnd, current.as_deref(), "Save As", file_filter(), 1) {
+                    Ok(Some((path, _))) if export::busy(&path) => {
+                        warning_box(
+                            hwnd,
+                            "Kern is exporting a copy to this file. Choose another name.",
+                        );
+                        dispatch(hwnd, Event::SaveAsPath(None));
+                    }
+                    Ok(path) => dispatch(hwnd, Event::SaveAsPath(path.map(|(path, _)| path))),
                     Err(message) => {
                         message_box(hwnd, &message);
                         dispatch(hwnd, Event::SaveAsPath(None));
@@ -1592,11 +1622,16 @@ unsafe fn pick_for(
 /// # Safety
 ///
 /// `hwnd` must be a live window or null.
-unsafe fn save_file_dialog(hwnd: HWND, current: Option<&Path>) -> Result<Option<PathBuf>, String> {
+unsafe fn write_dialog(
+    hwnd: HWND,
+    current: Option<&Path>,
+    title: &str,
+    filter: Vec<u16>,
+    choice: u32,
+) -> Result<Option<(PathBuf, u32)>, String> {
     let mut buffer = [0u16; DIALOG_BUFFER];
     fill_buffer(&mut buffer, current);
-    let filter = file_filter();
-    let title = wide("Save As");
+    let title = wide(title);
     let extension = wide("md");
     let mut dialog = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
@@ -1605,14 +1640,15 @@ unsafe fn save_file_dialog(hwnd: HWND, current: Option<&Path>) -> Result<Option<
         lpstrFile: buffer.as_mut_ptr(),
         nMaxFile: buffer.len() as u32,
         lpstrTitle: title.as_ptr(),
+        nFilterIndex: choice,
         lpstrDefExt: extension.as_ptr(),
         Flags: OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
         ..OPENFILENAMEW::default()
     };
     if GetSaveFileNameW(&mut dialog) != 0 {
-        Ok(path_from_buffer(&buffer))
+        Ok(path_from_buffer(&buffer).map(|path| (path, dialog.nFilterIndex)))
     } else {
-        dialog_result()
+        dialog_result().map(|_| None)
     }
 }
 

@@ -114,4 +114,13 @@ BEGIN
     AUTOCHECKBOX    "Allow &npx to download Mermaid CLI if no command is set", 2508, 118, 127, 267, 15
     PUSHBUTTON      "Clear ca&che", 2509, 118, 151, 78, 18
     LTEXT           "Official External uses the native preview until the CLI returns an image.", 2510, 204, 148, 181, 29
+
+    LTEXT           "E&xport format", 2600, 118, 14, 81, 11
+    COMBOBOX        2601, 204, 11, 181, 90, 0x00210003
+    LTEXT           "Kern &extensions", 2602, 118, 38, 81, 11
+    COMBOBOX        2603, 204, 35, 181, 90, 0x00210003
+    LTEXT           "&Numbered lists", 2604, 118, 62, 81, 11
+    COMBOBOX        2605, 204, 59, 181, 90, 0x00210003
+    LTEXT           "File > Export Markdown creates a separate copy. Save and autosave keep your original Markdown.", 2606, 118, 90, 267, 27
+    LTEXT           "Preserve keeps Kern syntax. Portable uses checkbox symbols in headings and numbered lists. Lint converts them to bullet tasks. Both Portable and Lint remove callout markers and keep the quoted text.", 2607, 118, 122, 267, 52
 END

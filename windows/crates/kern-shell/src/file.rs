@@ -142,7 +142,7 @@ pub(crate) fn prepare_write(path: &Path, contents: &[u8]) -> io::Result<Prepared
 ///
 /// The file itself is resolved when it exists; for a new file (Save As) the
 /// parent directory is resolved and the name kept.
-fn resolve(path: &Path) -> PathBuf {
+pub(crate) fn resolve(path: &Path) -> PathBuf {
     if let Ok(resolved) = std::fs::canonicalize(path) {
         return resolved;
     }

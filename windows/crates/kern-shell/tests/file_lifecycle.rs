@@ -544,3 +544,109 @@ fn declining_a_conflicting_save_abandons_close_and_allows_save_as() {
     assert!(!app.save_conflicts_with(&copy).unwrap());
     assert_eq!(std::fs::read(path).unwrap(), b"other");
 }
+
+#[test]
+fn export_snapshot_is_independent_of_ongoing_typing_and_save() {
+    let original = "Start\n\n*   one\n\n9. two\n9. three\n\n## [X] Next\n";
+    let (mut app, path) = opened("source.md", original);
+    let mut settings = app.config().clone();
+    settings.gfm_extension_export_strategy = kern_shell::ExtensionExport::Lint;
+    app.handle(Event::SettingsChanged(settings));
+    type_text(&mut app, "!\n\n");
+    let caret = app.state().caret();
+    assert!(app.is_dirty());
+    assert_eq!(
+        app.handle(Event::ExportRequested),
+        vec![Effect::ExportDialog]
+    );
+    let export = app.markdown_export();
+    assert_eq!(
+        export.suggested_path(),
+        path.with_file_name("source - Export.md")
+    );
+    assert_eq!(app.state().caret(), caret);
+    let dest = scratch("separate copy.md");
+    let worker = std::thread::spawn(move || {
+        export.write(&dest, &[]).unwrap();
+        std::fs::read_to_string(dest).unwrap()
+    });
+    type_text(&mut app, "abc");
+    assert_eq!(
+        worker.join().unwrap(),
+        "!\n\nStart\n\n- one\n\n9. two\n10. three\n\n- [x] Next\n"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    assert_eq!(app.path(), Some(path.as_path()));
+    assert!(app.is_dirty());
+    assert!(app.state().can_undo());
+    let expected = format!("!\n\nabc{original}");
+    assert_eq!(app.text(), expected);
+    assert_eq!(
+        app.handle(Event::Save),
+        vec![Effect::Save {
+            path,
+            contents: expected.into_bytes()
+        }]
+    );
+}
+
+#[test]
+fn export_protects_the_original_and_other_open_documents() {
+    let (app, path) = opened("protected.md", "## [x] Original");
+    let (other, second) = opened("other-open.md", "other");
+    let mut request = app.markdown_export();
+    request.set_style(kern_shell::ExportStyle::Portable);
+    assert_ne!(app.config().export_options().style, request.style());
+    for target in [
+        path.clone(),
+        path.parent().unwrap().join(".").join("protected.md"),
+        second.clone(),
+    ] {
+        assert!(request
+            .write(&target, std::slice::from_ref(&second))
+            .is_err());
+    }
+    #[cfg(unix)]
+    {
+        let alias = scratch("aliased.md");
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+        assert!(request.write(&alias, &[]).is_err());
+    }
+    assert_eq!(std::fs::read_to_string(path).unwrap(), app.text());
+    assert_eq!(std::fs::read_to_string(second).unwrap(), other.text());
+}
+
+#[test]
+fn every_export_view_retains_utf16_crlf_and_reloads_its_defaults() {
+    let path = scratch("wide-export.md");
+    let bytes = |s: &str| {
+        [0xfeff]
+            .into_iter()
+            .chain(s.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    std::fs::write(&path, bytes("## [x] Café\r\n\r\n9. a\r\n5. b\r\n")).unwrap();
+    let mut app = App::open(MockMetrics::monospace(), &path, 320., 120.).unwrap();
+    let config = Config {
+        gfm_extension_export_strategy: kern_shell::ExtensionExport::Portable,
+        ordered_list_numbering: kern_shell::OrderedNumbering::PreserveTyped,
+        ..Default::default()
+    };
+    let settings = scratch("export.json");
+    config.save(&settings).unwrap();
+    let restored = Config::load(&settings);
+    assert_eq!(restored.config, config);
+    for (source, reveal) in [(false, false), (false, true), (true, false)] {
+        app.handle(Event::SettingsChanged(Config {
+            source_mode: source,
+            reveal_syntax: reveal,
+            ..restored.config.clone()
+        }));
+        assert_eq!(
+            app.markdown_export().bytes(),
+            bytes("## ☑ Café\r\n\r\n9. a\r\n5. b\r\n")
+        );
+        assert!(!app.is_dirty());
+    }
+}

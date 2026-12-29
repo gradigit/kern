@@ -352,7 +352,7 @@ impl BlockIndex {
         self.source_mode
     }
 
-    fn from_buffer(
+    pub(crate) fn from_buffer(
         buffer: TextBuffer,
         source_mode: bool,
         revision: u64,

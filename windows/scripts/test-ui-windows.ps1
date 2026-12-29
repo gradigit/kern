@@ -1,7 +1,7 @@
 # GUI regression gate. Targets only the window this script creates.
 # No foreground keystrokes, user settings, or system clipboard are needed.
 [CmdletBinding()]
-param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct, [switch]$CheckRich, [switch]$CheckDiagrams, [switch]$CheckImages, [switch]$CheckFiles, [switch]$CheckLarge, [switch]$CheckPreferences, [switch]$CheckLinks, [switch]$CheckTabs, [switch]$CheckSidebar)
+param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct, [switch]$CheckRich, [switch]$CheckDiagrams, [switch]$CheckImages, [switch]$CheckFiles, [switch]$CheckExport, [switch]$CheckLarge, [switch]$CheckPreferences, [switch]$CheckLinks, [switch]$CheckTabs, [switch]$CheckSidebar)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (!$Executable) { $Executable = Join-Path $root 'target\release\kern-shell.exe' }
@@ -54,13 +54,30 @@ public static class KernUi {
         }
         return false;
     }
+    // The modern Save dialog may omit cmb13/edt1 while its folder
+    // view is active. The filename edit lives in the first visible combo.
+    static IntPtr ModernFileName(IntPtr dialog) {
+        var view=FindWindowExW(dialog,IntPtr.Zero,"DUIViewWndClassName",null);
+        if(view==IntPtr.Zero) return IntPtr.Zero;
+        var pane=FindWindowExW(view,IntPtr.Zero,"DirectUIHWND",null);
+        if(pane==IntPtr.Zero) return IntPtr.Zero;
+        var sink=IntPtr.Zero;
+        while((sink=FindWindowExW(pane,sink,"FloatNotifySink",null))!=IntPtr.Zero) {
+            var combo=FindWindowExW(sink,IntPtr.Zero,"ComboBox",null);
+            if(combo==IntPtr.Zero) continue;
+            var edit=FindWindowExW(combo,IntPtr.Zero,"Edit",null);
+            if(edit!=IntPtr.Zero && IsWindowVisible(edit)) return edit;
+        }
+        return IntPtr.Zero;
+    }
     public static bool PickFile(IntPtr dialog,string path) {
         IntPtr field=GetDlgItem(dialog,1148);
         if(field!=IntPtr.Zero) {
             var combo=FindWindowExW(field,IntPtr.Zero,"ComboBox",null);
             if(combo!=IntPtr.Zero) field=FindWindowExW(combo,IntPtr.Zero,"Edit",null);
         } else field=GetDlgItem(dialog,1152);
-        if(field==IntPtr.Zero || !IsWindowVisible(field)) return false;
+        if(field==IntPtr.Zero || !IsWindowVisible(field)) field=ModernFileName(dialog);
+        if(field==IntPtr.Zero) return false;
         IntPtr ignored;
         if(SetText(field,12,IntPtr.Zero,path,2,5000,out ignored)==IntPtr.Zero || Read(field)!=path)
             throw new Exception("File picker rejected the local path");
@@ -276,6 +293,43 @@ function Test-EditorPreferences([IntPtr]$dialog) {
     [KernUi]::Send([KernUi]::GetDlgItem($dialog,2409),0xf5,0)
     [KernUi]::Choose($dialog,2201,0)
 }
+function Test-MarkdownExport {
+    $settings=Open-Settings
+    [KernUi]::Choose($settings,2201,3)
+    [KernUi]::Choose($settings,2601,1)
+    [KernUi]::Choose($settings,2605,1)
+    $prefs=Read-TestPreferences
+    if ($prefs.export_dialect -ne 'kern' -or $prefs.ordered_list_numbering -ne 'preserveTyped') {
+        throw 'Export dialect and numbering did not persist'
+    }
+    [KernUi]::Choose($settings,2601,0)
+    [KernUi]::Choose($settings,2605,0)
+    [KernUi]::Choose($settings,2603,2)
+    Save-Frame 'settings-export' $settings
+    [KernUi]::Send($settings,0x111,1)
+    $copy=Join-Path $artifacts 'Exported Markdown.md'
+    $hash = (Get-FileHash -LiteralPath $path).Hash
+    if (![KernUi]::PostMessageW($window,0x111,[IntPtr]113,[IntPtr]::Zero)) { throw 'Export command failed' }
+    for ($i=0; $i -lt 130; ++$i) {
+        $picker=[KernUi]::GetLastActivePopup($window)
+        if ($picker -ne $window -and [KernUi]::IsWindowVisible($picker) -and [KernUi]::PickFile($picker,$copy)) { break }
+        Start-Sleep -Milliseconds 70
+    }
+    if ($i -eq 130) { throw 'Export picker missing' }
+    for ($i=0; $i -lt 100 -and ![IO.File]::Exists($copy); ++$i) {Start-Sleep -Milliseconds 60}
+    if (![IO.File]::Exists($copy)) {throw 'Export did not write the copy'}
+    $exported=[IO.File]::ReadAllText($copy)
+    if ($exported -cne $sample.Replace('## [ ] Checklist','- [ ] Checklist')) { throw "Export changed unrelated text in $copy" }
+    $app.Refresh()
+    if ((Get-FileHash -LiteralPath $path).Hash -ne $hash -or $app.MainWindowTitle -ne 'sample.md - Kern') {
+        throw 'Export modified the active document'
+    }
+    $settings=Open-Settings
+    [KernUi]::Choose($settings,2201,3)
+    [KernUi]::Choose($settings,2603,0)
+    [KernUi]::Send($settings,0x111,1)
+}
+
 function Test-Theme {
     if (![KernUi]::CurrentTheme($window,800)) { throw 'System appearance was not selected' }
     Invoke-MenuItem 802
@@ -458,6 +512,7 @@ try {
     $window = $app.MainWindowHandle
     if ([KernUi]::GetMenuItemCount([KernUi]::GetMenu($window)) -ne 6) { throw 'Missing native menus' }
     if ($CheckPreferences) { Test-Theme }
+    if ($CheckExport -or $CheckFiles) { Test-MarkdownExport }
     # The pixel tests look for the blue of the original Windows light theme.
     Invoke-MenuItem 830
     Save-Frame 'document'

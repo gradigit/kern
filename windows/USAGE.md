@@ -86,6 +86,29 @@ Quick Open remembers full paths in `%APPDATA%\Kern\config.json`, including
 files opened from a terminal with a relative path. Choose **Clear recent
 files** from the command palette to forget them.
 
+## Exporting a Markdown copy
+
+Choose **File → Export Markdown** or search for **Export Markdown** in
+the command palette. The suggested name adds ` - Export.md` to the
+document's base name. Pick the format in the file dialog. Export uses a
+snapshot, so you can keep typing. It leaves the original file, undo
+history and unsaved edits alone.
+
+Set defaults in **Settings → Markdown export**. The GFM options use
+`-` for bullets and turn standalone checkboxes into task items.
+
+| Format | Effect on Kern extensions |
+|---|---|
+| GFM with Kern extensions | Keeps checkboxes in headings and numbered lists, plus callout markers |
+| Portable GFM | Replaces heading and numbered checkboxes with ☑ or ☐ and keeps the callout text in a quote |
+| Lint GFM | Converts heading and numbered tasks to bullet tasks and keeps the callout text in a quote |
+| Kern Markdown | Keeps bullet styles, marker spacing, standalone tasks and callouts |
+
+Sequential numbering starts at the first number of each ordinary list.
+A numbered task keeps its explicit number and ends that sequence.
+Select **Keep typed numbers** to preserve irregular numbering.
+Save, Save As and autosave always keep the original Markdown markers.
+
 ## Editing and navigation
 
 | Shortcut | Action |
