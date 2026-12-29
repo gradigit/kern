@@ -1,7 +1,7 @@
 # GUI regression gate. Targets only the window this script creates.
 # No foreground keystrokes, user settings, or system clipboard are needed.
 [CmdletBinding()]
-param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct, [switch]$CheckRich, [switch]$CheckDiagrams, [switch]$CheckImages, [switch]$CheckFiles, [switch]$CheckExport, [switch]$CheckLarge, [switch]$CheckPreferences, [switch]$CheckLinks, [switch]$CheckTabs, [switch]$CheckSidebar)
+param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct, [switch]$CheckRich, [switch]$CheckDiagrams, [switch]$CheckMath, [switch]$CheckImages, [switch]$CheckFiles, [switch]$CheckExport, [switch]$CheckLarge, [switch]$CheckPreferences, [switch]$CheckLinks, [switch]$CheckTabs, [switch]$CheckSidebar)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (!$Executable) { $Executable = Join-Path $root 'target\release\kern-shell.exe' }
@@ -1241,7 +1241,7 @@ function Test-DiagramModes {
         (Get-FileHash (Join-Path $artifacts 'diagrams-ascii.png')).Hash) { throw 'Mermaid renderer never changed' }
 }
 
-if ($IncludeFixtures -or $CheckImages -or $CheckLarge -or $CheckRich -or $CheckDiagrams) {
+if ($IncludeFixtures -or $CheckImages -or $CheckLarge -or $CheckRich -or $CheckDiagrams -or $CheckMath) {
     $fixtures = Join-Path (Split-Path -Parent $root) 'test-fixtures'
     Copy-Item -LiteralPath (Join-Path $fixtures 'benchmark-test-image.png') -Destination $artifacts
     $cases = @(
@@ -1251,6 +1251,28 @@ if ($IncludeFixtures -or $CheckImages -or $CheckLarge -or $CheckRich -or $CheckD
     )
     if (!$IncludeFixtures) { $cases = @() }
     if ($CheckImages) { New-RasterFixture; Test-WebImages; $cases = @('raster.md') + $cases }
+    if ($CheckRich -or $CheckMath) {
+        $equations = @'
+# Equations
+
+Inline $E = mc^2$ and $\sqrt{x} + \frac{a}{b}$ with text.
+
+$$
+\begin{aligned} a &= b + c \\ x &= y^2 + \alpha \\ z &= \sqrt{1 + \beta} \end{aligned}
+$$
+
+| Term | Formula |
+| --- | --- |
+| Power | $a_{n} = 2^{n+1}$ |
+| Sum | $\sum_{i=1}^{n} x_i$ |
+
+## Long expression
+
+'@
+        $equations += "`n" + '$' + ('x+1=' * 11000) + '\Omega$' + "`n`nEnd of equations."
+        [IO.File]::WriteAllText((Join-Path $artifacts 'math.md'), $equations)
+        $cases = @('math.md') + $cases
+    }
     if ($CheckRich -or $CheckDiagrams) {
         $diagram = @'
 # Edit a document
@@ -1296,7 +1318,7 @@ End of sample.
         # Exercise only the copied file. Navigation uses scrollbar requests
         # so no global keyboard state or physical mouse movement is needed.
         $file = Join-Path $artifacts $name
-        if ($name -notin @('diagrams.md','raster.md','giant-line.md','giant-fence.md','giant-rich.md')) { Copy-Item -LiteralPath (Join-Path $fixtures $name) -Destination $file }
+        if ($name -notin @('math.md','diagrams.md','raster.md','giant-line.md','giant-fence.md','giant-rich.md')) { Copy-Item -LiteralPath (Join-Path $fixtures $name) -Destination $file }
         $hash = (Get-FileHash -LiteralPath $file).Hash
         $log = Join-Path $artifacts "$name-latency.csv"
         $info.Arguments = $name

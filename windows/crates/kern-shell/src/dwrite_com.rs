@@ -41,8 +41,8 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteGdiInterop, IDWriteRenderingParams, IDWriteTextFormat, IDWriteTextLayout,
     IDWriteTextRenderer, IDWriteTextRenderer_Impl, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_GLYPH_RUN,
-    DWRITE_GLYPH_RUN_DESCRIPTION, DWRITE_LINE_METRICS, DWRITE_MEASURING_MODE,
+    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_GLYPH_RUN, DWRITE_GLYPH_RUN_DESCRIPTION, DWRITE_LINE_METRICS, DWRITE_MEASURING_MODE,
     DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_STRIKETHROUGH, DWRITE_TEXT_ALIGNMENT_LEADING,
     DWRITE_TEXT_METRICS, DWRITE_UNDERLINE, DWRITE_WORD_WRAPPING_NO_WRAP,
 };
@@ -328,6 +328,18 @@ impl DwriteText {
     }
 }
 
+fn shape_family(style: ShapeStyle, body_family: &str) -> &str {
+    if style.math_panel {
+        crate::gdi::formula_face()
+    } else if style.math {
+        PROPORTIONAL_FAMILY
+    } else if style.monospace {
+        MONOSPACE_FAMILY
+    } else {
+        body_family
+    }
+}
+
 /// Create the DirectWrite format of `style` at `pixels` device pixels.
 ///
 /// # Safety
@@ -339,18 +351,21 @@ unsafe fn create_format(
     pixels: f32,
     body_family: &str,
 ) -> Option<IDWriteTextFormat> {
-    let family = wide(if style.monospace {
-        MONOSPACE_FAMILY
-    } else {
-        body_family
-    });
+    let family = wide(shape_family(style, body_family));
     let locale = wide("");
     let weight = if style.bold {
         DWRITE_FONT_WEIGHT_BOLD
+    } else if style.math && !style.math_panel {
+        DWRITE_FONT_WEIGHT_MEDIUM
     } else {
         DWRITE_FONT_WEIGHT_NORMAL
     };
-    let slant = if style.italic {
+    let italic = if style.math {
+        style.math_panel && crate::gdi::math_italic()
+    } else {
+        style.italic
+    };
+    let slant = if italic {
         DWRITE_FONT_STYLE_ITALIC
     } else {
         DWRITE_FONT_STYLE_NORMAL
@@ -472,11 +487,7 @@ impl DirectWriteMetrics {
 
     /// The family `style` shapes with.
     pub fn family(&self, style: ShapeStyle) -> &str {
-        if style.monospace {
-            MONOSPACE_FAMILY
-        } else {
-            &self.text.family
-        }
+        shape_family(style, &self.text.family)
     }
 
     /// The path these metrics measure through: always DirectWrite.
@@ -916,7 +927,7 @@ fn draw_piece(
     // the line's baseline.
     let (baseline, advance) = layout.baseline_and_advance()?;
     let origin_y = crate::paint::baseline_top(draw.cell_top, draw.line_baseline, baseline);
-    let color: Color = palette.style_color(draw.style);
+    let color: Color = palette.run_color(draw.style, draw.shape);
     let mut renderers = target.renderers.borrow_mut();
     let renderer = match renderers.iter().position(|(c, _)| *c == color) {
         Some(i) => &renderers[i].1,
@@ -1308,6 +1319,21 @@ mod tests {
             let serif = DirectWriteMetrics::with_family(dpi, 16., "Georgia").unwrap();
             assert_eq!(serif.family(ShapeStyle::BOLD), "Georgia");
             assert_eq!(serif.family(ShapeStyle::MONOSPACE), MONOSPACE_FAMILY);
+            let math = ShapeStyle::from_set(kern_core::StyleSet::MATH);
+            assert_eq!(serif.family(math), PROPORTIONAL_FAMILY);
+            let panel = ShapeStyle {
+                math_panel: true,
+                ..math
+            };
+            assert_eq!(serif.family(panel), crate::gdi::formula_face());
+            assert!(
+                serif.shape_styled("π² = ∑ₙ", panel).advance
+                    > serif.shape_styled("π² = ∑ₙ", math).advance
+            );
+            assert_eq!(
+                serif.shape_styled("π² = ∑ₙ", math),
+                default.shape_styled("π² = ∑ₙ", math)
+            );
             assert_ne!(default.fingerprint(), serif.fingerprint());
             let run = "Window settings 한글";
             assert_ne!(default.run_advance(run), serif.run_advance(run));

@@ -5059,7 +5059,7 @@ impl<M: TextMetrics + Clone> App<M> {
             let markers = self.block_markers(&row, y);
             let mut draw = |line: &kern_layout::LineBox,
                             stops: Option<&LineStops>,
-                            markers: Vec<BlockPaint>,
+                            mut markers: Vec<BlockPaint>,
                             caret: Option<kern_view::Rect>,
                             composing: bool,
                             background: bool| {
@@ -5082,15 +5082,19 @@ impl<M: TextMetrics + Clone> App<M> {
                         return;
                     }
                 }
+                let mut formulas = FormulaPaint::default();
                 let (runs, images, diagrams) = line_runs(
                     &self.state,
                     line,
                     y,
                     stops,
-                    line.x,
+                    &mut formulas,
                     self.image_store.as_ref(),
                     &mut syntax,
                 );
+                if let Some(rect) = formulas.panel {
+                    markers.push(BlockPaint::Equation(rect));
+                }
                 lines.push(LinePaint {
                     line: index,
                     markers,
@@ -5113,6 +5117,30 @@ impl<M: TextMetrics + Clone> App<M> {
                     caret_visible: caret.is_some(),
                     caret,
                 });
+                for FormulaRow {
+                    y: row_y,
+                    height,
+                    baseline,
+                    run,
+                } in formulas.rows
+                {
+                    lines.push(LinePaint {
+                        line: index,
+                        markers: Vec::new(),
+                        x: run.x,
+                        y: row_y,
+                        height,
+                        baseline,
+                        runs: vec![run],
+                        images: Vec::new(),
+                        diagrams: Vec::new(),
+                        hits: Vec::new(),
+                        selection: Vec::new(),
+                        composition: None,
+                        caret_visible: false,
+                        caret: None,
+                    });
+                }
             };
             if let Some(cells) = layout.cell_lines(index) {
                 // Keep the grid behind all cell fragments, including when
@@ -5849,6 +5877,19 @@ fn title_for(path: Option<&Path>, dirty: bool, source_mode: bool) -> String {
     format!("{mark}{name}{mode} - Kern")
 }
 
+#[derive(Default)]
+struct FormulaPaint {
+    rows: Vec<FormulaRow>,
+    panel: Option<kern_view::Rect>,
+}
+
+struct FormulaRow {
+    y: f32,
+    height: f32,
+    baseline: f32,
+    run: TextRun,
+}
+
 /// Build the text runs, image paints and diagram paints of one visual line
 /// from the layout's caret stops.
 ///
@@ -5868,7 +5909,7 @@ fn line_runs<M: TextMetrics + Clone>(
     line: &kern_layout::LineBox,
     line_y: f32,
     stops: Option<&kern_view::LineStops>,
-    start_x: f32,
+    formulas: &mut FormulaPaint,
     images: Option<&ImageStore>,
     syntax: &mut crate::syntax::Highlight,
 ) -> (Vec<TextRun>, Vec<ImagePaint>, Vec<DiagramPaint>) {
@@ -5879,6 +5920,7 @@ fn line_runs<M: TextMetrics + Clone>(
     let Some(map) = layout.block_display_map(line.block) else {
         return (Vec::new(), Vec::new(), Vec::new());
     };
+    let start_x = line.x;
     // The block base style is the other half of every run's shaping style:
     // layout measured the run with `base.union(inline)`, so paint must shape
     // it with the same value.
@@ -5950,9 +5992,53 @@ fn line_runs<M: TextMetrics + Clone>(
                 );
             }
             DisplayKind::Math { styles, text } => {
-                // The math entry is one atom, so the segment is the whole
-                // entry: the normalized text is painted at the measured
-                // advance with the math style.
+                // Long formulas still have just two caret stops. Their
+                // internal rows need independent baselines. Jump directly
+                // to the visible rows, even in very long equations.
+                if let Some(rows) = layout.formula_lines(line.block, segment.source.start) {
+                    let em = state.metrics().line_height();
+                    let shape = base.union(ShapeStyle::from_set(*styles));
+                    let geometry = kern_layout::FormulaGeometry::new(segment.advance, em, shape);
+                    let height = geometry.leading;
+                    let left = start_x + segment.x;
+                    let top = line_y + geometry.top;
+                    if shape.math_panel {
+                        formulas.panel = Some(kern_view::Rect::new(
+                            left,
+                            line_y,
+                            segment.advance,
+                            geometry.top + height * rows.len() as f32 + geometry.bottom,
+                        ));
+                    }
+                    let first = ((-top / height).floor().max(0.) as usize).min(rows.len());
+                    for (i, row) in rows.iter().enumerate().skip(first) {
+                        let y = top + i as f32 * height;
+                        if y >= state.viewport_height() {
+                            break;
+                        }
+                        if row.text.is_empty() {
+                            continue;
+                        }
+                        let x = if shape.math_panel {
+                            left + ((segment.advance - row.width) / 2.).max(0.)
+                        } else {
+                            left
+                        };
+                        formulas.rows.push(FormulaRow {
+                            y,
+                            height,
+                            baseline: state.metrics().ascent() * shape.scale(),
+                            run: TextRun {
+                                x,
+                                width: row.width,
+                                text: text[row.text.clone()].to_owned(),
+                                style: Style::from_set(*styles),
+                                shape,
+                            },
+                        });
+                    }
+                    continue;
+                }
                 // Stops use absolute display offsets. A retained block's
                 // entries stay local even when earlier Unicode text shifts.
                 let display_base = map.display().start;

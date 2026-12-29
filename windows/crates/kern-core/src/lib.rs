@@ -38,7 +38,7 @@ pub use inline::{
     parse_inline_tree_with, parse_inlines, parse_inlines_in_block, parse_inlines_in_block_with,
     parse_inlines_with, InlineKind, InlineNode, InlineParse, InlineSpan, LinkInfo, LinkTarget,
 };
-pub use math::{normalize_latex, MAX_MATH_SOURCE};
+pub use math::normalize_latex;
 pub use mermaid::{
     parse as parse_mermaid, Diagram, DiagramEdge, DiagramNode, Direction as MermaidDirection,
     EdgeStyle as MermaidEdgeStyle, MermaidError, NodeShape as MermaidNodeShape, MAX_DIAGRAM_EDGES,

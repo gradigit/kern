@@ -25,9 +25,9 @@ use kern_view::{CachingMetrics, TextMetrics};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject,
-    ExcludeClipRect, FillRect, GetDC, GetStockObject, GetTextExtentPoint32W, GetTextMetricsW,
-    IntersectClipRect, LineTo, MoveToEx, Polygon, Rectangle, ReleaseDC, RestoreDC, RoundRect,
-    SaveDC, SelectObject, SetBkMode, SetBrushOrgEx, SetDCBrushColor, SetDCPenColor,
+    ExcludeClipRect, FillRect, GetDC, GetStockObject, GetTextExtentExPointW, GetTextExtentPoint32W,
+    GetTextMetricsW, IntersectClipRect, LineTo, MoveToEx, Polygon, Rectangle, ReleaseDC, RestoreDC,
+    RoundRect, SaveDC, SelectObject, SetBkMode, SetBrushOrgEx, SetDCBrushColor, SetDCPenColor,
     SetStretchBltMode, SetTextColor, StretchDIBits, TextOutW, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     CLEARTYPE_QUALITY, DC_BRUSH, DC_PEN, DEFAULT_CHARSET, DIB_RGB_COLORS, FF_MODERN, FF_ROMAN,
     FF_SWISS, FW_BOLD, FW_NORMAL, HALFTONE, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, PS_DOT, PS_SOLID,
@@ -46,7 +46,53 @@ use crate::theme::Palette;
 
 const TEXT_FACE: &str = "Consolas";
 const UI_FACE: &str = "Segoe UI";
-const FORMULA_FACE: &str = "Times New Roman";
+const PREFERRED_FORMULA: &str = "STIX Two Math";
+const FALLBACK_FORMULA: &str = "Times New Roman";
+
+/// Use the same family for measurement and drawing in both backends. A
+/// document without formulas need never load the system font collection.
+pub(crate) fn formula_face() -> &'static str {
+    use windows_sys::Win32::Graphics::Gdi::{EnumFontFamiliesExW, LOGFONTW};
+    static FACE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    unsafe extern "system" fn found(
+        _: *const LOGFONTW,
+        _: *const TEXTMETRICW,
+        _: u32,
+        data: isize,
+    ) -> i32 {
+        // SAFETY: the enumeration is synchronous and data is the stack
+        // flag passed by the call below. Stop after the first match.
+        unsafe { *(data as *mut bool) = true };
+        0
+    }
+    FACE.get_or_init(|| {
+        let mut font = LOGFONTW {
+            lfCharSet: DEFAULT_CHARSET,
+            ..Default::default()
+        };
+        let name = wide(PREFERRED_FORMULA);
+        font.lfFaceName[..name.len()].copy_from_slice(&name);
+        let mut installed = false;
+        // SAFETY: the private DC and the stack arguments outlive the
+        // enumeration, and no handles are retained.
+        unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            if !dc.is_null() {
+                EnumFontFamiliesExW(dc, &font, Some(found), (&raw mut installed) as isize, 0);
+                DeleteDC(dc);
+            }
+        }
+        if installed {
+            PREFERRED_FORMULA
+        } else {
+            FALLBACK_FORMULA
+        }
+    })
+}
+
+pub(crate) fn math_italic() -> bool {
+    formula_face() == FALLBACK_FORMULA
+}
 
 /// One font variant a run style can select.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +123,13 @@ impl Variant {
     }
 
     fn for_run(shape: ShapeStyle, style: Style) -> Self {
+        if shape.math && !math_italic() {
+            return if shape.bold {
+                Self::Bold
+            } else {
+                Self::Regular
+            };
+        }
         match (shape.bold, shape.italic) {
             (true, true) => Self::BoldItalic,
             (true, false) => Self::Bold,
@@ -119,6 +172,7 @@ struct FontInner {
     variants: [HFONT; 4],
     headings: [OnceCell<Option<Rc<FontInner>>>; 4],
     formula: OnceCell<Option<Rc<FontInner>>>,
+    equation: OnceCell<Option<Rc<FontInner>>>,
     chrome: OnceCell<Option<Rc<FontInner>>>,
     /// `TEXTMETRICW` of each variant, measured once at creation (indexed by
     /// [`Variant::index`]).
@@ -166,6 +220,19 @@ impl FontInner {
     }
 
     fn for_shape(self: &Rc<Self>, style: ShapeStyle) -> &Rc<Self> {
+        if style.math_panel {
+            return self
+                .equation
+                .get_or_init(|| {
+                    // SAFETY: the cache holds the scaled family and its private DC.
+                    unsafe {
+                        Self::create(self.dpi, self.font_size * style.scale(), formula_face())
+                    }
+                    .map(Rc::new)
+                })
+                .as_ref()
+                .unwrap_or(self);
+        }
         let scaled = self.for_heading(style);
         if !style.math {
             return scaled;
@@ -174,7 +241,7 @@ impl FontInner {
             .formula
             .get_or_init(|| {
                 // SAFETY: this family owns its own DC and all font handles.
-                unsafe { Self::create(scaled.dpi, scaled.font_size, FORMULA_FACE) }.map(Rc::new)
+                unsafe { Self::create(scaled.dpi, scaled.font_size, formula_face()) }.map(Rc::new)
             })
             .as_ref()
             .unwrap_or(scaled)
@@ -267,6 +334,7 @@ impl FontInner {
                 variants,
                 headings: Default::default(),
                 formula: OnceCell::new(),
+                equation: OnceCell::new(),
                 chrome: OnceCell::new(),
                 text_metrics,
                 dpi,
@@ -363,7 +431,7 @@ impl GdiFont {
 ///
 /// Calls GDI; no Rust-side preconditions.
 unsafe fn create_font(face: &str, height: i32, weight: i32, italic: u32) -> HFONT {
-    let family = if face == FORMULA_FACE {
+    let family = if matches!(face, PREFERRED_FORMULA | FALLBACK_FORMULA) {
         FF_ROMAN
     } else if face == UI_FACE {
         FF_SWISS
@@ -444,25 +512,58 @@ impl GdiMetrics {
         Some(Self::from_inner(Rc::new(inner)))
     }
 
-    /// A formula is one atom. Measure it with the same HFONT that will be
-    /// used by TextOutW, including the scaled variant inside a heading.
-    fn formula_width(&self, text: &str, style: ShapeStyle) -> Option<f32> {
+    /// Measure all partial extents in a single GDI call. Layout keeps one
+    /// source atom but needs the internal widths for wrapping, including
+    /// at the scaled sizes used in headings.
+    fn shape_formula(&self, text: &str, style: ShapeStyle) -> Option<ShapedRun> {
         let family = self.font.for_shape(style);
         let variant = Variant::for_run(style, Style::Math { display: false });
         let units: Vec<u16> = text.encode_utf16().collect();
+        let mut edges = vec![0i32; units.len()];
+        let count = i32::try_from(units.len()).ok()?;
+        let mut fit = 0;
         let mut size = SIZE::default();
-        // SAFETY: the measurement DC is private to this thread. Restore
-        // its regular font before returning, including on a failed call.
+        // SAFETY: the DC is private to this thread. There is one output
+        // per input UTF-16 unit. Restore the font even if the call fails.
         unsafe {
             let old = SelectObject(family.dc, family.variants[variant.index()]);
             if old.is_null() {
                 return None;
             }
-            let ok =
-                GetTextExtentPoint32W(family.dc, units.as_ptr(), units.len() as i32, &mut size);
+            let ok = GetTextExtentExPointW(
+                family.dc,
+                units.as_ptr(),
+                count,
+                i32::MAX,
+                &mut fit,
+                edges.as_mut_ptr(),
+                &mut size,
+            );
             SelectObject(family.dc, old);
-            (ok != 0 && size.cx >= 0).then_some(size.cx as f32)
+            if ok == 0 || fit != count || size.cx < 0 {
+                return None;
+            }
         }
+        let mut clusters = Vec::with_capacity(units.len());
+        let mut end = 0;
+        let mut left = 0;
+        for (at, ch) in text.char_indices() {
+            end += ch.len_utf16();
+            let right = if end == units.len() {
+                size.cx
+            } else {
+                edges[end - 1].clamp(left, size.cx)
+            };
+            clusters.push(Cluster {
+                range: at..at + ch.len_utf8(),
+                advance: (right - left) as f32,
+            });
+            left = right;
+        }
+        Some(ShapedRun {
+            advance: size.cx as f32,
+            clusters,
+        })
     }
 
     /// The font family these metrics measure with.
@@ -479,8 +580,8 @@ impl GdiMetrics {
 impl TextMetrics for GdiMetrics {
     fn advance_styled(&self, ch: char, style: ShapeStyle) -> f32 {
         if style.math && !ch.is_control() {
-            if let Some(width) = self.formula_width(ch.encode_utf8(&mut [0; 4]), style) {
-                return width;
+            if let Some(run) = self.shape_formula(ch.encode_utf8(&mut [0; 4]), style) {
+                return run.advance;
             }
         }
         if style.heading == 0 {
@@ -491,14 +592,8 @@ impl TextMetrics for GdiMetrics {
 
     fn shape_styled(&self, text: &str, style: ShapeStyle) -> ShapedRun {
         if style.math && !text.is_empty() && !text.contains('\t') {
-            if let Some(advance) = self.formula_width(text, style) {
-                return ShapedRun {
-                    advance,
-                    clusters: vec![Cluster {
-                        range: 0..text.len(),
-                        advance,
-                    }],
-                };
+            if let Some(run) = self.shape_formula(text, style) {
+                return run;
             }
         }
         if style.heading == 0 {
@@ -1025,6 +1120,42 @@ impl Painter for GdiPainter<'_> {
                                 }
                             }
                         }
+                        BlockPaint::Equation(rect) => {
+                            let bounds = pixel_rect(*rect);
+                            let em = ui_metrics.tmHeight.max(8);
+                            let fill = plan.palette.background;
+                            let tint = plan.palette.link;
+                            let edge = if plan.palette == Palette::HIGH_CONTRAST {
+                                plan.palette.text
+                            } else {
+                                fill.mix(plan.palette.text, 56)
+                            };
+                            rounded(self.dc, bounds, em, fill, edge);
+                            let accent = RECT {
+                                left: bounds.left + 1,
+                                right: bounds.left + 1 + (em / 5).max(2),
+                                top: bounds.top + em / 2,
+                                bottom: bounds.bottom - em / 2,
+                            };
+                            if accent.right < bounds.right {
+                                rounded(self.dc, accent, 4, tint, tint);
+                            }
+                            if selected != ui_font {
+                                SelectObject(self.dc, ui_font);
+                                selected = ui_font;
+                            }
+                            let w = text_width(self.dc, "MATH");
+                            let x = bounds.right - w - em;
+                            let y = bounds.top + (em / 5).max(1);
+                            // Skip the badge if the content could overlap it.
+                            if x > bounds.left + em
+                                && rect.height >= em as f32 * 3.0
+                                && line.baseline > em as f32 * 0.7
+                            {
+                                SetTextColor(self.dc, colorref(plan.palette.marker));
+                                draw_text(self.dc, x, y, "MATH");
+                            }
+                        }
                         BlockPaint::Panel(rect) => {
                             FillRect(self.dc, &pixel_rect(*rect), brushes.surface);
                         }
@@ -1181,7 +1312,10 @@ impl Painter for GdiPainter<'_> {
                             SelectObject(self.dc, font);
                             selected = font;
                         }
-                        SetTextColor(self.dc, colorref(plan.palette.style_color(run.style)));
+                        SetTextColor(
+                            self.dc,
+                            colorref(plan.palette.run_color(run.style, run.shape)),
+                        );
                         let draw_y = baseline_top(
                             line.y,
                             line.baseline,
@@ -1912,13 +2046,21 @@ mod tests {
                     ..ShapeStyle::from_set(kern_core::StyleSet::MATH)
                 };
                 let scaled = family.inner.for_shape(style);
-                let variant = if style.bold {
-                    Variant::BoldItalic
-                } else {
-                    Variant::Italic
+                let variant = match (style.bold, formula_face()) {
+                    (true, FALLBACK_FORMULA) => Variant::BoldItalic,
+                    (true, _) => Variant::Bold,
+                    (false, FALLBACK_FORMULA) => Variant::Italic,
+                    (false, _) => Variant::Regular,
                 };
                 let measured = metrics.shape_styled(text, style);
                 assert!(measured.is_valid_for(text));
+                assert!(
+                    measured.clusters.len() >= 30,
+                    "long formulas need wrap opportunities"
+                );
+                let unicode = metrics.shape_styled("x+𝔸+y+e\u{301}", style);
+                assert!(unicode.is_valid_for("x+𝔸+y+e\u{301}"));
+                assert!(unicode.clusters.len() >= 5);
                 // SAFETY: select the same font as the painter into a separate
                 // private DC and restore the original handle before deletion.
                 let (count, painted) = unsafe {

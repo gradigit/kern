@@ -301,6 +301,7 @@ impl<M: TextMetrics> Layout<M> {
             } else {
                 let mut builder = LineBuilder {
                     map: &map,
+                    cache: &atoms,
                     source: map.source(),
                     metrics: &metrics,
                     width: wrap_width - indent,
@@ -672,6 +673,7 @@ impl<M: TextMetrics> Layout<M> {
 
 /// Accumulates line boxes for one block.
 struct LineBuilder<'a, M: TextMetrics> {
+    cache: &'a AtomCache,
     map: &'a DisplayMap,
     source: &'a str,
     metrics: &'a M,
@@ -695,6 +697,7 @@ impl<M: TextMetrics> LineBuilder<'_, M> {
             self.metrics,
             self.width,
             self.base,
+            self.cache,
             self.scratch,
         );
         for wrapped in &self.scratch.wrapped {
@@ -754,6 +757,7 @@ pub(crate) struct WrapScratch {
 /// base the map was built at, so a map at base 0 yields block-relative
 /// display ranges. The caller reads the visual lines from `scratch.wrapped`
 /// until the next call.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn wrap_display_line_into<M: TextMetrics>(
     map: &DisplayMap,
     source: &str,
@@ -761,6 +765,7 @@ pub(crate) fn wrap_display_line_into<M: TextMetrics>(
     metrics: &M,
     width: f32,
     base: ShapeStyle,
+    cache: &AtomCache,
     scratch: &mut WrapScratch,
 ) {
     let WrapScratch {
@@ -780,6 +785,7 @@ pub(crate) fn wrap_display_line_into<M: TextMetrics>(
         atoms,
         clusters,
         breaks,
+        Some((cache, width)),
     );
     wrap_atoms_into(atoms, width, metrics, ranges);
     wrapped.clear();
@@ -865,6 +871,7 @@ pub(crate) enum AtomKind {
 pub(crate) struct AtomCache {
     lines: std::cell::RefCell<std::collections::HashMap<usize, std::rc::Rc<Vec<Atom>>>>,
     stops: std::cell::RefCell<std::collections::HashMap<usize, crate::LineStops>>,
+    pub(crate) formulas: crate::math::Formulas,
     /// Widest aligned row, in the same coordinates as the caret stops.
     grid: std::cell::OnceCell<std::rc::Rc<crate::table::Grid>>,
 }
@@ -879,7 +886,8 @@ impl AtomCache {
         index: &BlockIndex,
         position: usize,
     ) -> Option<Vec<LineBox>> {
-        let table = crate::table::aligned_rows(map, metrics, width, index, position)?;
+        let table =
+            crate::table::aligned_rows(map, metrics, width, index, position, &self.formulas)?;
         let depth = index.blocks()[position].container_path().len();
         let mut cache = self.lines.borrow_mut();
         let mut rows = table.rows.into_iter();
@@ -983,6 +991,7 @@ impl AtomCache {
         self.lines.borrow_mut().clear();
         self.stops.borrow_mut().clear();
         self.grid.take();
+        self.formulas.clear();
     }
 
     /// Diagnostic heap usage of the cached atoms and stops.
@@ -997,6 +1006,7 @@ impl AtomCache {
         if let Some(grid) = self.grid.get() {
             bytes += grid.heap_bytes();
         }
+        bytes += self.formulas.heap_bytes();
         for atoms in lines.values() {
             bytes += atoms.capacity() * std::mem::size_of::<Atom>();
         }
@@ -1109,6 +1119,7 @@ pub(crate) fn display_line_atoms<M: TextMetrics>(
         &mut atoms,
         &mut clusters,
         &mut breaks,
+        None,
     );
     atoms
 }
@@ -1123,7 +1134,9 @@ fn display_line_atoms_into<M: TextMetrics>(
     atoms: &mut Vec<Atom>,
     clusters: &mut Vec<Cluster>,
     breaks: &mut Vec<usize>,
+    fit: Option<(&AtomCache, f32)>,
 ) {
+    let mut flowed = false;
     atoms.clear();
     let content_source = &display_line.content_source;
     if content_source.is_empty() {
@@ -1183,25 +1196,33 @@ fn display_line_atoms_into<M: TextMetrics>(
                 });
             }
             DisplayKind::Math { styles, text } => {
-                // One atom: a formula is an unbreakable unit in the hidden
-                // view (v1). It is measured as a whole so the painted advance
-                // and the caret stops agree exactly.
                 let style = base.union(ShapeStyle::from_set(*styles));
-                let shaped = metrics.shape_styled_into(text, style, clusters);
-                let advance = if crate::metrics::shaped_is_valid(text, clusters, shaped) {
-                    shaped
-                } else {
-                    text.chars()
-                        .fold(0.0f32, |x, ch| x + metrics.advance_styled(ch, style))
-                };
-                atoms.push(Atom {
+                let document = metrics.document_layout();
+                // Large formulas are measured in bounded runs during fit.
+                let advance =
+                    if document && (text.len() > crate::math::BATCH || text.contains('\n')) {
+                        metrics.line_height()
+                    } else {
+                        let shaped = metrics.shape_styled_into(text, style, clusters);
+                        if crate::metrics::shaped_is_valid(text, clusters, shaped) {
+                            shaped
+                        } else {
+                            text.chars()
+                                .fold(0.0f32, |x, ch| x + metrics.advance_styled(ch, style))
+                        }
+                    };
+                let mut atom = Atom {
                     source: start..end,
                     display: entry.display.clone(),
                     advance,
                     widget_height: 0.0,
                     kind: AtomKind::Math,
                     break_after: false,
-                });
+                };
+                if let Some((cache, width)) = fit.filter(|_| document) {
+                    flowed |= cache.formulas.fit(&mut atom, text, style, width, metrics);
+                }
+                atoms.push(atom);
             }
             DisplayKind::Hidden(_) => {
                 atoms.push(Atom {
@@ -1216,12 +1237,22 @@ fn display_line_atoms_into<M: TextMetrics>(
             DisplayKind::LineBreak => {}
         }
     }
+    // Retain the exact atom sizes for caret and selection walks. Measuring
+    // this line again without the available width would lose the wraps.
+    if let Some((cache, _)) = fit.filter(|_| flowed) {
+        if let Some(index) = map.line_of_source(display_line.source.start) {
+            cache
+                .lines
+                .borrow_mut()
+                .insert(index, std::rc::Rc::new(atoms.clone()));
+        }
+    }
 }
 
 /// Intersect the font's cluster boundaries with Unicode grapheme
 /// boundaries. Some font runs split one emoji or combining sequence into
 /// several glyphs. Wrapping and pointer hit testing must keep them together.
-fn merge_graphemes(text: &str, start: usize, atoms: &mut Vec<Atom>, first: usize) {
+pub(crate) fn merge_graphemes(text: &str, start: usize, atoms: &mut Vec<Atom>, first: usize) {
     let mut bounds = kern_core::buffer::grapheme_starts(text).peekable();
     let mut out = first;
     for i in first..atoms.len() {
@@ -1253,7 +1284,7 @@ fn merge_graphemes(text: &str, start: usize, atoms: &mut Vec<Atom>, first: usize
 /// shaped cluster spanning one is split back into per-char clusters, and a run
 /// containing a tab does not apply the shaped total (its geometry is
 /// position-dependent and comes from [`TextMetrics::tab_advance`]).
-fn push_text_atoms<M: TextMetrics>(
+pub(crate) fn push_text_atoms<M: TextMetrics>(
     atoms: &mut Vec<Atom>,
     text: &str,
     source_start: usize,
@@ -1424,6 +1455,7 @@ mod tests {
                             &metrics,
                             width,
                             ShapeStyle::default(),
+                            &AtomCache::default(),
                             &mut shared,
                         );
                         let shared_lines = shared.wrapped.clone();
@@ -1435,6 +1467,7 @@ mod tests {
                             &metrics,
                             width,
                             ShapeStyle::default(),
+                            &AtomCache::default(),
                             &mut fresh,
                         );
                         assert_eq!(shared_lines, fresh.wrapped, "width {width}");

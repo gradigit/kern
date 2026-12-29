@@ -33,6 +33,7 @@ struct ColumnSpec<'a> {
     depth: usize,
     left: usize,
     align: &'a [f32],
+    formulas: &'a crate::math::Formulas,
 }
 
 pub(crate) fn aligned_rows<M: TextMetrics>(
@@ -41,6 +42,7 @@ pub(crate) fn aligned_rows<M: TextMetrics>(
     width: f32,
     index: &kern_core::BlockIndex,
     position: usize,
+    formulas: &crate::math::Formulas,
 ) -> Option<Table> {
     let block = &index.blocks()[position];
     let first = block.starts_block();
@@ -70,7 +72,7 @@ pub(crate) fn aligned_rows<M: TextMetrics>(
         let mut pipes = Vec::new();
         let mut cell = 0.0;
         for (idx, atom) in atoms.iter().enumerate() {
-            needs_cells |= matches!(atom.kind, AtomKind::Tab | AtomKind::Widget);
+            needs_cells |= matches!(atom.kind, AtomKind::Tab | AtomKind::Widget | AtomKind::Math);
             cell += crate::layout::atom_advance(atom, cell, metrics);
             if atom.kind != AtomKind::Text
                 || &map.source()[atom.source.start - start..atom.source.end - start] != "|"
@@ -177,6 +179,7 @@ pub(crate) fn aligned_rows<M: TextMetrics>(
                 depth,
                 left,
                 align: &align,
+                formulas,
             },
         );
     }

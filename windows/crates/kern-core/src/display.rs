@@ -919,6 +919,10 @@ fn push_split(
     local: Range<usize>,
     kind: SplitKind,
 ) {
+    if matches!(kind, SplitKind::Math(styles) if styles.contains(StyleSet::MATH_PANEL)) {
+        push_run(entries, display, source, block_start, local, kind);
+        return;
+    }
     let mut run_start = local.start;
     let slice = &source[local.clone()];
     let mut search = 0usize;

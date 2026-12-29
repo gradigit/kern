@@ -13,9 +13,9 @@
 //! - **Unbalanced braces fall back.** When braces do not balance (escaped
 //!   `\{` / `\}` do not count), the trimmed source is returned unchanged
 //!   instead of a half-substituted formula.
-//! - **Bounded.** Sources longer than [`MAX_MATH_SOURCE`] bytes are not
-//!   normalized: a char-boundary prefix is returned with a trailing `…`.
-//! - **Idempotent on normal text.** For formulas within the limit,
+//! - **Bounded nesting.** Render disjoint command arguments once. At the
+//!   nesting limit, preserve the remaining argument literally.
+//! - **Idempotent on normal text.** For balanced input,
 //!   `normalize(normalize(x)) == normalize(x)` holds for balanced input whose
 //!   literal text does not itself spell script markers (see the tests for the
 //!   documented exceptions around `^`/`_` inside `\text{...}`).
@@ -44,55 +44,15 @@
 //! | `\{ \} \$ \% \& \_ \#` | `{ } $ % & _ #` | escapes |
 //! | `\,` `\;` `\:` `\quad` `\qquad` | one space | spacing |
 //! | `\!` | nothing | negative space |
-//! | `\\` | one space | line separator (the normalizer stays single-line) |
+//! | `\\` | line break | new row in an aligned formula |
 //! | `\left` `\right` | nothing | the delimiter that follows stays |
 //! | `\unknown` | `\unknown` | unknown commands are kept verbatim |
 //!
 //! Braces that are not an argument of a known command are kept literally
 //! (`{x}` renders `{x}`), which is also what makes the normalizer idempotent.
 
-/// Longest source, in bytes, that [`normalize_latex`] normalizes.
-///
-/// Longer input is not normalized: a char-boundary prefix of at most this
-/// length is returned with a trailing `…`. The cap keeps a pathological
-/// document from spending unbounded time or memory in a render path.
-pub const MAX_MATH_SOURCE: usize = 4096;
-
-/// Maximum recursion depth of the normalizer.
-///
-/// Deeper input (a `\frac` chain nested this far) renders nothing more: the
-/// output is still bounded and the stack safe.
+/// Bound stack usage while retaining the literal text of deeper groups.
 const MAX_DEPTH: usize = 64;
-
-/// Characters one normalization may produce before it stops.
-///
-/// Rendering can expand: `\frac{X}{X}` duplicates `X`, so deeply nested
-/// fractions are exponential in the source. The budget is shared by the whole
-/// recursion and makes the worst case linear-ish instead of unbounded: the
-/// result of a pathological formula is its normalized prefix, never a hang.
-const MAX_OUTPUT_CHARS: usize = 4 * MAX_MATH_SOURCE;
-
-/// Shared work budget of one normalization (see [`MAX_OUTPUT_CHARS`]).
-struct Budget {
-    remaining: usize,
-}
-
-impl Budget {
-    fn new() -> Self {
-        Self {
-            remaining: MAX_OUTPUT_CHARS,
-        }
-    }
-
-    fn exhausted(&self) -> bool {
-        self.remaining == 0
-    }
-
-    /// Charge `chars` produced characters to the budget.
-    fn spend(&mut self, chars: usize) {
-        self.remaining = self.remaining.saturating_sub(chars);
-    }
-}
 
 /// Normalize one LaTeX math expression to readable Unicode text.
 ///
@@ -102,19 +62,37 @@ pub fn normalize_latex(source: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    if trimmed.len() > MAX_MATH_SOURCE {
-        let mut cut = MAX_MATH_SOURCE - '…'.len_utf8();
-        while cut > 0 && !trimmed.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        return format!("{}…", &trimmed[..cut]);
-    }
     if !balanced_braces(trimmed) {
         return trimmed.to_string();
     }
-    let mut budget = Budget::new();
-    let rendered = render(trimmed, 0, &mut budget);
-    collapse_whitespace(rendered)
+    let rendered = render(trimmed, 0);
+    if !rendered.contains('\n') {
+        return collapse_whitespace(rendered);
+    }
+    // Keep explicit row separators in aligned equations. A blank row
+    // between expressions is distinct from ordinary horizontal spacing.
+    let mut out = String::with_capacity(rendered.len());
+    let mut pending = 0;
+    for row in rendered.split('\n') {
+        let mut words = row.split_whitespace();
+        if let Some(word) = words.next() {
+            if !out.is_empty() {
+                out.push('\n');
+                if pending > 0 {
+                    out.push('\n');
+                }
+            }
+            out.push_str(word);
+            for word in words {
+                out.push(' ');
+                out.push_str(word);
+            }
+            pending = 0;
+        } else {
+            pending += 1;
+        }
+    }
+    out
 }
 
 /// Whether every unescaped `{` has a matching `}` (and none closes early).
@@ -225,28 +203,28 @@ fn matching_brace(source: &str, open: usize) -> Option<usize> {
     None
 }
 
-/// Render `source` into display text, charging the shared budget.
-fn render(source: &str, depth: usize, budget: &mut Budget) -> String {
-    if depth > MAX_DEPTH || budget.exhausted() {
-        return String::new();
+/// The source ranges passed to children at each depth are disjoint,
+/// including for incomplete commands. Keep one closing bracket lookahead
+/// per level so a row of unclosed indexed roots takes one scan.
+fn render(source: &str, depth: usize) -> String {
+    if depth > MAX_DEPTH {
+        return source.to_owned();
     }
-    let mut out = String::with_capacity(source.len().min(256));
+    let mut out = String::with_capacity(source.len());
     let mut pos = 0usize;
+    let mut bracket = 0;
     while let Some(ch) = char_at(source, pos) {
-        if budget.exhausted() {
-            break;
-        }
         match ch {
-            '\\' => pos = command(source, pos, depth, &mut out, budget),
-            '{' => pos = literal_group(source, pos, depth, &mut out, budget),
+            '\\' => pos = command(source, pos, depth, &mut out, &mut bracket),
+            '{' => pos = literal_group(source, pos, depth, &mut out),
             '}' => {
                 // A stray close brace: keep it literally (balanced input
                 // never reaches here with depth 0).
                 out.push('}');
                 pos += 1;
             }
-            '^' => pos = script(source, pos, depth, &mut out, Script::Superscript, budget),
-            '_' => pos = script(source, pos, depth, &mut out, Script::Subscript, budget),
+            '^' => pos = script(source, pos, depth, &mut out, Script::Superscript),
+            '_' => pos = script(source, pos, depth, &mut out, Script::Subscript),
             '&' => {
                 // Alignment separator of an environment.
                 out.push(' ');
@@ -267,7 +245,7 @@ fn render(source: &str, depth: usize, budget: &mut Budget) -> String {
                 pos += run;
             }
             '\n' | '\r' | '\t' | ' ' => {
-                out.push(' ');
+                out.push(if ch == '\n' { '\n' } else { ' ' });
                 pos += 1;
             }
             _ => {
@@ -276,22 +254,15 @@ fn render(source: &str, depth: usize, budget: &mut Budget) -> String {
             }
         }
     }
-    budget.spend(out.chars().count());
     out
 }
 
 /// A `{...}` group that no command consumed: kept with its braces.
-fn literal_group(
-    source: &str,
-    pos: usize,
-    depth: usize,
-    out: &mut String,
-    budget: &mut Budget,
-) -> usize {
+fn literal_group(source: &str, pos: usize, depth: usize, out: &mut String) -> usize {
     match matching_brace(source, pos) {
         Some(close) => {
             out.push('{');
-            out.push_str(&render(&source[pos + 1..close], depth + 1, budget));
+            out.push_str(&render(&source[pos + 1..close], depth + 1));
             out.push('}');
             close + 1
         }
@@ -303,7 +274,7 @@ fn literal_group(
 }
 
 /// Render a backslash command at `pos`; returns the position after it.
-fn command(source: &str, pos: usize, depth: usize, out: &mut String, budget: &mut Budget) -> usize {
+fn command(source: &str, pos: usize, depth: usize, out: &mut String, bracket: &mut usize) -> usize {
     let after = pos + 1;
     let Some(next) = char_at(source, after) else {
         out.push('\\');
@@ -320,17 +291,15 @@ fn command(source: &str, pos: usize, depth: usize, out: &mut String, budget: &mu
     let arg = skip_spaces(source, end);
 
     match name {
-        "frac" | "dfrac" | "tfrac" | "cfrac" => fraction(source, arg, depth, out, end, budget),
-        "sqrt" => square_root(source, arg, depth, out, end, budget),
+        "frac" | "dfrac" | "tfrac" | "cfrac" => fraction(source, arg, depth, out, end),
+        "sqrt" => square_root(source, arg, depth, out, end, bracket),
         "text" | "textrm" | "textnormal" | "mbox" => text_argument(source, arg, out, end),
         "operatorname" => text_argument(source, arg, out, end),
         "mathrm" | "mathbf" | "mathit" | "mathsf" | "mathtt" | "boldsymbol" | "bm" => {
-            styled_argument(source, arg, depth, out, end, budget)
+            styled_argument(source, arg, depth, out, end)
         }
-        "mathbb" => transformed_argument(source, arg, depth, out, end, blackboard, budget),
-        "mathcal" | "mathscr" => {
-            transformed_argument(source, arg, depth, out, end, script_letter, budget)
-        }
+        "mathbb" => transformed_argument(source, arg, depth, out, end, blackboard),
+        "mathcal" | "mathscr" => transformed_argument(source, arg, depth, out, end, script_letter),
         "left" | "right" | "middle" => {
             // Drop the command; an invisible `.` delimiter goes too.
             let next = skip_spaces(source, end);
@@ -352,7 +321,7 @@ fn command(source: &str, pos: usize, depth: usize, out: &mut String, budget: &mu
             // Drop the color, keep the content.
             match take_group(source, arg) {
                 Some((_, _, next)) => {
-                    styled_argument(source, skip_spaces(source, next), depth, out, next, budget)
+                    styled_argument(source, skip_spaces(source, next), depth, out, next)
                 }
                 None => end,
             }
@@ -397,9 +366,7 @@ fn symbol_command(source: &str, pos: usize, out: &mut String) -> usize {
         ',' | ';' | ':' | ' ' | '\n' | '\t' => out.push(' '),
         // Negative thin space.
         '!' => {}
-        // Line separator: a single separator, never a newline (a math text
-        // entry is one display line).
-        '\\' => out.push(' '),
+        '\\' => out.push('\n'),
         // Escaped literals: the character itself.
         '{' | '}' | '$' | '%' | '&' | '_' | '#' | '|' | '-' | '/' | '<' | '>' => out.push(next),
         // `\(` `\)` `\[` `\]` are math delimiters; keep the delimiter.
@@ -411,81 +378,67 @@ fn symbol_command(source: &str, pos: usize, out: &mut String) -> usize {
 }
 
 /// `\frac`: both operands rendered and joined with `/`.
-fn fraction(
-    source: &str,
-    arg: usize,
-    depth: usize,
-    out: &mut String,
-    end: usize,
-    budget: &mut Budget,
-) -> usize {
-    let Some((numerator, next)) = take_arg(source, arg, depth, budget) else {
+fn fraction(source: &str, arg: usize, depth: usize, out: &mut String, end: usize) -> usize {
+    // Validate both ranges first. Rendering a numerator and then finding
+    // that the denominator was missing used to render it again on fallback.
+    let Some((a, next)) = take_arg(source, arg) else {
         out.push_str("\\frac");
         return end;
     };
-    let Some((denominator, next)) = take_arg(source, next, depth, budget) else {
+    let Some((b, next)) = take_arg(source, next) else {
         out.push_str("\\frac");
         return end;
     };
-    out.push_str(&parenthesize(&numerator));
+    push_operand(out, &render(a, depth + 1));
     out.push('/');
-    out.push_str(&parenthesize(&denominator));
+    push_operand(out, &render(b, depth + 1));
     next
 }
 
-/// Wrap a fraction or root operand in parentheses when it is compound.
-fn parenthesize(operand: &str) -> String {
+fn push_operand(out: &mut String, operand: &str) {
     let compound = operand.chars().any(|ch| {
         matches!(
             ch,
-            ' ' | '+' | '-' | '=' | '<' | '>' | '±' | '∓' | '×' | '÷' | ',' | ';'
+            ' ' | '+' | '-' | '=' | '<' | '>' | '±' | '∓' | '×' | '÷' | ',' | ';' | '/'
         )
-    }) || operand.contains('/');
-    if compound && !operand.is_empty() {
-        format!("({operand})")
-    } else {
-        operand.to_string()
+    });
+    if compound {
+        out.push('(');
+    }
+    out.push_str(operand);
+    if compound {
+        out.push(')');
     }
 }
 
-/// `\sqrt`: optional `[index]` then the radicand.
 fn square_root(
     source: &str,
     arg: usize,
     depth: usize,
     out: &mut String,
     end: usize,
-    budget: &mut Budget,
+    bracket: &mut usize,
 ) -> usize {
     let mut pos = arg;
-    let mut index: Option<String> = None;
+    let mut index = None;
     if char_at(source, pos) == Some('[') {
-        if let Some(close) = source[pos..].find(']').map(|offset| pos + offset) {
-            index = Some(render(&source[pos + 1..close], depth + 1, budget));
-            pos = skip_spaces(source, close + 1);
+        if *bracket < pos {
+            *bracket = source[pos..].find(']').map_or(source.len(), |i| pos + i);
+        }
+        if *bracket < source.len() {
+            index = Some(&source[pos + 1..*bracket]);
+            pos = skip_spaces(source, *bracket + 1);
         }
     }
-    let Some((radicand, next)) = take_arg(source, pos, depth, budget) else {
+    let Some((radicand, next)) = take_arg(source, pos) else {
         out.push_str("\\sqrt");
         return end;
     };
     if let Some(index) = index {
-        out.push_str(&script_text(&index, Script::Superscript));
+        out.push_str(&script_text(&render(index, depth + 1), Script::Superscript));
     }
     out.push('√');
-    let compound = radicand.chars().any(|ch| {
-        matches!(
-            ch,
-            ' ' | '+' | '-' | '=' | '<' | '>' | '±' | '∓' | '×' | '÷' | ',' | ';'
-        )
-    }) || radicand.contains('/');
-    if compound && !radicand.is_empty() {
-        out.push('(');
-        out.push_str(&radicand);
-        out.push(')');
-    } else {
-        out.push_str(&radicand);
-    }
+    push_operand(out, &render(radicand, depth + 1));
     next
 }
 
@@ -540,17 +493,10 @@ fn render_text(source: &str) -> String {
 }
 
 /// `\mathrm{...}` and friends: the content, with no font styling.
-fn styled_argument(
-    source: &str,
-    arg: usize,
-    depth: usize,
-    out: &mut String,
-    end: usize,
-    budget: &mut Budget,
-) -> usize {
+fn styled_argument(source: &str, arg: usize, depth: usize, out: &mut String, end: usize) -> usize {
     match take_group(source, arg) {
         Some((inner, _, next)) => {
-            out.push_str(&render(inner, depth + 1, budget));
+            out.push_str(&render(inner, depth + 1));
             next
         }
         None => end,
@@ -565,11 +511,10 @@ fn transformed_argument(
     out: &mut String,
     end: usize,
     transform: fn(char) -> Option<char>,
-    budget: &mut Budget,
 ) -> usize {
     match take_group(source, arg) {
         Some((inner, _, next)) => {
-            for ch in render(inner, depth + 1, budget).chars() {
+            for ch in render(inner, depth + 1).chars() {
                 out.push(transform(ch).unwrap_or(ch));
             }
             next
@@ -635,23 +580,12 @@ fn take_group(source: &str, pos: usize) -> Option<(&str, usize, usize)> {
 }
 
 /// One command argument: a braced group or a single token.
-fn take_arg(
-    source: &str,
-    pos: usize,
-    depth: usize,
-    budget: &mut Budget,
-) -> Option<(String, usize)> {
-    if budget.exhausted() {
-        return None;
-    }
+fn take_arg(source: &str, pos: usize) -> Option<(&str, usize)> {
     let pos = skip_spaces(source, pos);
     match char_at(source, pos)? {
         '{' => {
             let close = matching_brace(source, pos)?;
-            Some((
-                render(&source[pos + 1..close], depth + 1, budget),
-                close + 1,
-            ))
+            Some((&source[pos + 1..close], close + 1))
         }
         '\\' => {
             let mut end = pos + 1;
@@ -662,12 +596,12 @@ fn take_arg(
             } else if char_at(source, end).is_some() {
                 end += char_at(source, end).map_or(0, char::len_utf8);
             }
-            Some((render(&source[pos..end], depth + 1, budget), end))
+            Some((&source[pos..end], end))
         }
         _ => {
             let ch = char_at(source, pos)?;
             let end = pos + ch.len_utf8();
-            Some((render(&source[pos..end], depth + 1, budget), end))
+            Some((&source[pos..end], end))
         }
     }
 }
@@ -696,14 +630,7 @@ impl Script {
 }
 
 /// `^...` / `_...`: the group (or one token) converted to a script.
-fn script(
-    source: &str,
-    pos: usize,
-    depth: usize,
-    out: &mut String,
-    kind: Script,
-    budget: &mut Budget,
-) -> usize {
+fn script(source: &str, pos: usize, depth: usize, out: &mut String, kind: Script) -> usize {
     let arg = skip_spaces(source, pos + 1);
     let Some(ch) = char_at(source, arg) else {
         out.push(kind.marker());
@@ -711,10 +638,7 @@ fn script(
     };
     let (text, next) = if ch == '{' {
         match matching_brace(source, arg) {
-            Some(close) => (
-                render(&source[arg + 1..close], depth + 1, budget),
-                close + 1,
-            ),
+            Some(close) => (render(&source[arg + 1..close], depth + 1), close + 1),
             None => {
                 out.push(kind.marker());
                 return pos + 1;
@@ -722,7 +646,11 @@ fn script(
         }
     } else if ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '=') {
         let end = arg + ch.len_utf8();
-        (render(&source[arg..end], depth + 1, budget), end)
+        if let Some(mapped) = kind.map(ch) {
+            out.push_str(mapped);
+            return end;
+        }
+        (source[arg..end].to_string(), end)
     } else {
         out.push(kind.marker());
         return pos + 1;
@@ -1227,17 +1155,27 @@ mod tests {
     }
 
     #[test]
-    fn over_long_source_is_truncated() {
-        let source = "x".repeat(MAX_MATH_SOURCE + 100);
-        let output = normalize_latex(&source);
-        assert!(output.len() <= MAX_MATH_SOURCE + '…'.len_utf8());
-        assert!(output.ends_with('…'));
-        assert!(output.starts_with('x'));
-        // A multi-byte char at the cutoff is never split.
-        let source = format!("{}é{}", "a".repeat(MAX_MATH_SOURCE - 1), "b".repeat(10));
-        let output = normalize_latex(&source);
-        assert!(output.ends_with('…'));
-        assert!(output.chars().all(|ch| ch == 'a' || ch == 'é' || ch == '…'));
+    fn long_formulas_preserve_exact_unicode_and_render_the_tail() {
+        let source = format!("{}é + \\sqrt{{x}}", "α".repeat(8191));
+        assert_eq!(
+            normalize_latex(&source),
+            format!("{}é + √x", "α".repeat(8191))
+        );
+        let text = format!("{}A{}", r"\frac{".repeat(100), "}".repeat(100));
+        assert_eq!(normalize_latex(&text), text);
+        let indexed = format!("{}]", r"\sqrt[".repeat(20000));
+        assert!(normalize_latex(&indexed).ends_with(']'));
+        let nested = format!("{}한글{}", "{".repeat(5000), "}".repeat(5000));
+        assert_eq!(normalize_latex(&nested), nested);
+    }
+
+    #[test]
+    fn latex_rows_and_escaped_alignment_are_distinct() {
+        assert_eq!(
+            normalize_latex(r"\begin{aligned} a &= b \\ c &= d \end{aligned}"),
+            "a = b\nc = d"
+        );
+        assert_eq!(normalize_latex(r"\alpha \\ \beta \\ a\&b"), "α\nβ\na&b");
     }
 
     #[test]
@@ -1404,7 +1342,7 @@ mod tests {
             let once = normalize_latex(&formula);
             let twice = normalize_latex(&once);
             assert_eq!(once, twice, "{formula:?}");
-            assert!(once.len() <= MAX_MATH_SOURCE + '…'.len_utf8());
+            assert!(once.len() <= formula.len() * 4);
         }
     }
 
@@ -1420,7 +1358,7 @@ mod tests {
                 .map(|_| alphabet[rng.below(alphabet.len())])
                 .collect();
             let output = normalize_latex(&source);
-            assert!(output.len() <= MAX_MATH_SOURCE + '…'.len_utf8());
+            assert!(output.len() <= source.len() * 4);
             // Deterministic: the same input gives the same output.
             assert_eq!(output, normalize_latex(&source));
         }

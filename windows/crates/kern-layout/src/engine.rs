@@ -2687,7 +2687,16 @@ fn slot_lines<M: TextMetrics>(
     }
     let callout = depth != 0 && map.callout_kind().is_some();
     for display_line in map.lines() {
-        wrap_display_line_into(map, source, display_line, metrics, width, base, scratch);
+        wrap_display_line_into(
+            map,
+            source,
+            display_line,
+            metrics,
+            width,
+            base,
+            atoms,
+            scratch,
+        );
         for wrapped in &scratch.wrapped {
             let (height, ascent) = if leaf == BlockKind::Table
                 && metrics.document_layout()
@@ -3159,6 +3168,19 @@ impl<'a, M: TextMetrics> LayoutView<'a, M> {
             source: self.source_range(block),
             display: display_base..display_base + slot.map.display_len(),
         })
+    }
+
+    /// Extra baselines of a wrapped formula. The key is the entry's
+    /// absolute source start. Ordinary inline formulas have no extra rows.
+    pub fn formula_lines(
+        &self,
+        block: usize,
+        source: usize,
+    ) -> Option<std::rc::Rc<[crate::FormulaLine]>> {
+        let slot = self.slot(block)?;
+        slot.atoms
+            .formulas
+            .rows(source.checked_sub(self.source_range(block).start)?)
     }
 
     /// True for a table with independently wrapped text in each column.

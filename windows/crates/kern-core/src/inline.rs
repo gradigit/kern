@@ -811,7 +811,7 @@ fn fold_frames_into<'a, F: BrokenLinkCallback<'a>>(
     frames: &mut Vec<Frame>,
 ) {
     let mut stack = IndexStack::new();
-    // Regions where CommonMark does not process backslash escapes are only
+    // Regions where Markdown does not process backslash escapes are only
     // needed when the source actually contains a backslash.
     let has_backslash = source.as_bytes().contains(&b'\\');
     let mut raw: Vec<Range<usize>> = Vec::new();
@@ -903,6 +903,9 @@ fn fold_frames_into<'a, F: BrokenLinkCallback<'a>>(
                 }
             }
             Event::InlineMath(_) => {
+                if has_backslash {
+                    raw.push(range.clone());
+                }
                 if let Some(idx) = push_leaf(frames, &stack, InlineKind::Math, range) {
                     if collect {
                         let full = frames[idx].full.clone();
@@ -911,6 +914,9 @@ fn fold_frames_into<'a, F: BrokenLinkCallback<'a>>(
                 }
             }
             Event::DisplayMath(_) => {
+                if has_backslash {
+                    raw.push(range.clone());
+                }
                 if let Some(idx) = push_leaf(frames, &stack, InlineKind::MathBlock, range) {
                     if collect {
                         let full = frames[idx].full.clone();
@@ -924,7 +930,8 @@ fn fold_frames_into<'a, F: BrokenLinkCallback<'a>>(
 
     // Escapes are not events: pulldown-cmark resolves them and the backslash
     // is outside every returned range. Scan the raw source instead, skipping
-    // code/HTML regions where a backslash is literal. Each escape becomes a
+    // code, HTML and math. Math owns its own escapes (including row breaks).
+    // Each Markdown escape becomes a
     // leaf in its innermost enclosing construct (or a root) and splits that
     // construct's span.
     if has_backslash {
@@ -1903,6 +1910,25 @@ mod tests {
     fn escapes_are_not_reported_inside_code() {
         assert_eq!(kinds("`a \\* b`"), vec![InlineKind::Code]);
         assert!(spans("```\n\\* not an escape\n```\n").is_empty());
+    }
+
+    #[test]
+    fn math_owns_its_escapes_and_keeps_row_separators() {
+        for (source, kind) in [
+            (r"\* $a\&b\_\{1\}$ \*", InlineKind::Math),
+            (r"\* $$a &= b \\ x &= y$$ \*", InlineKind::MathBlock),
+        ] {
+            assert_valid(source, &spans(source));
+            assert_eq!(
+                kinds(source),
+                vec![InlineKind::Escape, kind, InlineKind::Escape]
+            );
+            let parsed = tree(source);
+            assert_eq!(parsed.spans, spans(source));
+            assert_eq!(parsed.nodes.len(), 3);
+            assert_eq!(parsed.nodes[1].kind, kind);
+            assert!(parsed.nodes[1].children.is_empty());
+        }
     }
 
     #[test]

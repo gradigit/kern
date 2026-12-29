@@ -225,6 +225,7 @@ pub(super) fn wrapped(
         depth,
         left,
         align,
+        formulas,
     } = spec;
     let em = metrics.line_height();
     let mut minimum = vec![metrics.advance(' ').max(1.0); align.len()];
@@ -243,7 +244,9 @@ pub(super) fn wrapped(
                 let w = atom_advance(atom, x, metrics);
                 let min = if atom.kind == AtomKind::Tab {
                     metrics.tab_advance(0.0)
-                } else if atom.kind == AtomKind::Widget && atom.widget_height > em {
+                } else if atom.kind == AtomKind::Math
+                    || (atom.kind == AtomKind::Widget && atom.widget_height > em)
+                {
                     w.min(em)
                 } else {
                     w
@@ -291,6 +294,15 @@ pub(super) fn wrapped(
                     ));
                 let content = &mut atoms[span];
                 for atom in content.iter_mut() {
+                    if atom.kind == AtomKind::Math {
+                        let entry = &map.entries()[map.entry_at_source(atom.source.start)?];
+                        if let kern_core::DisplayKind::Math { styles, text } = &entry.kind {
+                            let style = ShapeStyle::from_set(*styles).with_bold(
+                                (first && row == 0) || ShapeStyle::from_set(*styles).bold,
+                            );
+                            formulas.fit(atom, text, style, w, metrics);
+                        }
+                    }
                     if atom.kind == AtomKind::Widget && atom.advance > w && atom.widget_height > em
                     {
                         atom.widget_height *= w / atom.advance;

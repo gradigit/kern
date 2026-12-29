@@ -149,8 +149,7 @@ Choose **View → Markdown Source** to see and edit every marker, link
 destination and blank line in a monospaced font. In this view, Enter inserts
 one newline, lists do not continue automatically and Copy includes the
 selected Markdown. Switch back with the same shortcut. All three views share
-one document and undo history. The view applies to this tab until you
-switch again or close it.
+one document and undo history. The view preference applies to open tabs and new sessions.
 
 `Enter` starts a paragraph. The arrow keys cross each paragraph break in a
 single step. Backspace at the start of a paragraph joins it to the preceding
@@ -322,6 +321,22 @@ caret in place and shows a message.
 
 External links open only for `http`, `https` and `mailto`. Kern refuses
 `file:`, `javascript:` and relative file links. A plain click places the caret.
+
+## Equations
+
+Use `$x^2$` for inline math. For a centered equation, put each `$$` delimiter
+on its own line. Use `\\` inside an expression to start another row.
+
+```markdown
+$$
+\begin{aligned} a &= b + c \\ x &= \sqrt{y} \end{aligned}
+$$
+```
+
+Kern displays common LaTeX commands as Unicode. Long equations wrap to fit
+the text column, including inside tables. The caret steps over a rendered
+formula as one object. Use Markdown Source or Reveal Syntax at Caret to
+edit its LaTeX. Saving preserves the original expression.
 
 ## Diagrams
 

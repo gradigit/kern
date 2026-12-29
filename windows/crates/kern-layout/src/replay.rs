@@ -214,6 +214,9 @@ pub struct FixtureStyle {
     /// Formula face, absent in recordings predating formula shaping.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub math: bool,
+    /// Standalone math attachment at a larger point size.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub math_panel: bool,
     /// Heading level, zero for the original body-text fixtures.
     #[serde(default, skip_serializing_if = "body_style")]
     pub heading: u8,
@@ -232,6 +235,7 @@ impl FixtureStyle {
             underline: self.underline,
             monospace: self.monospace,
             math: self.math,
+            math_panel: self.math_panel,
             heading: self.heading,
         }
     }
@@ -244,6 +248,7 @@ impl FixtureStyle {
             underline: style.underline,
             monospace: style.monospace,
             math: style.math,
+            math_panel: style.math_panel,
             heading: style.heading,
         }
     }

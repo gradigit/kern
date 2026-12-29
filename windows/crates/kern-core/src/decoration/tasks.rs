@@ -94,7 +94,35 @@ struct Prefix {
     role: BlockMarkerRole,
 }
 
-/// Project task checkboxes and callouts. A checked task can span many
+/// A display formula is an attachment only when both delimiters are on
+/// lines of their own. Inline `$$x$$` and partially revealed or split
+/// expressions retain the normal inline treatment.
+fn equation_panel(source: &str, range: Range<usize>) -> bool {
+    let body = &source[range.clone()];
+    let Some((before, remaining)) = body.split_once('\n') else {
+        return false;
+    };
+    if !before.trim().is_empty()
+        || !remaining
+            .rsplit('\n')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .is_empty()
+    {
+        return false;
+    }
+    source[..range.start]
+        .rsplit('\n')
+        .next()
+        .is_some_and(|s| s.trim() == "$$")
+        && source[range.end..]
+            .split('\n')
+            .next()
+            .is_some_and(|s| s.trim() == "$$")
+}
+
+/// Project math attachments, task checkboxes and callouts. A checked task can span many
 /// layout pages on a single physical line. Find the real prefix once per
 /// fragment, including the inline ownership check (e.g. `[x]` as a link).
 pub fn apply_document_extensions(
@@ -112,6 +140,17 @@ pub fn apply_document_extensions(
         BlockKind::AtxHeading(_) | BlockKind::Paragraph
     ) {
         return;
+    }
+    if pieces.len() >= 3 && source.contains("$$") {
+        for piece in &mut *pieces {
+            if let PieceKind::Text { styles } = &mut piece.kind {
+                if styles.contains(StyleSet::MATH_BLOCK)
+                    && equation_panel(source, piece.range.start - start..piece.range.end - start)
+                {
+                    *styles = styles.union(StyleSet::MATH_PANEL);
+                }
+            }
+        }
     }
     if !index.options().tasks_enabled(block) {
         // CommonMark decoration may already have hidden an ordered task.

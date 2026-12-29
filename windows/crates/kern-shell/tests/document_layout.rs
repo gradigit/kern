@@ -812,6 +812,7 @@ fn switching_views_and_undo_never_leave_partial_object_selections() {
     for widget in [
         "![alt](pic.png)",
         "$x^2$",
+        "$$\nx^2\n\\alpha + b\n$$",
         "![한글🙂](photo.png)",
         "~~~mermaid\nflowchart LR\nA-->B\n~~~",
     ] {
@@ -824,7 +825,11 @@ fn switching_views_and_undo_never_leave_partial_object_selections() {
             let mut app = editor(&initial);
             toggle_source(&mut app);
             // The anchor is a valid text position only in source mode.
-            let inside = start + widget.find("flowchart").unwrap_or(2);
+            let inside = start
+                + widget
+                    .find("flowchart")
+                    .or_else(|| widget.find("alpha"))
+                    .unwrap_or(2);
             let (anchor, head, selected, after) = if forward {
                 (
                     Caret::after(inside),
@@ -1362,4 +1367,177 @@ fn sparse_task_options_invalidate_both_directions_including_a_retained_projectio
     app.handle(Event::SettingsChanged(config));
     assert!(!tasks(&app).is_empty());
     app.state().assert_invariants();
+}
+
+fn math_runs(app: &Editor) -> Vec<(f32, f32, String)> {
+    app.paint_plan()
+        .lines
+        .into_iter()
+        .flat_map(|line| {
+            line.runs
+                .into_iter()
+                .filter(|r| r.shape.math)
+                .map(move |r| (line.y, r.width, r.text))
+        })
+        .collect()
+}
+
+#[test]
+fn equations_wrap_without_splitting_caret_stops_or_graphemes() {
+    let expr = "a\u{301}빵+⭐️=".repeat(31) + "\\sqrt{z}";
+    let source = format!("${expr}$\n\nTail");
+    let mut app = editor(&source);
+    let expected = kern_core::normalize_latex(&expr);
+    for width in [190., 320., 940., 220.] {
+        app.handle(Event::Resize {
+            width,
+            height: 5000.,
+        });
+        check_layout(&app);
+        let rows = math_runs(&app);
+        assert!(rows.len() > 1, "{rows:?}");
+        assert_eq!(
+            rows.iter().map(|(_, _, s)| s.as_str()).collect::<String>(),
+            expected
+        );
+        assert!(rows
+            .iter()
+            .all(|(_, w, s)| *w <= width && !s.starts_with(['\u{301}', '\u{fe0f}'])));
+        assert!(rows.windows(2).all(|w| w[0].0 < w[1].0));
+        let state = app.state();
+        let entry = state.layout().line_stops(0).unwrap();
+        assert_eq!(
+            entry.segments().iter().filter(|s| s.advance > 0.).count(),
+            1
+        );
+        assert_eq!(state.text(), source);
+    }
+    toggle_source(&mut app);
+    assert!(math_runs(&app).is_empty());
+    toggle_source(&mut app);
+    assert_eq!(
+        math_runs(&app)
+            .iter()
+            .map(|(_, _, s)| s.as_str())
+            .collect::<String>(),
+        expected
+    );
+}
+
+#[test]
+fn equations_with_explicit_breaks_keep_real_rows_and_rebase_after_typing() {
+    let text = "Hello\n\n$$\n\\begin{aligned} a &= b \\\\ x &= y \\end{aligned}\n$$\n\nTail";
+    let mut app = editor(text);
+    for edit in ["", "앞", "💬"] {
+        if !edit.is_empty() {
+            app.handle(Event::Text(edit.into()));
+        }
+        check_layout(&app);
+        let rows = math_runs(&app);
+        assert_eq!(
+            rows.iter().map(|(_, _, s)| s.as_str()).collect::<Vec<_>>(),
+            ["a = b", "x = y"]
+        );
+        assert!(
+            (rows[1].0 - rows[0].0 - app.state().metrics().line_height() * 23. / 16.).abs() < 0.01
+        );
+    }
+}
+
+#[test]
+fn a_long_equation_only_paints_visible_rows_and_scrolls_to_its_last_symbol() {
+    let source = format!("${}\\Omega$\n\nEnd", "a+".repeat(21000));
+    let mut app = editor(&source);
+    app.handle(Event::Resize {
+        width: 320.,
+        height: 260.,
+    });
+    let top = math_runs(&app);
+    assert!(!top.is_empty() && top.len() < 22);
+    assert!(top[0].2.starts_with("a+"));
+    let full = app.state().document_height();
+    app.handle(Event::Wheel(full));
+    let end = math_runs(&app);
+    assert!(
+        end.len() < 22 && end.last().is_some_and(|r| r.2.ends_with('Ω')),
+        "{end:?}"
+    );
+    assert_eq!(app.text(), source);
+    check_layout(&app);
+}
+
+#[test]
+fn formulas_wrap_inside_table_columns() {
+    let expression = "x+1=".repeat(30) + "a";
+    let source = format!("| Name | Value |\n| --- | --- |\n| Cost | ${expression}$ |\n");
+    let mut app = editor(&source);
+    app.handle(Event::Resize {
+        width: 240.,
+        height: 1200.,
+    });
+    check_layout(&app);
+    assert!(app.state().layout().table_wraps(0));
+    let rows = math_runs(&app);
+    assert!(rows.len() > 1);
+    assert_eq!(
+        rows.iter().map(|(_, _, s)| s.as_str()).collect::<String>(),
+        expression
+    );
+}
+
+#[test]
+fn standalone_equations_center_each_row_and_reveal_the_complete_source() {
+    use kern_view::Caret;
+    let equation = "$$\n\\begin{aligned} x &= y \\\\\n a &= \\alpha + \\beta\\end{aligned}\n$$";
+    let source = format!("Intro\n\n{equation}\n\nFirst $$a+b$$ and last $x$.");
+    let mut app = editor(&source);
+    for width in [270., 880., 1500.] {
+        app.handle(Event::Resize {
+            width,
+            height: 780.,
+        });
+        check_layout(&app);
+        let plan = app.paint_plan();
+        let panels: Vec<_> = plan
+            .lines
+            .iter()
+            .flat_map(|l| l.markers.iter())
+            .filter_map(|m| match m {
+                BlockPaint::Equation(rect) => Some(*rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(panels.len(), 1, "{panels:?}");
+        let panel = panels[0];
+        assert!(panel.right() <= width);
+        let mut texts = Vec::new();
+        for l in &plan.lines {
+            for r in &l.runs {
+                if r.shape.math_panel {
+                    assert!((2. * (r.x - panel.x) + r.width - panel.width).abs() < 0.1);
+                    assert!(l.y > panel.y && l.y + l.height < panel.bottom());
+                    texts.push(r.text.as_str());
+                }
+            }
+        }
+        assert_eq!(texts, ["x = y", "a = α + β"]);
+    }
+    let i = source.find("alpha").unwrap();
+    toggle_source(&mut app);
+    app.state_mut()
+        .set_selection_ends(Caret::after(i), Caret::after(i));
+    app.handle(Event::Key(
+        KeyEvent::new(Key::Char('r')).with(Modifiers::CTRL_SHIFT),
+    ));
+    if app.state().index().is_source() {
+        toggle_source(&mut app);
+    }
+    assert!(app.state().reveal_syntax());
+    check_layout(&app);
+    assert!(app
+        .paint_plan()
+        .lines
+        .iter()
+        .all(|l| l.runs.iter().all(|r| !r.shape.math_panel)));
+    assert_eq!(app.text(), source);
 }

@@ -1,0 +1,13 @@
+Windows formula measurement, reviewed 2026-12-29 KST
+
+Microsoft, GetTextExtentExPointW, parameters lpnFit and lpnDx
+https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-gettextextentexpointw
+Partial extents are cumulative. Allocate an entry per UTF-16 unit and only use the number of returned positions. The GDI fallback uses one call per batch at the font size and weight used for drawing.
+
+Microsoft, EnumFontFamiliesExW, LOGFONT
+https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-enumfontfamiliesexw
+A supplied face name and DEFAULT_CHARSET enumerate that family. Kern checks for the preferred math face on first use.
+
+KernApp/Sources/Editor/MarkdownRichAttachments.swift, MarkdownMathBlockAttachment and MathTextRenderer
+KernApp/Sources/Editor/NativeMarkdownCodec.swift, makeInlineMathAttributed
+The original block attachment has centered text, an accent, a MATH label, a STIX Two Math preference and an italic Times New Roman fallback. The original inline face is the system UI font.

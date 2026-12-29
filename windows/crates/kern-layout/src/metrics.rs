@@ -28,6 +28,8 @@ pub struct ShapeStyle {
     pub monospace: bool,
     /// Normalized formula. GDI uses a face with math glyph coverage.
     pub math: bool,
+    /// Display equation typeset at the attachment size.
+    pub math_panel: bool,
     /// Markdown heading level for a scaled document face, or zero for body text.
     pub heading: u8,
 }
@@ -40,6 +42,7 @@ impl ShapeStyle {
         underline: false,
         monospace: false,
         math: false,
+        math_panel: false,
         heading: 0,
     };
 
@@ -94,6 +97,7 @@ impl ShapeStyle {
             underline: false,
             monospace: styles.contains(StyleSet::CODE),
             math: styles.contains(StyleSet::MATH),
+            math_panel: styles.contains(StyleSet::MATH_PANEL),
             heading: 0,
         }
     }
@@ -113,6 +117,9 @@ impl ShapeStyle {
 
     /// Scale shared by text measurement, line geometry and DirectWrite paint.
     pub fn scale(self) -> f32 {
+        if self.math_panel {
+            return 23. / 16.;
+        }
         match self.heading {
             1 => 1.75,
             2 => 1.4,
@@ -130,6 +137,7 @@ impl ShapeStyle {
             underline: self.underline || other.underline,
             monospace: self.monospace || other.monospace,
             math: self.math || other.math,
+            math_panel: self.math_panel || other.math_panel,
             heading: self.heading.max(other.heading),
         }
     }
@@ -1604,7 +1612,12 @@ mod tests {
 
     /// Every style the seam can carry, so a default that ignored one flag
     /// would show.
-    const STYLES: [ShapeStyle; 7] = [
+    const STYLES: [ShapeStyle; 8] = [
+        ShapeStyle {
+            math: true,
+            math_panel: true,
+            ..ShapeStyle::ITALIC
+        },
         ShapeStyle::REGULAR,
         ShapeStyle::BOLD,
         ShapeStyle::ITALIC,

@@ -53,6 +53,8 @@ mod fallback;
 mod geometry;
 mod hit;
 mod layout;
+mod math;
+pub use math::{FormulaGeometry, FormulaLine};
 mod mermaid;
 mod metrics;
 mod table;

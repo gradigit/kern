@@ -321,6 +321,8 @@ pub enum BlockPaint {
         /// Current checked state.
         checked: bool,
     },
+    /// A standalone display equation, with centered text on separate baselines.
+    Equation(Rect),
     /// A shaded background behind a table header in syntax reveal mode.
     Panel(Rect),
     /// One horizontal slice of a continuous code or callout panel.

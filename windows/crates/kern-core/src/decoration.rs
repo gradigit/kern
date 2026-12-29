@@ -141,6 +141,9 @@ impl StyleSet {
     pub const MATH: StyleSet = StyleSet(1 << 7);
     /// Display (`$$...$$`) math, on top of [`MATH`](Self::MATH).
     pub const MATH_BLOCK: StyleSet = StyleSet(1 << 8);
+    /// A rendered equation with both `$$` delimiters on separate lines.
+    /// Keep its internal Markdown line breaks inside the attachment.
+    pub const MATH_PANEL: StyleSet = StyleSet(1 << 9);
 
     /// The style a construct of `kind` contributes to its content.
     pub fn of_kind(kind: InlineKind) -> StyleSet {

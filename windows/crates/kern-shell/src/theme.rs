@@ -406,6 +406,16 @@ impl Palette {
         }
     }
 
+    /// A standalone equation uses the panel foreground, while inline
+    /// math keeps the document's formula color.
+    pub fn run_color(&self, style: crate::paint::Style, shape: kern_layout::ShapeStyle) -> Color {
+        if shape.math_panel {
+            self.text
+        } else {
+            self.style_color(style)
+        }
+    }
+
     /// The color of one run style.
     pub fn style_color(&self, style: crate::paint::Style) -> Color {
         if let (Some(paints), crate::paint::Style::Syntax(role)) = (&self.document, style) {
@@ -639,6 +649,13 @@ mod tests {
         assert_eq!(
             palette.style_color(Style::Math { display: true }),
             palette.math
+        );
+        let shape = kern_layout::ShapeStyle::from_set(
+            kern_core::StyleSet::MATH | kern_core::StyleSet::MATH_PANEL,
+        );
+        assert_eq!(
+            palette.run_color(Style::Math { display: true }, shape),
+            palette.text
         );
         assert_eq!(
             palette.style_color(Style::DiagramLabel { edge: false }),

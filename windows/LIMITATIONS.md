@@ -35,11 +35,10 @@ source, including syntax hidden in the rendered view. See the
   metadata may need to be reopened.
 - **Math.** Kern approximates common LaTeX using Unicode. For example,
   `\frac{a}{b}` displays as `a/b` and `\sqrt{x}` as `√x`. There are no
-  stacked fractions or TeX fonts. Wide formulas can overflow. Unknown
-  commands remain literal and formulas over 4 KiB can be truncated for
-  display. The GDI fallback uses Times New Roman for normalized formulas.
-  Available symbols depend on installed fonts. The Markdown retains the
-  full formula.
+  stacked fractions or TeX typesetting. Standalone [equations](USAGE.md#equations)
+  support multiple rows. Large formulas wrap without a length cutoff.
+  Unknown commands remain literal. Glyph coverage depends on installed
+  fonts. The Markdown retains the full formula.
 - **Mermaid.** Native flowcharts support TD/TB, BT, LR and RL directions,
   basic shapes and labeled connectors. Sequence diagrams show participants,
   aliases, replies and self-messages. Rich diagrams draw at most 64 nodes and

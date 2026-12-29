@@ -1,6 +1,8 @@
 # Event log
 
 ## 2026-12-29
+* **Windows**: Wrapped and centered equations
+  - [Windows rendering](windows-rewrite.md#shipped-implementation) keeps long formulas intact in prose and tables and gives standalone equations independent baselines. [Usage](../windows/USAGE.md#equations).
 * **Windows**: Keep the standalone layout comparison and portable guide intact
   - [Decision-node geometry](../windows/crates/kern-layout/tests/diagram_modes.rs) reserves label clearances in editor diagrams only. [The original layout comparison](../windows/crates/kern-layout/tests/wrap_equivalence.rs) and [packaged link check](../windows/crates/kern-shell/tests/docs.rs) pass with unchanged reference data.
 * **Windows**: Preserve source on Save and offer conversion in File → Export Markdown
