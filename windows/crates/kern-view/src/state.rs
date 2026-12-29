@@ -1129,6 +1129,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 | Command::Select(_)
                 | Command::SelectAll
                 | Command::ReplaceRange { .. }
+                | Command::ReplaceBatch { .. }
                 | Command::ReplaceAll { .. }
                 | Command::Undo
                 | Command::Redo
@@ -1165,6 +1166,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 | Command::Indent
                 | Command::Outdent
                 | Command::ReplaceRange { .. }
+                | Command::ReplaceBatch { .. }
                 | Command::ReplaceAll { .. }
         );
         let follow = matches!(
@@ -1185,6 +1187,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 | Command::Indent
                 | Command::Outdent
                 | Command::ReplaceRange { .. }
+                | Command::ReplaceBatch { .. }
                 | Command::ReplaceAll { .. }
                 | Command::CommitComposition(_)
                 | Command::Undo
@@ -1254,6 +1257,25 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             Command::Outdent => self.indent(true, &mut outcome),
             Command::ReplaceRange { range, text } => {
                 self.replace_source(range, &text, GroupKind::None, &mut outcome);
+            }
+            Command::ReplaceBatch { range, text } => {
+                let unchanged = text.len() == range.len()
+                    && self
+                        .index
+                        .text_buffer()
+                        .snapshot()
+                        .get_byte_slice(range.clone())
+                        .is_some_and(|s| s == text.as_str());
+                if !unchanged {
+                    let at = range.start;
+                    self.replace_source_parked(
+                        range,
+                        &text,
+                        GroupKind::None,
+                        Some(Selection::caret(Caret::before(at))),
+                        &mut outcome,
+                    );
+                }
             }
             Command::ReplaceAll { query, replacement } => {
                 self.replace_all(&query, &replacement, &mut outcome)

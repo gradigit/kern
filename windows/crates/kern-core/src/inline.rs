@@ -346,6 +346,24 @@ pub struct InlineNode {
     pub content: InlineRanges,
 }
 
+impl InlineNode {
+    /// The span between a node's opening and closing syntax. A parent's own
+    /// text events need not include its nested constructs.
+    pub fn body_range(&self, nodes: &[InlineNode]) -> Option<Range<usize>> {
+        let mut start = self.range.end;
+        let mut end = self.range.start;
+        for part in self
+            .content
+            .iter()
+            .chain(self.children.iter().map(|&i| &nodes[i].range))
+        {
+            start = start.min(part.start);
+            end = end.max(part.end);
+        }
+        (start < end && start >= self.range.start && end <= self.range.end).then_some(start..end)
+    }
+}
+
 /// Where a link or image points, with the definition epoch for references.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkTarget {

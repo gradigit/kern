@@ -38,7 +38,7 @@ pub use caret::{Caret, Selection};
 pub use command::{Command, Composition, CopyFlavor, EditOutcome, Motion};
 pub use find::{
     find_matches, replace_all, replace_one, replace_one_in_buffer, FindQuery, FindState,
-    ReplaceResult, Replacement, DEFAULT_MATCH_CAP,
+    ReplaceResult, Replacement, SearchDocument, DEFAULT_MATCH_CAP,
 };
 pub use format::InlineFormat;
 pub use history::{AppliedEdit, History};

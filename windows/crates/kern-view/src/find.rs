@@ -52,6 +52,11 @@ use std::collections::VecDeque;
 use std::ops::Range;
 
 use kern_core::TextBuffer;
+mod document;
+mod projection;
+pub use projection::SearchDocument;
+mod index;
+use index::Matches;
 
 /// Default match cap: enough to navigate a real document, small enough that a
 /// one-character query does not allocate unboundedly.
@@ -64,6 +69,8 @@ pub struct FindQuery {
     pub text: String,
     /// Whether comparison is case-sensitive.
     pub case_sensitive: bool,
+    /// Match the desktop editor's case- and accent-insensitive policy.
+    pub diacritic_insensitive: bool,
 }
 
 impl FindQuery {
@@ -72,6 +79,17 @@ impl FindQuery {
         Self {
             text: text.into(),
             case_sensitive,
+            diacritic_insensitive: false,
+        }
+    }
+
+    /// Default search of the desktop editor. Source byte ranges include
+    /// combining accents on the matched text.
+    pub fn document(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            case_sensitive: false,
+            diacritic_insensitive: true,
         }
     }
 
@@ -83,6 +101,7 @@ impl FindQuery {
         Self {
             text,
             case_sensitive,
+            diacritic_insensitive: false,
         }
     }
 
@@ -111,6 +130,10 @@ fn fold(ch: char) -> char {
 pub fn find_matches(haystack: &str, query: &FindQuery, cap: usize) -> Vec<Range<usize>> {
     if cap == 0 || query.text.is_empty() {
         return Vec::new();
+    }
+    if query.diacritic_insensitive && !query.case_sensitive {
+        let (matches, _) = document::scan(std::iter::once(haystack), query, cap, || false).unwrap();
+        return matches.iter_from(0).collect();
     }
     if query.case_sensitive {
         return case_sensitive_matches(haystack, &query.text, cap);
@@ -230,7 +253,7 @@ fn kmp_failure(needle: &[char]) -> Vec<usize> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FindState {
     query: FindQuery,
-    matches: Vec<Range<usize>>,
+    matches: Matches,
     active: Option<usize>,
     truncated: bool,
 }
@@ -259,9 +282,26 @@ impl FindState {
         self.query
     }
 
-    /// Every match of the current query, in document order (capped).
+    /// Materialize a contiguous slice of all matches in document order.
+    /// To paint a viewport use [`Self::intersecting`] instead.
     pub fn matches(&self) -> &[Range<usize>] {
-        &self.matches
+        self.matches.as_slice()
+    }
+
+    /// Results overlapping this byte range, with their absolute ranks.
+    pub fn intersecting(
+        &self,
+        range: Range<usize>,
+    ) -> impl Iterator<Item = (usize, Range<usize>)> + '_ {
+        let first = self.matches.seek(range.start, true);
+        (first..)
+            .zip(self.matches.iter_from(first))
+            .take_while(move |(_, m)| !range.is_empty() && m.start < range.end)
+    }
+
+    /// Heap storage for results, including any requested flat slice.
+    pub fn result_bytes(&self) -> usize {
+        self.matches.heap_bytes()
     }
 
     /// Number of matches (the capped count).
@@ -283,14 +323,17 @@ impl FindState {
 
     /// The active match range, if any.
     pub fn active_range(&self) -> Option<Range<usize>> {
-        self.active
-            .and_then(|index| self.matches.get(index))
-            .cloned()
+        self.active.and_then(|index| self.matches.get(index))
     }
 
     /// The active match range: what a caller should select.
     pub fn select_active(&self) -> Option<Range<usize>> {
         self.active_range()
+    }
+
+    /// Restore a still-matching range after the snapshot changed.
+    pub fn retain_active(&mut self, range: Option<Range<usize>>) {
+        self.active = range.and_then(|r| self.matches.position(r));
     }
 
     /// Make match `index` active and return it, or `None` (leaving the active
@@ -300,7 +343,7 @@ impl FindState {
             return None;
         }
         self.active = Some(index);
-        self.matches.get(index).cloned()
+        self.matches.get(index)
     }
 
     /// Replace the query and recompute the matches; the active match resets.
@@ -340,7 +383,7 @@ impl FindState {
         let (matches, truncated) = search(haystack, &self.query, cap);
         self.matches = matches;
         self.truncated = truncated;
-        self.active = active.and_then(|range| self.matches.iter().position(|m| *m == range));
+        self.active = active.and_then(|range| self.matches.position(range));
     }
 
     /// Like [`refresh`](Self::refresh), searching a rope snapshot by chunk.
@@ -349,7 +392,7 @@ impl FindState {
         let (matches, truncated) = search_buffer(haystack, &self.query, cap);
         self.matches = matches;
         self.truncated = truncated;
-        self.active = active.and_then(|range| self.matches.iter().position(|m| *m == range));
+        self.active = active.and_then(|range| self.matches.position(range));
     }
 
     /// Move to the next match (wrapping) and return it; the first match when
@@ -368,7 +411,7 @@ impl FindState {
             None => 0,
         };
         self.active = Some(index);
-        self.matches.get(index).cloned()
+        self.matches.get(index)
     }
 
     /// Move to the previous match (wrapping) and return it; the last match
@@ -383,7 +426,7 @@ impl FindState {
             None => self.matches.len() - 1,
         };
         self.active = Some(index);
-        self.matches.get(index).cloned()
+        self.matches.get(index)
     }
 
     /// Make the first match starting at or after source byte `offset` active
@@ -412,19 +455,19 @@ impl FindState {
             self.active = None;
             return None;
         }
-        let index = self.matches.partition_point(|m| m.start < offset);
+        let index = self.matches.seek(offset, false);
         let index = if index >= self.matches.len() {
             0
         } else {
             index
         };
-        let candidate = &self.matches[index];
+        let candidate = self.matches.get(index)?;
         if candidate.start < avoid.end && candidate.end > avoid.start {
             self.active = None;
             return None;
         }
         self.active = Some(index);
-        self.matches.get(index).cloned()
+        Some(candidate)
     }
 
     /// Make the last match ending at or before source byte `offset` active
@@ -434,14 +477,14 @@ impl FindState {
             self.active = None;
             return None;
         }
-        let count = self.matches.partition_point(|m| m.end <= offset);
+        let count = self.matches.seek(offset, true);
         let index = if count == 0 {
             self.matches.len() - 1
         } else {
             count - 1
         };
         self.active = Some(index);
-        self.matches.get(index).cloned()
+        self.matches.get(index)
     }
 }
 
@@ -486,7 +529,7 @@ pub fn replace_all(text: &str, query: &FindQuery, replacement: &str, cap: usize)
     let (matches, truncated) = search(text, query, cap);
     let mut result = String::with_capacity(text.len());
     let mut cursor = 0;
-    for range in &matches {
+    for range in matches.iter_from(0) {
         result.push_str(&text[cursor..range.start]);
         result.push_str(replacement);
         cursor = range.end;
@@ -541,7 +584,7 @@ pub fn replace_one(
                 prefix,
                 state.matches.len().saturating_add(1),
             );
-            probe.matches.contains(&range)
+            probe.matches.position(range.clone()).is_some()
         },
         "replace_one: {range:?} is not a match of {:?} in the given text",
         state.query
@@ -613,29 +656,31 @@ pub fn replace_one_in_buffer(
 
 /// Search with a truncation signal: one extra match is requested to tell a
 /// list that exactly hit the cap from one that was cut.
-fn search(haystack: &str, query: &FindQuery, cap: usize) -> (Vec<Range<usize>>, bool) {
+fn search(haystack: &str, query: &FindQuery, cap: usize) -> (Matches, bool) {
+    if query.diacritic_insensitive && !query.case_sensitive {
+        return document::scan(std::iter::once(haystack), query, cap, || false).unwrap();
+    }
     if cap == usize::MAX {
-        return (find_matches(haystack, query, cap), false);
+        return (find_matches(haystack, query, cap).into(), false);
     }
     let mut matches = find_matches(haystack, query, cap + 1);
     let truncated = matches.len() > cap;
     matches.truncate(cap);
-    (matches, truncated)
+    (matches.into(), truncated)
 }
 
 /// [`search`] over a rope snapshot, streaming its chunks.
-fn search_buffer(
-    haystack: &TextBuffer,
-    query: &FindQuery,
-    cap: usize,
-) -> (Vec<Range<usize>>, bool) {
+fn search_buffer(haystack: &TextBuffer, query: &FindQuery, cap: usize) -> (Matches, bool) {
+    if query.diacritic_insensitive && !query.case_sensitive {
+        return document::scan(haystack.chunks(), query, cap, || false).unwrap();
+    }
     if cap == usize::MAX {
-        return (find_matches_in_buffer(haystack, query, cap), false);
+        return (find_matches_in_buffer(haystack, query, cap).into(), false);
     }
     let mut matches = find_matches_in_buffer(haystack, query, cap + 1);
     let truncated = matches.len() > cap;
     matches.truncate(cap);
-    (matches, truncated)
+    (matches.into(), truncated)
 }
 
 /// Every occurrence of `query` in a rope snapshot, without flattening it.
@@ -646,6 +691,10 @@ fn find_matches_in_buffer(
 ) -> Vec<Range<usize>> {
     if cap == 0 || query.text.is_empty() {
         return Vec::new();
+    }
+    if query.diacritic_insensitive && !query.case_sensitive {
+        let (matches, _) = document::scan(haystack.chunks(), query, cap, || false).unwrap();
+        return matches.iter_from(0).collect();
     }
     if query.case_sensitive {
         return case_sensitive_chunk_matches(haystack.chunks(), &query.text, cap);

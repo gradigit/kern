@@ -40,6 +40,7 @@ dependency source of truth; update it with Cargo, not by hand.
 | Text buffer | `ropey` 1.6.1 | Workspace pin with `default-features = false` so its line tree stays `\n`-only and matches Markdown line semantics. | `windows/Cargo.toml` |
 | Markdown parser | `pulldown-cmark` 0.13.6 | Vendored under `windows/vendor/pulldown-cmark` and redirected with `[patch.crates-io]`; only documented allocation-capacity tuning is patched. Workspace dependency disables the unused default `html` and `getopts` features. | `windows/Cargo.toml`, `windows/vendor/pulldown-cmark/PATCHES.md` |
 | Cursor and editing | `unicode-segmentation` 1.14 | Extended grapheme boundaries across UTF-8 rope chunks. | `windows/crates/kern-core/Cargo.toml` |
+| Find and replace | `unicode-normalization` 0.1.26, `memchr` 2.8 | Fold accents for matching and skip unmatched ASCII text in rope chunks. | `windows/crates/kern-view/Cargo.toml` |
 | Inline label folding | `unicase` 2.10 | Direct pin for case-insensitive reference-label matching. | `windows/crates/kern-core/Cargo.toml` |
 | PNG images | `png` 0.17 | Pure-Rust PNG decoder on all platforms. | `windows/crates/kern-shell/Cargo.toml` |
 | Settings and benchmark JSON | `serde` 1 (derive), `serde_json` 1 | Workspace lock pins; JSON schemas derive from Rust types. | `windows/crates/kern-shell/Cargo.toml`, `windows/crates/kern-bench/Cargo.toml` |

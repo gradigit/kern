@@ -585,3 +585,20 @@ fn find_shortcuts_leave_the_palette_in_charge_and_never_replace_text() {
     assert_eq!(app.text(), source);
     assert!(!app.is_dirty());
 }
+
+#[test]
+fn typing_over_a_seeded_query_matches_native_select_all() {
+    let mut app = app_with("one two", 480., 250.);
+    app.state_mut()
+        .set_selection(Selection::new(Caret::after(3), Caret::before(0)));
+    app.handle(Event::FindOpen);
+    assert_eq!(app.find().unwrap().query(), "one");
+    app.handle(Event::Text("t".into()));
+    app.handle(Event::Text("wo".into()));
+    assert_eq!(app.find().unwrap().query(), "two");
+    assert_eq!(app.find().unwrap().match_count(), 1);
+    app.handle(Event::FindClose);
+    app.handle(Event::FindOpen);
+    key_with(&mut app, Key::Backspace, Modifiers::NONE);
+    assert!(app.find().unwrap().query().is_empty());
+}

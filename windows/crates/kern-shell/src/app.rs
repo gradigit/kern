@@ -114,9 +114,11 @@
 //! keeps placing the caret. Any other scheme (`file:`, `javascript:`, a
 //! relative path) is refused with a status message instead.
 
+use kern_view::SearchDocument;
 use std::cell::Cell;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use kern_core::{BlockKind, BlockMarkerRole, DisplayKind, TextBuffer, WidgetKind};
@@ -581,6 +583,9 @@ pub struct FindBar {
     focused: bool,
     /// Which field typing goes to while the bar is focused.
     field: FindField,
+    /// The native EDIT selects a seeded query. Mirror that selection
+    /// for typing or Backspace when running without the controls.
+    query_selected: bool,
     /// The replacement text.
     replace: String,
     /// Whether the replacement row is shown (Ctrl+H toggles it).
@@ -593,7 +598,7 @@ pub struct FindBar {
     /// Document text snapshot cached across keystrokes; refilled only when
     /// stale. A rope snapshot is O(1) to clone, so find never flattens the
     /// document into a new string just to search it.
-    haystack: TextBuffer,
+    haystack: Arc<SearchDocument>,
     /// The cached text no longer matches the document.
     haystack_stale: bool,
     /// The next next/prev starts from the caret instead of the active index
@@ -2416,12 +2421,17 @@ impl<M: TextMetrics + Clone> App<M> {
                 self.state.refresh_widgets(crate::image::is_web_widget);
             }
         }
+        let search_changed = config.document_options() != self.config.document_options()
+            || config.source_mode != self.config.source_mode;
         self.state.set_document_options(config.document_options());
         if config.source_mode != self.config.source_mode {
             self.state.set_source_mode(config.source_mode);
         }
         self.state.set_reveal_syntax(config.reveal_syntax);
         self.config = config;
+        if self.desktop && search_changed {
+            self.refresh_find();
+        }
         effects.push(Effect::Repaint);
         if self.config_read_only {
             let show = match read_only_warning {
@@ -2573,6 +2583,9 @@ impl<M: TextMetrics + Clone> App<M> {
                     self.config.source_mode = false;
                     let outcome = self.state.set_source_mode(false);
                     self.note_outcome(outcome, effects);
+                    if self.desktop {
+                        self.refresh_find();
+                    }
                 }
                 if self.config_read_only {
                     effects.push(Effect::ShowWarning("The settings file belongs to a newer Kern. This view choice applies to this window only.".into()));
@@ -3283,11 +3296,18 @@ impl<M: TextMetrics + Clone> App<M> {
     ) {
         let mut query = std::mem::take(&mut self.last_query);
         if use_selection && !self.state.selection().range().is_empty() {
-            query = self.state.selected_source();
+            query = if self.desktop {
+                self.state.selected_display_text()
+            } else {
+                self.state.selected_source()
+            };
         }
         self.present_search(replace_visible, effects);
         if !query.is_empty() && self.find.as_ref().is_some_and(|f| f.query() != query) {
             self.set_find_query(query, effects);
+        }
+        if let Some(find) = &mut self.find {
+            find.query_selected = find.field == FindField::Query && !find.query().is_empty();
         }
     }
 
@@ -3310,11 +3330,12 @@ impl<M: TextMetrics + Clone> App<M> {
             } else {
                 FindField::Query
             },
+            query_selected: false,
             replace: String::new(),
             replace_visible,
             status: None,
             last_replacement: None,
-            haystack: TextBuffer::new(),
+            haystack: Arc::new(SearchDocument::plain(TextBuffer::new())),
             haystack_stale: true,
             anchor_pending: true,
         });
@@ -3455,6 +3476,7 @@ impl<M: TextMetrics + Clone> App<M> {
         let find = self.find.as_mut().expect("checked above");
         find.status = None;
         find.last_replacement = None;
+        find.query_selected = false;
         if text.is_empty() {
             find.state.set_query_text("", "", DEFAULT_MATCH_CAP);
             find.anchor_pending = true;
@@ -3463,9 +3485,21 @@ impl<M: TextMetrics + Clone> App<M> {
         }
         self.ensure_find_haystack();
         let find = self.find.as_mut().expect("checked above");
-        find.state
-            .set_query_text_in_buffer(&text, &find.haystack, DEFAULT_MATCH_CAP);
-        find.anchor_pending = true;
+        if self.desktop {
+            let start = self.state.selection().range().start;
+            find.state = find
+                .haystack
+                .search(text, || false)
+                .expect("synchronous search");
+            find.anchor_pending = false;
+            if let Some(hit) = find.state.next_from(start) {
+                self.select_source_range(hit);
+            }
+        } else {
+            find.state
+                .set_query_text_in_buffer(&text, find.haystack.source(), DEFAULT_MATCH_CAP);
+            find.anchor_pending = true;
+        }
         effects.push(Effect::Repaint);
     }
 
@@ -3487,16 +3521,26 @@ impl<M: TextMetrics + Clone> App<M> {
         if self.find.as_ref().is_none_or(|find| !find.haystack_stale) {
             return;
         }
-        let document = self.state.index().text_buffer().clone();
+        let document = if self.desktop {
+            SearchDocument::build(
+                self.state.index(),
+                self.state.markdown_definitions(),
+                || false,
+            )
+            .expect("synchronous projection")
+        } else {
+            SearchDocument::plain(self.state.index().text_buffer().clone())
+        };
         let find = self.find.as_mut().expect("checked above");
-        find.haystack = document;
+        find.haystack = Arc::new(document);
         find.haystack_stale = false;
     }
 
-    /// The text of the focused find field.
+    /// Text left in the focused field after removing the selection.
     fn find_field_text(&self) -> Option<String> {
         let find = self.find.as_ref()?;
         Some(match find.field {
+            FindField::Query if find.query_selected => String::new(),
             FindField::Query => find.state.query().text.clone(),
             FindField::Replace => find.replace.clone(),
         })
@@ -3593,12 +3637,17 @@ impl<M: TextMetrics + Clone> App<M> {
         let Some(find) = &mut self.find else {
             return;
         };
-        let Some(replacement) = kern_view::replace_one_in_buffer(
-            &mut find.state,
-            &find.haystack,
-            &find.replace,
-            DEFAULT_MATCH_CAP,
-        ) else {
+        let replacement = if self.desktop {
+            find.haystack.replacement(&find.state, &find.replace, false)
+        } else {
+            kern_view::replace_one_in_buffer(
+                &mut find.state,
+                find.haystack.source(),
+                &find.replace,
+                DEFAULT_MATCH_CAP,
+            )
+        };
+        let Some(replacement) = replacement else {
             return;
         };
         find.anchor_pending = false;
@@ -3623,6 +3672,11 @@ impl<M: TextMetrics + Clone> App<M> {
             Caret::after(inserted.end),
         ));
         let find = self.find.as_mut().expect("checked above");
+        if self.desktop {
+            find.state
+                .next_from_avoiding(inserted.end, inserted.clone());
+            find.anchor_pending = false;
+        }
         find.last_replacement = Some(inserted);
         effects.push(Effect::Repaint);
     }
@@ -3653,13 +3707,25 @@ impl<M: TextMetrics + Clone> App<M> {
             effects.push(Effect::Repaint);
             return;
         }
-        let query = find.state.query().clone();
-        let replacement = find.replace.clone();
         let count = find.state.match_count();
-        let outcome = self.apply_edit(
-            Command::ReplaceAll { query, replacement },
-            "replace_all_apply",
-        );
+        let command = if self.desktop {
+            let Some(edit) = find.haystack.replacement(&find.state, &find.replace, true) else {
+                self.find.as_mut().expect("open").status =
+                    Some("Could not prepare all replacements".into());
+                effects.push(Effect::Repaint);
+                return;
+            };
+            Command::ReplaceBatch {
+                range: edit.range,
+                text: edit.text,
+            }
+        } else {
+            Command::ReplaceAll {
+                query: find.state.query().clone(),
+                replacement: find.replace.clone(),
+            }
+        };
+        let outcome = self.apply_edit(command, "replace_all_apply");
         self.note_outcome(outcome, effects);
         let find = self.find.as_mut().expect("checked above");
         find.last_replacement = None;
@@ -3733,8 +3799,17 @@ impl<M: TextMetrics + Clone> App<M> {
         }
         self.ensure_find_haystack();
         let find = self.find.as_mut().expect("checked above");
-        find.state
-            .refresh_in_buffer(&find.haystack, DEFAULT_MATCH_CAP);
+        if self.desktop {
+            let active = find.state.active_range();
+            find.state = find
+                .haystack
+                .search(find.query(), || false)
+                .expect("synchronous search");
+            find.state.retain_active(active);
+        } else {
+            find.state
+                .refresh_in_buffer(find.haystack.source(), DEFAULT_MATCH_CAP);
+        }
         // A vanished active range restarts navigation at the caret.
         find.anchor_pending = find.state.active_index().is_none();
     }
@@ -5422,9 +5497,8 @@ impl<M: TextMetrics + Clone> App<M> {
         let (Some(find), Some(stops)) = (&self.find, stops) else {
             return hits;
         };
-        let matches = find.state.matches();
-        let first = matches.partition_point(|m| m.end <= line.source.start);
-        if first >= matches.len() {
+        let mut matches = find.state.intersecting(line.source.clone()).peekable();
+        if matches.peek().is_none() {
             return hits;
         }
         let layout = self.state.layout();
@@ -5432,10 +5506,7 @@ impl<M: TextMetrics + Clone> App<M> {
             return hits;
         };
         let active = find.state.active_index();
-        for (index, m) in matches[first..].iter().enumerate() {
-            if m.start >= line.source.end {
-                break;
-            }
+        for (index, m) in matches {
             let clipped = m.start.max(line.source.start)..m.end.min(line.source.end);
             if clipped.is_empty() {
                 continue;
@@ -5481,7 +5552,7 @@ impl<M: TextMetrics + Clone> App<M> {
                 hits.push(HitSpan {
                     x: line.x + x0,
                     width: x1 - x0,
-                    active: active == Some(first + index),
+                    active: active == Some(index),
                 });
             }
         }

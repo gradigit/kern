@@ -3,7 +3,7 @@
 //! can have a delimiter whose partner is outside the edit. Keep or move
 //! those delimiters in the same history record as the user's change.
 use super::*;
-use kern_core::{BlockMarkerRole as Role, InlineKind, InlineNode};
+use kern_core::{BlockMarkerRole as Role, InlineKind};
 use std::borrow::Cow;
 
 fn prefix(role: Role) -> bool {
@@ -15,22 +15,6 @@ fn prefix(role: Role) -> bool {
             | Role::Callout(_)
             | Role::TaskBox { .. }
     )
-}
-
-/// The span between a node's opening and closing syntax. A parent's own
-/// text events need not include its nested constructs.
-fn body(node: &InlineNode, nodes: &[InlineNode]) -> Option<Range<usize>> {
-    let mut start = node.range.end;
-    let mut end = node.range.start;
-    for part in node
-        .content
-        .iter()
-        .chain(node.children.iter().map(|&i| &nodes[i].range))
-    {
-        start = start.min(part.start);
-        end = end.max(part.end);
-    }
-    (start < end && start >= node.range.start && end <= node.range.end).then_some(start..end)
 }
 
 impl<M: TextMetrics + Clone> EditorState<M> {
@@ -270,7 +254,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                     if node.range.start >= range.end || range.start >= node.range.end {
                         continue;
                     }
-                    if let Some(inner) = body(node, &parsed.nodes) {
+                    if let Some(inner) = node.body_range(&parsed.nodes) {
                         if range.start <= inner.start && range.end >= inner.end {
                             range.start = range.start.min(node.range.start);
                             range.end = range.end.max(node.range.end);
@@ -286,7 +270,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 {
                     continue;
                 }
-                let Some(inner) = body(node, &parsed.nodes) else {
+                let Some(inner) = node.body_range(&parsed.nodes) else {
                     continue;
                 };
                 if range.start <= inner.start && range.end >= inner.end {

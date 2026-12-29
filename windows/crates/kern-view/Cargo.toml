@@ -9,3 +9,5 @@ description = "Headless editor view model for the Windows Kern editor: caret, se
 [dependencies]
 kern-core.workspace = true
 kern-layout.workspace = true
+memchr = "2.8"
+unicode-normalization = "0.1.26"

@@ -1,6 +1,8 @@
 # Event log
 
 ## 2026-12-29
+* **Windows**: Full-document Find and Replace
+  - [Desktop Find](windows-rewrite.md#shipped-implementation) covers displayed phrases, Markdown source, accent folding and a single undo across all matches. [Dependency inventory](../docs/dependencies.md).
 * **Windows**: Find keyboard navigation
   - [Windows Find](windows-rewrite.md#shipped-implementation) supports the [F3 command family](../windows/USAGE.md#find-and-replace), selection seeding and per-document search recall.
 * **Windows**: Wrapped and centered equations

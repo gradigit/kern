@@ -686,7 +686,7 @@ try {
         foreach ($c in 'the'.ToCharArray()) { [KernUi]::Send($query,0x102,[int]$c) }
         if (![KernUi]::PostMessageW($query,0x100,[IntPtr]0x72,[IntPtr]1)) { throw 'F3 in Find field failed' }
         Start-Sleep -Milliseconds 100
-        Assert-AccessibleDocument 'uia-find-focus' $sample 'the' ($sample.Replace("`r",'').IndexOf('the changes'))
+        Assert-AccessibleDocument 'uia-find-focus' $sample 'the' ($sample.Replace("`r",'').IndexOf('the first'))
         [KernUi]::Send($query,0x100,27)
     }
     foreach ($screen in [Windows.Forms.Screen]::AllScreens) {

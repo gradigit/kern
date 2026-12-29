@@ -209,8 +209,11 @@ Select text before opening Find or Replace to use it as the query. Each tab
 remembers its last query until you close the document.
 
 The native Find and Replace fields support mouse selection, clipboard,
-undo and IME input. Type a query with an uppercase letter for a case-sensitive
-search. Lowercase queries ignore case. Use **Previous** and **Next** to visit
+undo and IME input. Find ignores case and accents, so `cafe` also matches
+`Café` and `CAFÉ`. The rendered view searches what you read, including phrases
+across formatting. Switch to Markdown Source to search marker characters
+or link destinations. The first match is selected as you type.
+Use **Previous** and **Next** to visit
 matches. **Replace** changes one match and **Replace all** changes all
 matches in a single undo step. Narrow windows hide the buttons to keep
 the text fields usable. The shortcuts still work.

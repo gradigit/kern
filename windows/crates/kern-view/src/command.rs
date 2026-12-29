@@ -120,6 +120,14 @@ pub enum Command {
         /// What to put there (empty deletes).
         text: String,
     },
+    /// A precomputed set of replacements over an unchanged revision.
+    /// One undo record, with the new caret parked at the first change.
+    ReplaceBatch {
+        /// The affected span of the original Markdown.
+        range: Range<usize>,
+        /// The newly assembled part of the source.
+        text: String,
+    },
     /// Replace every match of `query` with `replacement` as one undoable edit.
     ///
     /// Matches are computed on the document as it is (never on the output), so

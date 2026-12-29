@@ -56,7 +56,7 @@ const MOUSE_GESTURES: &[&str] = &["Ctrl+click", "Shift+click"];
 ///
 /// `None` when the text is not a chord (prose, a file name, a mouse gesture
 /// with an unknown word, ...).
-fn key_event(chord: &str) -> Option<KeyEvent> {
+fn split_chord(chord: &str) -> Option<(Modifiers, &str)> {
     let mut parts: Vec<&str> = chord.split('+').collect();
     let key = parts.pop()?;
     let mut modifiers = Modifiers::NONE;
@@ -68,6 +68,11 @@ fn key_event(chord: &str) -> Option<KeyEvent> {
             _ => return None,
         }
     }
+    Some((modifiers, key))
+}
+
+fn key_event(chord: &str) -> Option<KeyEvent> {
+    let (modifiers, key) = split_chord(chord)?;
     let key = match key {
         "Left" => Key::Left,
         "Right" => Key::Right,
@@ -168,19 +173,7 @@ fn documented_chords(markdown: &str) -> BTreeSet<String> {
 /// keymap lookup.
 fn check_chords(markdown: &str, name: &str) {
     for span in backticked(markdown) {
-        let (mods, key) = if let Some(rest) = span.strip_prefix("Ctrl+") {
-            (Modifiers::CTRL, rest)
-        } else if let Some(rest) = span.strip_prefix("Shift+") {
-            (
-                Modifiers {
-                    shift: true,
-                    ..Modifiers::NONE
-                },
-                rest,
-            )
-        } else {
-            (Modifiers::NONE, span)
-        };
+        let (mods, key) = split_chord(span).unwrap_or((Modifiers::NONE, span));
         if let Some(number) = key.strip_prefix('F').and_then(|v| v.parse::<u8>().ok()) {
             assert!(
                 kern_shell::desktop::function_shortcut(number, mods).is_some(),
