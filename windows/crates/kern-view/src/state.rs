@@ -849,12 +849,29 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// Switch from rendered to hybrid editing or back. The document,
     /// history and raw source offsets belong to both modes.
     pub fn set_reveal_syntax(&mut self, reveal: bool) -> EditOutcome {
-        let mut outcome = EditOutcome::default();
         if self.reveal_syntax == reveal {
-            return outcome;
+            return EditOutcome::default();
         }
-        self.typing.clear();
         self.reveal_syntax = reveal;
+        self.refresh_presentation()
+    }
+
+    /// Update Markdown presentation without re-indexing or changing history.
+    /// Retained alternate layouts notice the new option set on their next sync.
+    pub fn set_document_options(&mut self, options: kern_core::DocumentOptions) -> EditOutcome {
+        if self.index.options() == options {
+            return EditOutcome::default();
+        }
+        self.index.set_options(options);
+        if let Some(other) = &mut self.alternate {
+            other.index.set_options(options);
+        }
+        self.refresh_presentation()
+    }
+
+    fn refresh_presentation(&mut self) -> EditOutcome {
+        let mut outcome = EditOutcome::default();
+        self.typing.clear();
         if self.index.is_source() {
             return outcome;
         }
@@ -3007,7 +3024,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             if let Some((prefix, replacement)) = self.block_containing(range.start).and_then(|i| {
                 let layout = self.layout();
                 crate::line_edit::continuation(
-                    self.index.text_buffer(),
+                    &self.index,
                     &self.index.blocks()[i],
                     range.start,
                     if self.metrics().document_layout() {

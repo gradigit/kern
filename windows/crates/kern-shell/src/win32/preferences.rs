@@ -1,0 +1,417 @@
+//! Modeless native preferences. Each edit starts with the current active
+//! document's settings. No host borrow spans a call to a Windows control.
+use super::*;
+use crate::{CheckboxHitTarget, TaskRendering, ThemeChoice};
+use std::cell::Cell;
+use windows_sys::Win32::{
+    Graphics::Gdi::{
+        EnumFontFamiliesExW, GetDC, ReleaseDC, DEFAULT_CHARSET, LOGFONTW, TEXTMETRICW,
+    },
+    UI::{
+        Controls::{TBM_SETPOS, TBM_SETRANGE, TB_THUMBTRACK},
+        Input::KeyboardAndMouse::EnableWindow,
+        WindowsAndMessaging::{
+            CreateDialogParamW, GetDlgItem, GetParent, IsChild, IsDialogMessageW, IsWindow,
+            SendMessageW, SetDlgItemTextW, SetForegroundWindow, BM_GETCHECK, BM_SETCHECK,
+            CBN_SELCHANGE, CB_ADDSTRING, CB_FINDSTRINGEXACT, CB_GETCURSEL, CB_GETLBTEXT,
+            CB_GETLBTEXTLEN, CB_SETCURSEL, LBN_SELCHANGE, LB_ADDSTRING, LB_GETCURSEL, LB_SETCURSEL,
+            SW_HIDE, WM_ACTIVATE, WM_HSCROLL, WM_INITDIALOG, WM_NCDESTROY, WM_SETREDRAW,
+        },
+    },
+};
+
+thread_local! {
+    static DIALOG: Cell<HWND> = const { Cell::new(ptr::null_mut()) };
+}
+
+const PAGES: &[(&str, std::ops::RangeInclusive<i32>)] =
+    &[("Appearance", 2300..=2313), ("Editing", 2400..=2410)];
+
+// TBM_GETPOS is the WM_USER alias omitted by windows-sys.
+const TBM_GETPOS: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_USER;
+const NAV: i32 = 2201;
+const NOTE: i32 = 2202;
+const RESET: i32 = 2203;
+const THEME: i32 = 2301;
+const IMPORT: i32 = 2302;
+const FACE: i32 = 2304;
+const CHOOSE: i32 = 2305;
+const SIZE: i32 = 2307;
+const COLUMN: i32 = 2309;
+const WIDTH: i32 = 2311;
+const WIDTH_LABEL: i32 = 2312;
+const SIDEBAR: i32 = 2313;
+const VIEW: i32 = 2401;
+const TABS: i32 = 2403;
+const TASKS: i32 = 2405;
+const HIT: i32 = 2407;
+const ORDERED: i32 = 2408;
+const HEADINGS: i32 = 2409;
+const AUTOSAVE: i32 = 2410;
+
+pub(super) unsafe fn translate(message: &MSG) -> bool {
+    let dialog = DIALOG.get();
+    !dialog.is_null()
+        && (message.hwnd == dialog || IsChild(dialog, message.hwnd) != 0)
+        && IsDialogMessageW(dialog, message) != 0
+}
+
+pub(super) unsafe fn open(editor: HWND) {
+    let current = DIALOG.get();
+    if !current.is_null() {
+        SetForegroundWindow(current);
+        return;
+    }
+    let window = frame::owner(editor);
+    let dialog = CreateDialogParamW(
+        GetModuleHandleW(ptr::null()),
+        220usize as *const u16,
+        window,
+        Some(dialog_proc),
+        0,
+    );
+    if dialog.is_null() {
+        warning_box(window, "Windows could not open Kern Settings.");
+        return;
+    }
+    DIALOG.set(dialog);
+    ShowWindow(dialog, SW_SHOW);
+}
+
+unsafe fn page(dialog: HWND, selection: usize) {
+    for (i, (_, ids)) in PAGES.iter().enumerate() {
+        for id in ids.clone() {
+            ShowWindow(
+                GetDlgItem(dialog, id),
+                if selection == i { SW_SHOW } else { SW_HIDE },
+            );
+        }
+    }
+}
+
+unsafe fn send(dialog: HWND, id: i32, msg: u32, wp: usize, lp: isize) -> isize {
+    SendMessageW(GetDlgItem(dialog, id), msg, wp, lp)
+}
+
+unsafe fn options(dialog: HWND, id: i32, labels: &[&str]) {
+    for label in labels {
+        send(dialog, id, CB_ADDSTRING, 0, wide(label).as_ptr() as isize);
+    }
+}
+
+unsafe fn select_label(dialog: HWND, id: i32, label: &str) {
+    let label = wide(label);
+    let mut row = send(
+        dialog,
+        id,
+        CB_FINDSTRINGEXACT,
+        usize::MAX,
+        label.as_ptr() as isize,
+    );
+    if row < 0 {
+        row = send(dialog, id, CB_ADDSTRING, 0, label.as_ptr() as isize);
+    }
+    send(dialog, id, CB_SETCURSEL, row as usize, 0);
+}
+
+unsafe fn text(dialog: HWND, id: i32) -> String {
+    // CBN_SELCHANGE can be delivered before the combo updates the
+    // static text. Read the selected row from its actual list.
+    let row = send(dialog, id, CB_GETCURSEL, 0, 0);
+    if row < 0 {
+        return String::new();
+    }
+    let n = send(dialog, id, CB_GETLBTEXTLEN, row as usize, 0);
+    if n <= 0 {
+        return String::new();
+    }
+    let mut buffer = vec![0u16; n as usize + 1];
+    let used = send(
+        dialog,
+        id,
+        CB_GETLBTEXT,
+        row as usize,
+        buffer.as_mut_ptr() as isize,
+    );
+    String::from_utf16_lossy(&buffer[..used.max(0) as usize])
+}
+
+unsafe fn font_list(dialog: HWND) {
+    unsafe extern "system" fn add(
+        font: *const LOGFONTW,
+        _: *const TEXTMETRICW,
+        _: u32,
+        lp: LPARAM,
+    ) -> i32 {
+        let face = &(*font).lfFaceName;
+        let end = face.iter().position(|&c| c == 0).unwrap_or(face.len());
+        if end != 0 && face[0] != b'@' as u16 {
+            let list = &mut *(lp as *mut Vec<String>);
+            list.push(String::from_utf16_lossy(&face[..end]));
+        }
+        1
+    }
+    let mut list = Vec::<String>::new();
+    let dc = GetDC(dialog);
+    if !dc.is_null() {
+        let font = LOGFONTW {
+            lfCharSet: DEFAULT_CHARSET,
+            ..Default::default()
+        };
+        EnumFontFamiliesExW(dc, &font, Some(add), (&raw mut list) as isize, 0);
+        ReleaseDC(dialog, dc);
+    }
+    list.sort_by_cached_key(|face| face.to_lowercase());
+    list.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    for face in list {
+        options(dialog, FACE, &[&face]);
+    }
+}
+
+unsafe fn initialize(dialog: HWND) {
+    for (name, _) in PAGES {
+        send(dialog, NAV, LB_ADDSTRING, 0, wide(name).as_ptr() as isize);
+    }
+    send(dialog, NAV, LB_SETCURSEL, 0, 0);
+    for theme in ThemeChoice::ALL {
+        options(dialog, THEME, &[theme.label()]);
+    }
+    font_list(dialog);
+    for n in crate::MIN_FONT_SIZE as usize..=crate::MAX_FONT_SIZE as usize {
+        options(dialog, SIZE, &[&format!("{n} px")]);
+    }
+    options(dialog, COLUMN, &["Full width", "Centered"]);
+    send(dialog, WIDTH, TBM_SETRANGE, 1, 42 << 16);
+    options(
+        dialog,
+        VIEW,
+        &["Rendered", "Hybrid (reveal at caret)", "Markdown source"],
+    );
+    for n in crate::MIN_TAB_WIDTH..=crate::MAX_TAB_WIDTH {
+        options(
+            dialog,
+            TABS,
+            &[&format!("{n} column{}", if n == 1 { "" } else { "s" })],
+        );
+    }
+    options(
+        dialog,
+        TASKS,
+        &["Checkbox only (GFM)", "Bullet and checkbox (Kern)"],
+    );
+    options(dialog, HIT, &["Checkbox only", "Whole marker"]);
+    page(dialog, 0);
+    refresh(dialog);
+}
+
+unsafe fn refresh(dialog: HWND) {
+    let Some(editor) = frame::active(GetParent(dialog)) else {
+        return;
+    };
+    let Some((c, read_only)) = with_host(editor, |h| {
+        (h.app.config().clone(), h.app.config_read_only())
+    }) else {
+        return;
+    };
+    for (id, selected) in [
+        (
+            THEME,
+            ThemeChoice::ALL
+                .iter()
+                .position(|v| *v == c.theme)
+                .unwrap_or_default(),
+        ),
+        (COLUMN, usize::from(c.readable_width.is_some())),
+        (
+            VIEW,
+            if c.source_mode {
+                2
+            } else {
+                usize::from(c.reveal_syntax)
+            },
+        ),
+        (TABS, c.tab_width - crate::MIN_TAB_WIDTH),
+        (TASKS, usize::from(c.task_rendering == TaskRendering::Kern)),
+        (
+            HIT,
+            usize::from(c.checkbox_hit_target == CheckboxHitTarget::Marker),
+        ),
+    ] {
+        send(dialog, id, CB_SETCURSEL, selected, 0);
+    }
+    select_label(dialog, FACE, &c.font_family);
+    select_label(dialog, SIZE, &format!("{} px", c.font_size));
+    let width = c.readable_width.unwrap_or(f32::from(c.centered_width));
+    let tick = ((width.clamp(560., 1400.) - 560.) / 20.).round() as isize;
+    send(dialog, WIDTH, TBM_SETPOS, 1, tick);
+    for id in [2310, WIDTH, WIDTH_LABEL] {
+        EnableWindow(GetDlgItem(dialog, id), c.readable_width.is_some() as i32);
+    }
+    SetDlgItemTextW(dialog, WIDTH_LABEL, wide(&format!("{width} px")).as_ptr());
+    for (id, checked) in [
+        (SIDEBAR, c.heading_outline),
+        (AUTOSAVE, c.autosave),
+        (ORDERED, c.ordered_tasks),
+        (HEADINGS, c.heading_checkboxes),
+    ] {
+        send(dialog, id, BM_SETCHECK, checked as usize, 0);
+    }
+    let note = if read_only {
+        "Read-only settings. Changes apply until you exit.".to_owned()
+    } else if let Some(name) = c
+        .custom_theme
+        .as_deref()
+        .and_then(crate::CustomTheme::name)
+        .filter(|_| c.theme == ThemeChoice::Custom)
+    {
+        format!(
+            "Custom theme   {}",
+            name.chars().take(48).collect::<String>().replace('&', "&&")
+        )
+    } else {
+        "Changes apply to all windows.".to_owned()
+    };
+    SetDlgItemTextW(dialog, NOTE, wide(&note).as_ptr());
+}
+
+unsafe fn changed(dialog: HWND, id: i32) {
+    let Some(editor) = frame::active(GetParent(dialog)) else {
+        return;
+    };
+    let Some(mut config) = with_host(editor, |host| host.app.config().clone()) else {
+        return;
+    };
+    let row = || send(dialog, id, CB_GETCURSEL, 0, 0) as usize;
+    let checked = || send(dialog, id, BM_GETCHECK, 0, 0) == 1;
+    match id {
+        THEME | IMPORT => {
+            let theme = (id == THEME)
+                .then(|| ThemeChoice::ALL.get(row()).copied())
+                .flatten();
+            appearance::apply(editor, dialog, theme);
+            if IsWindow(dialog) != 0 {
+                refresh(dialog);
+            }
+            return;
+        }
+        CHOOSE => {
+            typography::choose_for(editor, dialog);
+            if IsWindow(dialog) != 0 {
+                refresh(dialog);
+            }
+            return;
+        }
+        RESET => {
+            config = Config {
+                recent_files: config.recent_files,
+                ..Default::default()
+            }
+        }
+        FACE => config.font_family = text(dialog, id),
+        SIZE => {
+            let label = text(dialog, id);
+            let Some(n) = label.strip_suffix(" px").and_then(|v| v.parse().ok()) else {
+                return;
+            };
+            config.font_size = n;
+        }
+        COLUMN => config.readable_width = (row() == 1).then_some(config.centered_width as f32),
+        WIDTH => {
+            if config.readable_width.is_none() {
+                return;
+            }
+            config.centered_width = 560 + 20 * send(dialog, WIDTH, TBM_GETPOS, 0, 0) as u16;
+            config.readable_width = Some(f32::from(config.centered_width));
+        }
+        SIDEBAR => config.heading_outline = checked(),
+        VIEW => {
+            let n = row();
+            config.source_mode = n == 2;
+            config.reveal_syntax = n == 1;
+        }
+        TABS => config.tab_width = crate::MIN_TAB_WIDTH.saturating_add(row()),
+        TASKS => {
+            config.task_rendering = if row() == 0 {
+                TaskRendering::Gfm
+            } else {
+                TaskRendering::Kern
+            }
+        }
+        HIT => {
+            config.checkbox_hit_target = if row() == 0 {
+                CheckboxHitTarget::Glyph
+            } else {
+                CheckboxHitTarget::Marker
+            }
+        }
+        ORDERED => config.ordered_tasks = checked(),
+        HEADINGS => config.heading_checkboxes = checked(),
+        AUTOSAVE => config.autosave = checked(),
+        _ => return,
+    }
+    dispatch(editor, Event::SettingsChanged(config));
+    if IsWindow(dialog) != 0 {
+        refresh(dialog);
+    }
+}
+
+unsafe extern "system" fn dialog_proc(dialog: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
+    match msg {
+        WM_INITDIALOG => {
+            initialize(dialog);
+            1
+        }
+        WM_NCDESTROY => {
+            if DIALOG.get() == dialog {
+                DIALOG.set(ptr::null_mut());
+            }
+            0
+        }
+        WM_ACTIVATE if wp & 0xffff != 0 && DIALOG.get() == dialog => {
+            refresh(dialog);
+            0
+        }
+        WM_CLOSE => {
+            DestroyWindow(dialog);
+            1
+        }
+        WM_HSCROLL if lp as HWND == GetDlgItem(dialog, WIDTH) => {
+            if wp as u16 as u32 == TB_THUMBTRACK {
+                let width = 560 + (wp >> 16) * 20;
+                SetDlgItemTextW(dialog, WIDTH_LABEL, wide(&format!("{width} px")).as_ptr());
+            } else {
+                changed(dialog, WIDTH);
+            }
+            1
+        }
+        WM_COMMAND => {
+            let id = (wp & 0xffff) as i32;
+            let code = (wp >> 16) as u32;
+            match id {
+                1 | 2 => {
+                    DestroyWindow(dialog);
+                }
+                NAV if code == LBN_SELCHANGE => {
+                    let n = send(dialog, NAV, LB_GETCURSEL, 0, 0) as usize;
+                    if n < PAGES.len() {
+                        SendMessageW(dialog, WM_SETREDRAW, 0, 0);
+                        page(dialog, n);
+                        SendMessageW(dialog, WM_SETREDRAW, 1, 0);
+                        InvalidateRect(dialog, ptr::null(), 1);
+                    }
+                }
+                THEME | FACE | SIZE | COLUMN | VIEW | TABS | TASKS | HIT
+                    if code == CBN_SELCHANGE =>
+                {
+                    changed(dialog, id)
+                }
+                CHOOSE | IMPORT | SIDEBAR | ORDERED | HEADINGS | AUTOSAVE | RESET if code == 0 => {
+                    changed(dialog, id)
+                }
+                _ => return 0,
+            }
+            1
+        }
+        _ => 0,
+    }
+}

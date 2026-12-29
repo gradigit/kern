@@ -90,6 +90,28 @@ public static class KernUi {
             throw new Exception("Control read failed");
         return buf.ToString();
     }
+    public static void Choose(IntPtr dialog,int id,int index) {
+        var h=GetDlgItem(dialog,id);
+        IntPtr ignored;
+        if(h==IntPtr.Zero || !IsWindowVisible(h) || index<0 ||
+           Request(h,id==2201 ? 0x186u : 0x14eu,index,0)!=index ||
+           SendMessageTimeoutW(dialog,0x111,(IntPtr)(id+65536),h,2,10000,out ignored)==IntPtr.Zero)
+            throw new Exception("Settings control "+id+" failed to select "+index);
+    }
+    public static void Face(IntPtr dialog,string name) {
+        var h=GetDlgItem(dialog,2304);
+        IntPtr row;
+        if(SetText(h,0x158,(IntPtr)(-1),name,2,10000,out row)==IntPtr.Zero || row.ToInt32()<0)
+            throw new Exception("Missing font "+name);
+        Choose(dialog,2304,row.ToInt32());
+    }
+    public static void Width(IntPtr dialog,int tick) {
+        var h=GetDlgItem(dialog,2311);
+        IntPtr ignored;
+        if(h==IntPtr.Zero || SendMessageTimeoutW(h,0x405,(IntPtr)1,(IntPtr)tick,2,5000,out ignored)==IntPtr.Zero ||
+           SendMessageTimeoutW(dialog,0x114,(IntPtr)8,h,2,10000,out ignored)==IntPtr.Zero)
+            throw new Exception("Could not change column width");
+    }
     public static void Fill(IntPtr h,int id,string text) {
         var control = GetDlgItem(h,id);
         IntPtr result;
@@ -115,16 +137,16 @@ public static class KernUi {
 }
 '@
 }
-function Save-Frame([string]$name) {
+function Save-Frame([string]$name,[IntPtr]$target=$window) {
     Start-Sleep -Milliseconds 180
     $r = New-Object KernUi+Rect
-    if (![KernUi]::GetWindowRect($window,[ref]$r)) { throw 'Window lost' }
+    if (![KernUi]::GetWindowRect($target,[ref]$r)) { throw 'Window lost' }
     $bitmap = [Drawing.Bitmap]::new(($r.right-$r.left),($r.bottom-$r.top))
     $graphics = [Drawing.Graphics]::FromImage($bitmap)
     try {
         $dc = $graphics.GetHdc()
         try {
-            if (![KernUi]::PrintWindow($window,$dc,2)) { throw 'Capture failed' }
+            if (![KernUi]::PrintWindow($target,$dc,2)) { throw 'Capture failed' }
         } finally { $graphics.ReleaseHdc($dc) }
         $bitmap.Save((Join-Path $artifacts "$name.png"),[Drawing.Imaging.ImageFormat]::Png)
     } finally { $graphics.Dispose(); $bitmap.Dispose() }
@@ -211,6 +233,48 @@ function Read-TestPreferences {
             Start-Sleep -Milliseconds 50
         }
     }
+}
+function Open-Settings {
+    Invoke-MenuItem 105
+    for ($i=0; $i -lt 100; ++$i) {
+        $popup = [KernUi]::GetLastActivePopup($window)
+        if ($popup -ne $window -and [KernUi]::IsWindowVisible($popup) -and
+            [KernUi]::GetDlgItem($popup,2201) -ne [IntPtr]::Zero) { return $popup }
+        Start-Sleep -Milliseconds 60
+    }
+    throw 'Missing native Settings dialog'
+}
+function Test-EditorPreferences([IntPtr]$dialog) {
+    [KernUi]::Choose($dialog,2309,1)
+    $prefs = Read-TestPreferences
+    if ($prefs.readable_width -ne 760) { throw 'Wrong centered default' }
+    [KernUi]::Width($dialog,16)
+    if ((Read-TestPreferences).readable_width -ne 880) { throw 'Width slider was ignored' }
+    [KernUi]::Choose($dialog,2309,0)
+    [KernUi]::Choose($dialog,2309,1)
+    if ((Read-TestPreferences).readable_width -ne 880) { throw 'Centered width was lost' }
+    [KernUi]::Width($dialog,10)
+    [KernUi]::Choose($dialog,2309,0)
+    [KernUi]::Choose($dialog,2201,1)
+    [KernUi]::Choose($dialog,2401,2)
+    if (!(Read-TestPreferences).source_mode) { throw 'Source view not persisted' }
+    [KernUi]::Choose($dialog,2401,1)
+    if (!(Read-TestPreferences).reveal_syntax) { throw 'Hybrid view not persisted' }
+    [KernUi]::Choose($dialog,2401,0)
+    [KernUi]::Choose($dialog,2405,1)
+    [KernUi]::Choose($dialog,2407,1)
+    [KernUi]::Send([KernUi]::GetDlgItem($dialog,2408),0xf5,0)
+    [KernUi]::Send([KernUi]::GetDlgItem($dialog,2409),0xf5,0)
+    Save-Frame 'settings-editing' $dialog
+    $prefs=Read-TestPreferences
+    if ($prefs.ordered_tasks -or $prefs.heading_checkboxes -or $prefs.task_rendering -ne 'kern' -or
+        $prefs.checkbox_hit_target -ne 'marker') { throw 'Task settings not applied' }
+    Save-Frame 'task-options'
+    [KernUi]::Choose($dialog,2405,0)
+    [KernUi]::Choose($dialog,2407,0)
+    [KernUi]::Send([KernUi]::GetDlgItem($dialog,2408),0xf5,0)
+    [KernUi]::Send([KernUi]::GetDlgItem($dialog,2409),0xf5,0)
+    [KernUi]::Choose($dialog,2201,0)
 }
 function Test-Theme {
     if (![KernUi]::CurrentTheme($window,800)) { throw 'System appearance was not selected' }
@@ -409,11 +473,11 @@ try {
         Save-Frame 'zoom'
         Invoke-MenuItem 504
         Invoke-MenuItem 505
-        Invoke-MenuItem 105
-        foreach ($i in 1..4) { [KernUi]::Send($window,0x100,40) }
-        [KernUi]::Send($window,0x100,39)
-        Save-Frame 'settings'
-        [KernUi]::Send($window,0x100,27)
+        $settings = Open-Settings
+        Test-EditorPreferences $settings
+        [KernUi]::Face($settings,'Georgia')
+        Save-Frame 'settings' $settings
+        [KernUi]::Send($settings,0x111,1)
         $prefs = Read-TestPreferences
         if ($prefs.font_family -ne 'Georgia' -or $prefs.font_size -ne 16) { throw 'Font update failed' }
         Save-Frame 'serif'
@@ -425,10 +489,9 @@ try {
         }
         if ($attempt -eq 100) { throw 'No font dialog' }
         [KernUi]::Send($popup,0x111,2)
-        Invoke-MenuItem 105
-        [KernUi]::Send($window,0x100,38)
-        [KernUi]::Send($window,0x100,37)
-        [KernUi]::Send($window,0x100,27)
+        $settings = Open-Settings
+        [KernUi]::Face($settings,'Segoe UI')
+        [KernUi]::Send($settings,0x111,2)
         $prefs = Read-TestPreferences
         if ($prefs.font_family -ne 'Segoe UI') { throw 'Font not restored' }
         Assert-Document $sample

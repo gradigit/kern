@@ -66,6 +66,10 @@ pub(super) unsafe fn flush_zoom(hwnd: HWND) {
 }
 
 pub(super) unsafe fn choose(hwnd: HWND) {
+    choose_for(hwnd, frame::owner(hwnd));
+}
+
+pub(super) unsafe fn choose_for(hwnd: HWND, owner: HWND) {
     // ChooseFontW runs a modal message loop. Copy out its inputs and
     // re-read the latest config after the dialog releases its owner.
     let Some((mut font, size)) = with_host(hwnd, |host| {
@@ -88,7 +92,7 @@ pub(super) unsafe fn choose(hwnd: HWND) {
     };
     let mut dialog = CHOOSEFONTW {
         lStructSize: std::mem::size_of::<CHOOSEFONTW>() as u32,
-        hwndOwner: frame::owner(hwnd),
+        hwndOwner: owner,
         lpLogFont: &mut font,
         iPointSize: (size * 7.5).round() as i32,
         nSizeMin: (crate::config::MIN_FONT_SIZE * 0.75).ceil() as i32,

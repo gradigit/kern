@@ -147,6 +147,12 @@ Click a rendered task box to toggle it. Kern recognizes standalone tasks
 start with `[] Pack`. The first check expands the shortcut to `[x] Pack`.
 In hybrid mode the checkbox reappears as you leave the line.
 
+Under **Settings → Editing**, choose between a checkbox alone (GFM) and
+a bullet plus a checkbox (Kern). **Whole marker** lets you click the
+bullet, number or intervening space as well as the box. You can turn off
+checkboxes in headings and numbered lists independently. Their Markdown
+will stay visible.
+
 Start a quote with `> [!NOTE] Title` for a callout. Tip, Success, Warning,
 Caution and Important work too. Follow it with another quoted line for the
 body. Source view preserves the original tag, any `+` or `-` suffix and the
@@ -217,24 +223,26 @@ through the **Edit** and **Format** menus and their shortcuts.
 
 | Shortcut | Action |
 |---|---|
-| `Ctrl+,` | Open the settings sheet |
+| `Ctrl+,` | Open Settings |
 | `Ctrl+=` / `Ctrl+-` | Zoom in or out by one pixel |
 | `Ctrl+0` | Reset zoom to 16 pixels |
 | `Ctrl+Shift+F` | Choose a document font |
-| `Up` / `Down` / `Tab` | Move between rows |
-| `Left` / `Right` / `-` / `+` | Change the selected value |
-| `Enter` | Advance the selected value |
-| `Escape` | Close (changes are already applied) |
+| `Tab` / `Shift+Tab` | Move through settings controls |
+| `Escape` | Close Settings |
 
 Hold Ctrl and roll the mouse wheel to zoom. The plus and minus keys on
 the numeric keypad also work with Ctrl. Choose Font uses the Windows font
 dialog. Body text and headings use the selected family. Source view and
 code keep their monospace font.
 
-Click the arrow or plus and minus buttons to change a setting. Click the
-font name for the Windows chooser, or use the arrows for six presets.
-Click **Done** or press Escape to close. Changes apply immediately and
-persist when the panel or window closes.
+Under **Appearance**, choose an installed font or set a centered column.
+The slider adjusts its maximum width from 560 to 1,400 logical pixels.
+Kern remembers your preferred width when you switch to full width.
+
+**Editing** includes the Markdown view, tab stops, task controls and
+autosave. The view setting applies to open documents and future sessions.
+Changes apply immediately. Click **Done** or press Escape to close.
+**Restore defaults** resets preferences and keeps the recent file list.
 
 ### Color themes
 

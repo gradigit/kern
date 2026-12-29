@@ -72,7 +72,8 @@ source, including syntax hidden in the rendered view. See the
   document through read-only Text and Value patterns, including a caret
   or selection range. Text ranges support visible bounds and hit testing.
   UI Automation clients cannot edit or scroll the document or inspect
-  the app-drawn pickers and settings as separate controls. Reading or
+  the app-drawn pickers as separate controls. Settings uses native
+  Windows controls. Reading or
   subscribing to the complete Value can materialize the whole document.
   Narrator and NVDA sessions still need testing.
 - **Input and DPI.** A Windows test composed and committed Korean text

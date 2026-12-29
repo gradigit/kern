@@ -91,6 +91,7 @@ mod context;
 mod find;
 mod frame;
 mod links;
+mod preferences;
 mod typography;
 
 /// Everything the window procedure owns.
@@ -1355,6 +1356,7 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
                 }
                 InvalidateRect(hwnd, ptr::null(), 0);
             }
+            Effect::Preferences => preferences::open(hwnd),
             Effect::ChooseFont => typography::choose(hwnd),
             Effect::EditLink(draft) => links::edit(hwnd, draft),
             Effect::SaveConfig(config) => {
@@ -1529,6 +1531,15 @@ unsafe fn open_file_dialog(hwnd: HWND) -> Result<Option<PathBuf>, String> {
 }
 
 unsafe fn pick_file(hwnd: HWND, title: &str, filter: &[u16]) -> Result<Option<PathBuf>, String> {
+    pick_for(hwnd, frame::owner(hwnd), title, filter)
+}
+
+unsafe fn pick_for(
+    hwnd: HWND,
+    owner: HWND,
+    title: &str,
+    filter: &[u16],
+) -> Result<Option<PathBuf>, String> {
     let mut buffer = [0u16; DIALOG_BUFFER];
     let title = wide(title);
     use std::os::windows::ffi::OsStrExt;
@@ -1541,7 +1552,7 @@ unsafe fn pick_file(hwnd: HWND, title: &str, filter: &[u16]) -> Result<Option<Pa
     .flatten();
     let mut dialog = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: frame::owner(hwnd),
+        hwndOwner: owner,
         lpstrFilter: filter.as_ptr(),
         lpstrFile: buffer.as_mut_ptr(),
         nMaxFile: buffer.len() as u32,

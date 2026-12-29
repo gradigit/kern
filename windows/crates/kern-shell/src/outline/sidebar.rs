@@ -8,6 +8,7 @@ pub(crate) struct HeadingIndex {
     positions: Vec<usize>,
     generation: Option<u64>,
     revision: u64,
+    options: kern_core::DocumentOptions,
     blocks: usize,
     // Source mode can release the alternate projection after an edit.
     // Keep its Markdown index so subsequent edits stay incremental.
@@ -99,12 +100,20 @@ impl HeadingIndex {
         }
         let current = state.index();
         let same = self.generation == Some(generation);
+        let options_changed = self.options != current.options();
+        self.options = current.options();
+        if options_changed {
+            if let Some(source) = &mut self.source {
+                source.set_options(self.options);
+            }
+        }
         let rich = state.markdown_index();
         let revision = current.revision();
         if same && self.revision == revision && (rich.is_none() == self.source.is_some()) {
-            return false;
+            return options_changed;
         }
-        let mut incremental = same && self.revision.checked_add(1) == Some(revision);
+        let mut incremental =
+            same && !options_changed && self.revision.checked_add(1) == Some(revision);
         let index = if let Some(rich) = rich {
             incremental &= self.source.take().is_none();
             self.source_definitions.take();

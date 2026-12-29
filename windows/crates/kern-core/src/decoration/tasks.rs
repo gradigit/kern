@@ -113,6 +113,24 @@ pub fn apply_document_extensions(
     ) {
         return;
     }
+    if !index.options().tasks_enabled(block) {
+        // CommonMark decoration may already have hidden an ordered task.
+        // Expose its precise source range without reinterpreting the rest
+        // of the paragraph or disturbing any inline links.
+        for piece in pieces {
+            if matches!(
+                piece.kind,
+                PieceKind::HiddenBlock {
+                    role: BlockMarkerRole::TaskBox { .. }
+                }
+            ) {
+                piece.kind = PieceKind::Text {
+                    styles: StyleSet::default(),
+                };
+            }
+        }
+        return;
+    }
     let mut prefixes = Vec::new();
     if block.shared_syntax() {
         let buffer = index.text_buffer();

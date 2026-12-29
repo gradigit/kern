@@ -19,7 +19,9 @@ pub mod mermaid;
 pub mod parser;
 pub mod rng;
 
-pub use block_index::{table_pipes, Block, BlockIndex, BlockKind, Container, ContainerKind, Edit};
+pub use block_index::{
+    table_pipes, Block, BlockIndex, BlockKind, Container, ContainerKind, DocumentOptions, Edit,
+};
 pub use buffer::TextBuffer;
 pub use cache::{InlineCache, INLINE_PARSER_VERSION};
 pub use decoration::{

@@ -35,9 +35,8 @@ performance. Parser and layout measurements describe those layers only.
 - Editing: caret/selection, motions, undo/redo, word-wise deletes, paste
   normalization, find bar with smart-case search, next/prev with wrap, replace
   one and replace all (one undo step).
-- Settings: Ctrl+, opens a painted settings sheet (theme, font size, tab width,
-  readable width), applied immediately and persisted on close to
-  `%APPDATA%\Kern\config.json`.
+- `Ctrl+,` opens a native Settings window. Changes apply across windows
+  and persist in `%APPDATA%\Kern\config.json`.
 - Navigation: quick open over recent files (Ctrl+P), outline (Ctrl+Shift+O),
   command palette (Ctrl+Shift+P), all one overlay slot, all three
   mouse-interactive (click to select, click again/double-click to accept,
@@ -218,18 +217,22 @@ In a scratch document:
       Verify Tab, Shift+Tab, mouse focus, clipboard and undo stay in the field.
       Make the window narrow, widen it again and verify the query survives.
 
-## 8. Settings sheet
+## 8. Settings window
 
-- [ ] Ctrl+, opens the sheet; Up/Down/Tab move; Left/Right and `-`/`+` change;
-      Enter advances; Escape closes.
-- [ ] Theme cycles Light/Dark/High Contrast and repaints immediately.
+- [ ] Ctrl+, opens Settings. Arrow keys switch categories. Tab moves
+      through visible controls. Escape and Done close the dialog.
+- [ ] Choose a built-in theme and import a JSON file. Check the
+      document and sidebar after a tab change and a restart.
+- [ ] Switch between rendered, hybrid and source views and check
+      the title, selection and saved view across windows.
+- [ ] Test both task styles and click targets. Disable checkboxes in
+      headings and ordered lists and verify their literal markers.
 - [ ] Font size changes re-wrap the document immediately.
 - [ ] Tab width changes tab stops.
 - [ ] Readable width centers the column at 96 DPI and keeps its apparent width
       at 150% DPI.
-- [ ] Changes persist after restart (config file written on close).
-- [ ] Ctrl+S/Ctrl+Shift+S/Ctrl+O still work under the sheet; Ctrl+F and the
-      pickers do not.
+- [ ] Changes persist after restart. With Settings open, return focus
+      to the editor and test file dialogs, typing and search.
 - [ ] A config written by a newer version shows the read-only warning and is
       never overwritten.
 - [ ] Corrupt `config.json`: the app starts with defaults (and possibly a
@@ -265,8 +268,8 @@ Also exercise the actual keyboard and candidate UI.
 - [ ] Compose in an empty new document (the first composition must be
       visible).
 - [ ] Switch IME in the middle of a composition.
-- [ ] Composition while the settings sheet or a picker is open is dropped, not
-      inserted into the document after the overlay closes.
+- [ ] Opening Settings or a picker ends pending composition without
+      inserting leftover characters after dismissal.
 - [ ] Compose in the native query and replacement fields and check that
       the document stays unchanged until a replacement command.
 

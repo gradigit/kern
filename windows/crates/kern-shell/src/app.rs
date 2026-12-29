@@ -649,6 +649,8 @@ pub enum Effect {
     Window(crate::desktop::WindowCommand),
     /// Edit the label and target of a link or local image.
     EditLink(Box<LinkDraft>),
+    /// Open the native desktop preferences window.
+    Preferences,
     /// Open the system font chooser for document text.
     ChooseFont,
     /// Repaint the client area.
@@ -1394,6 +1396,7 @@ impl<M: TextMetrics + Clone> App<M> {
 
     fn index_for_window(&self, text: &str) -> BlockIndex {
         BlockIndex::interactive(text, self.state.index().is_source())
+            .with_options(self.config.document_options())
     }
 
     /// Whether the window has keyboard focus (the caret paints only then).
@@ -1732,6 +1735,10 @@ impl<M: TextMetrics + Clone> App<M> {
         // Custom keeps the host's palette when there is one, and has a defined
         // fallback when there is not - never a silent leftover theme.
         self.palette = Palette::resolve(&config, self.system_palette, self.custom_palette);
+        self.state.set_document_options(config.document_options());
+        if config.source_mode != self.config.source_mode {
+            self.state.set_source_mode(config.source_mode);
+        }
         self.state.set_reveal_syntax(config.reveal_syntax);
         self.config = config;
         // Readable width is layout state, not just a stored value: applying it
@@ -2341,6 +2348,10 @@ impl<M: TextMetrics + Clone> App<M> {
             Palette::resolve(&config, self.system_palette, self.custom_palette),
             effects,
         );
+        self.state.set_document_options(config.document_options());
+        if config.source_mode != self.config.source_mode {
+            self.state.set_source_mode(config.source_mode);
+        }
         self.state.set_reveal_syntax(config.reveal_syntax);
         self.config = config;
         effects.push(Effect::Repaint);
@@ -2476,14 +2487,22 @@ impl<M: TextMetrics + Clone> App<M> {
                 self.apply_settings(config, effects);
             }
             ShellAction::ToggleSource => {
-                let outcome = self.state.set_source_mode(!self.state.index().is_source());
-                self.note_outcome(outcome, effects);
+                let mut config = self.config.clone();
+                config.source_mode = !self.state.index().is_source();
+                if config.source_mode == self.config.source_mode {
+                    // An embedding host may have switched the view directly.
+                    let outcome = self.state.set_source_mode(config.source_mode);
+                    self.note_outcome(outcome, effects);
+                } else {
+                    self.apply_settings(config, effects);
+                }
             }
             ShellAction::ToggleReveal => {
                 self.config.reveal_syntax = !self.config.reveal_syntax;
                 let outcome = self.state.set_reveal_syntax(self.config.reveal_syntax);
                 self.note_outcome(outcome, effects);
                 if self.state.index().is_source() {
+                    self.config.source_mode = false;
                     let outcome = self.state.set_source_mode(false);
                     self.note_outcome(outcome, effects);
                 }
@@ -2875,10 +2894,19 @@ impl<M: TextMetrics + Clone> App<M> {
         let inside = |rect: kern_view::Rect| {
             (rect.x..rect.right()).contains(&x) && (rect.y..rect.bottom()).contains(&y)
         };
+        let mut marker_start = line.x;
+        let whole_marker = self.config.checkbox_hit_target == crate::CheckboxHitTarget::Marker;
         self.block_markers(&line, self.state.line_y(line.y) - self.state.scroll())
             .into_iter()
             .find_map(|marker| match marker {
-                BlockPaint::Task { rect, offset, .. } if inside(rect) => {
+                BlockPaint::List { label, right } if whole_marker => {
+                    marker_start = right - self.state.metrics().run_advance(&label);
+                    None
+                }
+                BlockPaint::Task { rect, offset, .. }
+                    if inside(rect)
+                        || (whole_marker && (marker_start.min(rect.x)..line.x).contains(&x)) =>
+                {
                     Some(BlockAction::ToggleTask(offset))
                 }
                 BlockPaint::CodeHeader { copy, .. } if inside(copy) => {
@@ -3805,6 +3833,10 @@ impl<M: TextMetrics + Clone> App<M> {
         // The sheet takes the mouse: a pending overlay press dies here, so
         // its release cannot accept after a sheet round trip.
         self.picker.press = None;
+        if self.desktop {
+            effects.push(Effect::Preferences);
+            return;
+        }
         self.sheet = Some(SettingsSheet::new());
         effects.push(Effect::Repaint);
     }
@@ -4897,10 +4929,13 @@ impl<M: TextMetrics + Clone> App<M> {
                     let left = (line.x - size - em * 0.33).max(0.0);
                     let rect = kern_view::Rect::new(left, y + line.baseline - size, size, size);
                     if let Some(BlockPaint::List { label, .. }) = list.take() {
-                        markers.push(BlockPaint::List {
-                            label,
-                            right: left - em * 0.3,
-                        });
+                        if label != "•" || self.config.task_rendering == crate::TaskRendering::Kern
+                        {
+                            markers.push(BlockPaint::List {
+                                label,
+                                right: left - em * 0.3,
+                            });
+                        }
                     }
                     list = Some(BlockPaint::Task {
                         rect,

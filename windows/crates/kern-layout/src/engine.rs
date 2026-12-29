@@ -764,6 +764,7 @@ pub struct LayoutEngine<M: TextMetrics = MockMetrics> {
     metrics_dirty: bool,
     /// A change of editor presentation also changes the task display map.
     presentation_dirty: bool,
+    document_options: kern_core::DocumentOptions,
     width: f32,
     /// Horizontal inset of the content column *at the last sync*: every
     /// materialized line starts at this x and was wrapped at
@@ -871,6 +872,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
             metrics,
             metrics_dirty: false,
             presentation_dirty: false,
+            document_options: index.options(),
             width: f32::NAN,
             inset,
             requested_inset: inset,
@@ -923,6 +925,16 @@ impl<M: TextMetrics> LayoutEngine<M> {
         self.metrics = metrics;
         if !identical || self.presentation_dirty {
             self.metrics_dirty = true;
+        }
+    }
+
+    fn sync_options(&mut self, index: &BlockIndex) {
+        if self.document_options != index.options() {
+            self.document_options = index.options();
+            if self.metrics.document_layout() && !index.is_source() {
+                self.presentation_dirty = true;
+                self.metrics_dirty = true;
+            }
         }
     }
 
@@ -1951,6 +1963,7 @@ impl<M: TextMetrics> LayoutEngine<M> {
         let new_blocks = index.blocks();
         let new_len = new_blocks.len();
 
+        self.sync_options(index);
         // A caller-supplied map that differs from the retained one must be
         // reconciled even when nothing else changed, so it defeats both
         // early-outs below. Full equality, not the position-free stamp: a

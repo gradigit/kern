@@ -214,9 +214,44 @@ impl Edit {
     }
 }
 
+/// Preferences for the interactive Markdown projection. These accompany
+/// a document across source switches without touching its bytes, syntax
+/// caches, block identities or edit revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DocumentOptions {
+    /// Render ordered task extensions as checkboxes.
+    pub ordered_tasks: bool,
+    /// Render checkboxes at the start of ATX headings.
+    pub heading_checkboxes: bool,
+}
+
+impl Default for DocumentOptions {
+    fn default() -> Self {
+        Self {
+            ordered_tasks: true,
+            heading_checkboxes: true,
+        }
+    }
+}
+
+impl DocumentOptions {
+    /// The innermost list owns the marker. A heading may itself be nested.
+    pub fn tasks_enabled(self, block: &Block) -> bool {
+        if let BlockKind::AtxHeading(_) = block.semantic_leaf() {
+            return self.heading_checkboxes;
+        }
+        self.ordered_tasks
+            || !matches!(
+                block.container_path().last().map(|c| c.kind),
+                Some(ContainerKind::List { ordered: true, .. })
+            )
+    }
+}
+
 /// A block index over a [`TextBuffer`] with incremental reparsing.
 #[derive(Debug, Clone)]
 pub struct BlockIndex {
+    options: DocumentOptions,
     buffer: TextBuffer,
     source_mode: bool,
     interactive: bool,
@@ -285,6 +320,24 @@ impl BlockIndex {
             self.revision,
             self.interactive,
         )
+        .with_options(self.options)
+    }
+
+    /// Preferences applied only when building an interactive projection.
+    pub fn options(&self) -> DocumentOptions {
+        self.options
+    }
+
+    /// Set up a document before its first layout.
+    pub fn with_options(mut self, options: DocumentOptions) -> Self {
+        self.set_options(options);
+        self
+    }
+
+    /// A subsequent layout sync observes this change even at the same
+    /// revision, width and reveal position.
+    pub fn set_options(&mut self, options: DocumentOptions) {
+        self.options = options;
     }
 
     /// Editor-only extensions can change how cell delimiters are interpreted.
@@ -306,6 +359,7 @@ impl BlockIndex {
         let (blocks, convergeable, checkpoints) = scan_document(&buffer, source_mode, interactive);
         let next_id = blocks.len() as u64;
         Self {
+            options: DocumentOptions::default(),
             buffer,
             source_mode,
             interactive,

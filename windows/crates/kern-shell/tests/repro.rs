@@ -90,6 +90,7 @@ impl ReplayHost {
                 | Effect::SetPalette(_)
                 | Effect::SaveConfig(_)
                 | Effect::EditLink(_)
+                | Effect::Preferences
                 | Effect::ChooseFont
                 | Effect::OpenUrl(_) => {}
             }

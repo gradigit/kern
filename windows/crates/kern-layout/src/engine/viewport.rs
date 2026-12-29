@@ -138,6 +138,7 @@ impl<M: TextMetrics> EditorLayout<M> {
             return engine.sync_with_definitions(index, width, reveal, definitions);
         };
         let width = if width.is_nan() { 0.0 } else { width };
+        engine.sync_options(index);
         let n = index.blocks().len();
         let mut stats = SyncStats {
             lines_before: engine.line_count(),

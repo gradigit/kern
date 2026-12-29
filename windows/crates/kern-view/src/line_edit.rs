@@ -8,7 +8,7 @@ use crate::{Caret, Selection};
 
 /// A newline inside an explicit quote or list, or removal of an empty marker.
 pub(crate) fn continuation(
-    buffer: &TextBuffer,
+    index: &kern_core::BlockIndex,
     block: &Block,
     caret: usize,
     document: Option<kern_layout::BlockMap<'_>>,
@@ -23,6 +23,7 @@ pub(crate) fn continuation(
     {
         return None;
     }
+    let buffer = index.text_buffer();
     let line_no = buffer.char_to_line(buffer.byte_to_char(caret));
     let first = buffer.line_to_char(line_no)?;
     if block.container_path().is_empty()
@@ -33,7 +34,9 @@ pub(crate) fn continuation(
     let start = buffer.char_to_byte(first);
     let line = buffer.line(line_no)?;
     let mut markers = container_markers(&line, block.container_path());
-    if let Some(map) = document {
+    if !index.options().tasks_enabled(block) {
+        markers.retain(|(_, role)| !matches!(role, TaskBox { .. }));
+    } else if let Some(map) = document {
         if block.leaf == BlockKind::Paragraph
             && !matches!(markers.last(), Some((_, TaskBox { .. })))
         {

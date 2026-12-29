@@ -496,12 +496,13 @@ fn task_forms_render_and_toggle_at_the_same_source_locations() {
             let level = prefix.bytes().take_while(|&b| b == b'#').count();
             assert_eq!(row.runs[0].shape.heading as usize, level);
             assert!(rect.x >= 0.0 && rect.right() < row.x);
-            if matches!(prefix, "- " | "+ " | "* " | "7. " | "2) " | "> - ") {
-                assert!(row
-                    .markers
+            assert_eq!(
+                row.markers
                     .iter()
-                    .any(|m| matches!(m, BlockPaint::List { right, .. } if *right < rect.x)));
-            }
+                    .any(|m| matches!(m,BlockPaint::List {right,..} if *right<rect.x)),
+                matches!(prefix, "7. " | "2) "),
+                "GFM task {source:?}"
+            );
             assert!(row.runs.iter().filter(|run| !run.text.trim().is_empty()).all(|run| matches!(run.style, kern_shell::Style::Text{ strikethrough, .. } if strikethrough == checked)), "{source:?} {:?}", row.runs);
             check_layout(&app);
             click(&mut app, rect);
@@ -1260,4 +1261,105 @@ fn wrapped_nested_quotes_keep_their_depth_and_one_fill_per_line() {
         }
         check_layout(&app);
     }
+}
+
+#[test]
+fn task_preferences_change_projection_and_hits_without_touching_document_history() {
+    use kern_shell::{CheckboxHitTarget, TaskRendering};
+    let text = "# [x] Heading\n\n- [ ] item\n\n3. [x] order\n\n[ ] standalone";
+    let mut app = editor(text);
+    let rev = app.state().index().revision();
+    assert_eq!(tasks(&app).len(), 4);
+    let mut config = app.config().clone();
+    config.heading_checkboxes = false;
+    config.ordered_tasks = false;
+    config.task_rendering = TaskRendering::Kern;
+    app.handle(Event::SettingsChanged(config.clone()));
+    check_layout(&app);
+    assert_eq!(tasks(&app).len(), 2);
+    assert_eq!(app.text(), text);
+    assert_eq!(app.state().index().revision(), rev);
+    assert!(!app.state().can_undo());
+    let plan = app.paint_plan();
+    let display: String = plan
+        .lines
+        .iter()
+        .flat_map(|l| l.runs.iter().map(|r| r.text.as_str()))
+        .collect();
+    assert!(
+        display.contains("[x] Heading") && display.contains("[x] order"),
+        "{display:?}"
+    );
+    let right = plan
+        .lines
+        .iter()
+        .flat_map(|l| &l.markers)
+        .find_map(|m| match m {
+            BlockPaint::List { label, right } if label == "•" => Some(*right),
+            _ => None,
+        })
+        .unwrap();
+    let (task, _, _) = tasks(&app)[0];
+    let xy = (right - 1., task.y + task.height / 2.);
+    assert!(!app.has_action_at_point(xy.0, xy.1));
+    config.checkbox_hit_target = CheckboxHitTarget::Marker;
+    app.handle(Event::SettingsChanged(config.clone()));
+    assert!(app.has_action_at_point(xy.0, xy.1));
+    click(&mut app, Rect::new(xy.0 - 0.5, xy.1 - 0.5, 1., 1.));
+    assert_eq!(app.text(), text.replace("[ ] item", "[x] item"));
+    shortcut(&mut app, 'z');
+    assert_eq!(app.text(), text);
+    assert!(!app.is_dirty());
+    toggle_source(&mut app);
+    assert!(tasks(&app).is_empty());
+    toggle_source(&mut app);
+    assert_eq!(tasks(&app).len(), 2);
+    app.open_text("new.md".into(), "1. [ ] hello");
+    assert!(tasks(&app).is_empty());
+    app.handle(Event::Key(KeyEvent::new(Key::End).with(Modifiers::CTRL)));
+    app.handle(Event::Key(KeyEvent::new(Key::Enter)));
+    assert_eq!(app.text(), "1. [ ] hello\n2. ");
+    shortcut(&mut app, 'z');
+    config.ordered_tasks = true;
+    app.handle(Event::SettingsChanged(config));
+    assert_eq!(tasks(&app).len(), 1);
+    app.handle(Event::Key(KeyEvent::new(Key::End).with(Modifiers::CTRL)));
+    app.handle(Event::Key(KeyEvent::new(Key::Enter)));
+    assert_eq!(app.text(), "1. [ ] hello\n2. [ ] ");
+}
+
+#[test]
+fn sparse_task_options_invalidate_both_directions_including_a_retained_projection() {
+    let mut app = editor(&"## [ ] Heading\n\n1. [x] task\n\n".repeat(1100));
+    app.handle(Event::Resize {
+        width: 450.,
+        height: 200.,
+    });
+    assert!(!tasks(&app).is_empty());
+    let mode = app.state().index().is_source();
+    app.handle(Event::Key(
+        KeyEvent::new(Key::Char('m')).with(Modifiers::CTRL_SHIFT),
+    ));
+    assert_ne!(mode, app.state().index().is_source());
+    app.state().assert_invariants();
+    let mut config = app.config().clone();
+    config.heading_checkboxes = false;
+    config.ordered_tasks = false;
+    app.handle(Event::SettingsChanged(config.clone()));
+    let mode = app.state().index().is_source();
+    app.handle(Event::Key(
+        KeyEvent::new(Key::Char('m')).with(Modifiers::CTRL_SHIFT),
+    ));
+    assert_ne!(mode, app.state().index().is_source());
+    app.state().assert_invariants();
+    assert!(tasks(&app).is_empty());
+    app.handle(Event::Key(KeyEvent::new(Key::End).with(Modifiers::CTRL)));
+    assert!(tasks(&app).is_empty());
+    // The keyboard shortcut also changed the persisted Markdown view.
+    assert!(!app.config().source_mode);
+    config = app.config().clone();
+    config.ordered_tasks = true;
+    app.handle(Event::SettingsChanged(config));
+    assert!(!tasks(&app).is_empty());
+    app.state().assert_invariants();
 }

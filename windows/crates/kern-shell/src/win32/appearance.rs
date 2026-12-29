@@ -183,9 +183,17 @@ pub(super) unsafe fn command(editor: HWND, id: usize) -> bool {
     if !(FIRST..=IMPORT).contains(&id) {
         return false;
     }
-    let choice = ThemeChoice::ALL.get(id - FIRST).copied();
+    apply(
+        editor,
+        frame::owner(editor),
+        ThemeChoice::ALL.get(id - FIRST).copied(),
+    );
+    true
+}
+
+pub(super) unsafe fn apply(editor: HWND, owner: HWND, choice: Option<ThemeChoice>) {
     let Some(imported) = with_host(editor, |h| h.app.config().custom_theme.is_some()) else {
-        return true;
+        return;
     };
     if let Some(theme) = choice.filter(|c| *c != ThemeChoice::Custom || imported) {
         if let Some(mut config) = with_host(editor, |h| h.app.config().clone()) {
@@ -195,8 +203,9 @@ pub(super) unsafe fn command(editor: HWND, id: usize) -> bool {
     } else {
         // File pickers run a nested message loop. No borrowed host or stale
         // settings snapshot may survive the dialog.
-        let picked = pick_file(
+        let picked = pick_for(
             editor,
+            owner,
             "Import Kern Theme",
             &wide("Kern theme (*.json)\0*.json\0All files (*.*)\0*.*\0"),
         );
@@ -211,8 +220,7 @@ pub(super) unsafe fn command(editor: HWND, id: usize) -> bool {
         match result {
             Ok(Some(config)) => dispatch(editor, Event::SettingsChanged(config)),
             Ok(None) => {}
-            Err(message) => warning_box(frame::owner(editor), &message),
+            Err(message) => warning_box(owner, &message),
         }
     }
-    true
 }

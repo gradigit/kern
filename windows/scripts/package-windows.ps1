@@ -130,7 +130,8 @@ try {
     foreach ($entry in @(
         @{ name='application icon'; id=101; kind=14 },
         @{ name='manifest'; id=1; kind=24 },
-        @{ name='link editor'; id=210; kind=5 }
+        @{ name='link editor'; id=210; kind=5 },
+        @{ name='preferences'; id=220; kind=5 }
     )) {
         if ([KernResources]::FindResourceW($resources, [IntPtr]$entry.id, [IntPtr]$entry.kind) -eq [IntPtr]::Zero) {
             throw "Missing $($entry.name) resource in kern-shell.exe. Rebuild from windows with a clean target directory."

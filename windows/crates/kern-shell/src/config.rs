@@ -89,6 +89,28 @@ pub const MAX_TAB_WIDTH: usize = 32;
 /// The list is most-recent-first; a new entry beyond this drops the oldest.
 pub const MAX_RECENT_FILES: usize = 20;
 
+/// Presentation of bullet-prefixed tasks. Both choices keep the same Markdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum TaskRendering {
+    /// Display the checkbox alone, as in GFM.
+    #[default]
+    Gfm,
+    /// Also draw the bullet at the left of the checkbox.
+    Kern,
+}
+
+/// Active area for the task toggle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum CheckboxHitTarget {
+    /// Only the painted checkbox.
+    #[default]
+    Glyph,
+    /// Include the bullet or number and the gaps before the task text.
+    Marker,
+}
+
 /// The user settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -117,12 +139,24 @@ pub struct Config {
     /// when it does not fit) and wraps at the scaled width. Only a finite
     /// positive length is a column; anything else normalizes to `None`.
     pub readable_width: Option<f32>,
+    /// Last centered column width, also remembered in full width mode.
+    pub centered_width: u16,
+    /// Use the full Markdown source projection.
+    pub source_mode: bool,
     /// Show the Markdown for the construct under the caret.
     pub reveal_syntax: bool,
     /// Save idle edits to an existing file after conflict checks.
     pub autosave: bool,
     /// Show the heading sidebar in documents with headings.
     pub heading_outline: bool,
+    /// Use the GFM or Kern presentation of bullet list tasks.
+    pub task_rendering: TaskRendering,
+    /// What part of a checkbox prefix toggles the task.
+    pub checkbox_hit_target: CheckboxHitTarget,
+    /// Treat an ordered task marker as a checkbox.
+    pub ordered_tasks: bool,
+    /// Treat a checkbox prefix inside a heading as a toggle.
+    pub heading_checkboxes: bool,
     /// Recently opened or saved files, most recent first (quick open's list).
     ///
     /// Stored as display strings (a path that is not valid Unicode is stored
@@ -147,6 +181,15 @@ pub struct Config {
     pub recent_files: Vec<String>,
 }
 
+impl Config {
+    pub(crate) fn document_options(&self) -> kern_core::DocumentOptions {
+        kern_core::DocumentOptions {
+            ordered_tasks: self.ordered_tasks,
+            heading_checkboxes: self.heading_checkboxes,
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -157,9 +200,15 @@ impl Default for Config {
             font_size: DEFAULT_FONT_SIZE,
             tab_width: DEFAULT_TAB_WIDTH,
             readable_width: None,
+            centered_width: 760,
+            source_mode: false,
             reveal_syntax: false,
             autosave: false,
             heading_outline: true,
+            task_rendering: TaskRendering::default(),
+            checkbox_hit_target: CheckboxHitTarget::default(),
+            ordered_tasks: true,
+            heading_checkboxes: true,
             recent_files: Vec::new(),
         }
     }
@@ -315,6 +364,7 @@ impl Config {
             });
             config.tab_width = tab_width;
         }
+        config.centered_width = ((config.centered_width.clamp(560, 1400) + 10) / 20) * 20;
         if let Some(width) = config.readable_width {
             if !width.is_finite() || width <= 0.0 {
                 warnings.push(ConfigWarning::DroppedReadableWidth { found: width });
@@ -403,9 +453,15 @@ impl Config {
         field!("font_size", config.font_size);
         field!("tab_width", config.tab_width);
         field!("readable_width", config.readable_width);
+        field!("centered_width", config.centered_width);
+        field!("source_mode", config.source_mode);
         field!("reveal_syntax", config.reveal_syntax);
         field!("autosave", config.autosave);
         field!("heading_outline", config.heading_outline);
+        field!("task_rendering", config.task_rendering);
+        field!("checkbox_hit_target", config.checkbox_hit_target);
+        field!("ordered_tasks", config.ordered_tasks);
+        field!("heading_checkboxes", config.heading_checkboxes);
         field!("recent_files", config.recent_files);
         config
     }

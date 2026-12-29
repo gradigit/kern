@@ -1,6 +1,8 @@
 # Event log
 
 ## 2026-12-29
+* **Windows**: Provide modeless native Settings and Mac task rendering preferences.
+  - [Appearance and Editing](../windows/kern.rc) cover installed fonts, centered width, projections, task presentation and hit targets. [Tests](../windows/crates/kern-shell/tests/document_layout.rs) exercise typing, undo and switching to a retained sparse view. The [native suite](../windows/scripts/test-ui-windows.ps1) drives the dialog controls.
 * **Windows**: Port the 29 named themes and JSON importer and follow Windows system colors.
   - The [generated palettes](../windows/crates/kern-shell/src/theme/presets.rs), [settings checks](../windows/crates/kern-shell/tests/settings.rs) and [native tests](../windows/scripts/test-ui-windows.ps1) cover named and imported themes. The [layout tests](../windows/crates/kern-shell/tests/document_layout.rs) also cover nested quotes that continue across visual lines.
 * **Windows**: Added wrapped table cells, image scaling, cross-page navigation and inline code pipes

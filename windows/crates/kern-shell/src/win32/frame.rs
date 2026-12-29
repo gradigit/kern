@@ -9,8 +9,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::UI::{
     Controls::{
-        InitCommonControlsEx, ICC_LISTVIEW_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, NMHDR,
-        TCN_SELCHANGE,
+        InitCommonControlsEx, ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, ICC_TAB_CLASSES,
+        INITCOMMONCONTROLSEX, NMHDR, TCN_SELCHANGE,
     },
     Input::KeyboardAndMouse::{VK_F1, VK_F24},
     WindowsAndMessaging::{
@@ -59,7 +59,7 @@ fn windows() -> Vec<HWND> {
     WINDOWS.with(|w| w.borrow().clone())
 }
 
-unsafe fn active(window: HWND) -> Option<HWND> {
+pub(super) unsafe fn active(window: HWND) -> Option<HWND> {
     with_frame(window, |f| f.group.active()).flatten()
 }
 
@@ -110,7 +110,7 @@ pub(super) unsafe fn run(paths: impl Iterator<Item = PathBuf>) {
     }
     InitCommonControlsEx(&INITCOMMONCONTROLSEX {
         dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-        dwICC: ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES,
+        dwICC: ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES,
     });
     let Some(window) = create(ptr::null_mut(), None) else {
         return;
@@ -120,6 +120,9 @@ pub(super) unsafe fn run(paths: impl Iterator<Item = PathBuf>) {
     }
     let mut message = MSG::default();
     while GetMessageW(&mut message, ptr::null_mut(), 0, 0) > 0 {
+        if preferences::translate(&message) {
+            continue;
+        }
         if message.message == WM_KEYDOWN && window_key(message.hwnd, message.wParam as u16) {
             continue;
         }
@@ -651,15 +654,29 @@ pub(super) unsafe fn settings(source: HWND, config: &Config) {
             if editor == source {
                 continue;
             }
+            #[cfg(feature = "uia")]
+            let mut notification = None;
             let effects = with_host(editor, |h| {
                 if h.app.config() == config {
-                    return Vec::new();
+                    return None;
                 }
                 let mut effects = h.app.handle(Event::SettingsChanged(config.clone()));
+                #[cfg(feature = "uia")]
+                {
+                    notification = h.a11y.publish(&h.app);
+                }
                 effects.retain(|effect| !matches!(effect, Effect::SaveConfig(_)));
-                effects
-            });
+                Some(effects)
+            })
+            .flatten();
             if let Some(effects) = effects {
+                #[cfg(feature = "uia")]
+                if let Some(notification) = notification {
+                    notification.raise();
+                    if IsWindow(editor) == 0 {
+                        continue;
+                    }
+                }
                 typography::drop_pending(editor);
                 apply_effects(editor, effects);
                 if active(window) == Some(editor) {
