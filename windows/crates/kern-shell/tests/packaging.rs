@@ -550,13 +550,17 @@ fn the_window_class_loads_the_same_icon_id_as_the_resource() {
         win32.contains(&format!("const IDI_KERN: usize = {id};")),
         "win32.rs must use the kern.rc icon id {id}"
     );
+    let frame = read("crates/kern-shell/src/win32/frame.rs");
     assert!(
-        win32.contains("LoadIconW(instance, IDI_KERN as *const u16)"),
+        frame.contains("let icon = LoadIconW(instance, IDI_KERN as *const u16)"),
         "the window class must load the embedded icon"
     );
     assert!(
-        !win32.contains("hIcon: ptr::null_mut()"),
-        "the window class must not keep a null icon"
+        frame
+            .split_once("let outer = WNDCLASSW {")
+            .and_then(|(_, class)| class.split_once("};"))
+            .is_some_and(|(outer, _)| outer.contains("hIcon: icon,")),
+        "the top-level frame must use the embedded icon"
     );
 }
 

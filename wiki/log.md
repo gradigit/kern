@@ -1,6 +1,8 @@
 # Event log
 
 ## 2026-12-29
+* **Windows**: Desktop icon regression check
+  - [Resource test](../windows/crates/kern-shell/tests/packaging.rs) compares the shared icon ID in the host with the resource script and checks the [top-level class](../windows/crates/kern-shell/src/win32/frame.rs) that consumes it.
 * **Windows**: Heading sidebar and Windows keyboard conventions
   - [The heading index](windows-rewrite.md) supports a resizable native list, source edits and tab changes. [Windows keyboard references](raw/windows-2026-12-29-shortcuts.txt) document shortcuts for panes, file locations and Explorer. [Timing evidence](windows-benchmark-harness.md) records the cost of rebuilding references on sidebar redraws.
 * **Windows**: Windows and tab lifecycle
