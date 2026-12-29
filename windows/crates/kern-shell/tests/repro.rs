@@ -78,6 +78,7 @@ impl ReplayHost {
                     self.apply(app, nested);
                 }
                 Effect::OpenDialog
+                | Effect::Window(_)
                 | Effect::ConfirmDiscard(_)
                 | Effect::Repaint
                 | Effect::ShowError(_)

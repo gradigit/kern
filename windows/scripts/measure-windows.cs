@@ -52,7 +52,7 @@ public static class KernHostBench {
     static double Frame(IntPtr h, uint msg, int wp) {
         long start = Stopwatch.GetTimestamp();
         Send(h,msg,wp);
-        if (!RedrawWindow(h,IntPtr.Zero,IntPtr.Zero,0x100 | 0x40)) // UPDATENOW | NOCHILDREN
+        if (!RedrawWindow(h,IntPtr.Zero,IntPtr.Zero,0x100 | 0x80)) // UPDATENOW | ALLCHILDREN (includes the active editor)
             throw new Exception("Cannot update the test window");
         Send(h,0,0);
         return (Stopwatch.GetTimestamp()-start) * 1000.0 / Stopwatch.Frequency;

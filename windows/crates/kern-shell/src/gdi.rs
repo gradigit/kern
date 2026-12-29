@@ -312,6 +312,10 @@ impl GdiFont {
         GdiMetrics::from_inner(Rc::clone(&self.inner))
     }
 
+    pub(crate) fn ui_handle(&self) -> HFONT {
+        self.inner.ui().variants[Variant::Regular.index()]
+    }
+
     /// The regular font handle.
     pub fn handle(&self) -> HFONT {
         self.inner.variants[Variant::Regular.index()]

@@ -1037,3 +1037,19 @@ fn seeded_randomized_palette_events_keep_invariants() {
         }
     }
 }
+
+#[test]
+fn desktop_new_preserves_the_dirty_document_and_its_history() {
+    use kern_shell::desktop::WindowCommand;
+    let mut app = App::from_text(MockMetrics::monospace(), "one", 500., 250.).with_desktop();
+    app.handle(Event::Text("x".into()));
+    let original = app.text();
+    assert!(app.is_dirty());
+    let effects = app.handle(Event::Key(
+        KeyEvent::new(Key::Char('n')).with(Modifiers::CTRL),
+    ));
+    assert!(effects.contains(&Effect::Window(WindowCommand::NewWindow)));
+    assert_eq!(app.text(), original);
+    assert!(app.state().can_undo());
+    assert!(app.is_dirty());
+}

@@ -19,6 +19,7 @@ pub mod a11y;
 pub mod app;
 pub mod commands;
 pub mod config;
+pub mod desktop;
 pub mod dwrite;
 pub mod encoding;
 pub mod file;

@@ -88,7 +88,7 @@ pub(super) unsafe fn choose(hwnd: HWND) {
     };
     let mut dialog = CHOOSEFONTW {
         lStructSize: std::mem::size_of::<CHOOSEFONTW>() as u32,
-        hwndOwner: hwnd,
+        hwndOwner: frame::owner(hwnd),
         lpLogFont: &mut font,
         iPointSize: (size * 7.5).round() as i32,
         nSizeMin: (crate::config::MIN_FONT_SIZE * 0.75).ceil() as i32,

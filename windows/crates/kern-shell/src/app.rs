@@ -640,6 +640,8 @@ impl FindBar {
 /// One thing the host must do after an event.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
+    /// Ask a multi-document host to operate on the window containing this editor.
+    Window(crate::desktop::WindowCommand),
     /// Edit the label and target of a link or local image.
     EditLink(Box<LinkDraft>),
     /// Open the system font chooser for document text.
@@ -718,6 +720,7 @@ enum BlockAction {
 /// host) by default; tests instantiate it with
 /// [`MockMetrics`](kern_view::MockMetrics).
 pub struct App<M: TextMetrics = PlatformMetrics> {
+    desktop: bool,
     state: EditorState<M>,
     path: Option<PathBuf>,
     dirty: bool,
@@ -1058,6 +1061,7 @@ impl<M: TextMetrics + Clone> App<M> {
             repair_warned: false,
             saved_text,
             after_save: None,
+            desktop: false,
             generation: 0,
             prompt_generation: None,
             focused: true,
@@ -1726,6 +1730,13 @@ impl<M: TextMetrics + Clone> App<M> {
     /// count) across monitors.
     fn readable_width_px(&self, readable: Option<f32>) -> Option<f32> {
         readable.map(|width| width * self.dpi as f32 / 96.0)
+    }
+
+    /// Enable commands that need a native multi-document window.
+    /// The standalone app keeps its in-place New and Close behavior.
+    pub fn with_desktop(mut self) -> Self {
+        self.desktop = true;
+        self
     }
 
     /// Install a loaded settings document: its config, palette and read-only
@@ -4045,6 +4056,9 @@ impl<M: TextMetrics + Clone> App<M> {
             Action::Settings => self.run_shell_action(ShellAction::Settings, effects),
             Action::ClearRecents => self.clear_recents(effects),
             Action::ClosePicker => self.overlay_cancel(effects),
+            Action::Quit if self.desktop => {
+                effects.push(Effect::Window(crate::desktop::WindowCommand::CloseWindow))
+            }
             Action::Quit => self.request_close(effects),
         }
     }
@@ -4064,7 +4078,10 @@ impl<M: TextMetrics + Clone> App<M> {
     /// Ask for a new document (Ctrl+N and the New command): prompt when the
     /// document is dirty instead of discarding it, otherwise reset at once.
     fn request_new(&mut self, effects: &mut Vec<Effect>) {
-        if self.dirty {
+        if self.desktop {
+            self.flush_config_save(effects);
+            effects.push(Effect::Window(crate::desktop::WindowCommand::NewWindow));
+        } else if self.dirty {
             self.prompt(Effect::ConfirmNew, effects);
         } else {
             self.new_document(effects);

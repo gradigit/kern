@@ -34,7 +34,7 @@ pub(crate) const MENUS: &[(&str, &[Item])] = &[
     (
         "&File",
         &[
-            ctrl(101, "&New", 'n'),
+            ctrl(101, "&New Window", 'n'),
             ctrl(102, "&Open...", 'o'),
             ctrl(103, "&Save", 's'),
             shifted(104, "Save &As...", 's'),

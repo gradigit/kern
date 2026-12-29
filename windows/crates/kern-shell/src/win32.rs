@@ -88,6 +88,7 @@ use crate::PlatformMetrics;
 
 mod context;
 mod find;
+mod frame;
 mod links;
 mod typography;
 
@@ -154,7 +155,7 @@ pub fn run() {
             );
         }
     });
-    let path: Option<PathBuf> = std::env::args_os().nth(1).map(PathBuf::from);
+    let paths = std::env::args_os().skip(1).map(PathBuf::from);
     // SAFETY: this is the process entry point; every handle is checked and
     // the window procedure owns everything created here.
     unsafe {
@@ -163,60 +164,7 @@ pub fn run() {
         // back to GDI when DirectWrite cannot initialize.
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let instance = GetModuleHandleW(ptr::null());
-        let class_name = wide("KernShellWindow");
-        let cursor = LoadCursorW(ptr::null_mut(), IDC_IBEAM);
-        // The embedded icon (kern.rc). If a build has no resources the load
-        // returns null and Windows falls back to the generic icon.
-        let icon = LoadIconW(instance, IDI_KERN as *const u16);
-        let window_class = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
-            lpfnWndProc: Some(wndproc),
-            cbClsExtra: 0,
-            cbWndExtra: 0,
-            hInstance: instance,
-            hIcon: icon,
-            hCursor: cursor,
-            hbrBackground: ptr::null_mut(),
-            lpszMenuName: ptr::null(),
-            lpszClassName: class_name.as_ptr(),
-        };
-        if RegisterClassW(&window_class) == 0 {
-            message_box(ptr::null_mut(), "Kern could not register its window class.");
-            return;
-        }
-        let title = wide("Kern");
-        let hwnd = CreateWindowExW(
-            0,
-            class_name.as_ptr(),
-            title.as_ptr(),
-            WS_OVERLAPPEDWINDOW | WS_VSCROLL | WS_CLIPCHILDREN,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            900,
-            700,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            instance,
-            ptr::null(),
-        );
-        if hwnd.is_null() {
-            message_box(ptr::null_mut(), "Kern could not create its window.");
-            return;
-        }
-        install_menu(hwnd);
-        DragAcceptFiles(hwnd, 1);
-        ShowWindow(hwnd, SW_SHOW);
-        UpdateWindow(hwnd);
-        // Open after the window is visible so an error box has a parent.
-        if let Some(path) = path {
-            dispatch(hwnd, Event::Open(path));
-        }
-        let mut message: MSG = MSG::default();
-        while GetMessageW(&mut message, ptr::null_mut(), 0, 0) > 0 {
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
+        frame::run(paths);
     }
 }
 
@@ -243,9 +191,14 @@ unsafe fn install_menu(hwnd: HWND) {
                 DestroyMenu(bar);
                 return;
             }
+            if item.id == 101 && !frame::strip::add_file_items(popup) {
+                DestroyMenu(bar);
+                return;
+            }
         }
         if *name == "&File"
-            && (AppendMenuW(popup, MF_SEPARATOR, 0, ptr::null()) == 0
+            && (!frame::strip::add_path_items(popup)
+                || AppendMenuW(popup, MF_SEPARATOR, 0, ptr::null()) == 0
                 || AppendMenuW(
                     popup,
                     MF_STRING,
@@ -257,25 +210,9 @@ unsafe fn install_menu(hwnd: HWND) {
             return;
         }
     }
-    if SetMenu(hwnd, bar) == 0 {
+    if !frame::strip::add_window_menu(bar) || SetMenu(hwnd, bar) == 0 {
         DestroyMenu(bar);
     }
-}
-
-/// Read a single dropped path, including paths longer than MAX_PATH.
-unsafe fn dropped_file(drop: HDROP) -> Option<PathBuf> {
-    if DragQueryFileW(drop, u32::MAX, ptr::null_mut(), 0) != 1 {
-        return None;
-    }
-    let len = DragQueryFileW(drop, 0, ptr::null_mut(), 0);
-    if !(1..=32767).contains(&len) {
-        return None;
-    }
-    let mut path = vec![0; len as usize + 1];
-    if DragQueryFileW(drop, 0, path.as_mut_ptr(), len + 1) != len {
-        return None;
-    }
-    path_from_buffer(&path)
 }
 
 /// The window procedure: one arm per message, everything else default.
@@ -298,8 +235,9 @@ unsafe extern "system" fn wndproc(
         WM_TIMER if wparam == CHECK_FILE_TIMER => {
             // The window owns its timer. No timer callback holds the host
             // across a modal call and DestroyWindow retires the timer.
-            if with_host(hwnd, |host| !host.in_size_move && host.app.path().is_some())
-                .unwrap_or(false)
+            if !frame::closing(hwnd)
+                && with_host(hwnd, |host| !host.in_size_move && host.app.path().is_some())
+                    .unwrap_or(false)
             {
                 dispatch(hwnd, Event::FileTick);
             }
@@ -347,17 +285,6 @@ unsafe extern "system" fn wndproc(
                 host.brushes.background() as LRESULT
             })
             .unwrap_or(0)
-        }
-        WM_DROPFILES => {
-            let drop = wparam as HDROP;
-            let path = dropped_file(drop);
-            DragFinish(drop);
-            if let Some(path) = path {
-                dispatch(hwnd, Event::Open(path));
-            } else {
-                warning_box(hwnd, "Drop one document at a time.");
-            }
-            0
         }
         WM_SIZE => {
             let width = (lparam & 0xFFFF) as u16 as f32;
@@ -584,36 +511,7 @@ unsafe extern "system" fn wndproc(
                 suggested.bottom - suggested.top,
                 SWP_NOZORDER | SWP_NOACTIVATE,
             );
-            // The font is DPI-scaled: recreate it at the new DPI (and the
-            // configured size) and hand the new metrics to the app, which
-            // re-lays out and re-clamps. On failure keep the old font *and*
-            // the old metrics - recording the new DPI while still measuring
-            // with the old font would lie about the scale.
-            let (font_size, tab_width, family) = with_host(hwnd, |host| {
-                (
-                    host.app.config().font_size,
-                    host.app.config().tab_width,
-                    host.app.config().font_family.clone(),
-                )
-            })
-            .unwrap_or((
-                crate::config::DEFAULT_FONT_SIZE,
-                crate::config::DEFAULT_TAB_WIDTH,
-                crate::config::DEFAULT_FONT_FAMILY.to_owned(),
-            ));
-            if let Some(font) = GdiFont::new_for_dpi(dpi, font_size) {
-                let inner = crate::dwrite_com::platform_metrics_for(&font, tab_width, &family);
-                crate::dwrite_com::report_backend(inner.base().inner());
-                // The app owns the metrics (and through them the font family
-                // the painter draws with): there is no second host font to
-                // keep in sync. The image store survives the font swap.
-                with_host(hwnd, |host| {
-                    let metrics = crate::image::ImageMetrics::new(inner, host.images.clone());
-                    host.app.set_metrics(metrics);
-                });
-                dispatch(hwnd, Event::DpiChanged(dpi));
-            }
-            InvalidateRect(hwnd, ptr::null(), 0);
+            change_dpi(hwnd, dpi);
             0
         }
         WM_MOUSEWHEEL => {
@@ -815,11 +713,44 @@ unsafe extern "system" fn wndproc(
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 drop(Box::from_raw(pointer));
             }
-            PostQuitMessage(0);
+            // Only the last top-level frame ends the message loop.
             0
         }
         _ => DefWindowProcW(hwnd, message, wparam, lparam),
     }
+}
+
+unsafe fn change_dpi(hwnd: HWND, dpi: u32) {
+    // The font is DPI-scaled: recreate it at the new DPI (and the
+    // configured size) and hand the new metrics to the app, which
+    // re-lays out and re-clamps. On failure keep the old font *and*
+    // the old metrics - recording the new DPI while still measuring
+    // with the old font would lie about the scale.
+    let (font_size, tab_width, family) = with_host(hwnd, |host| {
+        (
+            host.app.config().font_size,
+            host.app.config().tab_width,
+            host.app.config().font_family.clone(),
+        )
+    })
+    .unwrap_or((
+        crate::config::DEFAULT_FONT_SIZE,
+        crate::config::DEFAULT_TAB_WIDTH,
+        crate::config::DEFAULT_FONT_FAMILY.to_owned(),
+    ));
+    if let Some(font) = GdiFont::new_for_dpi(dpi, font_size) {
+        let inner = crate::dwrite_com::platform_metrics_for(&font, tab_width, &family);
+        crate::dwrite_com::report_backend(inner.base().inner());
+        // The app owns the metrics (and through them the font family
+        // the painter draws with): there is no second host font to
+        // keep in sync. The image store survives the font swap.
+        with_host(hwnd, |host| {
+            let metrics = crate::image::ImageMetrics::new(inner, host.images.clone());
+            host.app.set_metrics(metrics);
+        });
+        dispatch(hwnd, Event::DpiChanged(dpi));
+    }
+    InvalidateRect(hwnd, ptr::null(), 0);
 }
 
 #[cfg(feature = "uia")]
@@ -1098,6 +1029,11 @@ unsafe fn attach_host(hwnd: HWND, loaded: crate::config::LoadedConfig) -> bool {
         .with_image_store(images.clone())
         .with_loaded_config(loaded)
         .with_latency_log(latency.log);
+    let app = if frame::managed(hwnd) {
+        app.with_desktop()
+    } else {
+        app
+    };
     let title = wide(&app.title());
     let scroll = app.scroll_metrics();
     // The brushes live as long as the window: a failed allocation aborts the
@@ -1292,8 +1228,8 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
             }
             Effect::SetScrollInfo(metrics) => apply_scroll_info(hwnd, metrics),
             Effect::SetTitle(title) => {
-                let title = wide(&title);
-                SetWindowTextW(hwnd, title.as_ptr());
+                SetWindowTextW(hwnd, wide(&title).as_ptr());
+                frame::title_changed(hwnd, &title);
             }
             Effect::Save { path, contents } => {
                 // Ask outside the Host borrow: MessageBoxW runs a nested message loop.
@@ -1307,7 +1243,7 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
                             "{} changed on disk or was deleted.\n\nOverwrite it with your edits? Choose No to keep editing or save a copy with Save As.",
                             path.display()
                         ));
-                        if MessageBoxW(hwnd, question.as_ptr(), wide("Kern").as_ptr(),
+                        if MessageBoxW(frame::owner(hwnd), question.as_ptr(), wide("Kern").as_ptr(),
                             MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES {
                             return Ok(Event::SaveCancelled);
                         }
@@ -1327,8 +1263,9 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
                     }
                 }
             }
+            Effect::Window(action) => frame::command(frame::owner(hwnd), action),
             Effect::OpenDialog => match open_file_dialog(hwnd) {
-                Ok(path) => dispatch(hwnd, Event::OpenPath(path)),
+                Ok(path) => frame::open_path(hwnd, path),
                 Err(message) => {
                     // A failed dialog is not a cancel: report it, then leave
                     // the app unchanged as a cancel would.
@@ -1337,9 +1274,7 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
                 }
             },
             Effect::OpenPath(path) => {
-                // Quick open's accept: the same round trip as the dialog, so
-                // the app's dirty guard and title logic run unchanged.
-                dispatch(hwnd, Event::OpenPath(Some(path)));
+                frame::open_path(hwnd, Some(path));
             }
             Effect::SaveAsDialog => {
                 let current =
@@ -1378,7 +1313,8 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
             }
             Effect::Close => {
                 typography::flush_zoom(hwnd);
-                DestroyWindow(hwnd);
+                frame::close_tab(hwnd);
+                return;
             }
             Effect::SetPalette(palette) => {
                 // The app changed its palette (saved or not - a read-only
@@ -1413,6 +1349,9 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
             Effect::SaveConfig(config) => {
                 // A later config write also contains the current font size.
                 typography::drop_pending(hwnd);
+                if frame::managed(hwnd) {
+                    frame::settings(hwnd, &config);
+                }
                 // The app already applied the settings and synced the palette
                 // (`SetPalette`): this arm only writes the file.
                 if let Some(path) = config_path() {
@@ -1462,7 +1401,12 @@ unsafe fn warning_box(hwnd: HWND, message: &str) {
 unsafe fn text_box(hwnd: HWND, message: &str, icon: u32) {
     let message = wide(message);
     let caption = wide("Kern");
-    MessageBoxW(hwnd, message.as_ptr(), caption.as_ptr(), MB_OK | icon);
+    MessageBoxW(
+        frame::owner(hwnd),
+        message.as_ptr(),
+        caption.as_ptr(),
+        MB_OK | icon,
+    );
 }
 
 /// Ask a yes/no question; `true` for yes.
@@ -1474,7 +1418,7 @@ unsafe fn confirm(hwnd: HWND, message: &str) -> bool {
     let message = wide(message);
     let caption = wide("Kern");
     MessageBoxW(
-        hwnd,
+        frame::owner(hwnd),
         message.as_ptr(),
         caption.as_ptr(),
         MB_YESNO | MB_ICONWARNING,
@@ -1508,7 +1452,7 @@ unsafe fn confirm_unsaved(hwnd: HWND, question: &str) -> ConfirmChoice {
     // window is only the owner of the modal box.
     match unsafe {
         MessageBoxW(
-            hwnd,
+            frame::owner(hwnd),
             message.as_ptr(),
             caption.as_ptr(),
             MB_YESNOCANCEL | MB_ICONWARNING,
@@ -1573,13 +1517,22 @@ unsafe fn open_file_dialog(hwnd: HWND) -> Result<Option<PathBuf>, String> {
     let mut buffer = [0u16; DIALOG_BUFFER];
     let filter = file_filter();
     let title = wide("Open");
+    use std::os::windows::ffi::OsStrExt;
+    let directory = with_host(hwnd, |h| {
+        h.app
+            .path()
+            .and_then(Path::parent)
+            .map(|dir| dir.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>())
+    })
+    .flatten();
     let mut dialog = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: hwnd,
+        hwndOwner: frame::owner(hwnd),
         lpstrFilter: filter.as_ptr(),
         lpstrFile: buffer.as_mut_ptr(),
         nMaxFile: buffer.len() as u32,
         lpstrTitle: title.as_ptr(),
+        lpstrInitialDir: directory.as_ref().map_or(ptr::null(), |d| d.as_ptr()),
         Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
         ..OPENFILENAMEW::default()
     };
@@ -1604,7 +1557,7 @@ unsafe fn save_file_dialog(hwnd: HWND, current: Option<&Path>) -> Result<Option<
     let extension = wide("md");
     let mut dialog = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: hwnd,
+        hwndOwner: frame::owner(hwnd),
         lpstrFilter: filter.as_ptr(),
         lpstrFile: buffer.as_mut_ptr(),
         nMaxFile: buffer.len() as u32,
@@ -1783,7 +1736,7 @@ unsafe fn cancel_ime_composition(hwnd: HWND) {
 /// `WM_CHAR` as text, or it would insert twice.
 fn key_from_vk(vk: u16, modifiers: Modifiers) -> Option<Key> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        VK_0, VK_ADD, VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_SUBTRACT,
+        VK_0, VK_1, VK_9, VK_ADD, VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_SUBTRACT,
     };
     let shortcut = modifiers.ctrl ^ modifiers.alt;
     Some(match vk {
@@ -1806,6 +1759,7 @@ fn key_from_vk(vk: u16, modifiers: Modifiers) -> Option<Key> {
         VK_OEM_COMMA if shortcut => Key::Char(','),
         VK_OEM_PLUS | VK_ADD if shortcut => Key::Char('='),
         VK_OEM_MINUS | VK_SUBTRACT if shortcut => Key::Char('-'),
+        VK_1..=VK_9 if shortcut => Key::Char(vk as u8 as char),
         VK_0 | VK_NUMPAD0 if shortcut => Key::Char('0'),
         _ => return None,
     })

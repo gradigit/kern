@@ -1,0 +1,794 @@
+//! One top-level Windows frame per window. Each tab is a real child editor,
+//! retaining its App, IME, find controls, accessibility provider and file
+//! watcher. Only the visible editor keeps a full-size drawing surface.
+use super::*;
+use crate::desktop::{group::Group, WindowCommand};
+use std::cell::RefCell;
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, COLOR_WINDOW, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows_sys::Win32::UI::{
+    Controls::{InitCommonControlsEx, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, NMHDR, TCN_SELCHANGE},
+    Input::KeyboardAndMouse::VK_F11,
+    WindowsAndMessaging::{
+        GetAncestor, GetWindowPlacement, IsIconic, SendMessageW, SetForegroundWindow, SetParent,
+        SetWindowPlacement, GA_ROOT, GWL_STYLE, IDC_ARROW, SWP_FRAMECHANGED, SW_HIDE, SW_RESTORE,
+        WINDOWPLACEMENT, WM_MOVE, WM_NCDESTROY, WM_NOTIFY, WS_CHILD, WS_CLIPSIBLINGS,
+    },
+};
+
+pub(super) mod strip;
+
+const DOCUMENT: &str = "KernDocumentWindow";
+const WINDOW: &str = "KernShellWindow";
+
+thread_local! {
+    // All frames and all their children live on the same UI thread. Take
+    // only snapshots of handles across Windows calls that can deliver messages.
+    static WINDOWS: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+}
+
+#[derive(Default)]
+struct Frame {
+    group: Group<HWND>,
+    strip: Option<strip::Strip>,
+    closing: bool,
+    approved: Option<HWND>,
+    normal: Option<(isize, WINDOWPLACEMENT)>,
+}
+
+unsafe fn with_frame<T>(window: HWND, f: impl FnOnce(&mut Frame) -> T) -> Option<T> {
+    if window.is_null() {
+        return None;
+    }
+    let p = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Frame;
+    if p.is_null() {
+        return None;
+    }
+    Some(f(&mut *p))
+}
+
+fn windows() -> Vec<HWND> {
+    WINDOWS.with(|w| w.borrow().clone())
+}
+
+unsafe fn active(window: HWND) -> Option<HWND> {
+    with_frame(window, |f| f.group.active()).flatten()
+}
+
+/// Owner for modal controls and dialogs in both real and private windows.
+pub(super) unsafe fn owner(editor: HWND) -> HWND {
+    let root = GetAncestor(editor, GA_ROOT);
+    if root.is_null() {
+        editor
+    } else {
+        root
+    }
+}
+
+pub(super) unsafe fn closing(editor: HWND) -> bool {
+    let window = owner(editor);
+    window != editor && with_frame(window, |f| f.closing) == Some(true)
+}
+
+pub(super) unsafe fn managed(editor: HWND) -> bool {
+    owner(editor) != editor
+}
+
+pub(super) unsafe fn run(paths: impl Iterator<Item = PathBuf>) {
+    let instance = GetModuleHandleW(ptr::null());
+    let icon = LoadIconW(instance, IDI_KERN as *const u16);
+    let class = wide(WINDOW);
+    let document = wide(DOCUMENT);
+    let outer = WNDCLASSW {
+        lpfnWndProc: Some(frame_proc),
+        hInstance: instance,
+        hIcon: icon,
+        hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
+        hbrBackground: (COLOR_WINDOW as usize + 1) as _,
+        lpszClassName: class.as_ptr(),
+        ..WNDCLASSW::default()
+    };
+    let inner = WNDCLASSW {
+        style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+        lpfnWndProc: Some(wndproc),
+        hInstance: instance,
+        hCursor: LoadCursorW(ptr::null_mut(), IDC_IBEAM),
+        lpszClassName: document.as_ptr(),
+        ..WNDCLASSW::default()
+    };
+    if RegisterClassW(&outer) == 0 || RegisterClassW(&inner) == 0 {
+        message_box(ptr::null_mut(), "Kern could not register its window class.");
+        return;
+    }
+    InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+        dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
+        dwICC: ICC_TAB_CLASSES,
+    });
+    let Some(window) = create(ptr::null_mut(), None) else {
+        return;
+    };
+    for path in paths {
+        open(window, path);
+    }
+    let mut message = MSG::default();
+    while GetMessageW(&mut message, ptr::null_mut(), 0, 0) > 0 {
+        if message.message == WM_KEYDOWN && window_key(message.hwnd, message.wParam as u16) {
+            continue;
+        }
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+}
+
+// Intercept tab commands before TranslateMessage even when an EDIT field
+// has focus. AltGr text and ordinary Tab stay with the focused control.
+unsafe fn window_key(control: HWND, vk: u16) -> bool {
+    let mods = modifiers();
+    let action = if vk == VK_F11 && mods == Modifiers::NONE {
+        WindowCommand::FullScreen
+    } else {
+        if !mods.ctrl || mods.alt {
+            return false;
+        }
+        let Some(key) = key_from_vk(vk, mods) else {
+            return false;
+        };
+        let Some(action) = crate::desktop::shortcut(KeyEvent {
+            key,
+            modifiers: mods,
+        }) else {
+            return false;
+        };
+        action
+    };
+    let window = owner(control);
+    if !WINDOWS.with(|w| w.borrow().contains(&window)) {
+        return false;
+    }
+    command(window, action);
+    true
+}
+
+unsafe fn create(source: HWND, transfer: Option<HWND>) -> Option<HWND> {
+    let window = CreateWindowExW(
+        0,
+        wide(WINDOW).as_ptr(),
+        wide("Kern").as_ptr(),
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        900,
+        700,
+        ptr::null_mut(),
+        ptr::null_mut(),
+        GetModuleHandleW(ptr::null()),
+        ptr::null(),
+    );
+    if window.is_null() {
+        message_box(source, "Kern could not create its window.");
+        return None;
+    }
+    install_menu(window);
+    DragAcceptFiles(window, 1);
+    if let Some(editor) = transfer {
+        // The destination exists before the source releases anything.
+        typography::flush_zoom(editor);
+        if SetParent(editor, window).is_null() {
+            DestroyWindow(window);
+            warning_box(source, "Windows could not move this tab.");
+            return None;
+        }
+        with_frame(source, |f| f.group.remove(editor));
+        with_frame(window, |f| f.group.push(editor));
+        activate(source, None, true);
+        activate(window, None, true);
+    } else if new_tab(window).is_none() {
+        DestroyWindow(window);
+        message_box(source, "Kern could not create an editor.");
+        return None;
+    }
+    ShowWindow(window, SW_SHOW);
+    UpdateWindow(window);
+    Some(window)
+}
+
+unsafe fn new_tab(window: HWND) -> Option<HWND> {
+    let previous = active(window);
+    if let Some(old) = previous {
+        typography::flush_zoom(old);
+    }
+    let mut rect = RECT::default();
+    GetClientRect(window, &mut rect);
+    let editor = CreateWindowExW(
+        0,
+        wide(DOCUMENT).as_ptr(),
+        ptr::null(),
+        WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | WS_VSCROLL,
+        0,
+        0,
+        rect.right,
+        rect.bottom,
+        window,
+        ptr::null_mut(),
+        GetModuleHandleW(ptr::null()),
+        ptr::null(),
+    );
+    if editor.is_null() {
+        return None;
+    }
+    with_frame(window, |f| f.group.push(editor));
+    activate(window, previous, true);
+    Some(editor)
+}
+
+unsafe fn documents(window: HWND) -> Vec<HWND> {
+    with_frame(window, |f| f.group.items.clone()).unwrap_or_default()
+}
+
+fn normalized(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_owned();
+    }
+    std::env::current_dir()
+        .map(|cwd| cwd.join(path))
+        .unwrap_or_else(|_| path.to_owned())
+}
+
+unsafe fn open(window: HWND, path: PathBuf) {
+    let path = normalized(&path);
+    let key = crate::config::recent_key(&path.to_string_lossy());
+    for frame in windows() {
+        for (i, editor) in documents(frame).into_iter().enumerate() {
+            let same = with_host(editor, |h| {
+                h.app
+                    .path()
+                    .is_some_and(|p| crate::config::recent_key(&p.to_string_lossy()) == key)
+            });
+            if same == Some(true) {
+                select(frame, WindowCommand::Select(i));
+                if IsIconic(frame) != 0 {
+                    ShowWindow(frame, SW_RESTORE);
+                }
+                SetForegroundWindow(frame);
+                return;
+            }
+        }
+    }
+    let Some(old) = active(window) else {
+        return;
+    };
+    let reuse = with_host(old, |h| {
+        let state = h.app.state();
+        h.app.path().is_none()
+            && !h.app.is_dirty()
+            && state.index().text_buffer().len_bytes() == 0
+            && !state.can_undo()
+            && !state.can_redo()
+    }) == Some(true);
+    let editor = if reuse {
+        old
+    } else if let Some(new) = new_tab(window) {
+        new
+    } else {
+        warning_box(window, "Kern could not create a new tab.");
+        return;
+    };
+    dispatch(editor, Event::OpenPath(Some(path)));
+    if !reuse && with_host(editor, |h| h.app.path().is_none() && !h.app.is_dirty()) == Some(true) {
+        close_tab(editor);
+        if let Some(at) = documents(window).iter().position(|&other| other == old) {
+            select(window, WindowCommand::Select(at));
+        }
+    }
+}
+
+pub(super) unsafe fn open_path(editor: HWND, path: Option<PathBuf>) {
+    if !managed(editor) {
+        dispatch(editor, Event::OpenPath(path));
+    } else if let Some(path) = path {
+        open(owner(editor), path);
+    }
+}
+
+unsafe fn select(window: HWND, command: WindowCommand) {
+    let previous = active(window);
+    if let Some(next) = with_frame(window, |f| f.group.select(command)).flatten() {
+        if Some(next) != previous {
+            activate(window, previous, false);
+        } else {
+            SetFocus(next);
+        }
+    }
+}
+
+unsafe fn activate(window: HWND, previous: Option<HWND>, changed: bool) {
+    let Some(current) = active(window) else {
+        return;
+    };
+    if let Some(editor) = previous {
+        typography::flush_zoom(editor);
+        ShowWindow(editor, SW_HIDE);
+        // A large monitor can mean tens of MiB per frame. Reuse the text
+        // and layout caches, release pixels while a tab is hidden.
+        with_host(editor, |h| {
+            h.buffer = BackBuffer::new();
+            h.text_target = None;
+            h.last_double = None;
+            h.surrogate = None;
+        });
+    }
+    if changed {
+        strip::sync(window);
+    }
+    strip::select(window);
+    let dpi = GetDpiForWindow(window);
+    if dpi != 0 && with_host(current, |h| h.app.dpi() != dpi) == Some(true) {
+        change_dpi(current, dpi);
+    }
+    layout(window);
+    ShowWindow(current, SW_SHOW);
+    if let Some(title) = with_host(current, |h| h.app.title()) {
+        SetWindowTextW(window, wide(&title).as_ptr());
+    }
+    #[cfg(feature = "uia")]
+    update_accessible_origin(current);
+    SetFocus(current);
+    find::sync(current, false);
+    InvalidateRect(current, ptr::null(), 0);
+}
+
+pub(super) unsafe fn title_changed(editor: HWND, title: &str) {
+    let window = owner(editor);
+    if window == editor {
+        return;
+    }
+    if active(window) == Some(editor) {
+        SetWindowTextW(window, wide(title).as_ptr());
+    }
+    strip::retitle(window, editor, title);
+}
+
+unsafe fn layout(window: HWND) {
+    let Some(editor) = active(window) else {
+        return;
+    };
+    let mut r = RECT::default();
+    if GetClientRect(window, &mut r) == 0 {
+        return;
+    }
+    let top = strip::layout(window, r.right, r.bottom);
+    SetWindowPos(
+        editor,
+        ptr::null_mut(),
+        0,
+        top,
+        r.right,
+        (r.bottom - top).max(0),
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+}
+
+pub(super) unsafe fn close_tab(editor: HWND) {
+    let window = owner(editor);
+    if editor == window {
+        DestroyWindow(editor);
+        return;
+    }
+    // The standard App close protocol has completed. During group
+    // preflight this is approval only, until every other tab agrees.
+    if with_frame(window, |f| {
+        if f.closing {
+            f.approved = Some(editor);
+        }
+        f.closing
+    }) != Some(false)
+    {
+        return;
+    }
+    with_frame(window, |f| f.group.remove(editor));
+    if active(window).is_none() {
+        DestroyWindow(window);
+    } else {
+        DestroyWindow(editor);
+        activate(window, None, true);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Closing {
+    Window,
+    Others,
+    Shutdown,
+}
+
+/// Resolve unsaved documents before destroying any control. A cancel, a
+/// failed save, or a canceled Save As leaves the whole group available.
+unsafe fn close_group(window: HWND, how: Closing) -> bool {
+    let Some(original) = active(window) else {
+        return true;
+    };
+    if with_frame(window, |f| std::mem::replace(&mut f.closing, true)) != Some(false) {
+        return false;
+    }
+    let items = documents(window);
+    let mut allow = true;
+    let mut decisions = Vec::new();
+    for (index, &editor) in items.iter().enumerate() {
+        if how == Closing::Others && editor == original {
+            continue;
+        }
+        typography::flush_zoom(editor);
+        if with_host(editor, |h| h.app.is_dirty()) == Some(true) {
+            select(window, WindowCommand::Select(index));
+        }
+        // Use the editor's usual close path, including pending settings,
+        // autosave revocation, and generation checks during Save As.
+        with_frame(window, |f| f.approved = None);
+        dispatch(editor, Event::Close);
+        if with_frame(window, |f| f.approved.take()).flatten() != Some(editor) {
+            allow = false;
+            break;
+        }
+        decisions.push((editor, stamp(editor)));
+    }
+    allow &= items == documents(window)
+        && decisions
+            .iter()
+            .all(|(editor, mark)| stamp(*editor) == *mark);
+    if let Some(at) = items.iter().position(|&item| item == original) {
+        if !allow || how != Closing::Window {
+            select(window, WindowCommand::Select(at));
+        }
+    }
+    if allow && how == Closing::Others {
+        for &editor in &items {
+            if editor != original {
+                with_frame(window, |f| f.group.remove(editor));
+                DestroyWindow(editor);
+            }
+        }
+        activate(window, None, true);
+    }
+    with_frame(window, |f| f.closing = false);
+    if allow && how == Closing::Window {
+        DestroyWindow(window);
+    }
+    allow
+}
+
+unsafe fn stamp(editor: HWND) -> Option<(u64, u64, bool)> {
+    with_host(editor, |h| {
+        (
+            h.app.generation(),
+            h.app.state().index().revision(),
+            h.app.is_dirty(),
+        )
+    })
+}
+
+unsafe fn full_screen(window: HWND) {
+    if let Some((style, placement)) = with_frame(window, |f| f.normal.take()).flatten() {
+        SetWindowLongPtrW(window, GWL_STYLE, style);
+        SetWindowPlacement(window, &placement);
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SWP_NOMOVE, SWP_NOSIZE};
+        SetWindowPos(
+            window,
+            ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED,
+        );
+        return;
+    }
+    let mut placement = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        ..WINDOWPLACEMENT::default()
+    };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..MONITORINFO::default()
+    };
+    if GetWindowPlacement(window, &mut placement) == 0
+        || GetMonitorInfoW(
+            MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST),
+            &mut info,
+        ) == 0
+    {
+        return;
+    }
+    let normal = GetWindowLongPtrW(window, GWL_STYLE);
+    with_frame(window, |f| f.normal = Some((normal, placement)));
+    let r = info.rcMonitor;
+    SetWindowLongPtrW(window, GWL_STYLE, normal & !(WS_OVERLAPPEDWINDOW as isize));
+    SetWindowPos(
+        window,
+        ptr::null_mut(),
+        r.left,
+        r.top,
+        r.right - r.left,
+        r.bottom - r.top,
+        SWP_NOZORDER | SWP_FRAMECHANGED,
+    );
+}
+
+pub(super) unsafe fn command(window: HWND, action: WindowCommand) {
+    if !WINDOWS.with(|w| w.borrow().contains(&window))
+        || with_frame(window, |f| f.closing) != Some(false)
+    {
+        return;
+    }
+    let Some(editor) = active(window) else {
+        return;
+    };
+    match action {
+        WindowCommand::NewWindow => {
+            typography::flush_zoom(editor);
+            create(window, None);
+        }
+        WindowCommand::NewTab => {
+            if new_tab(window).is_none() {
+                warning_box(window, "Kern could not create a tab.");
+            }
+        }
+        WindowCommand::Detach => {
+            if documents(window).len() > 1 {
+                create(window, Some(editor));
+            }
+        }
+        WindowCommand::CloseTab => dispatch(editor, Event::Close),
+        WindowCommand::CloseOthers => {
+            close_group(window, Closing::Others);
+        }
+        WindowCommand::CloseWindow => {
+            SendMessageW(window, WM_CLOSE, 0, 0);
+        }
+        WindowCommand::CopyPath | WindowCommand::OpenFolder | WindowCommand::RevealFile => {
+            if let Some(path) = with_host(editor, |h| h.app.path().map(Path::to_path_buf)).flatten()
+            {
+                file_action(window, action, &normalized(&path));
+            }
+        }
+        WindowCommand::FullScreen => full_screen(window),
+        WindowCommand::Next | WindowCommand::Previous | WindowCommand::Select(_) => {
+            select(window, action)
+        }
+    }
+}
+
+/// Keep paths as native UTF-16 when talking to Explorer. Shell item IDs
+/// avoid parsing command-line options or quoting paths with spaces.
+unsafe fn file_action(window: HWND, action: WindowCommand, path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+    let as_wide = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>()
+    };
+    let ok = match action {
+        WindowCommand::CopyPath => set_clipboard(window, &path.to_string_lossy()),
+        WindowCommand::OpenFolder => {
+            let Some(dir) = path.parent() else {
+                return;
+            };
+            (ShellExecuteW(
+                window,
+                wide("open").as_ptr(),
+                as_wide(dir).as_ptr(),
+                ptr::null(),
+                ptr::null(),
+                SW_SHOWNORMAL,
+            ) as isize)
+                > 32
+        }
+        WindowCommand::RevealFile => {
+            let item = ILCreateFromPathW(as_wide(path).as_ptr());
+            if item.is_null() {
+                false
+            } else {
+                let status = SHOpenFolderAndSelectItems(item, 0, ptr::null(), 0);
+                ILFree(item);
+                status >= 0
+            }
+        }
+        _ => return,
+    };
+    if !ok {
+        let message = if action == WindowCommand::CopyPath {
+            "Windows could not copy this path."
+        } else {
+            "Windows could not show this file in Explorer."
+        };
+        warning_box(window, message);
+    }
+}
+
+pub(super) unsafe fn settings(source: HWND, config: &Config) {
+    // The APPDATA file belongs to the app. Do not let saving from a
+    // different tab undo a theme change or resurrect forgotten recents.
+    for window in windows() {
+        for editor in documents(window) {
+            if editor == source {
+                continue;
+            }
+            let effects = with_host(editor, |h| {
+                if h.app.config() == config {
+                    return Vec::new();
+                }
+                let mut effects = h.app.handle(Event::SettingsChanged(config.clone()));
+                effects.retain(|effect| !matches!(effect, Effect::SaveConfig(_)));
+                effects
+            });
+            if let Some(effects) = effects {
+                typography::drop_pending(editor);
+                apply_effects(editor, effects);
+                if active(window) == Some(editor) {
+                    find::sync(editor, false);
+                }
+            }
+        }
+    }
+}
+
+/// Read every dropped path before releasing HDROP. A malformed item must
+/// never cause earlier files to be replaced.
+pub(super) unsafe fn dropped_files(drop: HDROP) -> Vec<PathBuf> {
+    let count = DragQueryFileW(drop, u32::MAX, ptr::null_mut(), 0);
+    let mut paths = Vec::new();
+    for index in 0..count {
+        let len = DragQueryFileW(drop, index, ptr::null_mut(), 0);
+        if !(1..=32767).contains(&len) {
+            continue;
+        }
+        let mut data = vec![0u16; len as usize + 1];
+        if DragQueryFileW(drop, index, data.as_mut_ptr(), len + 1) == len {
+            if let Some(path) = path_from_buffer(&data) {
+                paths.push(path);
+            }
+        }
+    }
+    paths
+}
+
+unsafe extern "system" fn frame_proc(
+    window: HWND,
+    message: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+) -> LRESULT {
+    if message == WM_CREATE {
+        let state = Box::new(Frame::default());
+        SetWindowLongPtrW(window, GWLP_USERDATA, Box::into_raw(state) as isize);
+        WINDOWS.with(|w| w.borrow_mut().push(window));
+        return 0;
+    }
+    if message == WM_NCDESTROY {
+        let p = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Frame;
+        if !p.is_null() {
+            SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+            drop(Box::from_raw(p));
+            let last = WINDOWS.with(|w| {
+                let mut frames = w.borrow_mut();
+                frames.retain(|&h| h != window);
+                frames.is_empty()
+            });
+            if last {
+                PostQuitMessage(0);
+            }
+        }
+        return DefWindowProcW(window, message, wp, lp);
+    }
+    let Some(editor) = active(window) else {
+        return DefWindowProcW(window, message, wp, lp);
+    };
+    match message {
+        WM_COMMAND => {
+            let id = wp & 0xffff;
+            if let Some(action) = strip::action(id) {
+                command(window, action);
+                return 0;
+            }
+            SendMessageW(editor, message, wp, lp)
+        }
+        WM_INITMENUPOPUP if lp >> 16 == 0 => {
+            context::refresh(editor, wp as _);
+            strip::menu_state(window, wp as _);
+            0
+        }
+        WM_NOTIFY if lp != 0 => {
+            let hdr = *(lp as *const NMHDR);
+            if hdr.code == TCN_SELCHANGE && strip::is_control(window, hdr.hwndFrom) {
+                if let Some(index) = strip::selected(hdr.hwndFrom) {
+                    select(window, WindowCommand::Select(index));
+                }
+                return 0;
+            }
+            DefWindowProcW(window, message, wp, lp)
+        }
+        WM_DROPFILES => {
+            let drop = wp as HDROP;
+            let paths = dropped_files(drop);
+            DragFinish(drop);
+            for path in paths {
+                open(window, path);
+            }
+            0
+        }
+        WM_SIZE => {
+            if wp != SIZE_MINIMIZED as usize {
+                layout(window);
+            }
+            0
+        }
+        WM_MOVE => {
+            #[cfg(feature = "uia")]
+            update_accessible_origin(editor);
+            0
+        }
+        WM_DPICHANGED if lp != 0 => {
+            let r = *(lp as *const RECT);
+            SetWindowPos(
+                window,
+                ptr::null_mut(),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+            let dpi = (wp & 0xffff) as u32;
+            if dpi > 0 {
+                change_dpi(editor, dpi);
+                strip::sync(window);
+                layout(window);
+            }
+            0
+        }
+        WM_SETFOCUS => {
+            SetFocus(editor);
+            0
+        }
+        WM_QUERYENDSESSION => close_group(window, Closing::Shutdown) as isize,
+        WM_CLOSE => {
+            if with_frame(window, |f| f.closing) == Some(true) {
+                return 0;
+            }
+            if with_frame(window, |f| f.group.items.len()) == Some(1) {
+                typography::flush_zoom(editor);
+                dispatch(editor, Event::Close);
+            } else {
+                close_group(window, Closing::Window);
+            }
+            0
+        }
+        #[cfg(feature = "uia")]
+        WM_GETOBJECT if lp as i32 == crate::uia::root_object_id() => {
+            update_accessible_origin(editor);
+            let provider = with_host(editor, |host| host.a11y.root_provider(&host.app)).flatten();
+            if let Some(provider) = provider {
+                return crate::uia::return_root(window.cast(), wp, lp, &provider);
+            }
+            DefWindowProcW(window, message, wp, lp)
+        }
+        // The editor normally owns keyboard focus and mouse input. Pass
+        // along direct messages to the frame from desktop automation too.
+        WM_CHAR | WM_KEYDOWN | WM_CUT | WM_COPY | WM_PASTE | WM_VSCROLL | WM_ENTERSIZEMOVE
+        | WM_EXITSIZEMOVE => SendMessageW(editor, message, wp, lp),
+        WM_MOUSEWHEEL => SendMessageW(editor, message, wp, lp),
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_LBUTTONDBLCLK => {
+            let (x, y) = mouse_position(lp);
+            let mut point = POINT {
+                x: x as i32,
+                y: y as i32,
+            };
+            windows_sys::Win32::Graphics::Gdi::MapWindowPoints(window, editor, &mut point, 1);
+            let local = ((point.y as u16 as usize) << 16) | point.x as u16 as usize;
+            SendMessageW(editor, message, wp, local as LPARAM)
+        }
+        _ => DefWindowProcW(window, message, wp, lp),
+    }
+}

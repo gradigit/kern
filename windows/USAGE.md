@@ -1,7 +1,7 @@
 # Kern on Windows
 
 Edit a rendered Markdown document and save the source back to a local file.
-Use the **File**, **Edit**, **Format**, **View** and **Go** menus or the shortcuts below.
+Use the **File**, **Edit**, **Format**, **View**, **Go** and **Window** menus or the shortcuts below.
 
 ## Running
 
@@ -10,8 +10,10 @@ Use the **File**, **Edit**, **Format**, **View** and **Go** menus or the shortcu
 ```
 
 With no path, Kern starts with an empty **untitled** document. It does not
-ask for a file to open. Use `Ctrl+O` or drop a single file onto the window.
-Each launch opens a separate window.
+ask for a file to open. Use `Ctrl+O` or drop files onto the window.
+Each launch opens a separate window. Multiple paths on the command line
+open in tabs. Opening a file reuses a fresh, empty tab. If you already have
+a document there, it stays open with its selection, scroll and undo history.
 
 ### Installing
 
@@ -36,12 +38,25 @@ unsigned and Windows may ask for confirmation on first run.
 
 | Shortcut | Action |
 |---|---|
-| `Ctrl+N` | New document (prompts when there are unsaved edits: save, discard or cancel) |
+| `Ctrl+N` | New window |
+| `Ctrl+T` | New tab |
+| `Ctrl+W` | Close the active tab |
+| `Ctrl+Shift+W` | Close other tabs |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Select the next or previous tab |
+| `Ctrl+1` through `Ctrl+9` | Select a tab by position |
 | `Ctrl+O` | Open a file (the system file dialog) |
 | `Ctrl+S` | Save (asks for a path when the document is untitled) |
 | `Ctrl+Shift+S` | Save as |
 | `Ctrl+R` | Reload from disk |
 | `Ctrl+Shift+A` | Toggle autosave |
+
+The **File** menu can copy the full path, open the containing folder,
+or show the selected document in Explorer. These commands become
+available after the first save.
+
+Use **Window → Move Tab to New Window** to detach the active document.
+Press `F11` to toggle full screen. Closing a window asks about each
+unsaved document. Choose Save, Discard or Cancel in the prompt.
 
 Kern watches the file while it is open. If another app saves a new version
 and you have no unsaved edits, Kern reloads it and restores your position.
@@ -58,8 +73,6 @@ Kern checks the current file against its last saved contents. If another
 program changed or deleted it, the overwrite prompt defaults to **No**.
 Decline to keep editing, then use **Save as** to write a separate copy.
 Kern writes and syncs a temporary sibling file before replacing the original.
-Opening another file, creating a document or closing a window with unsaved
-changes prompts you to save, discard or cancel.
 
 Kern recognizes UTF-8 with or without a BOM, UTF-16 LE/BE with a BOM, and
 Latin-1 as a fallback. Text outside Latin-1 upgrades that file to UTF-8.
@@ -108,7 +121,7 @@ Choose **View → Markdown Source** to see and edit every marker, link
 destination and blank line in a monospaced font. In this view, Enter inserts
 one newline, lists do not continue automatically and Copy includes the
 selected Markdown. Switch back with the same shortcut. All three views share
-one document and undo history. The view applies to this window until you
+one document and undo history. The view applies to this tab until you
 switch again or close it.
 
 `Enter` starts a paragraph. The arrow keys cross each paragraph break in a
@@ -257,7 +270,7 @@ box. Include the log file (and what you did) in a bug report.
 
 ## Known limitations
 
-Kern opens one document per window. It uses DirectWrite with a GDI fallback
+Kern uses DirectWrite with a GDI fallback
 and supports local PNG, JPEG, BMP, GIF and TIFF images, Unicode math and a Mermaid flowchart subset.
 Other image formats use placeholders. Unsupported diagrams remain editable
 code. The read-only accessibility provider exposes document text, selection

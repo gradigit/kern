@@ -3,19 +3,20 @@ type: decision
 title: Windows v1 Scope
 description: Windows v1 acceptance criteria, tested capabilities, declared limits and release checks.
 tags: [windows, v1, scope, qa, claims]
-timestamp: 2026-12-27
+timestamp: 2026-12-29
 status: stable
 ---
 # Windows v1 scope
 
 ## Definition of done
 
-1. The editor supports the agreed local-file, single-window editing surface below.
+1. The editor supports local files in tabs and separate native windows.
 2. Every shipped capability is covered by a native observation or is explicitly labeled as tested below the window layer.
 3. The [user guide](../windows/USAGE.md), [limits](../windows/LIMITATIONS.md), [validation steps](../windows/BRING-UP.md), [claims policy](../windows/benchmarks/CLAIMS-TEMPLATE.md) and actual packages agree.
 
 ## Native observations
 
+- [Native tabs](../windows/crates/kern-shell/src/win32/frame.rs) supersede the original single-document window scope. The [window tests](../windows/scripts/test-ui-windows.ps1) select tabs, cancel closing two dirty files, undo and redo in the first, then move and save the second in a new window.
 - [Source view](../windows/USAGE.md) uses the same document as the rendered view. The [window test](../windows/scripts/test-ui-windows.ps1) inserts a literal line break, saves, switches back, undoes and compares the original text. [Generated edits](../windows/crates/kern-core/tests/block_differential.rs) compare the literal line index with independently split strings.
 - The [Windows record](windows-bring-up.md) covers creation, paint, editing, dialogs, navigation, settings, save prompts and shutdown. The [repeatable window test](../windows/scripts/test-ui-windows.ps1) drives menus, a checkbox by its painted position, task continuation, Unicode text, bold formatting, undo, redo, external-save refusal and a native UI Automation probe. DirectWrite is the default and GDI the fallback.
 - The document supports [local PNGs](../windows/crates/kern-shell/src/image.rs) and [JPEG, GIF, TIFF and BMP](../windows/crates/kern-shell/src/image/wic.rs), Unicode math approximations and a native Mermaid flowchart subset. The earlier image and renderer captures and current window test are described in [Windows evidence](windows-bring-up.md).
@@ -31,7 +32,7 @@ status: stable
 
 ## Release boundaries
 
-The [declared limitations](../windows/LIMITATIONS.md) include unsupported image and diagram formats, full TeX layout, bidirectional editing, tabs and splits. Windows v1 is an unsigned build. Release signing needs the owner's signing identity. Manual checks remain for physical IME candidates and switching, mixed-scale monitors, assistive technology and shell registration on a clean profile. The [checklist](../windows/BRING-UP.md) records how to test them.
+The [declared limitations](../windows/LIMITATIONS.md) include unsupported image and diagram formats, full TeX layout, bidirectional editing and split views. Windows v1 is an unsigned build. Release signing needs the owner's signing identity. Manual checks remain for physical IME candidates and switching, mixed-scale monitors, assistive technology and shell registration on a clean profile. The [checklist](../windows/BRING-UP.md) records how to test them.
 
 The [benchmark rules](../windows/benchmarks/CLAIMS-TEMPLATE.md) require reproducible provenance, a controlled host and enough measurements before publishing performance numbers. Earlier packets with missing commit identifiers cannot establish a performance claim for this build.
 

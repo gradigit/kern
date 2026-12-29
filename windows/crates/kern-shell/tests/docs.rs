@@ -175,6 +175,7 @@ fn check_chords(markdown: &str, name: &str) {
             .unwrap_or_else(|| panic!("{name}: {span:?} looks like a chord but does not parse"));
         assert!(
             shell_shortcut(event).is_some()
+                || kern_shell::desktop::shortcut(event).is_some()
                 || keymap(event).is_some()
                 || CONTEXTUAL_CHORDS.contains(&span),
             "{name}: {span} is documented but nothing handles it"

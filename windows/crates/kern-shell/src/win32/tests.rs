@@ -415,7 +415,7 @@ fn all_menu_chords_reach_the_same_key_from_windows_without_eating_altgr() {
 }
 
 #[test]
-fn drop_handles_one_long_unicode_path_and_rejects_a_multi_file_drop() {
+fn drop_preserves_long_unicode_paths_and_multi_file_order() {
     use windows_sys::Win32::UI::Shell::DROPFILES;
 
     let filename = format!("C:\\{}한글🙂 note.md", "nested\\".repeat(40));
@@ -440,11 +440,15 @@ fn drop_handles_one_long_unicode_path_and_rejects_a_multi_file_drop() {
             });
             ptr::copy_nonoverlapping(paths.as_ptr(), data.add(header).cast::<u16>(), paths.len());
             GlobalUnlock(handle);
-            let result = dropped_file(handle);
+            let result = frame::dropped_files(handle);
             DragFinish(handle);
             result
         };
-        assert_eq!(result, (!many).then(|| PathBuf::from(&filename)));
+        let mut expected = vec![PathBuf::from(&filename)];
+        if many {
+            expected.push(PathBuf::from("C:\\second.md"));
+        }
+        assert_eq!(result, expected);
     }
 }
 

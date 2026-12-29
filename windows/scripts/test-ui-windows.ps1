@@ -1,7 +1,7 @@
 # GUI regression gate. Targets only the window this script creates.
 # No foreground keystrokes, user settings, or system clipboard are needed.
 [CmdletBinding()]
-param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct, [switch]$CheckRich, [switch]$CheckImages, [switch]$CheckFiles, [switch]$CheckLarge, [switch]$CheckPreferences, [switch]$CheckLinks)
+param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct, [switch]$CheckRich, [switch]$CheckImages, [switch]$CheckFiles, [switch]$CheckLarge, [switch]$CheckPreferences, [switch]$CheckLinks, [switch]$CheckTabs)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (!$Executable) { $Executable = Join-Path $root 'target\release\kern-shell.exe' }
@@ -18,6 +18,36 @@ public static class KernUi {
     [StructLayout(LayoutKind.Sequential)] public struct Point { public int x, y; }
     [DllImport("user32.dll")] public static extern bool ScreenToClient(IntPtr h,ref Point pt);
     [DllImport("user32.dll")] public static extern IntPtr GetMenu(IntPtr h);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
+    public static extern IntPtr FindWindowExW(IntPtr parent,IntPtr after,string name,string title);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint processId);
+    public static IntPtr ActiveEditor(IntPtr frame) {
+        var editor = IntPtr.Zero;
+        while((editor=FindWindowExW(frame,editor,"KernDocumentWindow",null))!=IntPtr.Zero)
+            if(IsWindowVisible(editor)) return editor;
+        return IntPtr.Zero;
+    }
+    public static IntPtr OtherFrame(IntPtr frame,int processId) {
+        var other = IntPtr.Zero;
+        while((other=FindWindowExW(IntPtr.Zero,other,"KernShellWindow",null))!=IntPtr.Zero) {
+            uint pid;
+            GetWindowThreadProcessId(other,out pid);
+            if(pid==processId && other!=frame && IsWindowVisible(other)) return other;
+        }
+        return IntPtr.Zero;
+    }
+    [DllImport("user32.dll")] static extern IntPtr GetSubMenu(IntPtr h,int position);
+    [DllImport("user32.dll")] static extern uint GetMenuState(IntPtr h,uint id,uint flags);
+    public static bool PathCommands(IntPtr h,bool enabled) {
+        IntPtr menu=GetSubMenu(GetMenu(h),0), result;
+        if(menu==IntPtr.Zero || SendMessageTimeoutW(h,0x117,menu,IntPtr.Zero,2,10000,out result)==IntPtr.Zero)
+            throw new Exception("Cannot refresh File menu");
+        for(uint id=110;id<=112;++id) {
+            uint state=GetMenuState(menu,id,0);
+            if(state==0xffffffff || enabled != ((state & 3)==0)) return false;
+        }
+        return true;
+    }
     [DllImport("user32.dll")] public static extern int GetMenuItemCount(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr GetLastActivePopup(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr h,int id);
@@ -268,7 +298,7 @@ try {
     }
     if ($app.MainWindowTitle -ne 'sample.md - Kern') { throw "Unexpected title $($app.MainWindowTitle)" }
     $window = $app.MainWindowHandle
-    if ([KernUi]::GetMenuItemCount([KernUi]::GetMenu($window)) -ne 5) { throw 'Missing native menus' }
+    if ([KernUi]::GetMenuItemCount([KernUi]::GetMenu($window)) -ne 6) { throw 'Missing native menus' }
     Save-Frame 'document'
     if ($CheckPreferences) {
         $prefsPath = Join-Path $artifacts 'Kern\config.json'
@@ -390,13 +420,15 @@ try {
     # Use the native EDIT selection and character messages. Middle-of-query
     # edits and the Tab hand-off must not mutate the document behind the bar.
     Invoke-MenuItem 208
-    $query = [KernUi]::GetDlgItem($window,1001)
+    $editor = [KernUi]::ActiveEditor($window)
+    if ($editor -eq [IntPtr]::Zero) { throw 'Missing native document' }
+    $query = [KernUi]::GetDlgItem($editor,1001)
     if ($query -eq [IntPtr]::Zero) { throw 'Missing native Find field' }
     foreach ($c in 'fXrst'.ToCharArray()) { [KernUi]::Send($query,0x102,[int]$c) }
     [KernUi]::SendAt($query,0xB1,1,2)
     [KernUi]::Send($query,0x102,[int][char]'i')
     [KernUi]::Send($query,0x100,9)
-    $replacement = [KernUi]::GetDlgItem($window,1002)
+    $replacement = [KernUi]::GetDlgItem($editor,1002)
     if ($replacement -eq [IntPtr]::Zero) { throw 'Missing native Replace field' }
     foreach ($c in 'next'.ToCharArray()) { [KernUi]::Send($replacement,0x102,[int]$c) }
     Save-Frame 'find'
@@ -412,7 +444,7 @@ try {
     if (![KernUi]::SetWindowPos($window,[IntPtr]::Zero,0,0,$width,$height,22)) { throw 'Restore failed' }
     # BM_CLICK on the native Replace and Close buttons.
     foreach ($id in 1006,1005) {
-        $button = [KernUi]::GetDlgItem($window,$id)
+        $button = [KernUi]::GetDlgItem($editor,$id)
         if ($button -eq [IntPtr]::Zero) { throw "Missing search button $id" }
         [KernUi]::Send($button,0xF5,0)
     }
@@ -523,6 +555,140 @@ try {
     $app.Dispose()
 }
 
+
+
+function Assert-WindowTitle([string]$expected) {
+    for ($n=0; $n -lt 80; ++$n) {
+        $title = [KernUi]::Read($window)
+        if ($title -ceq "$expected - Kern") { return }
+        Start-Sleep -Milliseconds 50
+    }
+    throw "Wrong document, expected $expected, got $title"
+}
+function Confirm-Unsaved([int]$button) {
+    for ($n=0; $n -lt 100; ++$n) {
+        $popup = [KernUi]::GetLastActivePopup($window)
+        if ($popup -ne $window -and [KernUi]::IsWindowVisible($popup) -and
+            [KernUi]::GetDlgItem($popup,7) -ne [IntPtr]::Zero -and
+            [KernUi]::GetDlgItem($popup,2) -ne [IntPtr]::Zero) { break }
+        Start-Sleep -Milliseconds 50
+    }
+    if ($n -eq 100) { throw 'Window closed without an expected prompt' }
+    [KernUi]::Send($popup,0x111,$button)
+}
+function Wait-OtherWindow {
+    for ($n=0; $n -lt 80; ++$n) {
+        $other = [KernUi]::OtherFrame($window,$app.Id)
+        if ($other -ne [IntPtr]::Zero) { return $other }
+        Start-Sleep -Milliseconds 50
+    }
+    throw 'New window did not appear'
+}
+function Close-OtherWindow([IntPtr]$other) {
+    if (![KernUi]::PostMessageW($other,0x10,[IntPtr]::Zero,[IntPtr]::Zero)) { throw 'Close failed' }
+    for ($n=0; $n -lt 100; ++$n) {
+        if (![KernUi]::IsWindowVisible($other)) { break }
+        Start-Sleep -Milliseconds 50
+    }
+    if ($n -eq 100 -or $app.HasExited) { throw 'Closing the other window lost the session' }
+}
+function Test-Tabs {
+    $first = Join-Path $artifacts 'first.md'
+    $second = Join-Path $artifacts 'second.md'
+    [IO.File]::WriteAllText($first,'First draft')
+    [IO.File]::WriteAllText($second,'Second draft')
+    # Selecting the first file again must not create another document.
+    $info.Arguments = 'first.md second.md first.md'
+    $app = [Diagnostics.Process]::Start($info)
+    try {
+        for ($i=0; $i -lt 150; ++$i) {
+            $app.Refresh()
+            if ($app.HasExited) { throw 'Window exited while opening documents' }
+            $window = $app.MainWindowHandle
+            if ($window -ne [IntPtr]::Zero -and $app.MainWindowTitle -eq 'first.md - Kern' -and
+                [KernUi]::GetDlgItem($window,700) -ne [IntPtr]::Zero) { break }
+            Start-Sleep -Milliseconds 100
+        }
+        if ($i -eq 150) { throw 'Missing startup tabs' }
+        Assert-WindowTitle 'first.md'
+        if (![KernUi]::PathCommands($window,$true)) { throw 'Saved document missing File commands' }
+        $firstEditor = [KernUi]::ActiveEditor($window)
+        if ($firstEditor -eq [IntPtr]::Zero) { throw 'Missing first editor' }
+        Invoke-MenuItem 207
+        Enter-Text 'Edited one'
+        Assert-WindowTitle '*first.md'
+        Invoke-MenuItem 601
+        Assert-WindowTitle 'second.md'
+        $secondEditor = [KernUi]::ActiveEditor($window)
+        if ($secondEditor -eq [IntPtr]::Zero -or $secondEditor -eq $firstEditor) { throw 'Tab did not switch' }
+        Invoke-MenuItem 207
+        Enter-Text 'Edited two'
+        Invoke-MenuItem 207
+        Assert-WindowTitle '*second.md'
+        Save-Frame 'tabs'
+        Assert-AccessibleDocument 'uia-tab' 'Edited two' 'Edited two'
+        if (![KernUi]::PostMessageW($window,0x10,[IntPtr]::Zero,[IntPtr]::Zero)) { throw 'Close failed' }
+        Confirm-Unsaved 7
+        Confirm-Unsaved 2
+        Assert-WindowTitle '*second.md'
+        if ([IO.File]::ReadAllText($first) -cne 'First draft' -or [IO.File]::ReadAllText($second) -cne 'Second draft') {
+            throw 'Cancel modified an original file'
+        }
+        Invoke-MenuItem 602
+        Assert-WindowTitle '*first.md'
+        $returned = [KernUi]::ActiveEditor($window)
+        if ($returned -ne $firstEditor) { throw "Closing lost a tab after Cancel ($firstEditor vs $secondEditor, now $returned)" }
+        # Replacing a nonempty selection and the following typing group
+        # are separate undo units. Replay both in the original editor.
+        Invoke-MenuItem 201
+        Invoke-MenuItem 201
+        Assert-WindowTitle 'first.md'
+        Invoke-MenuItem 202
+        Invoke-MenuItem 202
+        Invoke-MenuItem 103
+        if ([IO.File]::ReadAllText($first) -cne 'Edited one') { throw 'Tab history lost' }
+        Invoke-MenuItem 612
+        Assert-WindowTitle '*second.md'
+        Assert-AccessibleDocument 'uia-tab-returned' 'Edited two' 'Edited two'
+        Invoke-MenuItem 603
+        $other = Wait-OtherWindow
+        Assert-WindowTitle 'first.md'
+        if ([KernUi]::ActiveEditor($other) -ne $secondEditor) { throw 'Move recreated the editor' }
+        [KernUi]::Send($other,0x111,103)
+        if ([IO.File]::ReadAllText($second) -cne 'Edited two') { throw 'Detached tab lost edits' }
+        Close-OtherWindow $other
+        Invoke-MenuItem 101
+        $other = Wait-OtherWindow
+        if ([KernUi]::Read($other) -ne 'Untitled - Kern') { throw 'Missing New Window' }
+        Close-OtherWindow $other
+        Invoke-MenuItem 108
+        Assert-WindowTitle 'Untitled'
+        if (![KernUi]::PathCommands($window,$false)) { throw 'Untitled document has File path commands' }
+        Invoke-MenuItem 109
+        Assert-WindowTitle 'first.md'
+        Invoke-MenuItem 108
+        Invoke-MenuItem 604
+        Assert-WindowTitle 'Untitled'
+        if ([KernUi]::GetDlgItem($window,700) -ne [IntPtr]::Zero) { throw 'Unexpected extra tabs' }
+        $normal = New-Object KernUi+Rect
+        $screen = New-Object KernUi+Rect
+        $restored = New-Object KernUi+Rect
+        [void][KernUi]::GetWindowRect($window,[ref]$normal)
+        Invoke-MenuItem 605
+        [void][KernUi]::GetWindowRect($window,[ref]$screen)
+        if ($normal.Equals($screen)) { throw 'Full screen did not change dimensions' }
+        Invoke-MenuItem 605
+        [void][KernUi]::GetWindowRect($window,[ref]$restored)
+        if (!$normal.Equals($restored)) { throw 'Full screen lost window placement' }
+        if (!$app.CloseMainWindow() -or !$app.WaitForExit(8000) -or $app.ExitCode -ne 0) { throw 'Tab exit failed' }
+        if (Test-Path (Join-Path $artifacts 'panic.log')) { throw 'Panic in tab loop' }
+        Write-Host 'Window and tab lifecycles verified'
+    } finally {
+        if (!$app.HasExited) { $app.Kill(); [void]$app.WaitForExit(5000) }
+        $app.Dispose()
+    }
+}
+if ($CheckTabs) { Test-Tabs }
 
 function New-RasterFixture {
     # Each raster is produced locally in the test directory. The sideways

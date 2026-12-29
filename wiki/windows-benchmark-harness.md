@@ -3,7 +3,7 @@ type: reference
 title: Windows Benchmark Harness
 description: Windows application startup, typing, scroll and view change measurements alongside the kern-bench library protocol.
 tags: [benchmarks, windows, rust, harness]
-timestamp: 2026-12-27
+timestamp: 2026-12-29
 status: stable
 ---
 # Windows Benchmark Harness
@@ -12,7 +12,7 @@ status: stable
 
 ## Timing the application
 
-The [PowerShell driver](../windows/scripts/measure-windows.ps1) copies a release build and a disposable fixture to a local volume. It launches each process with a private profile and can alternate two executables with `-Control`. It records file and binary hashes, environment, actual renderer and DPI alongside per-run samples in `windows/target/perf`. In WSL use the shared GPU queue. The [message loop](../windows/scripts/measure-windows.cs) times launch through first redraw, then input through synchronous repaint. It checks dirty state, undo, both view switches and shutdown. Display composition, scanout and hardware input are outside those intervals. The driver uses nearest-rank percentiles per launch. Retain raw samples and follow the [claim requirements](../windows/benchmarks/CLAIMS-TEMPLATE.md) before drawing comparisons.
+The [PowerShell driver](../windows/scripts/measure-windows.ps1) copies a release build and a disposable fixture to a local volume. It launches each process with a private profile and can alternate two executables with `-Control`. It records file and binary hashes, environment, actual renderer and DPI alongside per-run samples in `windows/target/perf`. In WSL use the shared GPU queue. The [message loop](../windows/scripts/measure-windows.cs) times launch through first redraw, then input through synchronous repaint. Include child windows in the forced redraw because the [active tab](../windows/crates/kern-shell/src/win32/frame.rs) owns the editor surface. The driver checks dirty state, undo, both view switches and shutdown. Display composition, scanout and hardware input are outside those intervals. The driver uses nearest-rank percentiles per launch. Retain raw samples and follow the [claim requirements](../windows/benchmarks/CLAIMS-TEMPLATE.md) before drawing comparisons.
 
 The 2026-12-27 desktop smoke runs used an intermediate MSVC build with on-demand layout and the earlier hybrid default. The [alternating runs](raw/windows-2026-12-27-paging-runs.csv) and [environment](raw/windows-2026-12-27-paging-environment.json) identify both binaries by SHA-256. The [larger fixture runs](raw/windows-2026-12-27-paging-10x-runs.csv) used [ten copies](raw/windows-2026-12-27-paging-10x-environment.json). Background workloads were active. Use these files to debug the measurement path only.
 

@@ -1,6 +1,8 @@
 # Event log
 
 ## 2026-12-29
+* **Windows**: Windows and tab lifecycle
+  - [Desktop controls](windows-rewrite.md) preserve a document's native editor across tab switches and detaching. The [Windows scope](v1-scope.md) now covers several files. The [process benchmark](windows-benchmark-harness.md) waits for child painting as well as the main window.
 * **Windows**: Editing links and local image paths
   - [Windows dialogs](windows-rewrite.md) use parser label boundaries. The [packaging script](../windows/scripts/package-windows.ps1) checks resource IDs before staging. Reusing a Cargo target between checkouts with identical package versions picked up an older `kern.res` with no dialog. Use a separate target directory for control builds.
 

@@ -1,6 +1,6 @@
 # Kern for Windows — scope and limitations
 
-The Windows editor uses one local Markdown document per window. It saves
+The Windows editor opens local Markdown files in tabs and windows. It saves
 source, including syntax hidden in the rendered view. See the
 [usage guide](USAGE.md) for shortcuts, installation and file handling.
 
@@ -48,8 +48,9 @@ source, including syntax hidden in the rendered view. See the
 
 ## Files and desktop integration
 
-- **Windows.** Use one window per document. There are no tabs or split
-  views. Drag a single file into a window to open it. The outline is a
+- **Windows.** Tabs can be detached into new windows. There are no
+  split views. Opening a file again in one process selects the existing
+  tab. Separate launches have independent documents. The outline is a
   picker. DirectWrite supports the Windows font chooser for the body
   family and size. The GDI fallback keeps its fixed-width family.
   The editor includes three themes and no custom palette designer.

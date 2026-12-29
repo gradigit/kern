@@ -27,9 +27,9 @@ performance. Parser and layout measurements describe those layers only.
   a scrollbar, keyboard and mouse input, IME and per-monitor DPI handling.
 - The rendered document and literal Markdown view (Ctrl+Shift+M) share one
   file, selection and undo history. A source-view Enter inserts one newline.
-- File lifecycle: open/save/save-as, new document (Ctrl+N, prompting to save,
-  discard or cancel unsaved edits), atomic writes, save-point dirty flag,
-  close prompts, recent files.
+- Open, save, save as, new window (Ctrl+N), new tab (Ctrl+T), close (Ctrl+W),
+  moving a tab to a new window, atomic writes, save-point dirty flag, close
+  prompts and recent files.
 - File fidelity: UTF-8, UTF-8 with BOM, UTF-16 LE/BE and Latin-1; LF, CRLF and
   CR line endings preserved on save.
 - Editing: caret/selection, motions, undo/redo, word-wise deletes, paste
@@ -93,7 +93,7 @@ The probe is optional when testing a build without UI Automation.
 
 ```powershell
 $probe = '.\target\release\examples\uia_probe.exe'
-.\scripts\test-ui-windows.ps1 -UiaProbe $probe -IncludeFixtures -CheckGeometry -CheckProduct -CheckRich -CheckImages -CheckFiles -CheckLarge -CheckPreferences -CheckLinks
+.\scripts\test-ui-windows.ps1 -UiaProbe $probe -IncludeFixtures -CheckGeometry -CheckProduct -CheckRich -CheckImages -CheckFiles -CheckLarge -CheckPreferences -CheckLinks -CheckTabs
 $previous = $env:KERN_TEXT_BACKEND
 try {
     $env:KERN_TEXT_BACKEND = 'gdi'

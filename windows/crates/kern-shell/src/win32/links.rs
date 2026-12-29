@@ -49,7 +49,7 @@ pub(super) unsafe fn edit(hwnd: HWND, draft: Box<LinkDraft>) {
     let result = DialogBoxParamW(
         GetModuleHandleW(ptr::null()),
         210usize as *const u16,
-        hwnd,
+        frame::owner(hwnd),
         Some(dialog_proc),
         (&mut form as *mut Form) as LPARAM,
     );
@@ -82,7 +82,7 @@ unsafe fn choose_image(hwnd: HWND, dir: Option<&Path>) -> Result<Option<PathBuf>
         dir.map(|path| path.as_os_str().encode_wide().chain([0]).collect());
     let mut dialog = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: hwnd,
+        hwndOwner: frame::owner(hwnd),
         lpstrFilter: filter.as_ptr(),
         lpstrFile: buffer.as_mut_ptr(),
         nMaxFile: buffer.len() as u32,
