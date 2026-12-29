@@ -37,6 +37,9 @@ jobs:
       - name: Icon is up to date
         run: python scripts/gen-icon.py --check
 
+      - name: Color themes match the Mac app
+        run: python scripts/gen-themes.py --check
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 

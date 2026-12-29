@@ -320,6 +320,17 @@ impl Highlight {
                 } else {
                     Role::Code
                 }
+            } else if c == b'$' && lang == Language::Shell {
+                let brace = b.get(i) == Some(&b'{');
+                i += usize::from(brace);
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+                if brace && b.get(i) == Some(&b'}') {
+                    i += 1;
+                }
+                // Variable color in named themes, plain text in old palettes.
+                Role::Text
             } else if c.is_ascii_digit() {
                 while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'.' | b'_')) {
                     i += 1;

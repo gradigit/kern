@@ -16,7 +16,8 @@ use windows_sys::Win32::UI::{
     WindowsAndMessaging::{
         GetAncestor, GetWindowPlacement, IsIconic, SendMessageW, SetForegroundWindow, SetParent,
         SetWindowPlacement, GA_ROOT, GWL_STYLE, IDC_ARROW, SWP_FRAMECHANGED, SW_HIDE, SW_RESTORE,
-        WINDOWPLACEMENT, WM_MOVE, WM_NCDESTROY, WM_NOTIFY, WS_CHILD, WS_CLIPSIBLINGS,
+        WINDOWPLACEMENT, WM_MOVE, WM_NCDESTROY, WM_NOTIFY, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE,
+        WM_THEMECHANGED, WS_CHILD, WS_CLIPSIBLINGS,
     },
 };
 
@@ -347,6 +348,9 @@ unsafe fn activate(window: HWND, previous: Option<HWND>, changed: bool) {
     if dpi != 0 && with_host(current, |h| h.app.dpi() != dpi) == Some(true) {
         change_dpi(current, dpi);
     }
+    if let Some(palette) = with_host(current, |h| h.palette) {
+        appearance::caption(window, palette);
+    }
     sidebar::sync(window, current, true);
     layout(window);
     ShowWindow(current, SW_SHOW);
@@ -631,6 +635,14 @@ unsafe fn file_action(window: HWND, action: WindowCommand, path: &Path) {
     }
 }
 
+pub(super) unsafe fn appearance_changed(editor: HWND, palette: Palette) {
+    let window = owner(editor);
+    if window != editor && active(window) == Some(editor) {
+        appearance::caption(window, palette);
+        sidebar::changed(editor);
+    }
+}
+
 pub(super) unsafe fn settings(source: HWND, config: &Config) {
     // The APPDATA file belongs to the app. Do not let saving from a
     // different tab undo a theme change or resurrect forgotten recents.
@@ -711,6 +723,18 @@ unsafe extern "system" fn frame_proc(
         return DefWindowProcW(window, message, wp, lp);
     };
     match message {
+        // WS_CLIPCHILDREN leaves the gutter between the heading list
+        // and the active page exposed, especially on a dark canvas.
+        WM_ERASEBKGND if wp != 0 => {
+            let mut rect = RECT::default();
+            GetClientRect(window, &mut rect);
+            if let Some(brush) = with_host(editor, |h| h.brushes.panel()) {
+                FillRect(wp as HDC, &rect, brush);
+                1
+            } else {
+                DefWindowProcW(window, message, wp, lp)
+            }
+        }
         WM_COMMAND => {
             let id = wp & 0xffff;
             if let Some(action) = strip::action(id) {
@@ -722,7 +746,17 @@ unsafe extern "system" fn frame_proc(
         WM_INITMENUPOPUP if lp >> 16 == 0 => {
             context::refresh(editor, wp as _);
             strip::menu_state(window, wp as _);
+            appearance::state(editor, wp as _);
             0
+        }
+        WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+            let palette = appearance::system(true);
+            for page in documents(window) {
+                if let Some(effects) = with_host(page, |h| h.app.set_system_palette(palette)) {
+                    apply_effects(page, effects);
+                }
+            }
+            DefWindowProcW(window, message, wp, lp)
         }
         WM_NOTIFY if lp != 0 => {
             let hdr = *(lp as *const NMHDR);

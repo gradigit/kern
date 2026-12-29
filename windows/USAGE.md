@@ -233,14 +233,38 @@ code keep their monospace font.
 
 Click the arrow or plus and minus buttons to change a setting. Click the
 font name for the Windows chooser, or use the arrows for six presets.
-The theme row cycles through Light, Dark and High Contrast. Click **Done**
-or press Escape to close. Changes apply immediately and persist when the
-panel or window closes.
+Click **Done** or press Escape to close. Changes apply immediately and
+persist when the panel or window closes.
 
-A settings value of `Custom` (only possible by hand-editing the config) has no
-theme editor behind it: when the host installed no custom palette, Kern paints
-the **Dark** fallback and the sheet says
-`Custom (not installed, using Dark)`.
+### Color themes
+
+Open **View → Color Theme** to pick a theme by name. **System** follows
+the Windows application colors, including contrast themes. There are
+29 presets shared with Mac Kern and three original Windows choices.
+Changing the theme in one document updates the other tabs and windows.
+
+To use a custom theme, choose **Import Theme JSON…** and pick a UTF-8 file
+of at most 64,000 bytes. Kern stores the settings locally. The file can
+then move or be removed. Selecting **Custom** later restores the colors.
+Font overrides apply once, on import.
+
+```json
+{
+  "name": "Cobalt",
+  "appearance": "light",
+  "textColor": "#183386",
+  "linkColor": "#6760db",
+  "codeBlockBackground": "#ddedff",
+  "codeBlockStroke": "#18338655",
+  "inlineCodeBackground": "#eef4ff",
+  "fontFamily": "Segoe UI",
+  "fontSize": 18
+}
+```
+
+Include at least one color, font family or font size. Use six-digit RGB
+or eight-digit RGBA colors. Choose `system`, `light` or `dark` for the
+base appearance and a font size from 10 to 36.
 
 ## Links
 

@@ -86,6 +86,7 @@ use crate::paint::{PaintPlan, Painter, Redraw};
 use crate::theme::Palette;
 use crate::PlatformMetrics;
 
+mod appearance;
 mod context;
 mod find;
 mod frame;
@@ -197,6 +198,10 @@ unsafe fn install_menu(hwnd: HWND) {
                 return;
             }
         }
+        if *name == "&View" && !appearance::add(popup) {
+            DestroyMenu(bar);
+            return;
+        }
         if *name == "&File"
             && (!frame::strip::add_path_items(popup)
                 || AppendMenuW(popup, MF_SEPARATOR, 0, ptr::null()) == 0
@@ -258,6 +263,7 @@ unsafe extern "system" fn wndproc(
         }
         WM_INITMENUPOPUP if lparam >> 16 == 0 => {
             context::refresh(hwnd, wparam as _);
+            appearance::state(hwnd, wparam as _);
             0
         }
         WM_COMMAND if lparam == 0 && wparam == crate::menu::EXIT => {
@@ -265,7 +271,7 @@ unsafe extern "system" fn wndproc(
             0
         }
         WM_COMMAND if lparam == 0 && wparam <= 0xffff => {
-            if find::menu(hwnd, wparam) {
+            if appearance::command(hwnd, wparam) || find::menu(hwnd, wparam) {
                 return 0;
             }
             if let Some(shortcut) = crate::menu::shortcut(wparam) {
@@ -1017,7 +1023,6 @@ unsafe fn attach_host(hwnd: HWND, loaded: crate::config::LoadedConfig) -> bool {
         images.clone(),
     );
     crate::dwrite_com::report_backend(metrics.base().base().inner());
-    let palette = Palette::for_choice(config.theme);
     // Opt-in latency log: KERN_LATENCY_LOG names the file. Attached before any
     // event is dispatched so the first open is measured too. An unusable path
     // is reported on stderr (visible from a console) and the app runs without
@@ -1030,11 +1035,13 @@ unsafe fn attach_host(hwnd: HWND, loaded: crate::config::LoadedConfig) -> bool {
         .with_image_store(images.clone())
         .with_loaded_config(loaded)
         .with_latency_log(latency.log);
-    let app = if frame::managed(hwnd) {
+    let mut app = if frame::managed(hwnd) {
         app.with_desktop()
     } else {
         app
     };
+    let _ = app.set_system_palette(appearance::system(false));
+    let palette = *app.palette();
     let title = wide(&app.title());
     let scroll = app.scroll_metrics();
     // The brushes live as long as the window: a failed allocation aborts the
@@ -1336,6 +1343,7 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
                         None => brushes_failed = true,
                     }
                 });
+                frame::appearance_changed(hwnd, palette);
                 if brushes_failed {
                     // GdiPainter falls back to frame-local brushes when the
                     // retained set is stale, so the frame stays consistent;
@@ -1517,9 +1525,12 @@ fn path_from_buffer(buffer: &[u16]) -> Option<PathBuf> {
 ///
 /// `hwnd` must be a live window or null.
 unsafe fn open_file_dialog(hwnd: HWND) -> Result<Option<PathBuf>, String> {
+    pick_file(hwnd, "Open", &file_filter())
+}
+
+unsafe fn pick_file(hwnd: HWND, title: &str, filter: &[u16]) -> Result<Option<PathBuf>, String> {
     let mut buffer = [0u16; DIALOG_BUFFER];
-    let filter = file_filter();
-    let title = wide("Open");
+    let title = wide(title);
     use std::os::windows::ffi::OsStrExt;
     let directory = with_host(hwnd, |h| {
         h.app

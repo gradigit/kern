@@ -1,6 +1,8 @@
 # Event log
 
 ## 2026-12-29
+* **Windows**: Port the 29 named themes and JSON importer and follow Windows system colors.
+  - The [generated palettes](../windows/crates/kern-shell/src/theme/presets.rs), [settings checks](../windows/crates/kern-shell/tests/settings.rs) and [native tests](../windows/scripts/test-ui-windows.ps1) cover named and imported themes. The [layout tests](../windows/crates/kern-shell/tests/document_layout.rs) also cover nested quotes that continue across visual lines.
 * **Windows**: Added wrapped table cells, image scaling, cross-page navigation and inline code pipes
   - [Geometry and source ownership](windows-rewrite.md) · [native edit and accessibility checks](../windows/scripts/test-ui-windows.ps1)
 * **Windows**: Preserved rendered Markdown across large layout pages and kept code header input in the body

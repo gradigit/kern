@@ -98,7 +98,9 @@ fn document_headings_lists_quotes_and_rules_use_the_same_geometry_on_reflow() {
     assert!(
         matches!(&find("order").markers[..], [BlockPaint::List { label, .. }] if label == "7.")
     );
-    assert!(matches!(&find("quote").markers[..], [BlockPaint::Rule(r)] if r.height > r.width));
+    assert!(
+        matches!(&find("quote").markers[..], [BlockPaint::Quote { bar, fill: Some(fill) }] if bar.height > bar.width && fill.x > bar.x)
+    );
     assert!(lines
         .iter()
         .any(|l| matches!(&l.markers[..], [BlockPaint::Rule(r)] if r.width > r.height)));
@@ -1227,5 +1229,35 @@ fn table_code_pipe_is_code_in_both_fitted_and_wrapped_rows() {
             .collect::<String>();
         assert_eq!(text, "a|bc`|d");
         assert_eq!(app.text(), raw);
+    }
+}
+
+#[test]
+fn wrapped_nested_quotes_keep_their_depth_and_one_fill_per_line() {
+    let text = format!("> > {}", "quoted words ".repeat(14));
+    let mut app = editor(&text);
+    for width in [420.0, 205.0, 130.0] {
+        app.handle(Event::Resize {
+            width,
+            height: 1500.0,
+        });
+        let plan = app.paint_plan();
+        assert!(plan.lines.len() >= 3);
+        for l in plan.lines.iter().filter(|line| !line.runs.is_empty()) {
+            let [BlockPaint::Quote {
+                bar: left,
+                fill: Some(fill),
+            }, BlockPaint::Quote {
+                bar: right,
+                fill: None,
+            }] = l.markers.as_slice()
+            else {
+                panic!("lost quote on line {} at {width}", l.line)
+            };
+            assert!(left.x < fill.x && left.x < right.x && right.x < l.x);
+            assert_eq!(left.y, l.y);
+            assert_eq!(right.height, l.height);
+        }
+        check_layout(&app);
     }
 }

@@ -195,6 +195,10 @@ fn the_sheet_overlays_an_open_find_bar_and_closes_first() {
 #[test]
 fn escape_keeps_the_applied_change_and_captures_composition_clipboard_and_wheel() {
     let mut app = app_with("hello", 400.0, 300.0);
+    app.handle(Event::SettingsChanged(Config {
+        theme: ThemeChoice::Light,
+        ..app.config().clone()
+    }));
     open_sheet(&mut app);
     press(&mut app, Key::Right); // dark
     let effects = app.handle(Event::SettingsAdjust(1)); // high contrast
@@ -391,6 +395,10 @@ fn rows_navigate_with_up_down_tab_and_wrap() {
 #[test]
 fn the_theme_row_cycles_the_built_in_themes_and_saves_on_close() {
     let mut app = app_with("x", 400.0, 300.0);
+    app.handle(Event::SettingsChanged(Config {
+        theme: ThemeChoice::Light,
+        ..app.config().clone()
+    }));
     open_sheet(&mut app);
     assert_eq!(app.palette(), &Palette::LIGHT);
 
@@ -409,7 +417,7 @@ fn the_theme_row_cycles_the_built_in_themes_and_saves_on_close() {
     assert_eq!(app.config().theme, ThemeChoice::HighContrast);
     assert_eq!(app.palette(), &Palette::HIGH_CONTRAST);
     press(&mut app, Key::Right);
-    assert_eq!(app.config().theme, ThemeChoice::Light, "Custom is skipped");
+    assert_eq!(app.config().theme, ThemeChoice::System, "Custom is skipped");
 
     // Left wraps backwards; '-' and '+' are the same steps.
     press(&mut app, Key::Left);
@@ -448,7 +456,7 @@ fn a_stored_custom_theme_shows_and_paints_the_dark_fallback() {
     assert_eq!(theme_row.value, "Custom (not installed, using Dark)");
     // One adjustment leaves Custom for a built-in theme.
     press(&mut app, Key::Right);
-    assert_eq!(app.config().theme, ThemeChoice::Light);
+    assert_eq!(app.config().theme, ThemeChoice::System);
     assert_eq!(app.palette(), &Palette::LIGHT);
 }
 
@@ -641,6 +649,10 @@ fn a_palette_only_change_does_not_rebuild_metrics() {
         400.0,
         300.0,
     );
+    app.handle(Event::SettingsChanged(Config {
+        theme: ThemeChoice::Light,
+        ..app.config().clone()
+    }));
     open_sheet(&mut app);
     let effects = press(&mut app, Key::Right);
     assert_eq!(app.config().theme, ThemeChoice::Dark, "applied");
@@ -674,6 +686,10 @@ fn a_read_only_config_applies_in_memory_warns_once_and_syncs_the_palette() {
         warnings: Vec::new(),
         read_only: true,
     });
+    app.handle(Event::SettingsChanged(Config {
+        theme: ThemeChoice::Light,
+        ..app.config().clone()
+    }));
     open_sheet(&mut app);
     let effects = press(&mut app, Key::Right);
     assert_eq!(app.config().theme, ThemeChoice::Dark, "applied in memory");
@@ -719,14 +735,14 @@ fn sheet_changes_round_trip_through_the_config_file() {
     let path = dir.join("config.json");
     let mut app = app_with("x", 400.0, 300.0);
     open_sheet(&mut app);
-    press(&mut app, Key::Right); // theme dark
+    press(&mut app, Key::Right); // theme Kern Paper
     press(&mut app, Key::Down);
     press(&mut app, Key::Right); // font 17
     press(&mut app, Key::Down);
     press(&mut app, Key::Right); // tab 5
     press(&mut app, Key::Down);
     press(&mut app, Key::Right); // readable 640
-    assert_eq!(app.config().theme, ThemeChoice::Dark);
+    assert_eq!(app.config().theme, ThemeChoice::KernPaper);
     assert_eq!(app.config().font_size, 17.0);
     assert_eq!(app.config().tab_width, 5);
     assert_eq!(app.config().readable_width, Some(640.0));
@@ -760,7 +776,7 @@ fn the_sheet_paints_as_an_overlay_without_breaking_editor_tiling() {
         ]
     );
     let values: Vec<&str> = sheet.rows.iter().map(|row| row.value.as_str()).collect();
-    assert_eq!(values, ["Light", "16 px", "4 columns", "Off", "Segoe UI"]);
+    assert_eq!(values, ["System", "16 px", "4 columns", "Off", "Segoe UI"]);
     assert_eq!(sheet.rows.iter().filter(|row| row.selected).count(), 1);
     assert_eq!(sheet.rows.iter().position(|row| row.selected), Some(0));
     assert!(!sheet.footer.is_empty());
@@ -857,11 +873,7 @@ const MODEL_ROWS: [SettingsRow; 5] = [
 ];
 
 /// The built-in theme cycle, written out literally.
-const MODEL_THEMES: [ThemeChoice; 3] = [
-    ThemeChoice::Light,
-    ThemeChoice::Dark,
-    ThemeChoice::HighContrast,
-];
+const MODEL_THEMES: [ThemeChoice; 33] = ThemeChoice::BUILT_INS;
 
 /// The readable-width presets, written out literally.
 const MODEL_READABLE: [Option<f32>; 4] = [None, Some(640.0), Some(800.0), Some(1000.0)];
@@ -918,7 +930,7 @@ impl SheetModel {
     /// the sheet's formatting code.
     fn values(&self) -> [String; 5] {
         [
-            ["Light", "Dark", "High Contrast"][self.theme].to_string(),
+            MODEL_THEMES[self.theme].label().to_string(),
             format!("{} px", self.font_size),
             format!(
                 "{} column{}",
@@ -1083,14 +1095,16 @@ fn random_sheet_event(rng: &mut SplitMix64, open: bool) -> Event {
     }
 }
 
-/// The palette a theme must resolve to, written out explicitly (not through
-/// `Palette::for_choice`, which is part of the code under test).
+/// System uses the platform-independent fallback in the model. Named
+/// preset colors are checked against the Mac source by gen-themes.py.
 fn expected_palette(theme: ThemeChoice) -> Palette {
     match theme {
         ThemeChoice::Light => Palette::LIGHT,
         ThemeChoice::Dark => Palette::DARK,
         ThemeChoice::HighContrast => Palette::HIGH_CONTRAST,
         ThemeChoice::Custom => Palette::DARK,
+        ThemeChoice::System => Palette::LIGHT,
+        preset => Palette::for_choice(preset),
     }
 }
 

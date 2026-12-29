@@ -54,7 +54,8 @@ source, including syntax hidden in the rendered view. See the
   tab. Separate launches have independent documents. The outline is
   available in a resizable sidebar and a picker. DirectWrite supports the Windows font chooser for the body
   family and size. The GDI fallback keeps its fixed-width family.
-  The editor includes three themes and no custom palette designer.
+  Themes apply to the document, sidebar and editor overlays. Windows
+  supplies the menu, tab, scrollbar and common dialog styling.
 - **Saving.** Background checks use file size and timestamps. Changes
   that preserve all three values can require a manual reload. The editor
   waits for two matching samples before reloading a clean document. Large

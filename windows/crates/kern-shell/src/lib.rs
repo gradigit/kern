@@ -97,7 +97,7 @@ pub use panic_hook::{
 };
 pub use settings_sheet::{SettingsRow, SettingsSheet};
 pub use status::{caret_line_column, elide_middle, range_chars, StatusInfo, STATUS_PATH_BUDGET};
-pub use theme::{Palette, Role, ThemeChoice};
+pub use theme::{CustomTheme, DocumentColors, Palette, Role, ThemeChoice};
 
 /// The text metrics the app measures with on this platform.
 ///

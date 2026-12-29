@@ -589,6 +589,7 @@ pub struct GdiBrushes {
     marker: HBRUSH,
     diagram_node_fill: HBRUSH,
     surface: HBRUSH,
+    quote: HBRUSH,
     border: HBRUSH,
     images: std::cell::RefCell<crate::image::raster::RasterCache>,
     diagram_node_border: HPEN,
@@ -624,6 +625,7 @@ impl GdiBrushes {
     /// Create every brush and pen of `palette`; `None` when GDI cannot create
     /// one (a partial set is deleted, never leaked).
     pub fn new(palette: &Palette) -> Option<Self> {
+        let surfaces = palette.surfaces();
         let brush_colors = [
             colorref(palette.background),
             colorref(palette.selection),
@@ -634,12 +636,13 @@ impl GdiBrushes {
             colorref(palette.caret),
             colorref(palette.marker),
             colorref(palette.diagram_node_fill),
-            colorref(palette.background.mix(palette.text, 13)),
+            colorref(surfaces.table),
             colorref(if *palette == Palette::HIGH_CONTRAST {
                 palette.marker
             } else {
                 palette.background.mix(palette.text, 56)
             }),
+            colorref(palette.background.mix(surfaces.quote[0], 217)),
         ];
         // (width, style, color) of every pen.
         let pen_specs = [
@@ -650,7 +653,7 @@ impl GdiBrushes {
         ];
         // SAFETY: plain GDI object creation/deletion on owned handles.
         unsafe {
-            let mut brushes: [HBRUSH; 11] = [std::ptr::null_mut(); 11];
+            let mut brushes: [HBRUSH; 12] = [std::ptr::null_mut(); 12];
             for (brush, color) in brushes.iter_mut().zip(brush_colors) {
                 *brush = CreateSolidBrush(color);
                 if brush.is_null() {
@@ -691,6 +694,7 @@ impl GdiBrushes {
                 diagram_node_fill: brushes[8],
                 surface: brushes[9],
                 border: brushes[10],
+                quote: brushes[11],
                 images: Default::default(),
                 diagram_node_border: pens[0],
                 diagram_edge: pens[1],
@@ -718,6 +722,7 @@ impl Drop for GdiBrushes {
                 self.marker,
                 self.diagram_node_fill,
                 self.surface,
+                self.quote,
                 self.border,
             ] {
                 if !brush.is_null() {
@@ -867,6 +872,7 @@ impl Painter for GdiPainter<'_> {
             let ui_font = ui.variants[Variant::Regular.index()];
             let ui_metrics = ui.text_metrics[Variant::Regular.index()];
             SetBkMode(self.dc, TRANSPARENT as i32);
+            let surfaces = plan.palette.surfaces();
             for line in &plan.lines {
                 if damage.is_some_and(|(top, bottom)| {
                     let (start, end) = line.pixel_band();
@@ -915,37 +921,27 @@ impl Painter for GdiPainter<'_> {
                         } => {
                             let bounds = pixel_rect(*rect);
                             let high_contrast = plan.palette == Palette::HIGH_CONTRAST;
+                            let accents = surfaces.callout;
                             let (tint, icon, title) = match callout {
-                                Some(CalloutKind::Tip) => (plan.palette.widget, "✦", "Tip"),
-                                Some(CalloutKind::Success) => (plan.palette.widget, "✓", "Success"),
-                                Some(CalloutKind::Warning) => (
-                                    if high_contrast {
-                                        plan.palette.caret
-                                    } else if plan.palette.background.relative_luminance() < 0.4 {
-                                        Color::rgb(255, 198, 96)
-                                    } else {
-                                        Color::rgb(148, 83, 0)
-                                    },
-                                    "!",
-                                    "Warning",
-                                ),
-                                Some(CalloutKind::Caution) => (plan.palette.code, "!", "Caution"),
-                                Some(CalloutKind::Important) => {
-                                    (plan.palette.math, "◆", "Important")
-                                }
-                                Some(CalloutKind::Note) => (plan.palette.link, "i", "Note"),
+                                Some(CalloutKind::Note) => (accents[0], "i", "Note"),
+                                Some(CalloutKind::Tip) => (accents[1], "✦", "Tip"),
+                                Some(CalloutKind::Success) => (accents[2], "✓", "Success"),
+                                Some(CalloutKind::Warning) => (accents[3], "!", "Warning"),
+                                Some(CalloutKind::Caution) => (accents[4], "!", "Caution"),
+                                Some(CalloutKind::Important) => (accents[5], "◆", "Important"),
                                 None => (plan.palette.text, "", ""),
                             };
-                            let fill = plan
-                                .palette
-                                .background
-                                .mix(tint, if callout.is_some() { 17 } else { 12 });
+                            let fill = if callout.is_some() {
+                                plan.palette.background.mix(tint, 17)
+                            } else {
+                                surfaces.code_fill
+                            };
                             let border = if high_contrast {
                                 plan.palette.marker
+                            } else if callout.is_some() {
+                                plan.palette.background.mix(tint, 48)
                             } else {
-                                plan.palette
-                                    .background
-                                    .mix(tint, if callout.is_some() { 48 } else { 28 })
+                                surfaces.code_border
                             };
                             let em = ui_metrics.tmHeight.max(8);
                             let saved = SaveDC(self.dc);
@@ -1082,6 +1078,13 @@ impl Painter for GdiPainter<'_> {
                                 }
                             }
                         }
+                        BlockPaint::Quote { bar, fill } => {
+                            if let Some(fill) = fill {
+                                let tint = surfaces.quote[1];
+                                rounded(self.dc, pixel_rect(*fill), 4, tint, tint);
+                            }
+                            FillRect(self.dc, &pixel_rect(*bar), brushes.quote);
+                        }
                         BlockPaint::Rule(rect) => {
                             FillRect(self.dc, &pixel_rect(*rect), brushes.marker);
                         }
@@ -1112,7 +1115,7 @@ impl Painter for GdiPainter<'_> {
                                     .min(line.y + line.height)
                                     .round() as i32,
                             };
-                            let tint = plan.palette.background.mix(plan.palette.text, 15);
+                            let tint = surfaces.inline_fill;
                             rounded(self.dc, bounds, (em * 0.38) as i32, tint, tint);
                         }
                     }

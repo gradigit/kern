@@ -97,6 +97,9 @@ pub struct Config {
     pub version: u32,
     /// The theme selection.
     pub theme: ThemeChoice,
+    /// Imported once. The original file is not needed on the next launch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_theme: Option<Box<crate::CustomTheme>>,
     /// Windows family for document text. Code and application controls
     /// have their own fonts.
     pub font_family: String,
@@ -149,6 +152,7 @@ impl Default for Config {
         Self {
             version: CONFIG_VERSION,
             theme: ThemeChoice::default(),
+            custom_theme: None,
             font_family: DEFAULT_FONT_FAMILY.to_owned(),
             font_size: DEFAULT_FONT_SIZE,
             tab_width: DEFAULT_TAB_WIDTH,
@@ -271,6 +275,15 @@ impl Config {
     pub fn normalized(self) -> (Self, Vec<ConfigWarning>) {
         let mut warnings = Vec::new();
         let mut config = self;
+        if let Some(theme) = config.custom_theme.as_deref() {
+            if let Err(error) = theme.validate() {
+                warnings.push(ConfigWarning::Field {
+                    field: "custom_theme",
+                    error,
+                });
+                config.custom_theme = None;
+            }
+        }
         let face = config.font_family.trim();
         // LOGFONTW has room for 31 UTF-16 units plus a terminator.
         if face.is_empty()
@@ -385,6 +398,7 @@ impl Config {
         }
         field!("version", config.version);
         field!("theme", config.theme);
+        field!("custom_theme", config.custom_theme);
         field!("font_family", config.font_family);
         field!("font_size", config.font_size);
         field!("tab_width", config.tab_width);
@@ -689,7 +703,7 @@ mod tests {
     fn defaults_are_valid_and_stable() {
         let config = Config::default();
         assert_eq!(config.version, CONFIG_VERSION);
-        assert_eq!(config.theme, ThemeChoice::Light);
+        assert_eq!(config.theme, ThemeChoice::System);
         assert_eq!(config.font_size, DEFAULT_FONT_SIZE);
         assert_eq!(config.tab_width, DEFAULT_TAB_WIDTH);
         assert_eq!(config.readable_width, None);
@@ -841,7 +855,7 @@ mod tests {
 
         // An unknown enum value is one bad field, not a bad document.
         let (config, warnings) = parse(r#"{"theme":"solarized","font_size":20.0}"#);
-        assert_eq!(config.theme, ThemeChoice::Light);
+        assert_eq!(config.theme, ThemeChoice::System);
         assert_eq!(config.font_size, 20.0);
         assert!(matches!(
             warnings.as_slice(),
@@ -851,7 +865,7 @@ mod tests {
         // Null is invalid for a scalar but valid for the optional width.
         let (config, warnings) = parse(r#"{"version":null,"theme":null,"readable_width":null}"#);
         assert_eq!(config.version, CONFIG_VERSION);
-        assert_eq!(config.theme, ThemeChoice::Light);
+        assert_eq!(config.theme, ThemeChoice::System);
         assert_eq!(config.readable_width, None);
         assert_eq!(warnings.len(), 2);
     }

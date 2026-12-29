@@ -12,13 +12,9 @@
 //! when the apply succeeds and the settings file is writable. Escape closes
 //! the sheet without reverting - the settings are already in effect.
 //!
-//! The theme row cycles the built-in themes only: [`ThemeChoice::Custom`] has
-//! no palette of its own without a host-installed one (there is no theme
-//! editor yet), so cycling into it would change nothing visible. A document
-//! already at `Custom` leaves it on the first adjustment.
-//!
-//! A stored `Custom` is still shown honestly: [`theme_value`] says when no
-//! custom palette is installed and the dark fallback is what is painted.
+//! The main View menu exposes the full list and a native import action.
+//! The settings row also cycles through Custom after the user imports
+//! a theme. A missing Custom palette is identified by its fallback.
 
 use crate::config::{
     Config, DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MAX_TAB_WIDTH, MIN_FONT_SIZE, MIN_TAB_WIDTH,
@@ -32,11 +28,7 @@ pub const FONT_SIZE_STEP: f32 = 1.0;
 pub const TAB_WIDTH_STEP: i64 = 1;
 
 /// The themes the sheet cycles through, in display order.
-pub const SHEET_THEMES: [ThemeChoice; 3] = [
-    ThemeChoice::Light,
-    ThemeChoice::Dark,
-    ThemeChoice::HighContrast,
-];
+pub const SHEET_THEMES: [ThemeChoice; ThemeChoice::BUILT_INS.len()] = ThemeChoice::BUILT_INS;
 
 /// The readable-width presets the row cycles through; `None` is off (full
 /// width).
@@ -180,7 +172,14 @@ impl Default for SettingsSheet {
 /// theme row reads it (see [`theme_value`]).
 pub fn value(config: &Config, row: SettingsRow, custom_installed: bool) -> String {
     match row {
-        SettingsRow::Theme => theme_value(config.theme, custom_installed).to_string(),
+        SettingsRow::Theme => {
+            if config.theme == ThemeChoice::Custom {
+                if let Some(import) = config.custom_theme.as_deref() {
+                    return import.name().unwrap_or("Custom").to_owned();
+                }
+            }
+            theme_value(config.theme, custom_installed).to_string()
+        }
         SettingsRow::FontFamily => config.font_family.clone(),
         SettingsRow::FontSize => format!("{} px", config.font_size),
         SettingsRow::TabWidth => {
@@ -196,12 +195,7 @@ pub fn value(config: &Config, row: SettingsRow, custom_installed: bool) -> Strin
 
 /// The display name of a theme choice.
 pub fn theme_label(choice: ThemeChoice) -> &'static str {
-    match choice {
-        ThemeChoice::Light => "Light",
-        ThemeChoice::Dark => "Dark",
-        ThemeChoice::HighContrast => "High Contrast",
-        ThemeChoice::Custom => "Custom",
-    }
+    choice.label()
 }
 
 /// The theme row's displayed value, including the custom-palette state.
@@ -237,7 +231,7 @@ pub fn adjust(config: &mut Config, row: SettingsRow, delta: i32) -> bool {
             let next = (index + i64::from(delta)).rem_euclid(FONT_PRESETS.len() as i64) as usize;
             config.font_family = FONT_PRESETS[next].into();
         }
-        SettingsRow::Theme => config.theme = step_theme(config.theme, delta),
+        SettingsRow::Theme => config.theme = step_theme(config, delta),
         SettingsRow::FontSize => {
             let stepped = config.font_size + FONT_SIZE_STEP * delta as f32;
             config.font_size = if stepped.is_finite() {
@@ -257,17 +251,22 @@ pub fn adjust(config: &mut Config, row: SettingsRow, delta: i32) -> bool {
     *config != before
 }
 
-/// The theme `delta` steps from `theme` through the built-in cycle.
-fn step_theme(theme: ThemeChoice, delta: i32) -> ThemeChoice {
-    let len = SHEET_THEMES.len() as i64;
-    let index = match SHEET_THEMES.iter().position(|choice| *choice == theme) {
+/// Step through choices that can be selected without a file picker.
+fn step_theme(config: &Config, delta: i32) -> ThemeChoice {
+    let choices: &[ThemeChoice] = if config.custom_theme.is_some() {
+        &ThemeChoice::ALL
+    } else {
+        &SHEET_THEMES
+    };
+    let len = choices.len() as i64;
+    let index = match choices.iter().position(|choice| *choice == config.theme) {
         Some(index) => index as i64,
-        // Custom is outside the cycle: a forward step starts it at Light and
+        // Custom is outside the cycle: a forward step starts it at System and
         // a backward step at the last theme.
         None if delta > 0 => -1,
         None => 0,
     };
-    SHEET_THEMES[(index + i64::from(delta)).rem_euclid(len) as usize]
+    choices[(index + i64::from(delta)).rem_euclid(len) as usize]
 }
 
 /// The readable-width preset `delta` steps from `current`.
@@ -385,7 +384,7 @@ mod tests {
     #[test]
     fn values_format_every_row() {
         let config = Config::default();
-        assert_eq!(value(&config, SettingsRow::Theme, false), "Light");
+        assert_eq!(value(&config, SettingsRow::Theme, false), "System");
         assert_eq!(value(&config, SettingsRow::FontSize, false), "16 px");
         assert_eq!(value(&config, SettingsRow::TabWidth, false), "4 columns");
         assert_eq!(value(&config, SettingsRow::ReadableWidth, false), "Off");
@@ -472,12 +471,12 @@ mod tests {
     #[test]
     fn the_theme_row_cycles_the_built_in_themes() {
         let mut config = Config::default();
-        // Light -> Dark -> High Contrast -> Light.
-        for expected in [
-            ThemeChoice::Dark,
-            ThemeChoice::HighContrast,
-            ThemeChoice::Light,
-        ] {
+        for expected in ThemeChoice::BUILT_INS
+            .into_iter()
+            .cycle()
+            .skip(1)
+            .take(ThemeChoice::BUILT_INS.len())
+        {
             assert!(adjust(&mut config, SettingsRow::Theme, 1));
             assert_eq!(config.theme, expected);
         }
@@ -490,7 +489,7 @@ mod tests {
         // A stored Custom is left in the cycle's direction.
         config.theme = ThemeChoice::Custom;
         assert!(adjust(&mut config, SettingsRow::Theme, 1));
-        assert_eq!(config.theme, ThemeChoice::Light);
+        assert_eq!(config.theme, ThemeChoice::System);
         config.theme = ThemeChoice::Custom;
         assert!(adjust(&mut config, SettingsRow::Theme, -1));
         assert_eq!(config.theme, ThemeChoice::HighContrast);

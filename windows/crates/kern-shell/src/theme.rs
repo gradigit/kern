@@ -6,15 +6,13 @@
 //! from the paint plan's run styles to roles, so a backend never matches on
 //! individual style bits to pick a color.
 //!
-//! [`ThemeChoice`] is the persisted selection: the three built-in palettes
-//! ([`ThemeChoice::Light`], [`ThemeChoice::Dark`], [`ThemeChoice::HighContrast`])
-//! and [`ThemeChoice::Custom`], whose palette the host installs
-//! ([`App::set_palette`](crate::App::set_palette)) - there is no theme editor
-//! yet, so custom colors are not part of the config file.
-//!
-//! `Custom` without an installed palette is not left undefined: it falls back
-//! to the dark palette ([`Palette::for_choice_with`]), and the settings sheet
-//! says so instead of silently painting some other theme's colors.
+//! The default follows the Windows app appearance. Named presets come
+//! from NativeEditorAppearance, and custom themes store their validated
+//! fields with the user's settings. An embedding host can still supply
+//! its own palette via [`App::set_palette`](crate::App::set_palette).
+
+mod custom;
+pub use custom::CustomTheme;
 
 use crate::paint::Color;
 
@@ -83,38 +81,97 @@ impl Role {
     ];
 }
 
-/// The persisted theme selection.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
-)]
-#[serde(rename_all = "kebab-case")]
-pub enum ThemeChoice {
-    /// Dark text on a light background.
-    #[default]
-    Light,
-    /// Light text on a dark background.
-    Dark,
-    /// Maximum contrast (black background, white text, saturated highlights).
-    HighContrast,
-    /// A palette the host installed; not persisted yet (no theme editor).
-    ///
-    /// Without an installed palette it falls back to [`Palette::DARK`].
-    Custom,
+macro_rules! themes {
+    ($($variant:ident, $raw:literal, $name:literal, $dark:literal, $rows:expr;)+) => {
+        /// Appearance choice persisted with the per-user settings.
+        #[derive(Debug,Clone,Copy,PartialEq,Eq,Hash,Default,serde::Serialize,serde::Deserialize)]
+        #[serde(rename_all="kebab-case")]
+        pub enum ThemeChoice {
+            /// Follow the operating system's application theme.
+            #[default]
+            System,
+            $(
+                #[doc = $name]
+                #[serde(alias=$raw)]
+                $variant,
+            )+
+            /// The original Windows paper palette.
+            Light,
+            /// The original Windows dark palette.
+            Dark,
+            /// Black, white and saturated accents.
+            HighContrast,
+            /// Imported JSON, or a palette supplied by the embedding host.
+            Custom,
+        }
+
+        impl ThemeChoice {
+            /// Built-in themes in menu order.
+            pub const BUILT_INS: [Self; Self::COUNT-1] = [
+                Self::System, $(Self::$variant,)+ Self::Light,Self::Dark,Self::HighContrast,
+            ];
+            const COUNT:usize = [Self::System, $(Self::$variant,)+ Self::Light,Self::Dark,Self::HighContrast,Self::Custom].len();
+            /// All choices, including the optional custom palette.
+            pub const ALL:[Self;Self::COUNT] = [Self::System,$(Self::$variant,)+ Self::Light,Self::Dark,Self::HighContrast,Self::Custom];
+
+            /// User-facing name in settings and native menus.
+            pub fn label(self) -> &'static str {
+                match self {
+                    Self::System => "System",
+                    $(Self::$variant => $name,)+
+                    Self::Light => "Light",
+                    Self::Dark => "Dark",
+                    Self::HighContrast => "High Contrast",
+                    Self::Custom => "Custom",
+                }
+            }
+        }
+
+        impl Palette {
+            /// Resolve built-in choices without platform context. The app
+            /// supplies the current system and custom colors at runtime.
+            pub fn for_choice(choice: ThemeChoice) -> Self {
+                match choice {
+                    ThemeChoice::System | ThemeChoice::Light => Self::LIGHT,
+                    ThemeChoice::Dark | ThemeChoice::Custom => Self::DARK,
+                    ThemeChoice::HighContrast => Self::HIGH_CONTRAST,
+                    $(ThemeChoice::$variant => Self::preset($dark, &$rows),)+
+                }
+            }
+        }
+    }
+}
+include!("theme/presets.rs");
+
+/// Per-surface colors shared by the Windows brush cache and text renderers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DocumentColors {
+    /// Fenced-code fill.
+    pub code_fill: Color,
+    /// Fenced-code border.
+    pub code_border: Color,
+    /// Inline code background.
+    pub inline_fill: Color,
+    /// Table header background.
+    pub table: Color,
+    /// Quote bar and fill.
+    pub quote: [Color; 2],
+    /// Note, tip, success, warning, caution, important.
+    pub callout: [Color; 6],
+    /// Keyword, builtin, string, number, comment, variable.
+    pub syntax: [Color; 6],
 }
 
-impl ThemeChoice {
-    /// Every choice, in config order.
-    pub const ALL: [ThemeChoice; 4] = [
-        ThemeChoice::Light,
-        ThemeChoice::Dark,
-        ThemeChoice::HighContrast,
-        ThemeChoice::Custom,
-    ];
+fn rgb(value: u32) -> Color {
+    let [_, r, g, b] = value.to_be_bytes();
+    Color::rgb(r, g, b)
 }
 
 /// One color per semantic role.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Palette {
+    /// Named and imported themes can specify individual surface colors.
+    pub document: Option<DocumentColors>,
     /// The window background.
     pub background: Color,
     /// Plain visible text.
@@ -156,6 +213,7 @@ pub struct Palette {
 impl Palette {
     /// The light palette uses a warm paper background.
     pub const LIGHT: Self = Self {
+        document: None,
         background: Color::rgb(252, 251, 248),
         text: Color::rgb(35, 37, 40),
         marker: Color::rgb(94, 100, 111),
@@ -178,6 +236,7 @@ impl Palette {
 
     /// The dark palette: light text on near-black.
     pub const DARK: Self = Self {
+        document: None,
         background: Color::rgb(30, 30, 30),
         text: Color::rgb(212, 212, 212),
         // Lighter than the old #808080 (4.22:1 on the background).
@@ -207,6 +266,7 @@ impl Palette {
     /// them (the old yellow active match was 1.07:1) and the yellow caret
     /// stays visible on top.
     pub const HIGH_CONTRAST: Self = Self {
+        document: None,
         background: Color::BLACK,
         text: Color::WHITE,
         marker: Color::rgb(192, 192, 192),
@@ -251,19 +311,86 @@ impl Palette {
         }
     }
 
-    /// The palette of a theme choice, ignoring any host-installed custom one.
-    ///
-    /// [`ThemeChoice::Custom`] has no palette of its own: there is no theme
-    /// editor yet, so it resolves to the defined fallback, [`Palette::DARK`].
-    /// A host with a custom palette installs it with
-    /// [`App::set_palette`](crate::App::set_palette), and
-    /// [`for_choice_with`](Self::for_choice_with) is what the app resolves.
-    pub fn for_choice(choice: ThemeChoice) -> Self {
-        match choice {
-            ThemeChoice::Light => Self::LIGHT,
-            ThemeChoice::Dark => Self::DARK,
-            ThemeChoice::HighContrast => Self::HIGH_CONTRAST,
-            ThemeChoice::Custom => Self::DARK,
+    fn preset(dark: bool, colors: &[[u32; 6]; 4]) -> Self {
+        let [background, side, text, marker, link, code] = colors[0].map(rgb);
+        let [code_fill, code_border, inline_fill, table, bar, fill] = colors[1].map(rgb);
+        let syntax = colors[3].map(rgb);
+        let callout = colors[2].map(rgb);
+        let base = if dark { Self::DARK } else { Self::LIGHT };
+        Self {
+            background,
+            text,
+            marker,
+            link,
+            code,
+            widget: syntax[1],
+            math: syntax[3],
+            caret: text,
+            composition: text,
+            find_bar: side,
+            selection: background.mix(link, if dark { 76 } else { 43 }),
+            diagram_node_fill: code_fill,
+            diagram_node_border: link,
+            diagram_node_text: text,
+            diagram_edge: marker,
+            diagram_edge_text: text,
+            document: Some(DocumentColors {
+                code_fill,
+                code_border,
+                inline_fill,
+                table,
+                quote: [bar, fill],
+                callout,
+                syntax,
+            }),
+            ..base
+        }
+    }
+
+    pub(crate) fn surfaces(self) -> DocumentColors {
+        self.document.unwrap_or_else(|| DocumentColors {
+            code_fill: self.background.mix(self.text, 12),
+            code_border: self.background.mix(self.text, 28),
+            inline_fill: self.background.mix(self.text, 15),
+            table: self.background.mix(self.text, 13),
+            quote: [self.marker, self.background.mix(self.text, 12)],
+            callout: [
+                self.link,
+                self.widget,
+                self.widget,
+                if self == Self::HIGH_CONTRAST {
+                    self.caret
+                } else if self.background.relative_luminance() < 0.4 {
+                    Color::rgb(255, 198, 96)
+                } else {
+                    Color::rgb(148, 83, 0)
+                },
+                self.code,
+                self.math,
+            ],
+            syntax: [
+                self.link,
+                self.widget,
+                self.code,
+                self.math,
+                self.marker,
+                self.math,
+            ],
+        })
+    }
+
+    pub(crate) fn resolve(config: &crate::Config, system: Self, host: Option<Self>) -> Self {
+        match config.theme {
+            ThemeChoice::System => system,
+            ThemeChoice::Custom => host
+                .or_else(|| {
+                    config
+                        .custom_theme
+                        .as_deref()
+                        .map(|theme| theme.palette(system))
+                })
+                .unwrap_or(Self::DARK),
+            choice => Self::for_choice(choice),
         }
     }
 
@@ -281,6 +408,16 @@ impl Palette {
 
     /// The color of one run style.
     pub fn style_color(&self, style: crate::paint::Style) -> Color {
+        if let (Some(paints), crate::paint::Style::Syntax(role)) = (&self.document, style) {
+            return match role {
+                Role::Link => paints.syntax[0],
+                Role::Widget => paints.syntax[1],
+                Role::Code => paints.syntax[2],
+                Role::Math => paints.syntax[3],
+                Role::Marker => paints.syntax[4],
+                _ => paints.syntax[5],
+            };
+        }
         self.color(style.role())
     }
 }
@@ -335,7 +472,7 @@ mod tests {
             Palette::for_choice(ThemeChoice::HighContrast),
             Palette::HIGH_CONTRAST
         );
-        // Custom has no stored colors: the defined fallback is dark.
+        // No imported or host palette in this call. The fallback is dark.
         assert_eq!(Palette::for_choice(ThemeChoice::Custom), Palette::DARK);
     }
 

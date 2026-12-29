@@ -38,6 +38,34 @@ public static class KernUi {
     }
     [DllImport("user32.dll")] static extern IntPtr GetSubMenu(IntPtr h,int position);
     [DllImport("user32.dll")] static extern uint GetMenuState(IntPtr h,uint id,uint flags);
+    public static bool CurrentTheme(IntPtr h,uint choice) {
+        var view=GetSubMenu(GetMenu(h),3);
+        for (int i=0;i<GetMenuItemCount(view);++i) {
+            var submenu=GetSubMenu(view,i);
+            if(submenu==IntPtr.Zero || GetMenuState(submenu,800,0)==0xffffffff) continue;
+            IntPtr ignored;
+            if(SendMessageTimeoutW(h,0x117,submenu,IntPtr.Zero,2,10000,out ignored)==IntPtr.Zero)
+                throw new Exception("Cannot refresh theme menu");
+            for(uint id=800;id<=834;++id) {
+                uint state=GetMenuState(submenu,id,0);
+                if(state==0xffffffff || (id==choice)!=((state & 8)!=0)) return false;
+            }
+            return true;
+        }
+        return false;
+    }
+    public static bool PickFile(IntPtr dialog,string path) {
+        IntPtr field=GetDlgItem(dialog,1148);
+        if(field!=IntPtr.Zero) {
+            var combo=FindWindowExW(field,IntPtr.Zero,"ComboBox",null);
+            if(combo!=IntPtr.Zero) field=FindWindowExW(combo,IntPtr.Zero,"Edit",null);
+        } else field=GetDlgItem(dialog,1152);
+        if(field==IntPtr.Zero || !IsWindowVisible(field)) return false;
+        IntPtr ignored;
+        if(SetText(field,12,IntPtr.Zero,path,2,5000,out ignored)==IntPtr.Zero || Read(field)!=path)
+            throw new Exception("File picker rejected the local path");
+        return PostMessageW(dialog,0x111,(IntPtr)1,IntPtr.Zero);
+    }
     public static bool PathCommands(IntPtr h,bool enabled) {
         IntPtr menu=GetSubMenu(GetMenu(h),0), result;
         if(menu==IntPtr.Zero || SendMessageTimeoutW(h,0x117,menu,IntPtr.Zero,2,10000,out result)==IntPtr.Zero)
@@ -184,6 +212,45 @@ function Read-TestPreferences {
         }
     }
 }
+function Test-Theme {
+    if (![KernUi]::CurrentTheme($window,800)) { throw 'System appearance was not selected' }
+    Invoke-MenuItem 802
+    if (![KernUi]::CurrentTheme($window,802) -or (Read-TestPreferences).theme -ne 'kern-graphite') {
+        throw 'Failed to select Kern Graphite'
+    }
+    Save-Frame 'graphite'
+    $image = [Drawing.Bitmap]::new((Join-Path $artifacts 'graphite.png'))
+    try {
+        if ($image.GetPixel(($image.Width-55),($image.Height-78)).ToArgb() -ne [Drawing.Color]::FromArgb(16,16,14).ToArgb() -or
+            $image.GetPixel(34,($image.Height-78)).ToArgb() -ne [Drawing.Color]::FromArgb(24,24,22).ToArgb()) {
+            throw 'Editor or sidebar did not apply the Graphite surface colors'
+        }
+    } finally { $image.Dispose() }
+    $theme = Join-Path $artifacts 'local color theme.json'
+    [IO.File]::WriteAllText($theme,'{"name":"Cobalt","appearance":"light","textColor":"#183386","linkColor":"#6760db","codeBlockBackground":"#ddedff","fontSize":18}')
+    if (![KernUi]::PostMessageW($window,0x111,[IntPtr]834,[IntPtr]::Zero)) { throw 'Theme menu failed' }
+    for ($i=0; $i -lt 100; ++$i) {
+        $picker = [KernUi]::GetLastActivePopup($window)
+        if ($picker -ne $window -and [KernUi]::IsWindowVisible($picker) -and [KernUi]::PickFile($picker,$theme)) { break }
+        Start-Sleep -Milliseconds 70
+    }
+    if ($i -eq 100) { throw 'Theme file picker failed' }
+    for ($i=0; $i -lt 100; ++$i) {
+        Start-Sleep -Milliseconds 70
+        $prefs = Read-TestPreferences
+        if ($prefs.theme -eq 'custom') { break }
+    }
+    if ($i -eq 100 -or $prefs.custom_theme.name -ne 'Cobalt' -or $prefs.font_size -ne 18 -or
+        ![KernUi]::CurrentTheme($window,833)) { throw 'Theme JSON import failed' }
+    Save-Frame 'custom-theme'
+    Invoke-MenuItem 505
+    Invoke-MenuItem 800
+    Invoke-MenuItem 833
+    if ((Read-TestPreferences).font_size -ne 16 -or ![KernUi]::CurrentTheme($window,833)) {
+        throw 'Re-selecting a theme overwrote the current typography'
+    }
+    Invoke-MenuItem 800
+}
 function Enter-Text([string]$value) {
     foreach ($c in $value.ToCharArray()) { [KernUi]::Send($window,0x102,[int]$c) }
 }
@@ -320,6 +387,9 @@ try {
     if ($app.MainWindowTitle -ne 'sample.md - Kern') { throw "Unexpected title $($app.MainWindowTitle)" }
     $window = $app.MainWindowHandle
     if ([KernUi]::GetMenuItemCount([KernUi]::GetMenu($window)) -ne 6) { throw 'Missing native menus' }
+    if ($CheckPreferences) { Test-Theme }
+    # The pixel tests look for the blue of the original Windows light theme.
+    Invoke-MenuItem 830
     Save-Frame 'document'
     if ($CheckPreferences) {
         $prefsPath = Join-Path $artifacts 'Kern\config.json'
@@ -658,6 +728,15 @@ function Test-Tabs {
         if (![KernUi]::PathCommands($window,$true)) { throw 'Saved document missing File commands' }
         $firstEditor = [KernUi]::ActiveEditor($window)
         if ($firstEditor -eq [IntPtr]::Zero) { throw 'Missing first editor' }
+        if ($CheckPreferences) {
+            Invoke-MenuItem 833
+            if (![KernUi]::CurrentTheme($window,833)) { throw 'Custom theme not restored on relaunch' }
+            Invoke-MenuItem 601
+            if (![KernUi]::CurrentTheme($window,833)) { throw 'Hidden page missed a theme change' }
+            Invoke-MenuItem 830
+            Invoke-MenuItem 602
+            if (![KernUi]::CurrentTheme($window,830)) { throw 'Inactive page restored stale theme' }
+        }
         Invoke-MenuItem 207
         Enter-Text 'Edited one'
         Assert-WindowTitle '*first.md'

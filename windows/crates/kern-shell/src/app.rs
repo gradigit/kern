@@ -149,7 +149,9 @@ use crate::paint::{
 };
 use crate::settings_sheet::{self, SettingsSheet};
 use crate::status::{caret_line_column, range_chars, StatusInfo};
-use crate::theme::{Palette, ThemeChoice};
+use crate::theme::Palette;
+#[cfg(test)]
+use crate::theme::ThemeChoice;
 use crate::PlatformMetrics;
 pub use links::{LinkChange, LinkDraft};
 
@@ -814,6 +816,7 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
     /// [`ThemeChoice::Custom`](crate::ThemeChoice::Custom) uses it, and without
     /// one that choice falls back to the dark palette.
     custom_palette: Option<Palette>,
+    system_palette: Palette,
     /// The opt-in latency log (`KERN_LATENCY_LOG`): `None` is the default and
     /// costs one branch per instrumented phase.
     latency: Option<LatencyLog>,
@@ -1084,6 +1087,7 @@ impl<M: TextMetrics + Clone> App<M> {
             config_read_only: false,
             palette: Palette::default(),
             custom_palette: None,
+            system_palette: Palette::default(),
             latency: None,
             suppress_gesture: false,
             image_store: None,
@@ -1619,7 +1623,7 @@ impl<M: TextMetrics + Clone> App<M> {
     /// [`ThemeChoice::Custom`](crate::ThemeChoice::Custom); choosing a
     /// built-in theme replaces it, but
     /// the installed palette is remembered, so returning to `Custom` restores
-    /// it. Without one, `Custom` resolves to the dark fallback
+    /// it. Without one or an imported theme, `Custom` resolves to the dark fallback
     /// ([`Palette::for_choice_with`]). A host with retained drawing resources
     /// (the GDI painter's brushes) must rebuild them from the new palette -
     /// the painter falls back to frame-local brushes when they are stale, but
@@ -1629,7 +1633,21 @@ impl<M: TextMetrics + Clone> App<M> {
         // The theme invariant: a built-in choice always paints its own
         // palette. The installed one is remembered for `Custom`, never shown
         // under Light/Dark/High Contrast.
-        self.palette = Palette::for_choice_with(self.config.theme, Some(palette));
+        self.palette = Palette::resolve(&self.config, self.system_palette, Some(palette));
+    }
+
+    /// Apply an appearance notification without writing settings, moving
+    /// the caret or invalidating shaped document geometry.
+    pub fn set_system_palette(&mut self, palette: Palette) -> Vec<Effect> {
+        self.system_palette = palette;
+        let mut effects = Vec::new();
+        if self.sync_palette(
+            Palette::resolve(&self.config, palette, self.custom_palette),
+            &mut effects,
+        ) {
+            effects.push(Effect::Repaint);
+        }
+        effects
     }
 
     /// The host-installed custom palette, if any.
@@ -1643,8 +1661,7 @@ impl<M: TextMetrics + Clone> App<M> {
     /// Every path that reports effects resolves through here, so a settings
     /// change and the repair of an unchanged one cannot disagree. Returns
     /// whether the palette changed.
-    fn sync_palette(&mut self, theme: ThemeChoice, effects: &mut Vec<Effect>) -> bool {
-        let palette = Palette::for_choice_with(theme, self.custom_palette);
+    fn sync_palette(&mut self, palette: Palette, effects: &mut Vec<Effect>) -> bool {
         if palette == self.palette {
             return false;
         }
@@ -1714,7 +1731,7 @@ impl<M: TextMetrics + Clone> App<M> {
         config.recent_files.truncate(MAX_RECENT_FILES);
         // Custom keeps the host's palette when there is one, and has a defined
         // fallback when there is not - never a silent leftover theme.
-        self.palette = Palette::for_choice_with(config.theme, self.custom_palette);
+        self.palette = Palette::resolve(&config, self.system_palette, self.custom_palette);
         self.state.set_reveal_syntax(config.reveal_syntax);
         self.config = config;
         // Readable width is layout state, not just a stored value: applying it
@@ -2267,7 +2284,10 @@ impl<M: TextMetrics + Clone> App<M> {
             // theme invariant (an installed custom palette under a built-in
             // theme, a stale fallback): the sheet label and the paint must
             // agree even when nothing else changes.
-            if self.sync_palette(config.theme, effects) {
+            if self.sync_palette(
+                Palette::resolve(&config, self.system_palette, self.custom_palette),
+                effects,
+            ) {
                 effects.push(Effect::Repaint);
             }
             return;
@@ -2316,9 +2336,11 @@ impl<M: TextMetrics + Clone> App<M> {
             self.state
                 .apply(Command::SetViewportHeight(self.editor_viewport_height()));
         }
-        // A custom palette is the host's: choosing Custom keeps it, and
-        // without one Custom falls back to dark instead of a stale palette.
-        self.sync_palette(config.theme, effects);
+        // A host palette takes priority over an imported Custom theme.
+        self.sync_palette(
+            Palette::resolve(&config, self.system_palette, self.custom_palette),
+            effects,
+        );
         self.state.set_reveal_syntax(config.reveal_syntax);
         self.config = config;
         effects.push(Effect::Repaint);
@@ -4746,6 +4768,30 @@ impl<M: TextMetrics + Clone> App<M> {
             BlockKind::IndentedCode | BlockKind::FencedCode
         ) && !matches!(entries.first().map(|e| &e.kind), Some(DisplayKind::Widget { widget, .. }) if matches!(widget.as_ref(), WidgetKind::Mermaid { .. }));
         let table = layout.table_width(line.block);
+        let callout = if block.container_path().is_empty() {
+            None
+        } else {
+            map.callout_kind()
+        };
+        // A quote's structural indentation belongs to every visual line.
+        // Anchoring bars to the hidden '>' alone loses wrapped continuations.
+        let path = block.container_path();
+        if callout.is_none() && !path.is_empty() {
+            let step = (line.x - self.state.inset()).max(0.0) / path.len() as f32;
+            for (depth, level) in path.iter().enumerate() {
+                if level.kind != kern_core::ContainerKind::BlockQuote || step < 1.0 {
+                    continue;
+                }
+                let x = self.state.inset() + depth as f32 * step + step * 0.16;
+                let left = x + step * 0.35;
+                let end = (line.x + line.width + em * 0.2).min(right);
+                markers.push(BlockPaint::Quote {
+                    bar: kern_view::Rect::new(x, y, (em * 0.11).max(1.0).min(step), line.height),
+                    fill: (markers.is_empty() && !code && table.is_none() && left < end)
+                        .then(|| kern_view::Rect::new(left, y, end - left, line.height)),
+                });
+            }
+        }
         let grid =
             table.is_some() && (!self.state.reveal_syntax() || layout.table_wraps(line.block));
         if let Some((width, dividers)) = table
@@ -4771,11 +4817,6 @@ impl<M: TextMetrics + Clone> App<M> {
                 divider: line.line == 1 && block.starts_block(),
             });
         }
-        let callout = if block.container_path().is_empty() {
-            None
-        } else {
-            map.callout_kind()
-        };
         let first = line.line == 0 && block.starts_block();
         let gap = if first && (block.container_path().is_empty() || callout.is_some()) {
             em * 0.35
@@ -4809,7 +4850,6 @@ impl<M: TextMetrics + Clone> App<M> {
             )));
         }
         let mut list = None;
-        let mut quote_x = self.state.inset();
         for entry in &entries[start..] {
             if base + entry.source.start >= line.source.end {
                 break;
@@ -4879,15 +4919,6 @@ impl<M: TextMetrics + Clone> App<M> {
                         label,
                         right: line.x - em * 0.35,
                     });
-                }
-                Some(BlockMarkerRole::QuoteMarker) if callout.is_none() => {
-                    markers.push(BlockPaint::Rule(kern_view::Rect::new(
-                        quote_x,
-                        y,
-                        (em * 0.14).max(2.0),
-                        line.height,
-                    )));
-                    quote_x += em * 1.15;
                 }
                 Some(BlockMarkerRole::ThematicBreak) => {
                     markers.push(BlockPaint::Rule(kern_view::Rect::new(

@@ -49,6 +49,7 @@ roxmltree = "0.20"
 # re-exports it as `windows::core`, but the macro emits absolute
 # `::windows_core` paths).
 windows = { version = "0.61", features = [
+    "UI_ViewManagement",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_DirectWrite",
@@ -61,6 +62,8 @@ windows = { version = "0.61", features = [
 ] }
 windows-core = "0.61"
 windows-sys = { version = "0.101", features = [
+    "Win32_Graphics_Dwm",
+    "Win32_UI_Accessibility",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",

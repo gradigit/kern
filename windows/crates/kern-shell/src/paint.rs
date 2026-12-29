@@ -350,7 +350,14 @@ pub enum BlockPaint {
         /// The Markdown alignment row leaves a small gap under the header.
         divider: bool,
     },
-    /// A quote bar or thematic rule.
+    /// One visual slice of a quote, including wrapped continuations.
+    Quote {
+        /// Vertical rule along the left margin, one per quote depth.
+        bar: Rect,
+        /// The outermost accent includes the tinted text background.
+        fill: Option<Rect>,
+    },
+    /// A table divider or thematic rule.
     Rule(Rect),
 }
 
@@ -764,7 +771,7 @@ impl PaintPlan {
 
     /// The color of one run style in this frame's palette.
     pub fn style_color(&self, style: Style) -> Color {
-        self.palette.color(style.role())
+        self.palette.style_color(style)
     }
 
     /// The color of a find-match span in this frame's palette.

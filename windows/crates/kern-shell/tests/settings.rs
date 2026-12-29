@@ -12,8 +12,8 @@ use common::{app_with, key_with, markdown_document};
 use kern_core::rng::SplitMix64;
 use kern_core::WidgetKind;
 use kern_shell::{
-    App, Color, Config, ConfigMetrics, ConfigWarning, Effect, Event, Palette, Role, Style,
-    TabbedMetrics, ThemeChoice, CONFIG_VERSION, MAX_FONT_SIZE, MAX_TAB_WIDTH, MIN_FONT_SIZE,
+    App, Color, Config, ConfigMetrics, ConfigWarning, CustomTheme, Effect, Event, Palette, Role,
+    Style, TabbedMetrics, ThemeChoice, CONFIG_VERSION, MAX_FONT_SIZE, MAX_TAB_WIDTH, MIN_FONT_SIZE,
     MIN_TAB_WIDTH,
 };
 use kern_view::{Caret, Composition, Key, MockMetrics, Modifiers, Selection, TextMetrics};
@@ -158,7 +158,7 @@ fn one_bad_field_in_a_file_keeps_the_others() {
     let loaded = Config::load(&path);
     assert_eq!(
         loaded.config.theme,
-        ThemeChoice::Light,
+        ThemeChoice::System,
         "the bad enum falls back"
     );
     assert_eq!(loaded.config.font_size, 20.0, "the good fields survive");
@@ -482,7 +482,7 @@ fn a_custom_palette_survives_the_custom_choice_and_not_a_built_in_one() {
 #[test]
 fn set_palette_is_remembered_but_never_paints_under_a_built_in_theme() {
     let mut app = app_with("hello", 400.0, 120.0);
-    assert_eq!(app.config().theme, ThemeChoice::Light);
+    assert_eq!(app.config().theme, ThemeChoice::System);
     let custom = Palette {
         background: Color::rgb(1, 2, 3),
         ..Palette::LIGHT
@@ -492,7 +492,7 @@ fn set_palette_is_remembered_but_never_paints_under_a_built_in_theme() {
     assert_eq!(
         app.palette(),
         &Palette::LIGHT,
-        "Light still paints its own palette"
+        "System still paints its own palette"
     );
     assert_eq!(app.paint_plan().palette, Palette::LIGHT);
     // The sheet label and the paint agree.
@@ -500,7 +500,7 @@ fn set_palette_is_remembered_but_never_paints_under_a_built_in_theme() {
     let plan = app.paint_plan();
     assert_eq!(
         plan.sheet.expect("sheet painted").rows[0].value,
-        "Light",
+        "System",
         "the theme row names what is painted"
     );
     app.handle(Event::SettingsClose);
@@ -724,6 +724,7 @@ fn expected_palette(theme: ThemeChoice, custom: Option<Palette>) -> Palette {
         ThemeChoice::Dark => Palette::DARK,
         ThemeChoice::HighContrast => Palette::HIGH_CONTRAST,
         ThemeChoice::Custom => custom.unwrap_or(Palette::DARK),
+        preset => Palette::for_choice(preset),
     }
 }
 
@@ -884,4 +885,175 @@ fn seeded_settings_changes_keep_the_plan_invariants() {
         );
         assert!(!loaded.read_only, "{context}");
     }
+}
+
+#[test]
+fn theme_import_preserves_utf8_and_applies_typography_only_once() {
+    let json = r##"{
+        "version": 1, "name": "  종이  ", "appearance": " DarK ",
+        "fontFamily": " Georgia ", "fontSize": 16.5,
+        "textColor": " #a1b2C3 ", "linkColor": "ccddff",
+        "codeBlockBackground": "11111100", "codeBlockStroke": "ffffff80",
+        "inlineCodeBackground": "#302135ff", "future": true
+    }"##;
+    let bytes = [b"\xef\xbb\xbf".as_slice(), json.as_bytes()].concat();
+    let mut app = app_with("# title\ntext", 400.0, 150.0);
+    let config = CustomTheme::import(&bytes, app.config()).unwrap();
+    assert_eq!(config.theme, ThemeChoice::Custom);
+    assert_eq!(config.font_family, "Georgia");
+    assert_eq!(config.font_size, 16.5);
+    let effects = app.handle(Event::SettingsChanged(config.clone()));
+    assert_eq!(saved_config(&effects), Some(&config));
+    app.handle(Event::SettingsOpen);
+    assert_eq!(app.paint_plan().sheet.unwrap().rows[0].value, "종이");
+    app.handle(Event::SettingsAdjust(1));
+    assert_eq!(app.config().theme, ThemeChoice::System);
+    app.handle(Event::SettingsAdjust(-1));
+    assert_eq!(app.config().theme, ThemeChoice::Custom);
+    app.handle(Event::SettingsClose);
+    let dark = Palette::for_choice(ThemeChoice::KernDark);
+    let palette = *app.palette();
+    assert_eq!(palette.background, dark.background);
+    assert_eq!(palette.link, Color::rgb(204, 221, 255));
+    assert_eq!(palette.text, Color::rgb(161, 178, 195));
+    let colors = palette.document.unwrap();
+    assert_eq!(colors.inline_fill, Color::rgb(48, 33, 53));
+    assert_eq!(colors.code_fill, dark.background);
+    assert_eq!(colors.code_border, dark.background.mix(Color::WHITE, 128));
+    assert!(app.set_system_palette(Palette::LIGHT).is_empty());
+    let path = scratch_dir("imported-theme").join("config.json");
+    Config {
+        font_size: 19.0,
+        ..config
+    }
+    .save(&path)
+    .unwrap();
+    let loaded = Config::load(&path);
+    assert!(loaded.warnings.is_empty());
+    let restored = app_with("", 400.0, 150.0).with_loaded_config(loaded);
+    assert_eq!(*restored.palette(), palette);
+    assert_eq!(restored.config().font_size, 19.0);
+}
+
+#[test]
+fn validate_theme_files_before_touching_appearance() {
+    let valid = br#"{"fontSize":10}"#;
+    let mut bytes = valid.to_vec();
+    bytes.resize(64_000, b' ');
+    assert!(CustomTheme::parse(&bytes).is_ok());
+    bytes.push(b' ');
+    assert!(CustomTheme::parse(&bytes).is_err());
+    for invalid in [
+        b"\xff".as_slice(),
+        br#"{}"#,
+        br#"{"name":"Only","appearance":"light"}"#,
+        br#"{"textColor":123456}"#,
+        br#"{"textColor":"00ee00","linkColor":"cs1234"}"#,
+        br#"{"textColor":"11aabbc"}"#,
+        br#"{"fontSize":36.01}"#,
+        br#"{"fontSize":9.99}"#,
+        br#"{"fontFamily":"   "}"#,
+        br#"{"fontFamily":"Arial","appearance":"silver"}"#,
+    ] {
+        assert!(
+            CustomTheme::import(invalid, &Config::default()).is_err(),
+            "{invalid:?}"
+        );
+    }
+    let path = scratch_dir("bad-theme").join("config.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        r#"{"theme":"custom","custom_theme":{"textColor":"no"},"tab_width":6}"#,
+    )
+    .unwrap();
+    let loaded = Config::load(&path);
+    assert!(loaded.config.custom_theme.is_none());
+    assert_eq!(loaded.config.tab_width, 6);
+    assert!(loaded.warnings.iter().any(|w| matches!(
+        w,
+        ConfigWarning::Field {
+            field: "custom_theme",
+            ..
+        }
+    )));
+}
+
+#[test]
+fn system_notifications_preserve_editing_state_and_explicit_appearance() {
+    let mut app = app_with("old", 400.0, 180.0);
+    app.handle(Event::Text("new ".into()));
+    let text = app.text();
+    let selection = app.state().selection();
+    let layout = app.state().layout().lines().collect::<Vec<_>>();
+    assert_eq!(app.config().theme, ThemeChoice::System);
+    assert_eq!(
+        app.set_system_palette(Palette::DARK),
+        [Effect::SetPalette(Palette::DARK), Effect::Repaint]
+    );
+    assert!(app.set_system_palette(Palette::DARK).is_empty());
+    let theme = CustomTheme::import(
+        br#"{"textColor":"ff0000","appearance":"system"}"#,
+        app.config(),
+    )
+    .unwrap();
+    app.handle(Event::SettingsChanged(theme));
+    assert_eq!(app.palette().background, Palette::DARK.background);
+    let effects = app.set_system_palette(Palette::LIGHT);
+    assert!(!saves(&effects));
+    assert_eq!(app.palette().text, Color::rgb(255, 0, 0));
+    assert_eq!(app.palette().background, Palette::LIGHT.background);
+    app.handle(Event::SettingsChanged(Config {
+        theme: ThemeChoice::KernPaper,
+        ..app.config().clone()
+    }));
+    assert!(app.set_system_palette(Palette::DARK).is_empty());
+    assert_eq!(
+        app.paint_plan().palette.background,
+        Color::rgb(250, 249, 245)
+    );
+    assert_eq!(app.text(), text);
+    assert_eq!(app.state().selection(), selection);
+    assert_eq!(app.state().layout().lines().collect::<Vec<_>>(), layout);
+    assert!(app.state().can_undo());
+}
+
+#[test]
+fn every_named_theme_has_an_independent_identity_and_all_surface_colors() {
+    let mut names = std::collections::HashSet::new();
+    for choice in ThemeChoice::ALL {
+        let json = serde_json::to_string(&choice).unwrap();
+        assert_eq!(serde_json::from_str::<ThemeChoice>(&json).unwrap(), choice);
+        assert!(names.insert(choice.label()));
+    }
+    let named = &ThemeChoice::BUILT_INS[1..30];
+    assert_eq!(named.len(), 29);
+    for &choice in named {
+        let palette = Palette::for_choice(choice);
+        let colors = palette.document.expect("missing surface colors");
+        assert_ne!(palette.text, palette.background);
+        for (role, color) in [
+            Role::Link,
+            Role::Widget,
+            Role::Code,
+            Role::Math,
+            Role::Marker,
+            Role::Text,
+        ]
+        .into_iter()
+        .zip(colors.syntax)
+        {
+            assert_eq!(palette.style_color(Style::Syntax(role)), color);
+        }
+    }
+    assert_eq!(
+        serde_json::from_str::<ThemeChoice>(r#""kernGraphite""#).unwrap(),
+        ThemeChoice::KernGraphite
+    );
+    let graphite = Palette::for_choice(ThemeChoice::KernGraphite)
+        .document
+        .unwrap();
+    assert_eq!(graphite.callout[2], Color::rgb(0x73, 0xc9, 0x90));
+    assert_eq!(graphite.quote[0], Color::rgb(0x8a, 0xb4, 0xff));
+    assert_eq!(graphite.table, Color::rgb(0x18, 0x18, 0x16));
 }
