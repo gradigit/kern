@@ -4,6 +4,7 @@
 param(
     [string]$Executable,
     [string]$Control,
+    [string]$RangeProbe,
     [ValidateRange(1,1000)][int]$Rounds = 3,
     [ValidateRange(1,1000)][int]$Steps = 32,
     [ValidateRange(1,20)][int]$Repeat = 1,
@@ -35,6 +36,11 @@ try {
         Copy-Item -LiteralPath $inputs[$key] -Destination $binary
         $hashes[$key] = (Get-FileHash -LiteralPath $binary).Hash
     }
+    if ($RangeProbe) {
+        $probe = Join-Path $scratch 'uia_probe.exe'
+        Copy-Item -LiteralPath $RangeProbe -Destination $probe
+        $hashes['rangeProbe'] = (Get-FileHash -LiteralPath $probe).Hash
+    }
     $doc = Join-Path $scratch 'fixture.md'
     $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $Fixture).ProviderPath)
     $stream = [IO.File]::Create($doc)
@@ -56,6 +62,9 @@ try {
             $stream.Write($suffix,0,$suffix.Length)
         }
     } finally { $stream.Dispose() }
+    if ($RangeProbe) {
+        $utf16Length = [IO.File]::ReadAllText($doc).Replace("`r`n","`n").Replace("`r","`n").Length
+    }
     $before = (Get-FileHash -LiteralPath $doc).Hash
     $metadata = [ordered]@{
         utc = [datetime]::UtcNow.ToString('o')
@@ -70,6 +79,7 @@ try {
         referenceEdits = [bool]$ReferenceEdits
         findEdits = [bool]$FindEdits
         editDuringFind = [bool]$EditDuringFind
+        measureRanges = [bool]$RangeProbe
         bytes = (Get-Item -LiteralPath $doc).Length
         sha256 = $before
         binaries = $hashes
@@ -83,6 +93,9 @@ try {
         if ($round % 2 -eq 0) { [array]::Reverse($order) }
         foreach ($key in $order) {
             $row = [KernHostBench]::Measure($scratch, $key, $Backend, $Steps, $round, [bool]$ReferenceEdits, [bool]$FindEdits, [bool]$EditDuringFind)
+            if ($RangeProbe -and $row.RangeLength -ne $utf16Length) {
+                throw "UI Automation read $($row.RangeLength) UTF-16 units, expected $utf16Length"
+            }
             $row | Export-Csv -NoTypeInformation -Encoding UTF8 -Append -LiteralPath $results
             Write-Host $row
         }

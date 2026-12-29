@@ -1,0 +1,175 @@
+2026-12-29 KST | WSL release, counts and time for preparing an individual PaintPlan
+Against f62e4fd, MockMetrics, 300 frames each, 15 alternating pairs.
+Workloads in the order of the raw rows are the native editor fixture, one paragraph,
+formatted paragraphs and short table rows. The GPU was busy with unrelated work.
+Exploratory results only. No Windows pixels or device latency in this measurement.
+Only the separate count run used the counting allocator.
+count
+3789017 bytes 23 lines avg 165.3us 777 allocs 532132 bytes
+224000 bytes 32 lines avg 180.8us 751 allocs 1026190 bytes
+300000 bytes 24 lines avg 141.2us 930 allocs 597706 bytes
+125000 bytes 36 lines avg 76.7us 537 allocs 183227 bytes
+3789017 bytes 23 lines avg 51.8us 249 allocs 98041 bytes
+224000 bytes 32 lines avg 72.8us 146 allocs 156187 bytes
+300000 bytes 24 lines avg 57.2us 369 allocs 105305 bytes
+125000 bytes 36 lines avg 36.4us 222 allocs 63150 bytes
+base 125000 15 63.2 51.3 82.7
+base 224000 15 172.3 132.8 199.1
+base 300000 15 115.2 91.1 136.6
+base 3789017 15 124.4 108.7 143.3
+current 125000 15 37.4 32.1 48.2
+current 224000 15 68.2 52.0 81.1
+current 300000 15 58.3 43.8 71.0
+current 3789017 15 56.4 45.2 64.2
+
+current 3789017 bytes 23 lines avg 55.8us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 73.2us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 62.6us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 45.5us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 119.5us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 193.3us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 126.7us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 63.2us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 114.2us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 172.3us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 114.2us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 60.1us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 57.1us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 61.3us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 49.9us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 34.1us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 50.4us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 62.5us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 58.7us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 45.2us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 143.3us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 165.4us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 127.6us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 60.4us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 135.7us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 194.3us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 126.8us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 55.7us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 63.7us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 68.2us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 54.5us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 38.5us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 56.4us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 58.6us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 44.7us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 33.2us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 123.0us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 181.3us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 115.2us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 82.7us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 126.9us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 159.6us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 92.4us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 73.6us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 57.7us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 69.6us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 64.8us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 39.6us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 62.4us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 68.4us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 48.1us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 32.1us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 118.4us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 176.4us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 101.3us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 66.3us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 129.3us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 199.1us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 136.6us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 59.5us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 55.9us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 81.1us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 64.3us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 46.5us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 45.2us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 73.8us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 58.3us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 34.9us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 108.7us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 185.1us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 133.2us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 61.5us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 117.6us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 160.3us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 126.3us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 69.9us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 61.2us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 76.9us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 71.0us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 33.5us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 49.5us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 64.4us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 49.0us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 32.5us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 134.6us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 160.3us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 122.6us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 63.2us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 118.9us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 132.8us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 91.1us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 51.3us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 59.7us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 52.0us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 43.8us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 43.1us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 64.2us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 67.8us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 58.6us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 34.7us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 131.5us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 163.6us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 102.6us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 59.2us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 124.4us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 169.3us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 107.4us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 69.7us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 48.9us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 67.2us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 65.9us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 37.4us 0 allocs 0 bytes
+current 3789017 bytes 23 lines avg 51.3us 0 allocs 0 bytes
+current 224000 bytes 32 lines avg 69.0us 0 allocs 0 bytes
+current 300000 bytes 24 lines avg 45.6us 0 allocs 0 bytes
+current 125000 bytes 36 lines avg 48.2us 0 allocs 0 bytes
+base 3789017 bytes 23 lines avg 127.6us 0 allocs 0 bytes
+base 224000 bytes 32 lines avg 183.1us 0 allocs 0 bytes
+base 300000 bytes 24 lines avg 94.6us 0 allocs 0 bytes
+base 125000 bytes 36 lines avg 74.5us 0 allocs 0 bytes
+
+Harness, with a single positional argument test-fixtures/native-editor-benchmark.md
+use std::{alloc::{GlobalAlloc,Layout,System},hint::black_box,sync::atomic::{AtomicUsize,Ordering::Relaxed},time::Instant};
+use kern_view::MockMetrics;use kern_shell::{App,TabbedMetrics};
+struct Count;static CALL:AtomicUsize=AtomicUsize::new(0);static BYTES:AtomicUsize=AtomicUsize::new(0);
+unsafe impl GlobalAlloc for Count{
+ unsafe fn alloc(&self,l:Layout)->*mut u8{CALL.fetch_add(1,Relaxed);BYTES.fetch_add(l.size(),Relaxed);System.alloc(l)}
+ unsafe fn dealloc(&self,p:*mut u8,l:Layout){System.dealloc(p,l)}
+ unsafe fn realloc(&self,p:*mut u8,l:Layout,n:usize)->*mut u8{CALL.fetch_add(1,Relaxed);BYTES.fetch_add(n,Relaxed);System.realloc(p,l,n)}
+}
+#[cfg(feature="count")]#[global_allocator]static ALLOC:Count=Count;
+fn measure<T>(name:&str,f:impl FnOnce()->T)->T{CALL.store(0,Relaxed);BYTES.store(0,Relaxed);let t=Instant::now();let r=black_box(f());let us=t.elapsed().as_micros(); let n=CALL.load(Relaxed);let size=BYTES.load(Relaxed);if n>0{print!("{name}={:.3}ms({n}a/{}kiB) ",us as f64/1000.,size/1024)}else{print!("{name}={:.3} ",us as f64/1000.)}r}
+fn main(){
+ let text=std::fs::read_to_string(std::env::args().nth(1).unwrap()).unwrap();
+ for raw in [&text,&"A story about a bird flew very fast into the night sky. ".repeat(4000),&"A story **about** a bird *flew* very fast [into](link) the ~~night~~ sky.\n\n".repeat(4000),&"| a | b | c |\n|:-|--|--|\n| Hello | Earth | End |\n\n".repeat(2500)]{
+  let mut a=App::from_text(TabbedMetrics::new(MockMetrics::monospace(),4).with_document_layout(),raw,996.,764.).with_desktop();
+  let mut total=std::time::Duration::new(0,0);
+  let mut n=0;let mut b=0;let mut lines=0;
+  for i in 0..300{
+   a.state_mut().scroll_to(2000.+((i/5)*31) as f32);
+   CALL.store(0,Relaxed);BYTES.store(0,Relaxed);
+   let t=Instant::now();
+   let plan=black_box(a.paint_plan());
+   lines+=plan.lines.len();
+   drop(plan);
+   total+=t.elapsed();
+   n+=CALL.load(Relaxed);b+=BYTES.load(Relaxed);
+  }
+  println!("{} bytes {} lines avg {:.1}us {} allocs {} bytes",raw.len(),lines/300,total.as_secs_f64()*1e6/300.,n/300,b/300);
+ }
+}

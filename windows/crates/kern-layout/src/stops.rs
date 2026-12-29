@@ -127,41 +127,65 @@ impl LineStops {
         source_base: usize,
         display_base: usize,
     ) -> Self {
-        // Seed with the line start: on a line with an empty display range (a
-        // fence marker, a definition, a thematic break) no atom is visited,
-        // and without the seed the walk would lose the smallest source
-        // preimage - `source_at(Before)` would answer the line end. On a
-        // normal line the seed collapses with the first atom's start.
-        // Entries are `(source, display, x, widget height)`.
-        let mut raw: Vec<(usize, usize, f32, f32)> =
-            vec![(line.source.start, line.display.start, 0.0, 0.0)];
-        // The atoms of earlier visual lines of the same display line are
-        // skipped in O(log n) instead of walked: a wrapped display line must
-        // not cost O(k) per visual line.
-        let first = atoms.partition_point(|atom| atom.display.start < line.display.start);
-        // Pen positions are line-local (tab stops restart at every visual
-        // line).
-        let mut x = 0.0f32;
-        for atom in &atoms[first..] {
-            if atom.display.start >= line.display.end {
-                break;
-            }
-            raw.push((atom.source.start, atom.display.start, x, atom.widget_height));
+        // A display offset can have many source preimages (hidden runs).
+        // Keep only the first and last in the resulting stop array. This
+        // avoids a temporary list with two entries per atom.
+        let first = atoms.partition_point(|a| a.display.start < line.display.start);
+        let count = atoms[first..].partition_point(|a| a.display.start < line.display.end);
+        let mut stops = Vec::with_capacity(count + 3);
+        let mut pending = Boundary {
+            first: line.source.start + source_base,
+            last: line.source.start + source_base,
+            display: line.display.start + display_base,
+            x: 0.,
+            height: 0.,
+        };
+        let mut x = 0.;
+        for atom in &atoms[first..first + count] {
+            pending.visit(
+                &mut stops,
+                atom.source.start + source_base,
+                atom.display.start + display_base,
+                x,
+                atom.widget_height,
+            );
             x += atom_advance(atom, x, metrics);
-            raw.push((atom.source.end, atom.display.end, x, atom.widget_height));
+            pending.visit(
+                &mut stops,
+                atom.source.end + source_base,
+                atom.display.end + display_base,
+                x,
+                atom.widget_height,
+            );
         }
-        // The content end is a stop of its own: for an empty display line (a
-        // bare break) it is the only position before the break, and without it
-        // the break end would own the line's single x.
+        // Even an empty hard line has a caret position before its break.
         if line.content_display.end >= line.display.start
             && line.content_display.end < line.display.end
         {
-            raw.push((line.content_source.end, line.content_display.end, x, 0.0));
+            pending.visit(
+                &mut stops,
+                line.content_source.end + source_base,
+                line.content_display.end + display_base,
+                x,
+                0.,
+            );
         }
-        raw.push((line.source.end, line.display.end, x, 0.0));
+        pending.visit(
+            &mut stops,
+            line.source.end + source_base,
+            line.display.end + display_base,
+            x,
+            0.,
+        );
+        pending.emit(&mut stops);
         Self {
-            stops: std::rc::Rc::new(normalize(raw, source_base, display_base)),
+            stops: std::rc::Rc::new(stops),
         }
+    }
+
+    /// Transfer a unique stop walk to an off-thread geometry snapshot.
+    pub fn into_stops(self) -> Vec<LineStop> {
+        std::rc::Rc::try_unwrap(self.stops).unwrap_or_else(|shared| shared.as_ref().clone())
     }
 
     /// The stops, in display order.
@@ -267,93 +291,83 @@ impl LineStops {
     /// advance and the break's source range. A widget segment carries the
     /// height the layout reserved for it.
     pub fn segments(&self) -> Vec<LineSegment> {
-        let mut segments = Vec::new();
-        let mut index = 0;
-        while index < self.stops.len() {
-            let display = self.stops[index].display;
-            let x = self.stops[index].x;
-            let mut end = index;
-            while self.stops.get(end + 1).map(|stop| stop.display) == Some(display) {
-                end += 1;
-            }
-            let source = self.stops[end].source;
-            let widget_height = self.stops[index..=end]
-                .iter()
-                .map(|stop| stop.widget_height)
-                .fold(0.0f32, f32::max);
-            if let Some(next) = self.stops.get(end + 1) {
-                segments.push(LineSegment {
-                    source: source..next.source,
-                    display: display..next.display,
-                    x,
-                    advance: next.x - x,
-                    widget_height,
-                });
-            }
-            index = end + 1;
-        }
-        segments
+        self.segment_iter().collect()
+    }
+
+    /// Stream the same segments as [`Self::segments`] without allocating.
+    /// Adjacent stops at a shared display offset describe hidden syntax.
+    pub fn segment_iter(&self) -> impl DoubleEndedIterator<Item = LineSegment> + '_ {
+        self.stops.windows(2).filter_map(|pair| {
+            let (start, end) = (&pair[0], &pair[1]);
+            (start.display != end.display).then_some(LineSegment {
+                source: start.source..end.source,
+                display: start.display..end.display,
+                x: start.x,
+                advance: end.x - start.x,
+                widget_height: start.widget_height,
+            })
+        })
     }
 }
 
-/// Collapse raw `(source, display, x, widget height)` visits into stops: one
-/// `Both` stop per unique boundary, or a `Before`/`After` pair when a display
-/// offset has several source preimages.
-fn normalize(
-    raw: Vec<(usize, usize, f32, f32)>,
-    source_base: usize,
-    display_base: usize,
-) -> Vec<LineStop> {
-    let mut stops = Vec::with_capacity(raw.len());
-    let mut index = 0;
-    while index < raw.len() {
-        let (_, display, x, _) = raw[index];
-        let mut end = index;
-        while raw.get(end + 1).map(|entry| entry.1) == Some(display) {
-            end += 1;
-        }
-        let first = raw[index].0;
-        let last = raw[end].0;
-        let widget_height = raw[index..=end]
-            .iter()
-            .map(|entry| entry.3)
-            .fold(0.0f32, f32::max);
-        debug_assert!(
-            first <= last,
-            "source offsets at one display offset are ordered"
-        );
-        debug_assert!(
-            raw[index..=end].iter().all(|entry| entry.2 == x),
-            "one display offset has one pen x"
-        );
-        let display = display + display_base;
-        if first == last {
-            stops.push(LineStop {
-                source: first + source_base,
+struct Boundary {
+    first: usize,
+    last: usize,
+    display: usize,
+    x: f32,
+    height: f32,
+}
+
+impl Boundary {
+    #[inline]
+    fn visit(
+        &mut self,
+        stops: &mut Vec<LineStop>,
+        source: usize,
+        display: usize,
+        x: f32,
+        height: f32,
+    ) {
+        if self.display == display {
+            debug_assert_eq!(self.x, x);
+            self.last = source;
+            self.height = self.height.max(height);
+        } else {
+            self.emit(stops);
+            *self = Self {
+                first: source,
+                last: source,
                 display,
                 x,
-                affinity: StopAffinity::Both,
-                widget_height,
-            });
+                height: 0.0f32.max(height),
+            };
+        }
+    }
+
+    #[inline]
+    fn emit(&self, stops: &mut Vec<LineStop>) {
+        debug_assert!(self.first <= self.last);
+        let stop = LineStop {
+            source: self.first,
+            display: self.display,
+            x: self.x,
+            affinity: StopAffinity::Both,
+            widget_height: self.height,
+        };
+        if self.first == self.last {
+            stops.push(stop);
         } else {
             stops.push(LineStop {
-                source: first + source_base,
-                display,
-                x,
                 affinity: StopAffinity::Before,
-                widget_height,
+                ..stop
             });
             stops.push(LineStop {
-                source: last + source_base,
-                display,
-                x,
+                source: self.last,
                 affinity: StopAffinity::After,
-                widget_height,
+                ..stop
             });
         }
-        index = end + 1;
     }
-    stops
 }
 
 #[cfg(test)]
@@ -377,6 +391,81 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn shared_boundaries_keep_both_affinities_and_the_tallest_widget() {
+        // Multiple hidden ranges at one visual location, including both
+        // sides of an image. Compare the streaming path with a group scan.
+        for seed in 0..128 {
+            let mut raw = vec![(83usize, 11usize, 0., 0.)];
+            let mut steps = seed * 311 + 5;
+            for offset in 1..=128 {
+                steps = (steps * 43 + 3) % 107;
+                let (source, display, x, _) = raw[raw.len() - 1];
+                let visible = usize::from(steps % 4 != 0);
+                let height = if steps % 9 == 0 { steps as f32 } else { 0. };
+                raw.push((source, display, x, height));
+                raw.push((83 + offset, display + visible, x + visible as f32, height));
+            }
+            let mut pending = Boundary {
+                first: 83,
+                last: 83,
+                display: 11,
+                x: 0.,
+                height: 0.,
+            };
+            let mut actual = Vec::new();
+            for &(source, display, x, h) in &raw {
+                pending.visit(&mut actual, source, display, x, h);
+            }
+            pending.emit(&mut actual);
+            let mut expected = Vec::new();
+            let mut rest = raw.as_slice();
+            while !rest.is_empty() {
+                let n = rest.iter().take_while(|entry| entry.1 == rest[0].1).count();
+                let group = &rest[..n];
+                rest = &rest[n..];
+                let (source, display, x, _) = group[0];
+                let end = group[group.len() - 1].0;
+                let widget_height = group.iter().map(|p| p.3).fold(0.0f32, f32::max);
+                let first = LineStop {
+                    source,
+                    display,
+                    x,
+                    widget_height,
+                    affinity: if source == end {
+                        StopAffinity::Both
+                    } else {
+                        StopAffinity::Before
+                    },
+                };
+                expected.push(first);
+                if source != end {
+                    expected.push(LineStop {
+                        source: end,
+                        affinity: StopAffinity::After,
+                        ..first
+                    });
+                }
+            }
+            assert_eq!(actual, expected);
+            let walk = LineStops {
+                stops: std::rc::Rc::new(actual),
+            };
+            let shared = walk.clone();
+            assert_eq!(walk.into_stops(), expected);
+            {
+                let mut iter = shared.segment_iter();
+                for pair in expected.windows(2).filter(|p| p[0].display != p[1].display) {
+                    let next = iter.next().unwrap();
+                    assert_eq!(next.source, pair[0].source..pair[1].source);
+                    assert_eq!(next.widget_height, pair[0].widget_height);
+                }
+                assert_eq!(iter.next(), None);
+            }
+            assert_eq!(shared.into_stops(), expected);
+        }
     }
 
     #[test]

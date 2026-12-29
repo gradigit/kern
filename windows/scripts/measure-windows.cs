@@ -27,6 +27,15 @@ public static class KernHostBench {
         public uint Dpi { get; set; }
         public double OpenMs { get; set; }
         public long OpenPrivateBytes { get; set; }
+        public double? RangeCharMs { get; set; }
+        public double? RangeWordMs { get; set; }
+        public double? RangeLineMs { get; set; }
+        public double? RangeFindMs { get; set; }
+        public double? RangeReadMs { get; set; }
+        public string RangeReadStatus { get; set; }
+        public int? RangeLength { get; set; }
+        public double? RangeChunkMs { get; set; }
+        public long? RangePrivateBytes { get; set; }
         public long PeakWorkingSet { get; set; }
         public double FirstCharMs { get; set; }
         public double TypeP50Ms { get; set; }
@@ -82,6 +91,30 @@ public static class KernHostBench {
     static string Series(double[] samples) {
         return String.Join(" ", Array.ConvertAll(samples, x => x.ToString("F5", System.Globalization.CultureInfo.InvariantCulture)));
     }
+    static void MeasureRanges(string probe, IntPtr window, Sample sample) {
+        var info = new ProcessStartInfo(probe, window.ToInt64() + " --measure-ranges") {
+            UseShellExecute=false, RedirectStandardOutput=true, CreateNoWindow=true
+        };
+        using (var client=Process.Start(info)) {
+            var output=client.StandardOutput.ReadToEndAsync();
+            if(!client.WaitForExit(120000)) {
+                client.Kill();
+                client.WaitForExit();
+                throw new Exception("UI Automation client timed out");
+            }
+            if(client.ExitCode!=0) throw new Exception("UI Automation range measurement failed");
+            var fields=output.Result.Trim().Split(',');
+            var culture=System.Globalization.CultureInfo.InvariantCulture;
+            sample.RangeCharMs=Double.Parse(fields[0],culture);
+            sample.RangeWordMs=Double.Parse(fields[1],culture);
+            sample.RangeLineMs=Double.Parse(fields[2],culture);
+            sample.RangeFindMs=Double.Parse(fields[3],culture);
+            sample.RangeReadMs=Double.Parse(fields[4],culture);
+            sample.RangeReadStatus=fields[5];
+            sample.RangeLength=Int32.Parse(fields[6],culture);
+            if(fields[5]!="0x0") sample.RangeChunkMs=Double.Parse(fields[7],culture);
+        }
+    }
     public static Sample Measure(string path, string build, string backend, int n, int round, bool referenceEdits, bool findEdits, bool editDuringFind) {
         Sample sample = new Sample { Build=build, Round=round };
         string profile = Path.Combine(path,build+"-"+round);
@@ -113,6 +146,12 @@ public static class KernHostBench {
                 sample.Dpi=GetDpiForWindow(h);
                 app.Refresh();
                 sample.OpenPrivateBytes=app.PrivateMemorySize64;
+                string probe=Path.Combine(path,"uia_probe.exe");
+                if(File.Exists(probe)) {
+                    MeasureRanges(probe,h,sample);
+                    app.Refresh();
+                    sample.RangePrivateBytes=app.PrivateMemorySize64;
+                }
                 sample.FirstCharMs=Frame(h,0x102,'x');
                 double[] edit=new double[n], scroll=new double[n];
                 for (int i=0;i<n;++i) edit[i]=Frame(h,0x102,'a'+i%26);

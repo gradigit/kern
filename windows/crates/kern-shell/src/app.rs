@@ -3138,14 +3138,13 @@ impl<M: TextMetrics + Clone> App<M> {
             let local = point.x - cell.line.x;
             let segment = cell
                 .stops
-                .segments()
-                .into_iter()
+                .segment_iter()
                 .find(|s| s.x <= local && local < s.x + s.advance)?;
             return self.state.link_at(segment.source.start);
         }
         let local_x = point.x - line.x;
         if let Some(stops) = layout.line_stops(line_index) {
-            let segment = stops.segments().into_iter().find(|segment| {
+            let segment = stops.segment_iter().find(|segment| {
                 segment.advance > 0.0
                     && segment.x <= local_x
                     && local_x <= segment.x + segment.advance
@@ -6285,7 +6284,8 @@ fn line_runs<M: TextMetrics + Clone>(
     let mut runs: Vec<TextRun> = Vec::new();
     let mut painted: Vec<ImagePaint> = Vec::new();
     let mut diagrams: Vec<DiagramPaint> = Vec::new();
-    for segment in stops.segments() {
+    let mut segments = stops.segment_iter().peekable();
+    while let Some(segment) = segments.next() {
         // The line owns its break in `display` but not in `content_display`:
         // the break segment has zero advance and is not drawn.
         if segment.display.start >= line.content_display.end {
@@ -6300,9 +6300,9 @@ fn line_runs<M: TextMetrics + Clone>(
         let entry = &map.entries()[entry_index];
         match &entry.kind {
             DisplayKind::Text { styles } => {
-                let text =
-                    &source[segment.source.start - block_start..segment.source.end - block_start];
-                if table && styles.contains(kern_core::StyleSet::MARKER) && text == "|" {
+                let marker = table && styles.contains(kern_core::StyleSet::MARKER);
+                let local = segment.source.start - block_start;
+                if marker && &source[local..segment.source.end - block_start] == "|" {
                     if fit && !state.reveal_syntax() {
                         continue;
                     }
@@ -6312,16 +6312,15 @@ fn line_runs<M: TextMetrics + Clone>(
                     runs.push(TextRun {
                         x: start_x + segment.x + segment.advance - width,
                         width,
-                        text: text.to_owned(),
+                        text: "|".to_owned(),
                         style: Style::from_set(*styles),
                         shape: base,
                     });
                     continue;
                 }
-                push_text(
+                let run = start_text(
                     &mut runs,
                     start_x + segment.x,
-                    text,
                     segment.advance,
                     if code && !styles.contains(kern_core::StyleSet::MARKER) {
                         syntax.style(segment.source.start - block_start, Style::from_set(*styles))
@@ -6330,6 +6329,27 @@ fn line_runs<M: TextMetrics + Clone>(
                     },
                     base.union(ShapeStyle::from_set(*styles)),
                 );
+                // One contiguous entry uses one style. Preserve the order
+                // of floating-point additions and the same join tolerance,
+                // but find the entry once and append its text in one copy.
+                let mut end = segment.source.end;
+                if !code && !marker {
+                    let limit = block_start + entry.source.end;
+                    while end < limit {
+                        let Some(next) = segments.next_if(|next| {
+                            next.source.start == end
+                                && next.source.end <= limit
+                                && next.display.start < line.content_display.end
+                                && next.display.end > line.content_display.start
+                                && (run.x + run.width - (start_x + next.x)).abs() < 0.05
+                        }) else {
+                            break;
+                        };
+                        run.width += next.advance;
+                        end = next.source.end;
+                    }
+                }
+                run.text.push_str(&source[local..end - block_start]);
             }
             DisplayKind::Math { styles, text } => {
                 // Long formulas still have just two caret stops. Their
@@ -6387,14 +6407,15 @@ fn line_runs<M: TextMetrics + Clone>(
                         && segment.display.end <= display_base + entry.display.end,
                     "math segment outside its entry"
                 );
-                push_text(
+                start_text(
                     &mut runs,
                     start_x + segment.x,
-                    text,
                     segment.advance,
                     Style::from_set(*styles),
                     base.union(ShapeStyle::from_set(*styles)),
-                );
+                )
+                .text
+                .push_str(text);
             }
             DisplayKind::Widget { widget, .. } => match widget.as_ref() {
                 WidgetKind::Image { alt, .. } => {
@@ -6654,28 +6675,28 @@ fn elide_advance<M: TextMetrics>(metrics: &M, text: &str, budget: f32) -> String
 }
 
 /// Append `text` to the last run when the style matches, else start a run.
-fn push_text(
+fn start_text(
     runs: &mut Vec<TextRun>,
     x: f32,
-    text: &str,
     advance: f32,
     style: Style,
     shape: ShapeStyle,
-) {
-    if let Some(last) = runs.last_mut() {
-        if last.style == style && last.shape == shape && (last.x + last.width - x).abs() < 0.05 {
-            last.text.push_str(text);
-            last.width += advance;
-            return;
-        }
-    }
-    runs.push(TextRun {
-        x,
-        width: advance,
-        text: text.to_string(),
-        style,
-        shape,
+) -> &mut TextRun {
+    let join = runs.last().is_some_and(|last| {
+        last.style == style && last.shape == shape && (last.x + last.width - x).abs() < 0.05
     });
+    if !join {
+        runs.push(TextRun {
+            x,
+            width: 0.,
+            text: String::new(),
+            style,
+            shape,
+        });
+    }
+    let run = runs.last_mut().expect("new or continuing text run");
+    run.width += advance;
+    run
 }
 
 #[cfg(test)]

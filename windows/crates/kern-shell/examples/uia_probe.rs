@@ -46,6 +46,10 @@ fn main() -> windows::core::Result<()> {
         let _apartment = Apartment;
         let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
         let element: IUIAutomationElement = uia.ElementFromHandle(HWND(hwnd as *mut _))?;
+        if std::env::args().any(|arg| arg == "--measure-ranges") {
+            let text: IUIAutomationTextPattern = element.GetCurrentPatternAs(UIA_TextPatternId)?;
+            return measure_ranges(&text);
+        }
         if std::env::args().any(|arg| arg == "--watch-close") {
             use std::io::Write;
             let value: IUIAutomationValuePattern =
@@ -294,6 +298,110 @@ fn end_offset_of(
             TextPatternRangeEndpoint_End,
         )?;
         Ok(prefix.GetText(-1)?.to_string().encode_utf16().count())
+    }
+}
+
+/// Read-only measurement. No document contents are printed in this mode.
+#[cfg(windows)]
+fn measure_ranges(
+    text: &windows::Win32::UI::Accessibility::IUIAutomationTextPattern,
+) -> windows::core::Result<()> {
+    use std::time::Instant;
+    use windows::Win32::UI::Accessibility::{
+        TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Character,
+        TextUnit_Line, TextUnit_Word,
+    };
+    // SAFETY: the caller initialized COM and retains the pattern.
+    unsafe {
+        let doc = text.DocumentRange()?;
+        let at = doc.Clone()?;
+        let mut results = Vec::new();
+        for unit in [TextUnit_Character, TextUnit_Word, TextUnit_Line] {
+            let mut ms = [0.0f64; 9];
+            for elapsed in &mut ms {
+                at.MoveEndpointByRange(
+                    TextPatternRangeEndpoint_Start,
+                    &doc,
+                    TextPatternRangeEndpoint_End,
+                )?;
+                let start = Instant::now();
+                let moved = at.Move(unit, -1)?;
+                *elapsed = start.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(moved, -1);
+                at.MoveEndpointByRange(
+                    TextPatternRangeEndpoint_End,
+                    &doc,
+                    TextPatternRangeEndpoint_End,
+                )?;
+            }
+            ms.sort_by(f64::total_cmp);
+            results.push(ms[ms.len() / 2]);
+        }
+        at.MoveEndpointByRange(
+            TextPatternRangeEndpoint_Start,
+            &doc,
+            TextPatternRangeEndpoint_End,
+        )?;
+        assert_eq!(at.Move(TextUnit_Character, -1)?, -1);
+        at.ExpandToEnclosingUnit(TextUnit_Character)?;
+        let last = at.GetText(-1)?;
+        assert!(!last.is_empty());
+        let start = Instant::now();
+        let found = doc.FindText(&last, true, false)?;
+        results.push(start.elapsed().as_secs_f64() * 1000.0);
+        assert!(at.Compare(&found)?.as_bool());
+        let start = Instant::now();
+        let all = doc.GetText(-1);
+        results.push(start.elapsed().as_secs_f64() * 1000.0);
+        let mut status = 0;
+        let mut chunk_ms = 0.0;
+        let len = match all {
+            Ok(value) => value.len(),
+            Err(error) => {
+                // Keep the full read failure visible in the report. A
+                // separate measurement checks whether bounded reads work.
+                status = error.code().0;
+                eprintln!("GetText(-1) failed for the whole document: {error:?}");
+                let started = Instant::now();
+                let part = doc.Clone()?;
+                part.MoveEndpointByRange(
+                    TextPatternRangeEndpoint_End,
+                    &doc,
+                    TextPatternRangeEndpoint_Start,
+                )?;
+                let mut len = 0;
+                loop {
+                    let n = part.MoveEndpointByUnit(
+                        TextPatternRangeEndpoint_End,
+                        TextUnit_Character,
+                        1 << 20,
+                    )?;
+                    if n == 0 {
+                        break;
+                    }
+                    let slice = part.GetText(-1)?;
+                    assert!(slice.len() >= n as usize);
+                    len += slice.len();
+                    part.MoveEndpointByRange(
+                        TextPatternRangeEndpoint_Start,
+                        &part,
+                        TextPatternRangeEndpoint_End,
+                    )?;
+                }
+                chunk_ms = started.elapsed().as_secs_f64() * 1000.0;
+                len
+            }
+        };
+        assert!(len > 0);
+        println!(
+            "{},{status:#x},{len},{chunk_ms:.6}",
+            results
+                .iter()
+                .map(|n| format!("{n:.6}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        Ok(())
     }
 }
 

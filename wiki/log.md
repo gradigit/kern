@@ -1,6 +1,8 @@
 # Event log
 
 ## 2026-12-29
+* **Windows**: Stream indexed accessibility ranges and eliminate temporary per-glyph paint lists
+  - [Design and measurements](windows-rewrite.md) · [CPU harness](raw/windows-2026-12-29-painting.txt) · [Windows ranges](raw/windows-2026-12-29-ranges-small-runs.csv)
 * **Windows**: Enable UI Automation selection, scrolling and undoable Markdown replacement
   - [Provider contract](windows-rewrite.md) · [Windows client output](raw/windows-2026-12-29-uia-client.txt) · [Limits](v1-scope.md)
 * **Windows**: Reuse the live block index without trapping the editor behind search readers

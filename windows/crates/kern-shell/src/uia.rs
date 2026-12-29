@@ -73,9 +73,10 @@ use windows::Win32::UI::Accessibility::{
 use windows_core::IUnknownImpl;
 
 use crate::a11y::{
-    find_text, A11yChanges, A11yTracker, DocumentElement, RangeEndpoint, TextSpan, TextUnitKind,
+    A11yChanges, A11yTracker, DocumentElement, RangeEndpoint, TextSpan, TextUnitKind,
 };
 use crate::app::{AccessibleAction, App};
+mod bstr;
 mod delivery;
 mod request;
 pub(crate) use delivery::{deliver, destroyed, shutdown};
@@ -329,8 +330,11 @@ impl A11yNotification {
                 // A full before/after Value pair is needed only for a
                 // client subscribed to that property. TextPattern clients
                 // can read a single range without flattening either rope.
-                let mut old = variant_bstr(old.as_str());
-                let mut new = variant_bstr(new.as_str());
+                let (Ok(old), Ok(new)) = (old.value(), new.value()) else {
+                    return;
+                };
+                let mut old = variant_bstr(old);
+                let mut new = variant_bstr(new);
                 let _ = UiaRaiseAutomationPropertyChangedEvent(
                     &self.element,
                     UIA_ValueValuePropertyId,
@@ -592,7 +596,7 @@ impl IValueProvider_Impl for DocumentProvider_Impl {
 
     fn Value(&self) -> Result<BSTR> {
         let text = lock(&self.get_impl().shared).text.clone();
-        Ok(BSTR::from(text.as_str()))
+        text.value()
     }
 
     fn IsReadOnly(&self) -> Result<BOOL> {
@@ -671,7 +675,7 @@ impl ITextRangeProvider_Impl for TextRange_Impl {
         let range = self.get_impl();
         let text = lock(&range.shared).text.clone();
         let mut span = range.span();
-        span.expand_to_unit(text.as_str(), unit_kind(unit));
+        span = text.expand(span, unit_kind(unit));
         range.set_span(span);
         Ok(())
     }
@@ -696,8 +700,7 @@ impl ITextRangeProvider_Impl for TextRange_Impl {
         let needle = text.to_string();
         let found = {
             let text = lock(&range.shared).text.clone();
-            find_text(
-                text.as_str(),
+            text.find(
                 range.span(),
                 &needle,
                 backward.as_bool(),
@@ -774,14 +777,14 @@ impl ITextRangeProvider_Impl for TextRange_Impl {
     fn GetText(&self, maxlength: i32) -> Result<BSTR> {
         let range = self.get_impl();
         let text = lock(&range.shared).text.clone();
-        Ok(BSTR::from(text.read(range.span(), maxlength).as_str()))
+        text.range_value(range.span(), maxlength)
     }
 
     fn Move(&self, unit: TextUnit, count: i32) -> Result<i32> {
         let range = self.get_impl();
         let text = lock(&range.shared).text.clone();
         let mut span = range.span();
-        let moved = span.move_by_unit(text.as_str(), unit_kind(unit), count);
+        let moved = text.move_span(&mut span, unit_kind(unit), count);
         range.set_span(span);
         Ok(moved)
     }
@@ -795,12 +798,7 @@ impl ITextRangeProvider_Impl for TextRange_Impl {
         let range = self.get_impl();
         let text = lock(&range.shared).text.clone();
         let mut span = range.span();
-        let moved = span.move_endpoint_by_unit(
-            text.as_str(),
-            endpoint_kind(endpoint),
-            unit_kind(unit),
-            count,
-        );
+        let moved = text.move_endpoint(&mut span, endpoint_kind(endpoint), unit_kind(unit), count);
         range.set_span(span);
         Ok(moved)
     }
@@ -962,7 +960,7 @@ fn variant_bool(value: bool) -> VARIANT {
 }
 
 /// A `VARIANT` holding a `BSTR`.
-fn variant_bstr(value: &str) -> VARIANT {
+fn variant_bstr(value: impl Into<BSTR>) -> VARIANT {
     let mut inner = VARIANT_0_0 {
         vt: VT_BSTR,
         ..VARIANT_0_0::default()
@@ -970,7 +968,7 @@ fn variant_bstr(value: &str) -> VARIANT {
     // The type tag matches the union field written; the BSTR is owned by the
     // variant and freed when the receiver clears it (`ManuallyDrop` keeps
     // Rust from freeing it twice).
-    inner.Anonymous.bstrVal = ManuallyDrop::new(BSTR::from(value));
+    inner.Anonymous.bstrVal = ManuallyDrop::new(value.into());
     VARIANT {
         Anonymous: VARIANT_0 {
             Anonymous: ManuallyDrop::new(inner),
@@ -1285,7 +1283,6 @@ mod tests {
                 0
             );
             assert_eq!(doc.GetText(2).unwrap().to_string(), "한🙂");
-            assert!(!lock(&shared).text.is_materialized());
             events
                 .AdviseEventAdded(UIA_AutomationPropertyChangedEventId, std::ptr::null())
                 .unwrap();
@@ -1302,7 +1299,6 @@ mod tests {
             app.state_mut().scroll_to(f32::INFINITY);
             assert!(host.publish(&app).is_none());
             assert!(lock(&shared).viewport.visible().start > 0);
-            assert!(!lock(&shared).text.is_materialized());
         }
     }
 
@@ -1328,8 +1324,7 @@ mod tests {
         assert!(notification.changes.text);
         let shared = &host.bridge.as_ref().unwrap().shared;
         assert!(notification.value.is_none());
-        assert!(!lock(shared).text.is_materialized());
-        assert_eq!(lock(shared).text.as_str(), "hello!");
+        assert!(lock(shared).text.buffer.eq_str("hello!"));
         // Delivering it is a separate step (A11yNotification::raise), never
         // part of publish - the test cannot raise here: the provider is not
         // connected to the UIA core in a unit test.

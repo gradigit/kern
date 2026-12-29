@@ -19,3 +19,10 @@ https://learn.microsoft.com/en-us/windows/win32/api/uiautomationcoreapi/nf-uiaut
 The disconnect API excludes calls made while processing a synchronous message.
 The app tells UIA when a window is destroyed, drains outbound events and
 disconnections from the message loop, and disconnects providers at shutdown.
+
+BSTR and text-range APIs, consulted 2026-12-29 KST
+https://learn.microsoft.com/en-us/windows/win32/api/oleauto/nf-oleauto-sysallocstringlen
+https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationtextrange-gettext
+Measure range movement independently of reading all text. The length parameter
+of GetText is -1 for a whole range. Return the complete requested value or a
+failure, without imposing a provider-side limit on large documents.

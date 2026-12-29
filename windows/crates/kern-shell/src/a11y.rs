@@ -18,6 +18,9 @@
 #[cfg(any(all(windows, feature = "uia"), test))]
 pub(crate) mod visible;
 
+#[cfg(any(all(windows, feature = "uia"), test))]
+mod navigation;
+
 use std::ops::Range;
 
 use kern_view::TextMetrics;
@@ -438,6 +441,25 @@ impl TextSpan {
     /// expand the end by one unit. A caret range stays a caret. `count == 0`
     /// changes nothing (not even a reversed range).
     pub fn move_by_unit(&mut self, text: &str, unit: TextUnitKind, count: i32) -> i32 {
+        self.move_with(
+            count,
+            |offset| {
+                byte_to_utf16(
+                    text,
+                    unit_start_byte(text, utf16_to_byte(text, offset), unit),
+                )
+            },
+            |point, steps| step_many(text, point, unit, steps),
+        )
+    }
+
+    // Shared by the public string model and the native rope navigator.
+    fn move_with(
+        &mut self,
+        count: i32,
+        unit_start: impl FnOnce(usize) -> usize,
+        step: impl Fn(usize, i32) -> (usize, i32),
+    ) -> i32 {
         if count == 0 {
             return 0;
         }
@@ -446,10 +468,9 @@ impl TextSpan {
         let point = if degenerate {
             span.start
         } else {
-            let byte = unit_start_byte(text, utf16_to_byte(text, span.start), unit);
-            byte_to_utf16(text, byte)
+            unit_start(span.start)
         };
-        let (moved_to, moved) = step_many(text, point, unit, count);
+        let (moved_to, moved) = step(point, count);
         if moved == 0 {
             // Nothing moved (the point was at a document edge): the range
             // stays as it was.
@@ -460,7 +481,7 @@ impl TextSpan {
         self.end = if degenerate {
             moved_to
         } else {
-            step_many(text, moved_to, unit, 1).0
+            step(moved_to, 1).0
         };
         moved
     }

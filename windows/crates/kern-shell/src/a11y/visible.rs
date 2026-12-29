@@ -1,30 +1,23 @@
 //! Data a UI Automation client can query without borrowing the UI thread.
-//! A revision owns a copy-on-write rope snapshot. Only navigation methods
-//! requiring the flat string model and full Value requests materialize it.
+//! A revision owns only a copy-on-write rope snapshot. Navigation uses
+//! its tree directly. The native provider writes results into COM storage.
 
 use kern_core::TextBuffer;
 use kern_view::{EditorState, LineStop, Rect, TextMetrics};
 use std::ops::Range;
-use std::sync::OnceLock;
 
 use super::TextSpan;
 
 #[derive(Debug, Default)]
 pub(crate) struct AccessibleText {
     pub(crate) buffer: TextBuffer,
-    flat: OnceLock<String>,
 }
 
 impl AccessibleText {
     pub(crate) fn new(buffer: &TextBuffer) -> Self {
         Self {
             buffer: buffer.clone(),
-            flat: OnceLock::new(),
         }
-    }
-
-    pub(crate) fn as_str(&self) -> &str {
-        self.flat.get_or_init(|| self.buffer.to_string())
     }
 
     pub(crate) fn utf16(&self, byte: usize) -> usize {
@@ -35,7 +28,7 @@ impl AccessibleText {
         TextSpan::new(0, self.buffer.len_utf16())
     }
 
-    fn chars(&self, span: TextSpan, max: i32) -> Range<usize> {
+    pub(crate) fn chars(&self, span: TextSpan, max: i32) -> Range<usize> {
         let span = span.normalized();
         let end = if max < 0 {
             span.end
@@ -57,13 +50,9 @@ impl AccessibleText {
         self.buffer.char_to_byte(range.start)..self.buffer.char_to_byte(range.end)
     }
 
+    #[cfg(test)]
     pub(crate) fn read(&self, span: TextSpan, max: i32) -> String {
         self.buffer.slice(self.chars(span, max))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_materialized(&self) -> bool {
-        self.flat.get().is_some()
     }
 }
 
@@ -138,15 +127,17 @@ impl VisibleText {
                     }
                     // Keep one stop on each side of the viewport for
                     // pointer affinity at a partially visible cluster.
-                    let mut stops = cell.stops.stops();
-                    if view.is_some() {
+                    let stops = if view.is_some() {
+                        let stops = cell.stops.stops();
                         let a = stops
                             .partition_point(|s| s.x + cell.line.x < lo)
                             .saturating_sub(1);
                         let b = (stops.partition_point(|s| s.x + cell.line.x <= hi) + 1)
                             .min(stops.len());
-                        stops = &stops[a..b];
-                    }
+                        stops[a..b].to_vec()
+                    } else {
+                        cell.stops.into_stops()
+                    };
                     rows.push(Row {
                         range: cell.line.source,
                         rect: Rect::new(
@@ -156,7 +147,7 @@ impl VisibleText {
                             end - start.max(top),
                         ),
                         region: Rect::new(lo, top, hi - lo, bottom - top),
-                        stops: stops.to_vec(),
+                        stops,
                     });
                 }
             } else if layout.table_viewport(line.block).is_some() {
@@ -169,7 +160,7 @@ impl VisibleText {
                     range: line.source,
                     rect,
                     region: rect,
-                    stops: stops.stops().to_vec(),
+                    stops: stops.into_stops(),
                 });
             }
         }
@@ -291,8 +282,11 @@ mod tests {
         for byte in 0..=raw.len() {
             assert_eq!(text.utf16(byte), crate::a11y::byte_to_utf16(raw, byte));
         }
-        assert!(!text.is_materialized());
-        assert_eq!(text.as_str(), raw);
+        assert_eq!(
+            std::mem::size_of_val(&text),
+            std::mem::size_of::<TextBuffer>()
+        );
+        assert!(text.buffer.eq_str(raw));
     }
 
     #[test]
