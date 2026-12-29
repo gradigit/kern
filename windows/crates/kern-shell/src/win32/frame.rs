@@ -8,8 +8,11 @@ use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, COLOR_WINDOW, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::UI::{
-    Controls::{InitCommonControlsEx, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, NMHDR, TCN_SELCHANGE},
-    Input::KeyboardAndMouse::VK_F11,
+    Controls::{
+        InitCommonControlsEx, ICC_LISTVIEW_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, NMHDR,
+        TCN_SELCHANGE,
+    },
+    Input::KeyboardAndMouse::{VK_F1, VK_F24},
     WindowsAndMessaging::{
         GetAncestor, GetWindowPlacement, IsIconic, SendMessageW, SetForegroundWindow, SetParent,
         SetWindowPlacement, GA_ROOT, GWL_STYLE, IDC_ARROW, SWP_FRAMECHANGED, SW_HIDE, SW_RESTORE,
@@ -17,6 +20,7 @@ use windows_sys::Win32::UI::{
     },
 };
 
+pub(super) mod sidebar;
 pub(super) mod strip;
 
 const DOCUMENT: &str = "KernDocumentWindow";
@@ -32,6 +36,8 @@ thread_local! {
 struct Frame {
     group: Group<HWND>,
     strip: Option<strip::Strip>,
+    sidebar: Option<sidebar::Sidebar>,
+    sidebar_width: Option<i32>,
     closing: bool,
     approved: Option<HWND>,
     normal: Option<(isize, WINDOWPLACEMENT)>,
@@ -103,7 +109,7 @@ pub(super) unsafe fn run(paths: impl Iterator<Item = PathBuf>) {
     }
     InitCommonControlsEx(&INITCOMMONCONTROLSEX {
         dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-        dwICC: ICC_TAB_CLASSES,
+        dwICC: ICC_TAB_CLASSES | ICC_LISTVIEW_CLASSES,
     });
     let Some(window) = create(ptr::null_mut(), None) else {
         return;
@@ -125,8 +131,11 @@ pub(super) unsafe fn run(paths: impl Iterator<Item = PathBuf>) {
 // has focus. AltGr text and ordinary Tab stay with the focused control.
 unsafe fn window_key(control: HWND, vk: u16) -> bool {
     let mods = modifiers();
-    let action = if vk == VK_F11 && mods == Modifiers::NONE {
-        WindowCommand::FullScreen
+    let action = if (VK_F1..=VK_F24).contains(&vk) {
+        let Some(action) = crate::desktop::function_shortcut((vk - VK_F1 + 1) as u8, mods) else {
+            return false;
+        };
+        action
     } else {
         if !mods.ctrl || mods.alt {
             return false;
@@ -134,10 +143,22 @@ unsafe fn window_key(control: HWND, vk: u16) -> bool {
         let Some(key) = key_from_vk(vk, mods) else {
             return false;
         };
-        let Some(action) = crate::desktop::shortcut(KeyEvent {
+        let event = KeyEvent {
             key,
             modifiers: mods,
-        }) else {
+        };
+        let Some(action) = crate::desktop::shortcut(event) else {
+            let window = owner(control);
+            if shell_shortcut(event).is_some()
+                && WINDOWS.with(|w| w.borrow().contains(&window))
+                && sidebar::is_list(window, control)
+            {
+                if let Some(editor) = active(window) {
+                    SetFocus(editor);
+                    dispatch(editor, Event::Key(event));
+                    return true;
+                }
+            }
             return false;
         };
         action
@@ -326,6 +347,7 @@ unsafe fn activate(window: HWND, previous: Option<HWND>, changed: bool) {
     if dpi != 0 && with_host(current, |h| h.app.dpi() != dpi) == Some(true) {
         change_dpi(current, dpi);
     }
+    sidebar::sync(window, current, true);
     layout(window);
     ShowWindow(current, SW_SHOW);
     if let Some(title) = with_host(current, |h| h.app.title()) {
@@ -358,12 +380,13 @@ unsafe fn layout(window: HWND) {
         return;
     }
     let top = strip::layout(window, r.right, r.bottom);
+    let left = sidebar::layout(window, r.right, top, r.bottom);
     SetWindowPos(
         editor,
         ptr::null_mut(),
-        0,
+        left,
         top,
-        r.right,
+        (r.right - left).max(0),
         (r.bottom - top).max(0),
         SWP_NOZORDER | SWP_NOACTIVATE,
     );
@@ -551,6 +574,7 @@ pub(super) unsafe fn command(window: HWND, action: WindowCommand) {
                 file_action(window, action, &normalized(&path));
             }
         }
+        WindowCommand::CyclePane => sidebar::cycle(window, editor),
         WindowCommand::FullScreen => full_screen(window),
         WindowCommand::Next | WindowCommand::Previous | WindowCommand::Select(_) => {
             select(window, action)
@@ -628,6 +652,7 @@ pub(super) unsafe fn settings(source: HWND, config: &Config) {
                 apply_effects(editor, effects);
                 if active(window) == Some(editor) {
                     find::sync(editor, false);
+                    sidebar::changed(editor);
                 }
             }
         }
@@ -701,6 +726,9 @@ unsafe extern "system" fn frame_proc(
         }
         WM_NOTIFY if lp != 0 => {
             let hdr = *(lp as *const NMHDR);
+            if sidebar::is_list(window, hdr.hwndFrom) {
+                return sidebar::notify(window, editor, hdr, lp);
+            }
             if hdr.code == TCN_SELCHANGE && strip::is_control(window, hdr.hwndFrom) {
                 if let Some(index) = strip::selected(hdr.hwndFrom) {
                     select(window, WindowCommand::Select(index));
@@ -744,10 +772,15 @@ unsafe extern "system" fn frame_proc(
             if dpi > 0 {
                 change_dpi(editor, dpi);
                 strip::sync(window);
+                sidebar::sync(window, editor, true);
                 layout(window);
             }
             0
         }
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_CTLCOLORSTATIC => {
+            sidebar::color(editor, wp as HDC)
+        }
+        WM_SETCURSOR if wp == window as usize && sidebar::cursor(window) => 1,
         WM_SETFOCUS => {
             SetFocus(editor);
             0
@@ -781,6 +814,9 @@ unsafe extern "system" fn frame_proc(
         WM_MOUSEWHEEL => SendMessageW(editor, message, wp, lp),
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE | WM_LBUTTONDBLCLK => {
             let (x, y) = mouse_position(lp);
+            if sidebar::mouse(window, message, x as i32, y as i32) {
+                return 0;
+            }
             let mut point = POINT {
                 x: x as i32,
                 y: y as i32,

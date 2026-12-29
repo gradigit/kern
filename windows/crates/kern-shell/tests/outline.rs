@@ -946,3 +946,35 @@ fn seeded_randomized_documents_edits_and_outline_events() {
         }
     }
 }
+
+#[test]
+fn sidebar_preserves_source_projection_history_and_unicode_positions() {
+    let doc = format!(
+        "# One\n\n{}> ## **둘**\n\n{}",
+        "Body\n\n".repeat(80),
+        "tail\n\n".repeat(30)
+    );
+    let mut app = app_with(&doc, 400., 170.);
+    for source in [false, true] {
+        app.state_mut().set_source_mode(source);
+        app.state_mut().set_caret(Caret::before(0));
+        let offset = doc.find('둘').unwrap();
+        app.handle(Event::GoToHeading(offset));
+        assert_eq!(app.state().caret().offset, offset);
+        let bad = offset + 1;
+        app.handle(Event::GoToHeading(bad));
+        assert_eq!(app.state().caret().offset, offset);
+        assert!(app.state().scroll() > 0.);
+        assert_eq!(app.state().index().is_source(), source);
+        assert_eq!(app.text(), doc);
+        assert!(!app.state().can_undo());
+    }
+    for enabled in [false, true] {
+        let effects = press_with(&mut app, Key::Char('b'), Modifiers::CTRL_SHIFT);
+        assert_eq!(app.config().heading_outline, enabled);
+        assert!(effects
+            .iter()
+            .any(|e| matches!(e,Effect::SaveConfig(c) if c.heading_outline==enabled)));
+        assert!(!app.is_dirty());
+    }
+}

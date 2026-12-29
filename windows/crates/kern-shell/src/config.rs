@@ -13,6 +13,7 @@
 //!   "readable_width": null,
 //!   "reveal_syntax": false,
 //!   "autosave": false,
+//!   "heading_outline": true,
 //!   "recent_files": ["C:\\notes\\todo.md"]
 //! }
 //! ```
@@ -117,6 +118,8 @@ pub struct Config {
     pub reveal_syntax: bool,
     /// Save idle edits to an existing file after conflict checks.
     pub autosave: bool,
+    /// Show the heading sidebar in documents with headings.
+    pub heading_outline: bool,
     /// Recently opened or saved files, most recent first (quick open's list).
     ///
     /// Stored as display strings (a path that is not valid Unicode is stored
@@ -152,6 +155,7 @@ impl Default for Config {
             readable_width: None,
             reveal_syntax: false,
             autosave: false,
+            heading_outline: true,
             recent_files: Vec::new(),
         }
     }
@@ -387,6 +391,7 @@ impl Config {
         field!("readable_width", config.readable_width);
         field!("reveal_syntax", config.reveal_syntax);
         field!("autosave", config.autosave);
+        field!("heading_outline", config.heading_outline);
         field!("recent_files", config.recent_files);
         config
     }
@@ -868,6 +873,7 @@ mod tests {
                 readable_width: Some(720.0),
                 reveal_syntax: true,
                 autosave: true,
+                heading_outline: false,
                 ..Config::default()
             };
             let json = config.to_json();

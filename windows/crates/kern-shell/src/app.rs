@@ -295,6 +295,8 @@ pub enum Event {
     /// Open the outline (Ctrl+Shift+O): the document's headings in the same
     /// filterable list.
     OutlineRequested,
+    /// Navigate to the source offset of a visible sidebar heading.
+    GoToHeading(usize),
     /// Open the command palette (Ctrl+Shift+P): the available commands in the
     /// same filterable list.
     CommandPaletteRequested,
@@ -368,6 +370,7 @@ impl Event {
             Event::SettingsActivate => "settings_activate",
             Event::QuickOpenRequested => "quick_open_requested",
             Event::OutlineRequested => "outline_requested",
+            Event::GoToHeading(_) => "go_to_heading",
             Event::CommandPaletteRequested => "command_palette_requested",
             Event::ClearRecentFiles => "clear_recent_files",
             Event::OverlayQueryChanged(_) => "overlay_query_changed",
@@ -1997,6 +2000,12 @@ impl<M: TextMetrics + Clone> App<M> {
             Event::FindReplaceAll => self.replace_all(&mut effects),
             Event::FindNext => self.find_step(true, &mut effects),
             Event::FindPrev => self.find_step(false, &mut effects),
+            Event::GoToHeading(source) => {
+                if !self.modal_open() {
+                    self.jump_to_heading(source);
+                    effects.push(Effect::Repaint);
+                }
+            }
             Event::Save => self.save(&mut effects),
             Event::LinkEdited(draft, change) => self.commit_link(*draft, change, &mut effects),
             Event::FileTick => {
@@ -2439,6 +2448,11 @@ impl<M: TextMetrics + Clone> App<M> {
             ShellAction::Settings => self.open_settings(effects),
             ShellAction::QuickOpen => self.open_quick_open(effects),
             ShellAction::Outline => self.open_outline(effects),
+            ShellAction::ToggleSidebar => {
+                let mut config = self.config.clone();
+                config.heading_outline = !config.heading_outline;
+                self.apply_settings(config, effects);
+            }
             ShellAction::ToggleSource => {
                 let outcome = self.state.set_source_mode(!self.state.index().is_source());
                 self.note_outcome(outcome, effects);
@@ -2902,6 +2916,24 @@ impl<M: TextMetrics + Clone> App<M> {
         self.state.link_at(offset)
     }
 
+    fn jump_to_heading(&mut self, target: usize) {
+        let text = self.state.index().text_buffer();
+        if target > text.len_bytes() || text.char_to_byte(text.byte_to_char(target)) != target {
+            return;
+        }
+        self.status_message = None;
+        self.drag_anchor = None;
+        self.state.set_caret(if target == 0 {
+            Caret::before(0)
+        } else {
+            Caret::after(target)
+        });
+        if let Some(rect) = self.state.caret_rect() {
+            self.state
+                .scroll_to(rect.y - self.state.metrics().line_height());
+        }
+    }
+
     /// Open a resolved link, or refuse its destination with a status message.
     fn open_link(&mut self, link: &LinkInfo, effects: &mut Vec<Effect>) {
         let url = open_url_for(link);
@@ -2909,17 +2941,7 @@ impl<M: TextMetrics + Clone> App<M> {
             // Internal destinations never reach ShellExecute. Leave the
             // selection and scroll untouched when a heading no longer exists.
             if let Some(target) = crate::outline::fragment_target(self.state.index(), fragment) {
-                self.status_message = None;
-                self.drag_anchor = None;
-                self.state.set_caret(if target == 0 {
-                    Caret::before(0)
-                } else {
-                    Caret::after(target)
-                });
-                if let Some(rect) = self.state.caret_rect() {
-                    self.state
-                        .scroll_to(rect.y - self.state.metrics().line_height());
-                }
+                self.jump_to_heading(target);
             } else {
                 self.status_message = Some("Heading not found in this document".into());
             }
@@ -3979,10 +4001,10 @@ impl<M: TextMetrics + Clone> App<M> {
     /// overlay slot).
     fn open_outline(&mut self, effects: &mut Vec<Effect>) {
         let index = self.state.index();
-        let items = if index.is_source() {
-            outline_rows(&index.reindexed(false))
+        let items = if let Some(rich) = self.state.markdown_index() {
+            crate::outline::rows_with_definitions(rich, self.state.markdown_definitions())
         } else {
-            outline_rows(index)
+            outline_rows(&index.reindexed(false))
         };
         self.open_picker(PickerPage::Outline, items, effects);
     }
@@ -4043,6 +4065,7 @@ impl<M: TextMetrics + Clone> App<M> {
             Action::Replace => self.show_replace(effects),
             Action::QuickOpen => self.run_shell_action(ShellAction::QuickOpen, effects),
             Action::Outline => self.run_shell_action(ShellAction::Outline, effects),
+            Action::ToggleSidebar => self.run_shell_action(ShellAction::ToggleSidebar, effects),
             Action::ToggleSource => self.run_shell_action(ShellAction::ToggleSource, effects),
             Action::ToggleReveal => self.run_shell_action(ShellAction::ToggleReveal, effects),
             Action::Reload => self.run_shell_action(ShellAction::Reload, effects),
@@ -4356,6 +4379,7 @@ impl<M: TextMetrics + Clone> App<M> {
                 | ShellAction::InsertImage
                 | ShellAction::ToggleAutosave
                 | ShellAction::ToggleSource
+                | ShellAction::ToggleSidebar
                 | ShellAction::ToggleReveal
                 | ShellAction::Copy
                 | ShellAction::CopyMarkdown
@@ -5341,6 +5365,8 @@ pub enum ShellAction {
     ToggleSource,
     /// Switch between rendered and hybrid Markdown editing.
     ToggleReveal,
+    /// Show or hide the native heading sidebar (Ctrl+Shift+B).
+    ToggleSidebar,
     /// Open the command palette (Ctrl+Shift+P).
     Commands,
 }
@@ -5360,6 +5386,7 @@ pub fn shell_shortcut(key: KeyEvent) -> Option<ShellAction> {
         Key::Char('s' | 'S') if key.modifiers.shift => Some(ShellAction::SaveAs),
         Key::Char('s' | 'S') => Some(ShellAction::Save),
         Key::Char('o' | 'O') if key.modifiers.shift => Some(ShellAction::Outline),
+        Key::Char('b' | 'B') if key.modifiers.shift => Some(ShellAction::ToggleSidebar),
         Key::Char('m' | 'M') if key.modifiers.shift => Some(ShellAction::ToggleSource),
         Key::Char('r' | 'R') if key.modifiers.shift => Some(ShellAction::ToggleReveal),
         Key::Char('r' | 'R') => Some(ShellAction::Reload),

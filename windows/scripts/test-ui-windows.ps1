@@ -1,7 +1,7 @@
 # GUI regression gate. Targets only the window this script creates.
 # No foreground keystrokes, user settings, or system clipboard are needed.
 [CmdletBinding()]
-param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct, [switch]$CheckRich, [switch]$CheckImages, [switch]$CheckFiles, [switch]$CheckLarge, [switch]$CheckPreferences, [switch]$CheckLinks, [switch]$CheckTabs)
+param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct, [switch]$CheckRich, [switch]$CheckImages, [switch]$CheckFiles, [switch]$CheckLarge, [switch]$CheckPreferences, [switch]$CheckLinks, [switch]$CheckTabs, [switch]$CheckSidebar)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (!$Executable) { $Executable = Join-Path $root 'target\release\kern-shell.exe' }
@@ -77,10 +77,12 @@ public static class KernUi {
     [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h,uint msg,IntPtr wp,IntPtr lp);
     [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeoutW(IntPtr h,uint msg,IntPtr wp,IntPtr lp,uint flags,uint wait,out IntPtr result);
     public static void Send(IntPtr h,uint msg,int wp) { SendAt(h,msg,wp,0); }
-    public static void SendAt(IntPtr h,uint msg,int wp,int lp) {
+    public static void SendAt(IntPtr h,uint msg,int wp,int lp) { Request(h,msg,wp,lp); }
+    public static int Request(IntPtr h,uint msg,int wp,int lp) {
         IntPtr result;
         if(SendMessageTimeoutW(h,msg,(IntPtr)wp,(IntPtr)lp,2,10000,out result)==IntPtr.Zero)
             throw new Exception("Timed out sending message "+msg);
+        return result.ToInt32();
     }
 }
 '@
@@ -108,7 +110,7 @@ function Invoke-CheckedTask([string]$frame = 'document') {
     try {
         $blue = [Drawing.Color]::FromArgb(0,102,204).ToArgb()
         for ($y = 35; $y -lt $image.Height - 9; $y++) {
-            for ($x = 10; $x -lt [Math]::Min(300,$image.Width - 9); $x++) {
+            for ($x = 10; $x -lt [Math]::Min([int]($image.Width/2)+300,$image.Width - 9); $x++) {
                 if ($image.GetPixel($x,$y).ToArgb() -ne $blue) { continue }
                 for ($i = 1; $i -lt 9; $i++) {
                     if ($image.GetPixel(($x+$i),$y).ToArgb() -ne $blue -or
@@ -689,6 +691,68 @@ function Test-Tabs {
     }
 }
 if ($CheckTabs) { Test-Tabs }
+
+function Test-Sidebar {
+    $path = Join-Path $artifacts 'outline.md'
+    $doc = "# Alpha`n`nFirst`n`n### **Beta**`n`n> ## Gamma`n"
+    $beta = $doc.IndexOf('Beta')
+    [IO.File]::WriteAllText($path,$doc)
+    $info.Arguments = 'outline.md'
+    $app = [Diagnostics.Process]::Start($info)
+    try {
+        for ($i=0; $i -lt 150; ++$i) {
+            $app.Refresh()
+            if ($app.HasExited) { throw 'Window exited during outline load' }
+            $window = $app.MainWindowHandle
+            if ($window -ne [IntPtr]::Zero -and $app.MainWindowTitle -eq 'outline.md - Kern') { break }
+            Start-Sleep -Milliseconds 100
+        }
+        if ($i -eq 150) { throw 'Outline did not load' }
+        Assert-WindowTitle 'outline.md'
+        $editor = [KernUi]::ActiveEditor($window)
+        $list = [KernUi]::GetDlgItem($window,701)
+        if (![KernUi]::IsWindowVisible($list) -or [KernUi]::Request($list,0x1004,0,0) -ne 3) { throw 'Missing heading list' }
+        Save-Frame 'outline'
+        # F6 focuses the first row. Down and Enter must navigate through
+        # the virtual control to the start of Beta, inside both markers.
+        foreach ($target in @(@($editor,117),@($list,40),@($list,13))) {
+            if (![KernUi]::PostMessageW($target[0],0x100,[IntPtr]$target[1],[IntPtr]::Zero)) { throw 'Outline key failed' }
+        }
+        Start-Sleep -Milliseconds 180
+        Assert-AccessibleDocument 'uia-heading' $doc '' $beta
+        Enter-Text 'X'
+        Invoke-MenuItem 103
+        Assert-Document ($doc.Insert($beta,'X'))
+        Invoke-MenuItem 501
+        Assert-WindowTitle 'outline.md [Source]'
+        if ([KernUi]::Request($list,0x1004,0,0) -ne 3) { throw 'Outline lost headings in source mode' }
+        Invoke-MenuItem 207
+        Enter-Text 'body'
+        if ([KernUi]::GetDlgItem($window,701) -ne [IntPtr]::Zero) { throw 'Empty list still visible' }
+        Invoke-MenuItem 207
+        Enter-Text '## Back'
+        $list = [KernUi]::GetDlgItem($window,701)
+        if (![KernUi]::IsWindowVisible($list) -or [KernUi]::Request($list,0x1004,0,0) -ne 1) { throw 'Heading not rediscovered in source view' }
+        Invoke-MenuItem 507
+        $prefsFile = Join-Path $artifacts 'Kern\config.json'
+        $prefs = Get-Content -LiteralPath $prefsFile -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($prefs.heading_outline -ne $false -or [KernUi]::IsWindowVisible($list)) { throw 'Sidebar preference not saved' }
+        Invoke-MenuItem 507
+        Invoke-MenuItem 501
+        Invoke-MenuItem 103
+        Assert-Document '## Back'
+        Invoke-MenuItem 108
+        if ([KernUi]::GetDlgItem($window,701) -ne [IntPtr]::Zero) { throw 'New tab inherited headings' }
+        Invoke-MenuItem 109
+        if (![KernUi]::IsWindowVisible([KernUi]::GetDlgItem($window,701))) { throw 'Heading list lost on tab switch' }
+        if (!$app.CloseMainWindow() -or !$app.WaitForExit(8000) -or $app.ExitCode -ne 0) { throw 'Outline exit failed' }
+        Write-Host 'Heading sidebar verified'
+    } finally {
+        if (!$app.HasExited) { $app.Kill(); [void]$app.WaitForExit(5000) }
+        $app.Dispose()
+    }
+}
+if ($CheckSidebar) { Test-Sidebar }
 
 function New-RasterFixture {
     # Each raster is produced locally in the test directory. The sideways

@@ -40,7 +40,7 @@ unsigned and Windows may ask for confirmation on first run.
 |---|---|
 | `Ctrl+N` | New window |
 | `Ctrl+T` | New tab |
-| `Ctrl+W` | Close the active tab |
+| `Ctrl+W` / `Ctrl+F4` | Close the active tab |
 | `Ctrl+Shift+W` | Close other tabs |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Select the next or previous tab |
 | `Ctrl+1` through `Ctrl+9` | Select a tab by position |
@@ -49,6 +49,9 @@ unsigned and Windows may ask for confirmation on first run.
 | `Ctrl+Shift+S` | Save as |
 | `Ctrl+R` | Reload from disk |
 | `Ctrl+Shift+A` | Toggle autosave |
+| `Ctrl+Shift+E` | Show the active file in Explorer |
+| `Ctrl+Shift+L` | Copy the full file path |
+| `Ctrl+Shift+D` | Open the containing folder |
 
 The **File** menu can copy the full path, open the containing folder,
 or show the selected document in Explorer. These commands become
@@ -92,6 +95,8 @@ files** from the command palette to forget them.
 | `Ctrl+K` | Insert or edit a link |
 | `Ctrl+Shift+I` | Insert a local image |
 | `Ctrl+Shift+C` | Copy as Markdown, including hidden markers |
+| `Ctrl+Shift+B` | Show or hide the heading sidebar |
+| `F6` / `Shift+F6` | Move between the editor and the heading sidebar |
 | `Ctrl+Shift+M` | Toggle Markdown source view |
 | `Ctrl+Shift+R` | Reveal Markdown syntax at the caret or return to rendered editing |
 | `Shift+Enter` | Insert one newline |
@@ -178,6 +183,15 @@ the text fields usable. The shortcuts still work.
 
 Press `Escape` to close the strip and restore the earlier selection when
 the document is unchanged.
+
+### Heading sidebar
+
+The left sidebar appears when your document has headings. Drag its edge
+to resize it. Click a heading, or press `F6`, choose a row with the arrow
+keys and press `Enter`. Kern moves the caret to the heading text. Press
+`Esc` to return to the document without jumping. The sidebar works in
+rendered, caret-reveal and source views. **View → Heading Sidebar**
+remembers your choice across launches.
 
 ## Pickers: quick open, outline, command palette
 

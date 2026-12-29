@@ -76,6 +76,7 @@ pub(crate) const MENUS: &[(&str, &[Item])] = &[
             ctrl(503, "Zoom &In", '='),
             ctrl(504, "Zoom &Out", '-'),
             ctrl(505, "Reset &Zoom", '0'),
+            shifted(507, "&Heading Sidebar", 'b'),
             shifted(506, "Choose &Font...", 'f'),
         ],
     ),

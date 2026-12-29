@@ -18,9 +18,21 @@ const FILE: &[(usize, &str, WindowCommand)] = &[
     (CLOSE, "&Close Tab\tCtrl+W", WindowCommand::CloseTab),
 ];
 const PATH_ITEMS: &[(usize, &str, WindowCommand)] = &[
-    (110, "Copy Full &Path", WindowCommand::CopyPath),
-    (111, "Open Containing &Folder", WindowCommand::OpenFolder),
-    (112, "Show in &Explorer", WindowCommand::RevealFile),
+    (
+        110,
+        "Copy Full &Path\tCtrl+Shift+L",
+        WindowCommand::CopyPath,
+    ),
+    (
+        111,
+        "Open Containing &Folder\tCtrl+Shift+D",
+        WindowCommand::OpenFolder,
+    ),
+    (
+        112,
+        "Show in &Explorer\tCtrl+Shift+E",
+        WindowCommand::RevealFile,
+    ),
 ];
 const WINDOW_MENU: &[(usize, &str, WindowCommand)] = &[
     (601, "&Next Tab\tCtrl+Tab", WindowCommand::Next),

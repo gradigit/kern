@@ -87,35 +87,49 @@ impl OutlineItem {
 /// [`BlockKind::SetextHeading`] is one item. Headings inside containers are
 /// included with their leaf level.
 pub fn outline_items(index: &BlockIndex) -> Vec<OutlineItem> {
-    headings(index).collect()
+    headings(index, None).collect()
 }
 
-fn headings(index: &BlockIndex) -> impl Iterator<Item = OutlineItem> + '_ {
+fn headings<'a>(
+    index: &'a BlockIndex,
+    definitions: Option<&'a kern_core::DefinitionMap>,
+) -> impl Iterator<Item = OutlineItem> + 'a {
     let mut cache = kern_core::InlineCache::with_capacity(1);
     index
         .blocks()
         .iter()
         .enumerate()
-        .filter_map(move |(block_index, block)| {
-            let level = match block.leaf {
-                BlockKind::AtxHeading(level) | BlockKind::SetextHeading(level) => level,
-                _ => return None,
-            };
-            let map = DisplayMap::build_cached_with_tasks(
-                &mut cache,
-                index,
-                block_index,
-                Reveal::NONE,
-                0,
-                true,
-            );
-            Some(OutlineItem {
-                level: level.clamp(1, 6),
-                text: heading_text(&map),
-                source: heading_content_start(&map),
-            })
-        })
+        .filter_map(move |(position, _)| heading_at(&mut cache, index, position, definitions))
 }
+
+pub(crate) fn heading_at(
+    cache: &mut kern_core::InlineCache,
+    index: &BlockIndex,
+    position: usize,
+    definitions: Option<&kern_core::DefinitionMap>,
+) -> Option<OutlineItem> {
+    let level = match index.blocks().get(position)?.leaf {
+        BlockKind::AtxHeading(level) | BlockKind::SetextHeading(level) => level,
+        _ => return None,
+    };
+    let map = DisplayMap::build_with_definitions(
+        cache,
+        index,
+        position,
+        Reveal::NONE,
+        0,
+        true,
+        definitions,
+    );
+    Some(OutlineItem {
+        level: level.clamp(1, 6),
+        text: heading_text(&map),
+        source: heading_content_start(&map),
+    })
+}
+
+#[cfg(any(windows, test))]
+pub(crate) mod sidebar;
 
 /// Find a same-document Markdown heading. Use the rendered heading, including
 /// text inside emphasis and links. A task checkbox is not part of the label.
@@ -126,7 +140,7 @@ pub(crate) fn fragment_target(index: &BlockIndex, fragment: &str) -> Option<usiz
     let decoded = crate::image::percent_decode(fragment);
     let wanted = decoded.to_lowercase().replace(' ', "-");
     let mut ids = std::collections::HashMap::<String, usize>::new();
-    for heading in headings(index) {
+    for heading in headings(index, None) {
         let base: String = heading
             .text
             .to_lowercase()
@@ -160,8 +174,14 @@ pub(crate) fn fragment_target(index: &BlockIndex, fragment: &str) -> Option<usiz
 
 /// The outline as rows of the shared list overlay (see [`outline_items`]).
 pub fn outline_rows(index: &BlockIndex) -> Vec<ListItem> {
-    outline_items(index)
-        .into_iter()
+    rows_with_definitions(index, None)
+}
+
+pub(crate) fn rows_with_definitions(
+    index: &BlockIndex,
+    definitions: Option<&kern_core::DefinitionMap>,
+) -> Vec<ListItem> {
+    headings(index, definitions)
         .map(|item| {
             // Zero-padded so the overlay's final id tie-break (a string
             // compare) orders equal labels by document position.

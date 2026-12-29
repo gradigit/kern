@@ -93,7 +93,7 @@ The probe is optional when testing a build without UI Automation.
 
 ```powershell
 $probe = '.\target\release\examples\uia_probe.exe'
-.\scripts\test-ui-windows.ps1 -UiaProbe $probe -IncludeFixtures -CheckGeometry -CheckProduct -CheckRich -CheckImages -CheckFiles -CheckLarge -CheckPreferences -CheckLinks -CheckTabs
+.\scripts\test-ui-windows.ps1 -UiaProbe $probe -IncludeFixtures -CheckGeometry -CheckProduct -CheckRich -CheckImages -CheckFiles -CheckLarge -CheckPreferences -CheckLinks -CheckTabs -CheckSidebar
 $previous = $env:KERN_TEXT_BACKEND
 try {
     $env:KERN_TEXT_BACKEND = 'gdi'

@@ -284,6 +284,29 @@ impl DisplayMap {
         display_base: usize,
         document_tasks: bool,
     ) -> Self {
+        Self::build_with_definitions(
+            cache,
+            index,
+            block_index,
+            reveal,
+            display_base,
+            document_tasks,
+            None,
+        )
+    }
+
+    /// Use a retained definition map for this revision, or resolve through
+    /// the index when the caller doesn't have a current map. This lets
+    /// navigation and layout share resolution across ordinary typing.
+    pub fn build_with_definitions(
+        cache: &mut InlineCache,
+        index: &BlockIndex,
+        block_index: usize,
+        reveal: Reveal,
+        display_base: usize,
+        document_tasks: bool,
+        definitions: Option<&crate::DefinitionMap>,
+    ) -> Self {
         let Some(block) = index.blocks().get(block_index) else {
             return Self {
                 source: String::new(),
@@ -297,7 +320,7 @@ impl DisplayMap {
             .block_byte_range(block_index)
             .expect("a block that exists has a byte range");
         let source = index.text_buffer().slice(block.range.clone());
-        let definitions = index.definitions();
+        let definitions = definitions.unwrap_or_else(|| index.definitions());
         let mut pieces = decorate_block_with_source(
             cache,
             index,

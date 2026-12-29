@@ -168,6 +168,26 @@ fn documented_chords(markdown: &str) -> BTreeSet<String> {
 /// keymap lookup.
 fn check_chords(markdown: &str, name: &str) {
     for span in backticked(markdown) {
+        let (mods, key) = if let Some(rest) = span.strip_prefix("Ctrl+") {
+            (Modifiers::CTRL, rest)
+        } else if let Some(rest) = span.strip_prefix("Shift+") {
+            (
+                Modifiers {
+                    shift: true,
+                    ..Modifiers::NONE
+                },
+                rest,
+            )
+        } else {
+            (Modifiers::NONE, span)
+        };
+        if let Some(number) = key.strip_prefix('F').and_then(|v| v.parse::<u8>().ok()) {
+            assert!(
+                kern_shell::desktop::function_shortcut(number, mods).is_some(),
+                "{name}: unbound {span}"
+            );
+            continue;
+        }
         if !looks_like_chord(span) || MOUSE_GESTURES.contains(&span) {
             continue;
         }
@@ -370,6 +390,7 @@ fn action_keyword(action: ShellAction) -> &'static str {
         ShellAction::Outline => "outline",
         ShellAction::ToggleSource => "source",
         ShellAction::ToggleReveal => "reveal",
+        ShellAction::ToggleSidebar => "sidebar",
         ShellAction::Commands => "command palette",
     }
 }
@@ -404,6 +425,7 @@ const SHELL_ACTIONS: &[&str] = &[
     "Outline",
     "ToggleSource",
     "ToggleReveal",
+    "ToggleSidebar",
     "Commands",
 ];
 

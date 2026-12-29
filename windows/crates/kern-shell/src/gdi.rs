@@ -316,6 +316,10 @@ impl GdiFont {
         self.inner.ui().variants[Variant::Regular.index()]
     }
 
+    pub(crate) fn ui_bold_handle(&self) -> HFONT {
+        self.inner.ui().variants[Variant::Bold.index()]
+    }
+
     /// The regular font handle.
     pub fn handle(&self) -> HFONT {
         self.inner.variants[Variant::Regular.index()]
@@ -606,6 +610,10 @@ impl GdiBrushes {
     /// The window background brush (the host fills exposed areas with it).
     pub fn background(&self) -> HBRUSH {
         self.background
+    }
+
+    pub(crate) fn panel(&self) -> HBRUSH {
+        self.find_bar
     }
 
     /// The palette these objects were created from.

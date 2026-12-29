@@ -318,6 +318,24 @@ impl DefinitionMap {
         self.identity
     }
 
+    /// Move reference spans through one plain-text edit. A false result
+    /// requires resolving the current index again. The caller must also
+    /// reject a change to the index's definition context.
+    pub fn rebase_edit(&mut self, edit: &crate::Edit) -> bool {
+        // A syntactically meaningful edit can add, remove or change a
+        // definition without touching an existing span; rebase cannot see
+        // that.
+        let marks_definition_syntax = |text: &str| text.contains(['[', ']', ':']);
+        if marks_definition_syntax(&edit.removed)
+            || marks_definition_syntax(&edit.inserted)
+            || edit.changes_line_structure()
+        {
+            return false;
+        }
+        let delta = edit.delta();
+        self.rebase(edit.byte_range.clone(), delta)
+    }
+
     /// Shift every stored span past an edit, so a retained map stays usable
     /// without a full rebuild.
     ///

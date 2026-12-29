@@ -63,6 +63,7 @@ fn action_of(id: &str) -> Option<Action> {
         "app.outline" => Action::Outline,
         "view.source" => Action::ToggleSource,
         "view.reveal" => Action::ToggleReveal,
+        "view.sidebar" => Action::ToggleSidebar,
         "file.reload" => Action::Reload,
         "view.zoom-in" => Action::ZoomIn,
         "view.zoom-out" => Action::ZoomOut,
@@ -198,6 +199,7 @@ fn shortcut_details_agree_with_the_key_table() {
         (Action::Outline, ShellAction::Outline),
         (Action::ToggleSource, ShellAction::ToggleSource),
         (Action::ToggleReveal, ShellAction::ToggleReveal),
+        (Action::ToggleSidebar, ShellAction::ToggleSidebar),
         (Action::Reload, ShellAction::Reload),
         (Action::ToggleAutosave, ShellAction::ToggleAutosave),
         (Action::ZoomIn, ShellAction::ZoomIn),
@@ -363,6 +365,7 @@ fn query_for(action: Action) -> &'static str {
         Action::Outline => "outline",
         Action::ToggleSource => "markdown source",
         Action::ToggleReveal => "reveal syntax",
+        Action::ToggleSidebar => "heading sidebar",
         Action::Reload => "reload from disk",
         Action::ZoomIn => "zoom in",
         Action::ZoomOut => "zoom out",
@@ -441,6 +444,7 @@ fn every_action_dispatches_to_its_entry_point() {
             Action::Outline => assert!(app.outline().is_some(), "the outline page opened"),
             Action::ToggleSource => assert!(app.state().index().is_source()),
             Action::ToggleReveal => assert!(app.state().reveal_syntax()),
+            Action::ToggleSidebar => assert!(!app.config().heading_outline),
             Action::ZoomIn => assert_eq!(app.config().font_size, 17.),
             Action::ZoomOut => assert_eq!(app.config().font_size, 15.),
             Action::ResetZoom => assert_eq!(app.config().font_size, 16.),
@@ -985,12 +989,15 @@ fn seeded_randomized_palette_events_keep_invariants() {
                         e,
                         Effect::ConfirmDiscard(_) | Effect::Repaint | Effect::ShowError(_)
                     ))),
-                    Action::ToggleReveal | Action::ToggleAutosave => assert!(
-                        effects
-                            .iter()
-                            .any(|e| matches!(e, Effect::SaveConfig(_) | Effect::ShowWarning(_))),
-                        "{context}"
-                    ),
+                    Action::ToggleReveal | Action::ToggleSidebar | Action::ToggleAutosave => {
+                        assert!(
+                            effects.iter().any(|e| matches!(
+                                e,
+                                Effect::SaveConfig(_) | Effect::ShowWarning(_)
+                            )),
+                            "{context}"
+                        )
+                    }
                     Action::ToggleSource => {
                         assert!(effects.contains(&Effect::Repaint), "{context}")
                     }

@@ -73,6 +73,8 @@ pub enum Action {
     ToggleSource,
     /// Show or hide Markdown syntax at the caret.
     ToggleReveal,
+    /// Show or hide the heading sidebar.
+    ToggleSidebar,
     /// Reopen the current file with confirmation for unsaved edits.
     Reload,
     /// Enable or disable automatic saves to existing documents.
@@ -93,7 +95,7 @@ impl Action {
     /// A new variant is a compile error in [`id`](Self::id) and in the app's
     /// dispatch; its membership here, and the order against `COMMANDS`, are
     /// kept honest by the registry test rather than by the compiler.
-    pub const ALL: [Action; 22] = [
+    pub const ALL: [Action; 23] = [
         Action::New,
         Action::OpenFile,
         Action::Save,
@@ -103,6 +105,7 @@ impl Action {
         Action::QuickOpen,
         Action::Outline,
         Action::ToggleSource,
+        Action::ToggleSidebar,
         Action::ToggleReveal,
         Action::Reload,
         Action::ToggleAutosave,
@@ -135,6 +138,7 @@ impl Action {
             Action::Outline => "app.outline",
             Action::ToggleSource => "view.source",
             Action::ToggleReveal => "view.reveal",
+            Action::ToggleSidebar => "view.sidebar",
             Action::Reload => "file.reload",
             Action::ToggleAutosave => "file.autosave",
             Action::ZoomIn => "view.zoom-in",
@@ -253,6 +257,12 @@ pub const COMMANDS: &[Command] = &[
         action: Action::ToggleSource,
         label: "Toggle Markdown source",
         detail: Some("Ctrl+Shift+M"),
+        when: |context| context.has_document,
+    },
+    Command {
+        action: Action::ToggleSidebar,
+        label: "Toggle heading sidebar",
+        detail: Some("Ctrl+Shift+B"),
         when: |context| context.has_document,
     },
     Command {
@@ -470,6 +480,7 @@ mod tests {
             Action::Outline,
             Action::ToggleSource,
             Action::ToggleReveal,
+            Action::ToggleSidebar,
         ] {
             assert!(actions(all).contains(&action), "{action:?}");
             assert!(!actions(no_document).contains(&action), "{action:?}");
@@ -576,6 +587,7 @@ mod tests {
                 (Action::QuickOpen, true),
                 (Action::Outline, context.has_document),
                 (Action::ToggleSource, context.has_document),
+                (Action::ToggleSidebar, context.has_document),
                 (Action::ToggleReveal, context.has_document),
                 (Action::Reload, context.has_document && context.has_path),
                 (Action::ToggleAutosave, true),

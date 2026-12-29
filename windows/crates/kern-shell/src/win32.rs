@@ -99,6 +99,7 @@ struct Host {
     /// the painter draws with is the one inside these metrics - one family
     /// for measuring and painting, replaced only by `set_metrics`.
     app: App<PlatformMetrics>,
+    headings: crate::outline::sidebar::HeadingIndex,
     find_fields: Option<find::Fields>,
     updating_find: bool,
     /// The image store shared by the app's paint plan and its layout metrics:
@@ -1043,6 +1044,7 @@ unsafe fn attach_host(hwnd: HWND, loaded: crate::config::LoadedConfig) -> bool {
     };
     let host = Box::new(Host {
         app,
+        headings: Default::default(),
         find_fields: None,
         updating_find: false,
         images,
@@ -1156,6 +1158,7 @@ unsafe fn dispatch_inner(hwnd: HWND, event: Event, zoom: bool) {
     apply_effects(hwnd, effects);
     if IsWindow(hwnd) != 0 {
         find::sync(hwnd, activate_find);
+        frame::sidebar::changed(hwnd);
     }
 }
 

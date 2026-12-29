@@ -45,7 +45,7 @@ pub(super) unsafe fn build() -> Option<HMENU> {
 
 /// WM_INITMENUPOPUP also runs when the menu bar is used from the keyboard.
 pub(super) unsafe fn refresh(hwnd: HWND, menu: HMENU) {
-    let Some((field, modal, undo, redo, selection, source, reveal, autosave, named)) =
+    let Some((field, modal, undo, redo, selection, source, reveal, sidebar, autosave, named)) =
         with_host(hwnd, |host| {
             let app = &host.app;
             let state = app.state();
@@ -57,6 +57,7 @@ pub(super) unsafe fn refresh(hwnd: HWND, menu: HMENU) {
                 !state.selection().is_collapsed(),
                 state.index().is_source(),
                 state.reveal_syntax(),
+                app.config().heading_outline,
                 app.config().autosave,
                 app.path().is_some(),
             )
@@ -64,7 +65,12 @@ pub(super) unsafe fn refresh(hwnd: HWND, menu: HMENU) {
     else {
         return;
     };
-    for (id, checked) in [(501, source), (502, reveal && !source), (107, autosave)] {
+    for (id, checked) in [
+        (501, source),
+        (502, reveal && !source),
+        (507, sidebar),
+        (107, autosave),
+    ] {
         CheckMenuItem(
             menu,
             id,

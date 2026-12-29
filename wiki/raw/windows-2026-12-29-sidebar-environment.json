@@ -1,0 +1,19 @@
+﻿{
+    "utc":  "2026-12-29T04:41:50.2028374Z",
+    "os":  "10.0.22631",
+    "cpu":  "AMD Ryzen 7 7800X3D 8-Core Processor           ",
+    "ram":  33915052032,
+    "gpu":  "NVIDIA GeForce RTX 4070 Ti SUPER",
+    "ac":  1,
+    "backendRequested":  "directwrite",
+    "fixture":  "native-editor-benchmark.md",
+    "repeat":  1,
+    "bytes":  3789017,
+    "sha256":  "B353C617164BC3E8ADCBDCEE7D55EEE02DCB2261F7EBECA2977B1714FDB364CA",
+    "binaries":  {
+                     "current":  "9171AA10AF76767E698D8767059E516C64FB87D7C79C57ABEDE12EBAE1F821A0",
+                     "control":  "9ABFC95092AB07E65641312169996957690462516283BC8D43120C24D9EE0F80"
+                 },
+    "steps":  32,
+    "rounds":  3
+}

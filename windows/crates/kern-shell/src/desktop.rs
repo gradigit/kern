@@ -1,6 +1,6 @@
 //! Desktop commands operate on a group of documents. A single-document
 //! embedder still uses the App event API and its in-place New prompt.
-use kern_view::{Key, KeyEvent};
+use kern_view::{Key, KeyEvent, Modifiers};
 
 /// An action owned by the top-level window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +31,21 @@ pub enum WindowCommand {
     OpenFolder,
     /// Enter or leave full screen.
     FullScreen,
+    /// Cycle between the editor and the heading list.
+    CyclePane,
+}
+
+/// Function keys that the native window handles before text translation.
+pub fn function_shortcut(number: u8, mods: Modifiers) -> Option<WindowCommand> {
+    if mods.alt {
+        return None;
+    }
+    match number {
+        4 if mods == Modifiers::CTRL => Some(WindowCommand::CloseTab),
+        6 if !mods.ctrl => Some(WindowCommand::CyclePane),
+        11 if mods == Modifiers::NONE => Some(WindowCommand::FullScreen),
+        _ => None,
+    }
 }
 
 /// Window shortcuts are active in the editor and its native Find fields.
@@ -41,6 +56,9 @@ pub fn shortcut(event: KeyEvent) -> Option<WindowCommand> {
     }
     Some(match event.key {
         Key::Char('t' | 'T') if !mods.shift => WindowCommand::NewTab,
+        Key::Char('e' | 'E') if mods.shift => WindowCommand::RevealFile,
+        Key::Char('l' | 'L') if mods.shift => WindowCommand::CopyPath,
+        Key::Char('d' | 'D') if mods.shift => WindowCommand::OpenFolder,
         Key::Char('w' | 'W') if mods.shift => WindowCommand::CloseOthers,
         Key::Char('w' | 'W') => WindowCommand::CloseTab,
         Key::Tab if mods.shift => WindowCommand::Previous,
@@ -151,6 +169,21 @@ mod tests {
                 ctrl: true,
                 alt: true,
                 shift: false
+            }))
+            .is_none());
+        }
+        for (key, action) in [
+            ('e', WindowCommand::RevealFile),
+            ('l', WindowCommand::CopyPath),
+            ('d', WindowCommand::OpenFolder),
+        ] {
+            let event = KeyEvent::new(Key::Char(key)).with(Modifiers::CTRL_SHIFT);
+            assert_eq!(shortcut(event), Some(action));
+            assert!(crate::shell_shortcut(event).is_none());
+            assert!(kern_view::keymap(event).is_none());
+            assert!(shortcut(KeyEvent::new(event.key).with(Modifiers {
+                alt: true,
+                ..Modifiers::CTRL_SHIFT
             }))
             .is_none());
         }

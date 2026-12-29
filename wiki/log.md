@@ -1,6 +1,8 @@
 # Event log
 
 ## 2026-12-29
+* **Windows**: Heading sidebar and Windows keyboard conventions
+  - [The heading index](windows-rewrite.md) supports a resizable native list, source edits and tab changes. [Windows keyboard references](raw/windows-2026-12-29-shortcuts.txt) document shortcuts for panes, file locations and Explorer. [Timing evidence](windows-benchmark-harness.md) records the cost of rebuilding references on sidebar redraws.
 * **Windows**: Windows and tab lifecycle
   - [Desktop controls](windows-rewrite.md) preserve a document's native editor across tab switches and detaching. The [Windows scope](v1-scope.md) now covers several files. The [process benchmark](windows-benchmark-harness.md) waits for child painting as well as the main window.
 * **Windows**: Editing links and local image paths

@@ -295,6 +295,26 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         &self.index
     }
 
+    /// Markdown index for navigation, including the alternate projection
+    /// while viewing the unchanged source. Never returns an older revision.
+    pub fn markdown_index(&self) -> Option<&BlockIndex> {
+        if self.index.is_source() {
+            self.alternate.as_deref().map(|p| &p.index)
+        } else {
+            Some(&self.index)
+        }
+    }
+
+    /// Reference resolution for `markdown_index`. The main editor can
+    /// cheaply rebase this map when an edit shifts a definition's offset.
+    pub fn markdown_definitions(&self) -> Option<&DefinitionMap> {
+        if self.index.is_source() {
+            self.alternate.as_deref().map(|p| &p.definitions)
+        } else {
+            self.definitions_valid.then_some(&self.definitions)
+        }
+    }
+
     /// The current layout (revealed at the caret).
     pub fn layout(&self) -> LayoutView<'_, M> {
         self.engine.layout(&self.index)
@@ -1308,21 +1328,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             self.definitions_valid = false;
             return;
         };
-        // A syntactically meaningful edit can add, remove or change a
-        // definition without touching an existing span; rebase cannot see
-        // that.
-        let marks_definition_syntax = |text: &str| {
-            text.contains("]:") || text.contains('[') || text.contains(']') || text.contains(':')
-        };
-        if marks_definition_syntax(&edit.removed)
-            || marks_definition_syntax(&edit.inserted)
-            || edit.changes_line_structure()
-        {
-            self.definitions_valid = false;
-            return;
-        }
-        let delta = edit.delta();
-        self.definitions_valid = self.definitions.rebase(edit.byte_range.clone(), delta);
+        self.definitions_valid = self.definitions.rebase_edit(edit);
     }
 
     /// Sync the layout with the caret revealed.
@@ -1627,38 +1633,15 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// stale, so a keystroke never pays a full definition parse on the common
     /// path.
     fn block_map(&self, block: usize, reveal: Reveal) -> Option<DisplayMap> {
-        let block_range = self.index.block_byte_range(block)?;
-        let source = self
-            .index
-            .text_buffer()
-            .slice(self.index.blocks()[block].range.clone());
-        let mut pieces = if self.definitions_valid {
-            let mut cache = InlineCache::with_capacity(1);
-            kern_core::decorate_block_with_definitions(
-                &mut cache,
-                &self.index,
-                block,
-                reveal,
-                &self.definitions,
-                self.definitions.spans(),
-            )
-        } else {
-            kern_core::decorate_block(&self.index, block, reveal)
-        };
-        if self.metrics().document_layout() {
-            kern_core::decoration::apply_document_extensions(
-                &self.index.blocks()[block],
-                &source,
-                block_range.start,
-                reveal,
-                &mut pieces,
-            );
-        }
-        Some(DisplayMap::from_pieces_owned(
-            source,
-            block_range,
-            &pieces,
+        self.index.blocks().get(block)?;
+        Some(DisplayMap::build_with_definitions(
+            &mut InlineCache::with_capacity(1),
+            &self.index,
+            block,
+            reveal,
             0,
+            self.metrics().document_layout(),
+            self.definitions_valid.then_some(&self.definitions),
         ))
     }
 
