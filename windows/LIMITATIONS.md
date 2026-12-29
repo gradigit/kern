@@ -47,7 +47,9 @@ source, including syntax hidden in the rendered view. See the
   use source panels. Invalid flowcharts and very long fences can remain code.
   The ASCII and Auto views can use a list of connections when the diagram
   would not fit. Dense graphs can shorten labels. Use Markdown Source to
-  edit the full original.
+  edit the full original. Official External requires a configured command
+  or opt-in npx and a working browser for Mermaid CLI. A failed render
+  keeps the native preview. See [Diagrams](USAGE.md#diagrams).
 - **Text direction.** The layout and caret model assume left-to-right
   text. Visual bidirectional editing and RTL navigation are unsupported.
 

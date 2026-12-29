@@ -308,6 +308,20 @@ monospace text. **Auto** chooses text for complex diagrams. Other Mermaid
 families display their source. Choose **View → Markdown Source** to edit
 the fence directly. All views keep the same file and undo history.
 
+**Official External (cached)** keeps the native preview visible while
+Mermaid CLI renders the diagram. Enter `mmdc` or a trusted command in
+**CLI command**. Use double quotes around a path that includes spaces.
+**Puppeteer JSON** accepts an optional configuration file path. With a
+blank command, **Allow npx** lets Node download and run Mermaid CLI.
+This option starts off unchecked. No external renderer runs in other modes.
+
+Kern sends the diagram body to the configured program in a temporary
+file. It reuses successful renders in
+`%LOCALAPPDATA%\Kern\OfficialMermaidRenderer`. **Clear cache** removes
+saved diagram PNGs. Open previews remain visible. The default renderer
+timeout is 30 seconds. The [dependency notes](../docs/dependencies.md)
+list environment overrides.
+
 ## Mouse
 
 Click to place the caret, drag to select, `Shift+click` to extend,

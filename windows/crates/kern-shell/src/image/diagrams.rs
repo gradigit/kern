@@ -10,6 +10,7 @@ use std::sync::Arc;
 pub(super) struct Diagrams {
     mode: MermaidMode,
     threshold: usize,
+    pub(super) renderer: Option<Arc<official::Renderer>>,
     recent: VecDeque<Entry>,
 }
 
@@ -20,8 +21,45 @@ struct Entry {
     layout: Rc<DiagramLayout>,
 }
 
+impl StoreInner {
+    pub(super) fn adjust_diagram_width(&mut self, width: f32) {
+        if self.diagrams.renderer.is_some()
+            && official::bucket(width) != official::bucket(self.max_width)
+        {
+            Arc::make_mut(self.diagrams.renderer.as_mut().unwrap()).resize(width);
+            self.invalidate(|k| matches!(k, CacheKey::Diagram(_)));
+        }
+    }
+}
+
 impl ImageStore {
-    pub(crate) fn set_diagram_mode(&self, mode: MermaidMode, threshold: usize) -> bool {
+    pub(crate) fn configure_diagrams(
+        &self,
+        config: &crate::Config,
+        palette: crate::Palette,
+    ) -> bool {
+        let changed =
+            self.set_diagram_mode(config.mermaid_mode, config.mermaid_auto_ascii_threshold);
+        let mut inner = self.inner.borrow_mut();
+        let renderer =
+            if config.mermaid_mode == MermaidMode::OfficialExternal && inner.background.is_some() {
+                official::Renderer::configured(
+                    &config.official_mermaid,
+                    palette.background.relative_luminance() < 0.3,
+                    inner.max_width,
+                )
+            } else {
+                None
+            };
+        if renderer.as_ref() == inner.diagrams.renderer.as_deref() {
+            return changed;
+        }
+        inner.diagrams.renderer = renderer.map(Arc::new);
+        inner.invalidate(|k| matches!(k, CacheKey::Diagram(_)));
+        true
+    }
+
+    fn set_diagram_mode(&self, mode: MermaidMode, threshold: usize) -> bool {
         let mut inner = self.inner.borrow_mut();
         let cache = &mut inner.diagrams;
         let threshold = threshold.max(30);
@@ -64,7 +102,7 @@ impl ImageStore {
 
         let use_text = diagram.kind == DiagramKind::Source
             || match mode {
-                MermaidMode::Rich => false,
+                MermaidMode::Rich | MermaidMode::OfficialExternal => false,
                 MermaidMode::Ascii => true,
                 MermaidMode::Auto => diagram.complexity() >= threshold,
             };

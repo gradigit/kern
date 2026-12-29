@@ -1115,10 +1115,7 @@ impl<M: TextMetrics + Clone> App<M> {
         // built (or the app updates it on open/resize), so layout and paint
         // always decode at the same width.
         images.set_remote_loading(self.config.remote_images);
-        if images.set_diagram_mode(
-            self.config.mermaid_mode,
-            self.config.mermaid_auto_ascii_threshold,
-        ) {
+        if images.configure_diagrams(&self.config, self.palette) {
             self.state
                 .refresh_widgets(|widget| matches!(widget, WidgetKind::Mermaid { .. }));
         }
@@ -1648,6 +1645,16 @@ impl<M: TextMetrics + Clone> App<M> {
         // palette. The installed one is remembered for `Custom`, never shown
         // under Light/Dark/High Contrast.
         self.palette = Palette::resolve(&self.config, self.system_palette, Some(palette));
+        self.refresh_diagram_theme();
+    }
+
+    fn refresh_diagram_theme(&mut self) {
+        if let Some(images) = &self.image_store {
+            if images.configure_diagrams(&self.config, self.palette) {
+                self.state
+                    .refresh_widgets(|widget| matches!(widget, WidgetKind::Mermaid { .. }));
+            }
+        }
     }
 
     /// Apply an appearance notification without writing settings, moving
@@ -1680,6 +1687,7 @@ impl<M: TextMetrics + Clone> App<M> {
             return false;
         }
         self.palette = palette;
+        self.refresh_diagram_theme();
         // The host owns retained brushes: it must rebuild them from the new
         // palette even when nothing is saved (read-only config).
         effects.push(Effect::SetPalette(palette));
@@ -1747,7 +1755,7 @@ impl<M: TextMetrics + Clone> App<M> {
         // fallback when there is not - never a silent leftover theme.
         self.palette = Palette::resolve(&config, self.system_palette, self.custom_palette);
         if let Some(images) = &self.image_store {
-            if images.set_diagram_mode(config.mermaid_mode, config.mermaid_auto_ascii_threshold) {
+            if images.configure_diagrams(&config, self.palette) {
                 self.state
                     .refresh_widgets(|widget| matches!(widget, WidgetKind::Mermaid { .. }));
             }
@@ -2060,9 +2068,7 @@ impl<M: TextMetrics + Clone> App<M> {
                 };
                 let (changed, retry) = images.take_changes();
                 if !changed.is_empty() {
-                    self.state.refresh_widgets(|widget| {
-                        matches!(widget, WidgetKind::Image { destination, .. } if changed.contains(destination))
-                    });
+                    self.state.refresh_widgets(|widget| changed.affects(widget));
                 } else if !retry {
                     return effects;
                 }
@@ -2385,7 +2391,7 @@ impl<M: TextMetrics + Clone> App<M> {
             effects,
         );
         if let Some(images) = &self.image_store {
-            if images.set_diagram_mode(config.mermaid_mode, config.mermaid_auto_ascii_threshold) {
+            if images.configure_diagrams(&config, self.palette) {
                 self.state
                     .refresh_widgets(|widget| matches!(widget, WidgetKind::Mermaid { .. }));
             }
@@ -5990,6 +5996,20 @@ fn line_runs<M: TextMetrics + Clone>(
                     }
                 }
                 WidgetKind::Mermaid { diagram } => {
+                    if let Some(image) = images.and_then(|s| s.official_image(diagram, true)) {
+                        painted.push(ImagePaint {
+                            rect: kern_view::Rect::new(
+                                start_x + segment.x,
+                                line_y,
+                                segment.advance.max(0.),
+                                segment.widget_height.max(0.).min(line.height),
+                            ),
+                            source: image.path.display().to_string(),
+                            alt: "Mermaid diagram".to_owned(),
+                            image,
+                        });
+                        continue;
+                    }
                     let layout = images.map_or_else(
                         || {
                             std::rc::Rc::new(kern_layout::layout_diagram(

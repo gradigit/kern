@@ -1,6 +1,8 @@
 # Event log
 
 ## 2026-12-29
+* **Windows**: Added the optional official Mermaid renderer with cached PNGs
+  - [Settings](../windows/USAGE.md#diagrams) and [cache tests](../windows/crates/kern-shell/src/image/official.rs) cover activation, width changes, cancellation and failed output.
 * **Windows**: Render Mermaid sequences and choose between native and text diagrams
   - The [geometry tests](../windows/crates/kern-layout/tests/diagram_modes.rs) cover four flow directions, self-messages, Unicode, narrow views and guide clearance. The [editor parser](../windows/crates/kern-core/src/mermaid/editor.rs) checks all three sequence fixtures.
 * **Windows**: Load visible local and optional web images off the Windows UI thread

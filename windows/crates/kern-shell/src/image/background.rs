@@ -16,7 +16,7 @@ const RECHECK: Duration = Duration::from_millis(900);
 pub(super) struct Queue {
     wake: Wake,
     session: Arc<()>,
-    pending: HashSet<String>,
+    pending: HashSet<CacheKey>,
     pub(super) checked: HashMap<String, (Option<CacheKey>, Instant)>,
     send: mpsc::SyncSender<Reply>,
     receive: mpsc::Receiver<Reply>,
@@ -38,11 +38,19 @@ impl Queue {
     }
 }
 
+enum Work {
+    File {
+        path: PathBuf,
+        previous: Option<Option<CacheKey>>,
+        target: Target,
+    },
+    Web(Target),
+    Diagram(Arc<official::Renderer>),
+}
+
 struct Job {
-    target: Target,
-    name: String,
-    local: Option<PathBuf>,
-    previous: Option<Option<CacheKey>>,
+    key: CacheKey,
+    work: Work,
     active: std::sync::Weak<()>,
     send: mpsc::SyncSender<Reply>,
     wake: Wake,
@@ -54,7 +62,7 @@ enum Change {
 }
 
 struct Reply {
-    name: String,
+    key: CacheKey,
     version: Option<CacheKey>,
     change: Change,
 }
@@ -65,27 +73,43 @@ impl Job {
         if !active() {
             return;
         }
-        let (version, change) = if let Some(path) = self.local {
-            let key = cache_key(&path).ok();
-            let change = if self.previous.as_ref() == Some(&key) {
-                Change::Same
-            } else {
-                Change::Loaded(
-                    key.as_ref()
-                        .and_then(|_| decode_file(&path, self.target).ok()),
-                )
-            };
-            (key, change)
-        } else {
-            #[cfg(windows)]
-            let pixels = http::fetch(self.name.trim(), active)
-                .and_then(|bytes| decode_bytes(Path::new(&self.name), &bytes, self.target).ok());
-            #[cfg(not(windows))]
-            let pixels = None;
-            (None, Change::Loaded(pixels))
+        let (version, change) = match self.work {
+            Work::File {
+                path,
+                previous,
+                target,
+            } => {
+                let key = cache_key(&path).ok();
+                let change = if previous.as_ref() == Some(&key) {
+                    Change::Same
+                } else {
+                    Change::Loaded(key.as_ref().and_then(|_| decode_file(&path, target).ok()))
+                };
+                (key, change)
+            }
+            Work::Web(target) => {
+                let CacheKey::Destination(name) = &self.key else {
+                    return;
+                };
+                #[cfg(windows)]
+                let pixels = http::fetch(name.trim(), active)
+                    .and_then(|bytes| decode_bytes(Path::new(name), &bytes, target).ok());
+                #[cfg(not(windows))]
+                let pixels = {
+                    let _ = (name, target);
+                    None
+                };
+                (None, Change::Loaded(pixels))
+            }
+            Work::Diagram(renderer) => {
+                let CacheKey::Diagram(body) = &self.key else {
+                    return;
+                };
+                (None, Change::Loaded(renderer.render(body, &active)))
+            }
         };
         let reply = Reply {
-            name: self.name,
+            key: self.key,
             version,
             change,
         };
@@ -100,6 +124,7 @@ impl Job {
 thread_local! {
     static FILES: mpsc::Sender<Job> = workers("kern-image", 1);
     static WEB: mpsc::Sender<Job> = workers("kern-web-image", 2);
+    static DIAGRAMS: mpsc::Sender<Job> = workers("kern-mermaid", 1);
 }
 
 fn workers(name: &str, count: usize) -> mpsc::Sender<Job> {
@@ -127,7 +152,45 @@ pub(super) fn web(name: &str) -> bool {
             .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
 }
 
+impl Queue {
+    fn submit(&mut self, key: CacheKey, work: Work) -> bool {
+        if self.pending.contains(&key) {
+            return false;
+        }
+        if self.pending.len() >= PENDING {
+            self.deferred = true;
+            return false;
+        }
+        let lane = match work {
+            Work::File { .. } => &FILES,
+            Work::Web(_) => &WEB,
+            Work::Diagram(_) => &DIAGRAMS,
+        };
+        let job = Job {
+            key: key.clone(),
+            work,
+            active: Arc::downgrade(&self.session),
+            send: self.send.clone(),
+            wake: Arc::clone(&self.wake),
+        };
+        lane.with(|sender| sender.send(job).is_ok()) && self.pending.insert(key)
+    }
+}
+
 impl StoreInner {
+    // A retired session can no longer deliver its replies. Keep the local
+    // file version checks for unaffected entries.
+    pub(super) fn invalidate(&mut self, drop_key: impl Fn(&CacheKey) -> bool) {
+        if let Some(queue) = &mut self.background {
+            let mut replacement = Queue::new(Arc::clone(&queue.wake));
+            replacement.checked = std::mem::take(&mut queue.checked);
+            *queue = replacement;
+            self.order.retain(|key| !drop_key(key));
+            self.cache.retain(|key, _| !drop_key(key));
+            self.cache_bytes = self.cache.values().flatten().map(|i| i.byte_len()).sum();
+        }
+    }
+
     pub(super) fn reset_background(&mut self) {
         if let Some(queue) = &mut self.background {
             *queue = Queue::new(Arc::clone(&queue.wake));
@@ -156,23 +219,36 @@ impl ImageStore {
             return;
         }
         inner.remote = enabled;
-        if let Some(queue) = &mut inner.background {
-            let mut replacement = Queue::new(Arc::clone(&queue.wake));
-            replacement.checked = std::mem::take(&mut queue.checked);
-            *queue = replacement;
-            inner
-                .order
-                .retain(|key| !matches!(key, CacheKey::Destination(name) if web(name)));
-            inner
-                .cache
-                .retain(|key, _| !matches!(key, CacheKey::Destination(name) if web(name)));
-            inner.cache_bytes = inner
-                .cache
-                .values()
-                .flatten()
-                .map(|image| image.byte_len())
-                .sum();
+        inner.invalidate(|key| matches!(key, CacheKey::Destination(name) if web(name)));
+    }
+
+    pub(crate) fn official_image(
+        &self,
+        diagram: &kern_core::mermaid::Diagram,
+        paint: bool,
+    ) -> Option<Rc<DecodedImage>> {
+        let mut inner = self.inner.borrow_mut();
+        let renderer = inner.diagrams.renderer.as_ref()?.clone();
+        if diagram.source.is_empty() {
+            return None;
         }
+        let key = CacheKey::Diagram(diagram.source.clone());
+        if let Some(hit) = inner.cache.get(&key).cloned() {
+            if paint {
+                inner.stats.hits += 1;
+                touch(&mut inner, &key);
+            }
+            return hit;
+        }
+        if paint
+            && inner
+                .background
+                .as_mut()?
+                .submit(key, Work::Diagram(renderer))
+        {
+            inner.stats.misses += 1;
+        }
+        None
     }
 
     pub(super) fn lookup_cached(&self, name: &str) -> ImageLookup {
@@ -214,7 +290,7 @@ impl ImageStore {
         let Some(queue) = background else {
             return ready;
         };
-        if queue.pending.contains(name) {
+        if queue.pending.contains(&key) {
             return ready;
         }
         let previous = if let Some((key, at)) = queue.checked.get(name).filter(|_| cached) {
@@ -225,72 +301,87 @@ impl ImageStore {
         } else {
             None
         };
-        if queue.pending.len() >= PENDING {
-            queue.deferred = true;
-            return ready;
-        }
-        let local = if remote {
-            None
+        let target = Target::attachment(dpi.max(192), remote);
+        let work = if remote {
+            Work::Web(target)
         } else if let Ok(path) = resolve_image_path(document_dir.as_deref(), name) {
-            Some(path)
+            Work::File {
+                path,
+                previous,
+                target,
+            }
         } else {
             return ready;
         };
-        let job = Job {
-            target: Target::attachment(dpi.max(192), remote),
-            name: name.to_owned(),
-            local,
-            previous,
-            active: Arc::downgrade(&queue.session),
-            send: queue.send.clone(),
-            wake: Arc::clone(&queue.wake),
-        };
-        let lane = if remote { &WEB } else { &FILES };
-        if lane.with(|sender| sender.send(job).is_ok()) {
-            queue.pending.insert(name.to_owned());
-            if !cached {
-                inner.stats.misses += 1;
-            }
+        if queue.submit(key, work) && !cached {
+            inner.stats.misses += 1;
         }
         ready
     }
 
     /// Drain ready results in one UI turn. Even if the document changed
     /// while loading, reflow finds the current occurrences by destination.
-    pub(crate) fn take_changes(&self) -> (HashSet<String>, bool) {
+    pub(crate) fn take_changes(&self) -> (Changes, bool) {
         let mut inner = self.inner.borrow_mut();
-        let mut changed = HashSet::new();
+        let mut changed = Changes::default();
         let mut retry = false;
         while let Some(queue) = &mut inner.background {
             let Ok(Reply {
-                name,
+                key,
                 version,
                 change,
             }) = queue.receive.try_recv()
             else {
                 break;
             };
-            queue.pending.remove(&name);
+            queue.pending.remove(&key);
             retry |= std::mem::take(&mut queue.deferred);
-            if !web(&name) {
-                queue
-                    .checked
-                    .insert(name.clone(), (version, Instant::now()));
+            if let CacheKey::Destination(name) = &key {
+                if !web(name) {
+                    queue
+                        .checked
+                        .insert(name.clone(), (version, Instant::now()));
+                }
             }
             let Change::Loaded(pixels) = change else {
                 continue;
             };
-            let key = CacheKey::Destination(name.clone());
             if pixels.is_some() {
                 inner.stats.decodes += 1;
             } else {
                 inner.stats.failures += 1;
             }
             if pixels.is_some() || matches!(inner.cache.get(&key), Some(Some(_))) {
-                changed.insert(name);
+                match &key {
+                    CacheKey::Destination(name) => {
+                        changed.images.insert(name.clone());
+                    }
+                    CacheKey::Diagram(body) => {
+                        changed.diagrams.insert(body.clone());
+                    }
+                    CacheKey::File { .. } => {}
+                }
             }
             insert(&mut inner, key, pixels.map(Rc::new));
         }
         (changed, retry)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Changes {
+    images: HashSet<String>,
+    diagrams: HashSet<Arc<str>>,
+}
+
+impl Changes {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.images.is_empty() && self.diagrams.is_empty()
+    }
+    pub(crate) fn affects(&self, widget: &WidgetKind) -> bool {
+        match widget {
+            WidgetKind::Image { destination, .. } => self.images.contains(destination),
+            WidgetKind::Mermaid { diagram } => self.diagrams.contains(&diagram.source),
+        }
     }
 }

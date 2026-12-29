@@ -106,5 +106,12 @@ BEGIN
     AUTOCHECKBOX    "Load images from the &web", 2500, 118, 12, 264, 13
     LTEXT           "Websites can see your IP address when an image loads. Local images always load from disk.", 2501, 130, 29, 244, 28
     LTEXT           "&Mermaid diagrams", 2502, 118, 61, 81, 11
-    COMBOBOX        2503, 204, 58, 181, 80, 0x00210003
+    COMBOBOX        2503, 204, 58, 181, 90, 0x00210003
+    LTEXT           "CLI &command", 2504, 118, 85, 81, 11
+    EDITTEXT        2505, 204, 82, 181, 16, 0x00810080
+    LTEXT           "&Puppeteer JSON", 2506, 118, 108, 81, 11
+    EDITTEXT        2507, 204, 105, 181, 16, 0x00810080
+    AUTOCHECKBOX    "Allow &npx to download Mermaid CLI if no command is set", 2508, 118, 127, 267, 15
+    PUSHBUTTON      "Clear ca&che", 2509, 118, 151, 78, 18
+    LTEXT           "Official External uses the native preview until the CLI returns an image.", 2510, 204, 148, 181, 29
 END

@@ -23,6 +23,7 @@
 //! their own attachments. Web images require a separate, opt-in setting.
 mod background;
 mod diagrams;
+pub(crate) mod official;
 
 pub(crate) fn is_web_widget(widget: &WidgetKind) -> bool {
     matches!(widget, WidgetKind::Image { destination, .. } if background::web(destination))
@@ -255,6 +256,8 @@ enum CacheKey {
     // The async store has one current version per exact destination.
     // A URL cannot use Windows path comparison.
     Destination(String),
+    // The rendering context (including width bucket) owns this namespace.
+    Diagram(std::sync::Arc<str>),
 }
 
 /// One cached lookup: pixels, or a remembered failure.
@@ -377,6 +380,7 @@ impl ImageStore {
         let mut inner = self.inner.borrow_mut();
         if inner.max_width != width {
             inner.layout_snapshot.clear();
+            inner.adjust_diagram_width(width);
             inner.max_width = width;
             inner.generation += 1;
         }
@@ -1153,6 +1157,15 @@ impl<M: TextMetrics + Clone> TextMetrics for ImageMetrics<M> {
 
     fn widget_size(&self, widget: &WidgetKind) -> WidgetSize {
         if let WidgetKind::Mermaid { diagram } = widget {
+            if let Some(image) = self.images.official_image(diagram, false) {
+                let (w, h) = fit(
+                    image.width,
+                    image.height,
+                    self.images.max_width(),
+                    kern_layout::MAX_DIAGRAM_HEIGHT,
+                );
+                return WidgetSize::new(w as f32, h as f32);
+            }
             return self.images.diagram_layout(self, diagram).size();
         }
         let lookup = self.images.lookup(widget);

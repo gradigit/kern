@@ -123,6 +123,25 @@ pub enum MermaidMode {
     Ascii,
     /// Use text for larger or more complex diagrams.
     Auto,
+    /// Prefer the official CLI when explicitly configured.
+    OfficialExternal,
+}
+
+/// Optional external rendering preferences. The renderer receives only
+/// the contents of the diagram in a temporary file.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OfficialMermaid {
+    /// Executable and optional arguments, with quotes around paths with spaces.
+    pub command: String,
+    /// Optional JSON file for the CLI's browser settings.
+    pub puppeteer_config_file: String,
+    /// Allow npx to obtain and launch the CLI when no command is supplied.
+    pub use_npx: bool,
+    /// Empty selects the current user's local Kern cache.
+    pub cache_directory: String,
+    /// Zero selects the default of 30 seconds.
+    pub timeout_seconds: u32,
 }
 
 /// The user settings.
@@ -167,6 +186,8 @@ pub struct Config {
     pub mermaid_mode: MermaidMode,
     /// Minimum complexity at which Auto switches to text (minimum 30).
     pub mermaid_auto_ascii_threshold: usize,
+    /// Command and cache settings for the official Mermaid renderer.
+    pub official_mermaid: Box<OfficialMermaid>,
     /// Show the heading sidebar in documents with headings.
     pub heading_outline: bool,
     /// Use the GFM or Kern presentation of bullet list tasks.
@@ -227,6 +248,7 @@ impl Default for Config {
             remote_images: false,
             mermaid_mode: MermaidMode::Rich,
             mermaid_auto_ascii_threshold: 100,
+            official_mermaid: Box::default(),
             heading_outline: true,
             task_rendering: TaskRendering::default(),
             checkbox_hit_target: CheckboxHitTarget::default(),
@@ -482,6 +504,7 @@ impl Config {
         field!("autosave", config.autosave);
         field!("remote_images", config.remote_images);
         field!("mermaid_mode", config.mermaid_mode);
+        field!("official_mermaid", config.official_mermaid);
         field!(
             "mermaid_auto_ascii_threshold",
             config.mermaid_auto_ascii_threshold

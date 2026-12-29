@@ -22,7 +22,7 @@ The current third-party dependency surface is test and tooling oriented.
 | Snapshot tests | Point-Free SnapshotTesting | Exact direct version pin. Update only with snapshot test validation. | `project.yml` |
 | Strict Markdown oracle | `cmarkgfm` plus transitive Python packages | Exact Python requirement pins for reproducible CommonMark/GFM semantic checks. | `spec-requirements.txt` |
 | Benchmark CLI | Apple frameworks: ScreenCaptureKit, CoreGraphics, CoreMedia, ApplicationServices | System frameworks only; no external Swift packages. | `scripts/kern-bench/Package.swift` |
-| Optional Mermaid renderer | Mermaid CLI (`mmdc`) or opt-in `npx @mermaid-js/mermaid-cli` | Optional user/maintainer external tool. Not bundled, not linked, and not required for the shipped app. Kern can use it only when explicitly configured, and cache hits/failures fall back to native rendering. | `KernApp/Sources/Editor/MarkdownRichAttachments.swift`, `scripts/eval-official-mermaid-renderer.sh` |
+| Optional Mermaid renderer | Mermaid CLI (`mmdc`) or opt-in `npx @mermaid-js/mermaid-cli` | Optional user/maintainer external tool. Not bundled, not linked, and not required for the shipped app. Kern can use it only when explicitly configured, and cache hits/failures fall back to native rendering. | `KernApp/Sources/Editor/MarkdownRichAttachments.swift`, `scripts/eval-official-mermaid-renderer.sh`, `windows/crates/kern-shell/src/image/official.rs` |
 | CI action | `actions/checkout` | Major-version Dependabot updates. | `.github/workflows/ci.yml` |
 | Project generation | XcodeGen | Minimum version enforced by `project.yml`; CI installs from Homebrew when missing. | `project.yml`, `.github/workflows/ci.yml` |
 | Release upload/verification | GitHub CLI | Maintainer-only release tool. Not required for normal contributors. | `docs/release/github-release-checklist.md`, `scripts/verify-github-release-asset.sh` |
@@ -133,6 +133,15 @@ either value cannot silently reuse stale official-rendered PNGs.
 The Settings “Clear official Mermaid cache” action removes only Kern-generated
 cache artifacts (`.work-*` scratch directories and generated hash PNGs). It does
 not delete arbitrary user files placed in the configured cache directory.
+
+On [Windows](../windows/USAGE.md#diagrams), Kern searches the Windows
+PATH for the requested executable or Node command shim in Official
+External mode. `KERN_OFFICIAL_MERMAID_RENDERER_COMMAND` takes priority
+over the saved command. `KERN_OFFICIAL_MERMAID_CLI_VERSION` selects the
+version used with npx (default `11.15.0`). The cache location and timeout
+accept `KERN_OFFICIAL_MERMAID_CACHE_DIR` and
+`KERN_OFFICIAL_MERMAID_RENDER_TIMEOUT_SECONDS`. Windows cleans up each
+render's working directory on return. Clear cache leaves directories alone.
 
 ## Update workflow
 

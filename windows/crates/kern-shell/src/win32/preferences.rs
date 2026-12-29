@@ -12,10 +12,11 @@ use windows_sys::Win32::{
         Input::KeyboardAndMouse::EnableWindow,
         WindowsAndMessaging::{
             CreateDialogParamW, GetDlgItem, GetParent, IsChild, IsDialogMessageW, IsWindow,
-            SendMessageW, SetDlgItemTextW, SetForegroundWindow, BM_GETCHECK, BM_SETCHECK,
-            CBN_SELCHANGE, CB_ADDSTRING, CB_FINDSTRINGEXACT, CB_GETCURSEL, CB_GETLBTEXT,
-            CB_GETLBTEXTLEN, CB_SETCURSEL, LBN_SELCHANGE, LB_ADDSTRING, LB_GETCURSEL, LB_SETCURSEL,
-            SW_HIDE, WM_ACTIVATE, WM_HSCROLL, WM_INITDIALOG, WM_NCDESTROY, WM_SETREDRAW,
+            PostMessageW, SendMessageW, SetDlgItemTextW, SetForegroundWindow, BM_GETCHECK,
+            BM_SETCHECK, CBN_SELCHANGE, CB_ADDSTRING, CB_FINDSTRINGEXACT, CB_GETCURSEL,
+            CB_GETLBTEXT, CB_GETLBTEXTLEN, CB_SETCURSEL, EN_KILLFOCUS, LBN_SELCHANGE, LB_ADDSTRING,
+            LB_GETCURSEL, LB_SETCURSEL, SW_HIDE, WM_ACTIVATE, WM_HSCROLL, WM_INITDIALOG,
+            WM_NCDESTROY, WM_SETREDRAW,
         },
     },
 };
@@ -27,7 +28,7 @@ thread_local! {
 const PAGES: &[(&str, std::ops::RangeInclusive<i32>)] = &[
     ("Appearance", 2300..=2313),
     ("Editing", 2400..=2410),
-    ("Attachments", 2500..=2503),
+    ("Attachments", 2500..=2510),
 ];
 
 // TBM_GETPOS is the WM_USER alias omitted by windows-sys.
@@ -53,6 +54,12 @@ const HEADINGS: i32 = 2409;
 const AUTOSAVE: i32 = 2410;
 const REMOTE: i32 = 2500;
 const MERMAID: i32 = 2503;
+const CLI: i32 = 2505;
+const PUPPETEER: i32 = 2507;
+const NPX: i32 = 2508;
+const CLEAR: i32 = 2509;
+const STATUS: i32 = 2510;
+const CACHE_CLEARED: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 39;
 
 pub(super) unsafe fn translate(message: &MSG) -> bool {
     let dialog = DIALOG.get();
@@ -185,7 +192,16 @@ unsafe fn initialize(dialog: HWND) {
     for n in crate::MIN_FONT_SIZE as usize..=crate::MAX_FONT_SIZE as usize {
         options(dialog, SIZE, &[&format!("{n} px")]);
     }
-    options(dialog, MERMAID, &["Rich (native)", "ASCII (text)", "Auto"]);
+    options(
+        dialog,
+        MERMAID,
+        &[
+            "Rich (native)",
+            "ASCII (text)",
+            "Auto",
+            "Official External (cached)",
+        ],
+    );
     options(dialog, COLUMN, &["Full width", "Centered"]);
     send(dialog, WIDTH, TBM_SETRANGE, 1, 42 << 16);
     options(
@@ -246,6 +262,14 @@ unsafe fn refresh(dialog: HWND) {
     ] {
         send(dialog, id, CB_SETCURSEL, selected, 0);
     }
+    for (id, value) in [
+        (CLI, &c.official_mermaid.command),
+        (PUPPETEER, &c.official_mermaid.puppeteer_config_file),
+    ] {
+        if links::field(dialog, id) != *value {
+            SetDlgItemTextW(dialog, id, wide(value).as_ptr());
+        }
+    }
     select_label(dialog, FACE, &c.font_family);
     select_label(dialog, SIZE, &format!("{} px", c.font_size));
     let width = c.readable_width.unwrap_or(f32::from(c.centered_width));
@@ -259,6 +283,7 @@ unsafe fn refresh(dialog: HWND) {
         (SIDEBAR, c.heading_outline),
         (AUTOSAVE, c.autosave),
         (REMOTE, c.remote_images),
+        (NPX, c.official_mermaid.use_npx),
         (ORDERED, c.ordered_tasks),
         (HEADINGS, c.heading_checkboxes),
     ] {
@@ -356,10 +381,43 @@ unsafe fn changed(dialog: HWND, id: i32) {
         HEADINGS => config.heading_checkboxes = checked(),
         AUTOSAVE => config.autosave = checked(),
         REMOTE => config.remote_images = checked(),
+        CLI | PUPPETEER => {
+            let options = &mut config.official_mermaid;
+            let command = links::field(dialog, CLI).trim().to_owned();
+            let puppeteer = links::field(dialog, PUPPETEER).trim().to_owned();
+            if command == options.command && puppeteer == options.puppeteer_config_file {
+                return;
+            }
+            options.command = command;
+            options.puppeteer_config_file = puppeteer;
+        }
+        NPX => config.official_mermaid.use_npx = checked(),
+        CLEAR => {
+            EnableWindow(GetDlgItem(dialog, CLEAR), 0);
+            SetDlgItemTextW(dialog, STATUS, wide("Clearing cached diagrams...").as_ptr());
+            let handle = dialog as usize;
+            // Only the disk cache is cleared. Existing previews remain visible.
+            let result = std::thread::Builder::new()
+                .name("kern-clear-diagrams".into())
+                .spawn(move || {
+                    let count = crate::image::official::clear(&config.official_mermaid).ok();
+                    PostMessageW(
+                        handle as HWND,
+                        CACHE_CLEARED,
+                        count.unwrap_or(usize::MAX),
+                        0,
+                    );
+                });
+            if result.is_err() {
+                PostMessageW(dialog, CACHE_CLEARED, usize::MAX, 0);
+            }
+            return;
+        }
         MERMAID => {
             config.mermaid_mode = match row() {
                 1 => crate::MermaidMode::Ascii,
                 2 => crate::MermaidMode::Auto,
+                3 => crate::MermaidMode::OfficialExternal,
                 _ => crate::MermaidMode::Rich,
             }
         }
@@ -387,7 +445,18 @@ unsafe extern "system" fn dialog_proc(dialog: HWND, msg: u32, wp: WPARAM, lp: LP
             refresh(dialog);
             0
         }
+        CACHE_CLEARED => {
+            let note = match wp {
+                usize::MAX => "Could not clear the diagram cache.".to_string(),
+                1 => "Removed one cached diagram.".to_string(),
+                n => format!("Removed {n} cached diagrams."),
+            };
+            SetDlgItemTextW(dialog, STATUS, wide(&note).as_ptr());
+            EnableWindow(GetDlgItem(dialog, CLEAR), 1);
+            1
+        }
         WM_CLOSE => {
+            changed(dialog, CLI);
             DestroyWindow(dialog);
             1
         }
@@ -405,6 +474,9 @@ unsafe extern "system" fn dialog_proc(dialog: HWND, msg: u32, wp: WPARAM, lp: LP
             let code = (wp >> 16) as u32;
             match id {
                 1 | 2 => {
+                    if id == 1 {
+                        changed(dialog, CLI);
+                    }
                     DestroyWindow(dialog);
                 }
                 NAV if code == LBN_SELCHANGE => {
@@ -421,7 +493,9 @@ unsafe extern "system" fn dialog_proc(dialog: HWND, msg: u32, wp: WPARAM, lp: LP
                 {
                     changed(dialog, id)
                 }
+                CLI | PUPPETEER if code == EN_KILLFOCUS => changed(dialog, id),
                 CHOOSE | IMPORT | SIDEBAR | ORDERED | HEADINGS | AUTOSAVE | REMOTE | RESET
+                | NPX | CLEAR
                     if code == 0 =>
                 {
                     changed(dialog, id)

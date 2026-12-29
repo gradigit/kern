@@ -49,7 +49,7 @@ performance. Parser and layout measurements describe those layers only.
   shows it in a message box - the release build is a GUI subsystem executable
   with no console to print to.
 - Document rendering includes local and opt-in web images, wrapped table cells, code panels,
-  Unicode math, a Mermaid flowchart subset and task checkboxes.
+  Unicode math, [Mermaid diagrams](USAGE.md#diagrams) and task checkboxes.
 - The portable ZIP and per-user Setup include the icon and version resource,
   `README.windows.md`, `USAGE.md`, `LIMITATIONS.md` and `LICENSE`. Each
   package has its own SHA-256 file.

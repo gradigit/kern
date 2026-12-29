@@ -438,6 +438,12 @@ $info.UseShellExecute = $false
 $info.WorkingDirectory = $artifacts
 $info.Arguments = 'sample.md'
 $info.EnvironmentVariables['APPDATA'] = $artifacts
+# Isolate the CLI tests even if the calling environment has a real renderer.
+foreach ($key in @($info.EnvironmentVariables.Keys)) {
+    if ($key -like 'KERN_OFFICIAL_MERMAID_*') { $info.EnvironmentVariables.Remove($key) }
+}
+$diagramCache = Join-Path $artifacts 'diagram cache'
+$info.EnvironmentVariables['KERN_OFFICIAL_MERMAID_CACHE_DIR'] = $diagramCache
 $info.EnvironmentVariables['KERN_PANIC_LOG'] = Join-Path $artifacts 'panic.log'
 $info.EnvironmentVariables['KERN_LATENCY_LOG'] = Join-Path $artifacts 'sample-latency.csv'
 $app = [Diagnostics.Process]::Start($info)
@@ -1085,9 +1091,90 @@ function Assert-RasterFrame {
     } finally { $bitmap.Dispose() }
 }
 
+function Test-OfficialDiagrams {
+    # A real process exercises the argument boundary and the asynchronous
+    # cache while keeping the test offline and independent of Node or browsers.
+    $cli = Join-Path $artifacts 'Test renderer.exe'
+    $prefsPath = Join-Path $artifacts 'Browser options.json'
+    [IO.File]::WriteAllText($prefsPath,'{}')
+    $picture = Join-Path $artifacts 'test-render.png'
+    $image = [Drawing.Bitmap]::new(118,38)
+    $graphics = [Drawing.Graphics]::FromImage($image)
+    try {
+        $graphics.Clear([Drawing.Color]::FromArgb(244,19,157))
+        $image.Save($picture,[Drawing.Imaging.ImageFormat]::Png)
+    } finally { $graphics.Dispose(); $image.Dispose() }
+    Add-Type -OutputAssembly $cli -OutputType ConsoleApplication -TypeDefinition @'
+using System;
+using System.IO;
+public static class TestRenderer {
+    public static int Main(string[] a) {
+        if(a.Length!=14 || a[0]!="flag with spaces" || a[1]!="-i" || a[3]!="-o" ||
+           a[5]!="-b" || a[6]!="transparent" || a[7]!="-w" || Int32.Parse(a[8])<280 ||
+           a[9]!="-t" || (a[10]!="default" && a[10]!="dark") || a[11]!="-q" ||
+           a[12]!="-p" || !File.Exists(a[13])) return 2;
+        var root=Path.GetDirectoryName(a[13]);
+        var body=File.ReadAllText(a[2]);
+        if(!body.StartsWith("sequenceDiagram") && !body.StartsWith("flowchart LR")) return 3;
+        File.AppendAllText(Path.Combine(root,"invocations.txt"),body.Split('\n')[0]+"\n");
+        File.Copy(Path.Combine(root,"test-render.png"),a[4]);
+        return 0;
+    }
+}
+'@
+    $dialog=Open-Settings
+    [KernUi]::Choose($dialog,2201,2)
+    $command = '"'+$cli+'" "flag with spaces"'
+    [KernUi]::Fill($dialog,2505,$command)
+    [KernUi]::Fill($dialog,2507,$prefsPath)
+    [KernUi]::Send($dialog,0x111,1)
+    $config = (Read-TestPreferences).official_mermaid
+    if ($config.command -ne $command -or $config.puppeteer_config_file -ne $prefsPath -or $config.use_npx) {
+        throw 'Official renderer preferences did not round trip'
+    }
+    $dialog=Open-Settings
+    [KernUi]::Choose($dialog,2201,2)
+    [KernUi]::Choose($dialog,2503,3)
+    for ($i=0; $i -lt 130; ++$i) {
+        if ([IO.Directory]::Exists($diagramCache) -and [IO.Directory]::GetFiles($diagramCache,'*.png').Length -eq 2) {break}
+        Start-Sleep -Milliseconds 100
+    }
+    if ($i -eq 130) { throw 'Official renderer did not populate both previews' }
+    Save-Frame 'diagrams-official'
+    $render = [Drawing.Bitmap]::new((Join-Path $artifacts 'diagrams-official.png'))
+    try {
+        $found=0
+        for ($y=50; $y -lt $render.Height; $y+=6) {
+            for ($x=8; $x -lt $render.Width; $x+=10) {
+                if ($render.GetPixel($x,$y).ToArgb() -eq [Drawing.Color]::FromArgb(244,19,157).ToArgb()) { $found++ }
+            }
+        }
+        if ($found -lt 100) { throw 'Both official previews were not painted' }
+    } finally { $render.Dispose() }
+    [KernUi]::Choose($dialog,2503,0)
+    [KernUi]::Choose($dialog,2503,3)
+    Save-Frame 'diagrams-cached'
+    if ([IO.File]::ReadAllLines((Join-Path $artifacts 'invocations.txt')).Length -ne 2) { throw 'CLI repeated on cache hit' }
+    [KernUi]::Choose($dialog,2503,0)
+    $unrelated = Join-Path $diagramCache 'personal.png'
+    [IO.File]::Copy($picture,$unrelated)
+    [KernUi]::Send($dialog,0x111,2509)
+    for ($i=0; $i -lt 100; ++$i) {
+        if ([KernUi]::Read([KernUi]::GetDlgItem($dialog,2510)) -eq 'Removed 2 cached diagrams.') {break}
+        Start-Sleep -Milliseconds 50
+    }
+    if ($i -eq 100 -or ![IO.File]::Exists($unrelated) -or [IO.Directory]::GetFileSystemEntries($diagramCache).Length -ne 1) {
+        throw 'CLI cache cleanup incorrect'
+    }
+    [KernUi]::Fill($dialog,2505,'')
+    [KernUi]::Fill($dialog,2507,'')
+    [KernUi]::Send($dialog,0x111,1)
+}
+
 function Test-DiagramModes {
     $dialog=Open-Settings
     [KernUi]::Choose($dialog,2201,2)
+    Save-Frame 'settings-attachments' $dialog
     foreach ($mode in 'ascii','auto','rich') {
         $id = [Array]::IndexOf(@('rich','ascii','auto'),$mode)
         [KernUi]::Choose($dialog,2503,$id)
@@ -1171,7 +1258,7 @@ End of sample.
             $window = $app.MainWindowHandle
             Save-Frame "$name-top"
             if ($name -eq 'raster.md') { Assert-RasterFrame }
-            if ($name -eq 'diagrams.md') { Test-DiagramModes }
+            if ($name -eq 'diagrams.md') { Test-DiagramModes; Test-OfficialDiagrams }
             [KernUi]::Send($window,0x115,7)
             Save-Frame "$name-end"
             [KernUi]::Send($window,0x115,6)

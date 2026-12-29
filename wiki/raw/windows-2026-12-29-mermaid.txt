@@ -1,0 +1,12 @@
+Windows external rendering, reviewed 2026-12-29 KST
+Mac integration reference in KernApp/Sources/Editor/MarkdownRichAttachments.swift (MermaidOfficialExternalRenderer). Windows sends the parsed diagram body. Source, renderer command, optional Puppeteer path, width bucket and theme determine the PNG cache identity.
+
+Microsoft, Job Objects
+https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects
+Microsoft, JOBOBJECT_BASIC_LIMIT_INFORMATION
+https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_basic_limit_information
+Use a separate job per render, assign the launched process and close the last job handle on timeout or tab closure. The kill-on-close limit applies to job members.
+Rust, CommandExt
+https://doc.rust-lang.org/std/os/windows/process/trait.CommandExt.html
+Use CREATE_NO_WINDOW for the renderer and hand arguments to Command individually.
+Local checks in windows/scripts/test-ui-windows.ps1 Test-OfficialDiagrams use a stand-in executable. Actual npm downloads and browser execution remain unverified.

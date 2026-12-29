@@ -98,7 +98,7 @@ unsafe fn choose_image(hwnd: HWND, dir: Option<&Path>) -> Result<Option<PathBuf>
     }
 }
 
-unsafe fn field(hwnd: HWND, id: i32) -> String {
+pub(super) unsafe fn field(hwnd: HWND, id: i32) -> String {
     let len = GetWindowTextLengthW(GetDlgItem(hwnd, id)).clamp(0, 32_000);
     let mut buf = vec![0; len as usize + 1];
     let read = GetDlgItemTextW(hwnd, id, buf.as_mut_ptr(), len + 1);
