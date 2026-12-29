@@ -25,7 +25,7 @@ pub(super) unsafe fn build() -> Option<HMENU> {
     for item in crate::menu::MENUS.iter().flat_map(|(_, items)| *items) {
         let group = match item.id {
             201..=202 => 1,
-            203..=206 => 2,
+            203..=206 | 214 => 2,
             207 => 3,
             301..=306 => 4,
             _ => continue,
@@ -92,7 +92,7 @@ pub(super) unsafe fn refresh(hwnd: HWND, menu: HMENU) {
                 MF_ENABLED
             },
     );
-    for id in 201..=207 {
+    for id in (201..=207).chain([214]) {
         // EDIT owns its selection and private undo stack. Let the control
         // handle these commands while a search field has focus.
         let enabled = !modal

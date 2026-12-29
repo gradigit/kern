@@ -146,6 +146,7 @@ Save, Save As and autosave always keep the original Markdown markers.
 | `Ctrl+Y` / `Ctrl+Shift+Z` | Redo |
 | `Ctrl+A` | Select all |
 | `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / cut / paste |
+| `Ctrl+Shift+V` | Paste as plain text |
 | `Ctrl+Left` / `Ctrl+Right` | Move by word |
 | `Ctrl+Backspace` / `Ctrl+Delete` | Delete the previous / next word |
 | `Ctrl+Home` / `Ctrl+End` | Start / end of the document |
@@ -178,9 +179,17 @@ empty item to exit. In a code block it inserts one line break. Use
 `Shift+Enter` for a single line break anywhere. `Tab` and `Shift+Tab` also
 work across selected lines.
 
-Copy and Cut use the displayed text. Use **Copy as Markdown** to include
-selected hidden source. If Windows refuses the clipboard transfer, the
-selection stays in the document. Paste normalizes line endings.
+In the rendered view, copying the entire document exports Markdown using
+your export settings. For smaller selections, Copy and Cut put the visible
+text on the clipboard with formatting for apps that accept HTML. Use
+**Copy as Markdown** for the exact selected source, including hidden
+markers. A failed clipboard transfer leaves the selection in the document.
+
+**Paste** uses Kern Markdown first. It can convert rich text (RTF) or HTML
+from other apps into Markdown for bold, italics, strikethrough, inline code
+and links. It falls back to Unicode text. Choose **Paste as Plain Text**
+(`Ctrl+Shift+V`) to skip conversion. Both commands normalize line endings.
+Find and Replace always use plain text.
 
 Click a rendered task box to toggle it. Kern recognizes standalone tasks
 (`[ ] Pack`), list tasks (`- [x] Book` or `1. [ ] Call`) and heading tasks

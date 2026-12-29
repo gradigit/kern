@@ -345,7 +345,7 @@ pub(super) unsafe fn menu(hwnd: HWND, id: usize) -> bool {
         201 | 202 => (WM_UNDO, 0),
         203 => (WM_CUT, 0),
         204 | 205 => (WM_COPY, 0),
-        206 => (WM_PASTE, 0),
+        206 | 214 => (WM_PASTE, 0),
         207 => (EM_SETSEL, -1),
         _ => return false,
     };
@@ -416,6 +416,10 @@ unsafe extern "system" fn edit_proc(
                 return 0;
             }
             let route = match shell_shortcut(event) {
+                Some(ShellAction::PastePlain) => {
+                    SendMessageW(edit, WM_PASTE, 0, 0);
+                    return 0;
+                }
                 Some(
                     ShellAction::Copy
                     | ShellAction::CopyMarkdown

@@ -1,6 +1,8 @@
 # Event log
 
 ## 2026-12-29
+* **Windows**: Preserve formatted clipboard selections, convert RTF and HTML, and add Paste as Plain Text
+  - [Copy, paste and UI Automation](windows-rewrite.md) · [Native format references and decision](raw/windows-2026-12-29-clipboard.txt) · [Limitations](../windows/LIMITATIONS.md)
 * **Windows**: Stream indexed accessibility ranges and eliminate temporary per-glyph paint lists
   - [Design and measurements](windows-rewrite.md) · [CPU harness](raw/windows-2026-12-29-painting.txt) · [Windows ranges](raw/windows-2026-12-29-ranges-small-runs.csv)
 * **Windows**: Enable UI Automation selection, scrolling and undoable Markdown replacement

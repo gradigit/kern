@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use kern_core::{
     Affinity, BlockIndex, BlockKind, DefinitionMap, DisplayKind, DisplayMap, InlineCache, LinkInfo,
-    LinkTarget, Reveal,
+    LinkTarget, Reveal, StyleSet,
 };
 use kern_layout::{
     text_advance, EditorLayout, LayoutView, LineStops, MockMetrics, Point, Rect, TextMetrics,
@@ -474,23 +474,43 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         if self.index.is_source() {
             return self.selected_source();
         }
+        let mut out = String::new();
+        self.visit_selected_text(|_, _, _, text| out.push_str(text));
+        out
+    }
+
+    /// Visit visible text with its absolute source position, block kind
+    /// and inline attributes. Both clipboard formats use the same spans,
+    /// including blank paragraphs and selections inside a formatted run.
+    pub fn visit_selected_text(&self, mut emit: impl FnMut(usize, BlockKind, StyleSet, &str)) {
         let range = self.selection.range();
         if range.is_empty() {
-            return String::new();
+            return;
         }
-        let mut out = String::new();
+        if self.index.is_source() {
+            emit(
+                range.start,
+                BlockKind::SourceLine,
+                StyleSet::EMPTY,
+                &self.selected_source(),
+            );
+            return;
+        }
         let layout = self.layout();
         let first = layout.block_at_source(range.start).unwrap_or(0);
         let mut cursor = range.start;
-        let preserve_gap = |out: &mut String, cursor: usize, end: usize| {
-            if self.metrics().document_layout() && end > cursor {
-                // The block parser skips paragraph separators. Plain text
-                // pasted into a new document must retain those breaks too.
-                if let Some(gap) = self.index.text_buffer().slice_bytes(cursor..end) {
-                    out.extend(gap.chars().filter(|ch| matches!(ch, '\n' | '\r')));
+        let preserve_gap =
+            |emit: &mut dyn FnMut(usize, BlockKind, StyleSet, &str), cursor: usize, end: usize| {
+                if self.metrics().document_layout() && end > cursor {
+                    // The block scanner skips paragraph separators.
+                    if let Some(mut gap) = self.index.text_buffer().slice_bytes(cursor..end) {
+                        gap.retain(|ch| matches!(ch, '\n' | '\r'));
+                        if !gap.is_empty() {
+                            emit(cursor, BlockKind::Paragraph, StyleSet::EMPTY, &gap);
+                        }
+                    }
                 }
-            }
-        };
+            };
         for block in first..self.index.blocks().len() {
             let Some(source) = layout.block_source_range(block) else {
                 break;
@@ -505,17 +525,38 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             let Some(map) = self.block_map(block, Reveal::NONE) else {
                 continue;
             };
-            preserve_gap(&mut out, cursor, clipped.start);
+            preserve_gap(&mut emit, cursor, clipped.start);
             cursor = clipped.end;
-            let display = map.source_range_to_display(clipped, Affinity::After);
-            out.push_str(&utf16_slice(
-                &map.display_text(),
-                display.start - map.display().start,
-                display.end - map.display().start,
-            ));
+            let leaf = self.index.blocks()[block].semantic_leaf();
+            let base = map.block().start;
+            let entries = map.entries();
+            let first = entries.partition_point(|e| e.source.end <= clipped.start);
+            for entry in &entries[first..] {
+                if entry.source.start >= clipped.end {
+                    break;
+                }
+                if entry.display.is_empty() {
+                    continue;
+                }
+                let start = entry.source.start.max(clipped.start);
+                let end = entry.source.end.min(clipped.end);
+                let source = || &map.source()[start - base..end - base];
+                match &entry.kind {
+                    DisplayKind::Text { styles } => emit(start, leaf, *styles, source()),
+                    DisplayKind::LineBreak => emit(start, leaf, StyleSet::EMPTY, source()),
+                    // Map both endpoints with downstream affinity. A
+                    // selection starting inside an atom skips that atom.
+                    DisplayKind::Widget { .. } if start == entry.source.start => {
+                        emit(start, leaf, StyleSet::EMPTY, "\u{fffc}")
+                    }
+                    DisplayKind::Math { styles, text } if start == entry.source.start => {
+                        emit(start, leaf, *styles, text)
+                    }
+                    _ => {}
+                }
+            }
         }
-        preserve_gap(&mut out, cursor, range.end);
-        out
+        preserve_gap(&mut emit, cursor, range.end);
     }
 
     /// The clipboard payload of the selection in `flavor`.
@@ -3502,24 +3543,4 @@ fn char_class(ch: char) -> u8 {
     } else {
         2
     }
-}
-
-/// The substring of `text` covering UTF-16 units `start..end`.
-///
-/// Offsets are clamped. A boundary inside a surrogate pair snaps outward to
-/// the pair's edges, which the display map never produces.
-fn utf16_slice(text: &str, start: usize, end: usize) -> String {
-    let mut out = String::new();
-    let mut units = 0usize;
-    for ch in text.chars() {
-        let next = units + ch.len_utf16();
-        if next > start && units < end {
-            out.push(ch);
-        }
-        units = next;
-        if units >= end {
-            break;
-        }
-    }
-    out
 }

@@ -133,6 +133,7 @@ use crate::commands::{self, Action, CommandContext};
 use crate::config::{
     recent_key, Config, ConfigWarning, LoadedConfig, CONFIG_VERSION, MAX_RECENT_FILES,
 };
+mod clipboard;
 mod export;
 pub use export::{ExportStyle, MarkdownExport};
 mod files;
@@ -737,6 +738,17 @@ pub enum Effect {
     /// Put `text` on the clipboard as plain Unicode text (the host owns the
     /// OS clipboard).
     SetClipboard(String),
+    /// Publish the Markdown and a Unicode fallback as one operation.
+    SetMarkdownClipboard(String),
+    /// Publish a formatted selection and a Unicode fallback.
+    SetRichClipboard {
+        /// Text for plain editors.
+        text: String,
+        /// UTF-8 HTML Format payload with byte offsets.
+        html: Vec<u8>,
+        /// When cutting, remove this selection only after transfer.
+        cut: Option<CutTarget>,
+    },
     /// Write the selection, returning [`Event::CutCopied`] only on success.
     CutToClipboard {
         /// Plain text for the system clipboard.
@@ -749,6 +761,8 @@ pub enum Effect {
     OpenUrl(String),
     /// Read the clipboard; the host answers with [`Event::Clipboard`].
     RequestClipboard,
+    /// Read only the plain Unicode format, bypassing rich conversion.
+    RequestPlainClipboard,
     /// Update the window's vertical scrollbar.
     SetScrollInfo(ScrollMetrics),
     /// The app palette changed: the host rebuilds whatever it retained from
@@ -1856,8 +1870,12 @@ impl<M: TextMetrics + Clone> App<M> {
     /// Enable commands that need a native multi-document window.
     /// The standalone app keeps its in-place New and Close behavior.
     pub fn with_desktop(mut self) -> Self {
-        self.desktop = true;
+        self.enable_desktop();
         self
+    }
+
+    pub(crate) fn enable_desktop(&mut self) {
+        self.desktop = true;
     }
 
     /// Install a loaded settings document: its config, palette and read-only
@@ -2612,6 +2630,7 @@ impl<M: TextMetrics + Clone> App<M> {
             ShellAction::CopyMarkdown => self.copy(CopyFlavor::Markdown, effects),
             ShellAction::Cut => self.cut(effects),
             ShellAction::Paste => effects.push(Effect::RequestClipboard),
+            ShellAction::PastePlain => effects.push(Effect::RequestPlainClipboard),
             ShellAction::Find => self.open_find(effects),
             ShellAction::Replace => self.toggle_replace(effects),
             ShellAction::Settings => self.open_settings(effects),
@@ -3291,6 +3310,10 @@ impl<M: TextMetrics + Clone> App<M> {
     /// A collapsed selection or an empty payload (a selection of only hidden
     /// source) is a no-op: it must never wipe the clipboard (F-AR-007).
     fn copy(&mut self, flavor: CopyFlavor, effects: &mut Vec<Effect>) {
+        if self.desktop {
+            effects.extend(self.desktop_copy(flavor));
+            return;
+        }
         let payload = self.state.copy_text(flavor);
         if payload.is_empty() {
             return;
@@ -3312,6 +3335,14 @@ impl<M: TextMetrics + Clone> App<M> {
     /// selection is still deleted because Cut was an explicit delete request.
     fn cut(&mut self, effects: &mut Vec<Effect>) {
         if self.state.selection().is_collapsed() {
+            return;
+        }
+        if self.desktop && !self.state.index().is_source() {
+            if let Some(effect) = self.rendered_clipboard(Some(self.cut_target())) {
+                effects.push(effect);
+            } else {
+                self.delete_cut(effects);
+            }
             return;
         }
         let payload = self.state.copy_text(CopyFlavor::Plain);
@@ -4841,7 +4872,8 @@ impl<M: TextMetrics + Clone> App<M> {
                 | ShellAction::Copy
                 | ShellAction::CopyMarkdown
                 | ShellAction::Cut
-                | ShellAction::Paste,
+                | ShellAction::Paste
+                | ShellAction::PastePlain,
             ) => return,
             Some(action) => {
                 self.run_shell_action(action, effects);
@@ -5888,6 +5920,8 @@ pub enum ShellAction {
     Cut,
     /// Paste from the clipboard (Ctrl+V).
     Paste,
+    /// Paste only the clipboard's Unicode text (Ctrl+Shift+V).
+    PastePlain,
     /// Open (or refocus) the find bar (Ctrl+F).
     Find,
     /// Show or hide the find bar's replacement row (Ctrl+H).
@@ -5932,6 +5966,7 @@ pub fn shell_shortcut(key: KeyEvent) -> Option<ShellAction> {
         Key::Char('c' | 'C') if key.modifiers.shift => Some(ShellAction::CopyMarkdown),
         Key::Char('c' | 'C') => Some(ShellAction::Copy),
         Key::Char('x' | 'X') if !key.modifiers.shift => Some(ShellAction::Cut),
+        Key::Char('v' | 'V') if key.modifiers.shift => Some(ShellAction::PastePlain),
         Key::Char('v' | 'V') => Some(ShellAction::Paste),
         Key::Char('k' | 'K') if !key.modifiers.shift => Some(ShellAction::EditLink),
         Key::Char('i' | 'I') if key.modifiers.shift => Some(ShellAction::InsertImage),

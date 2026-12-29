@@ -41,6 +41,28 @@ pub fn export_markdown(buffer: &TextBuffer, options: ExportOptions) -> String {
     // pages, but has only one pair of delimiters.
     let index =
         BlockIndex::from_buffer(buffer.clone(), false, 0, false).with_options(options.document);
+    render(&index, options)
+}
+
+/// Reuse an editor's block index for synchronous full-document copies.
+/// A source view or paged construct needs the logical Markdown scan used
+/// for file export, including a single pair of delimiters per fence.
+pub fn export_index(index: &BlockIndex, options: ExportOptions) -> String {
+    if index.is_source()
+        || index.options() != options.document
+        || index
+            .blocks()
+            .iter()
+            .any(|b| b.leaf.is_page() || !b.starts_block() || !b.ends_block())
+    {
+        export_markdown(index.text_buffer(), options)
+    } else {
+        render(index, options)
+    }
+}
+
+fn render(index: &BlockIndex, options: ExportOptions) -> String {
+    let buffer = index.text_buffer();
     let mut output = String::with_capacity(buffer.len_bytes());
     let mut writer = Writer {
         options,
@@ -56,7 +78,7 @@ pub fn export_markdown(buffer: &TextBuffer, options: ExportOptions) -> String {
                 writer.numbering.next.clear();
                 output.push_str(gap);
             }
-            writer.block(&index, pos, start, raw, &mut output);
+            writer.block(index, pos, start, raw, &mut output);
             true
         })
         .expect("complete export pass");

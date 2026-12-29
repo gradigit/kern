@@ -182,8 +182,22 @@ fn generated_nested_prefixes_keep_every_content_line_and_unicode_scalar() {
             source.push_str(parts[rng.below(parts.len())]);
             source.push_str(&format!("한글{i} Ω💬\n"));
         }
+        let mut live =
+            kern_core::BlockIndex::interactive_snapshot(TextBuffer::from_text(&source), false);
+        live.apply_edit(0..0, "- [ ] appended\n\n");
+        live.apply_edit(0.."- [ ] appended\n\n".chars().count(), "");
         for style in [Kern, Gfm, Portable, Lint] {
             let output = render(&source, style);
+            assert_eq!(
+                output,
+                kern_core::export::export_index(
+                    &live,
+                    ExportOptions {
+                        style,
+                        ..Default::default()
+                    }
+                )
+            );
             assert_eq!(output.lines().count(), source.lines().count());
             for (before, after) in source.lines().zip(output.lines()) {
                 assert_eq!(
@@ -192,6 +206,29 @@ fn generated_nested_prefixes_keep_every_content_line_and_unicode_scalar() {
                     "{before:?} {after:?}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn copying_from_interactive_pages_matches_the_unpaged_export() {
+    let source = format!(
+        "9. head\n7. next\n\n~~~rust\n{}\n~~~\n\n## [x] {}\n",
+        "let i=1;\n".repeat(5000),
+        "한👋".repeat(20000)
+    );
+    for literal in [false, true] {
+        let index =
+            kern_core::BlockIndex::interactive_snapshot(TextBuffer::from_text(&source), literal);
+        for style in [Kern, Portable] {
+            let options = ExportOptions {
+                style,
+                ..Default::default()
+            };
+            assert_eq!(
+                kern_core::export::export_index(&index, options),
+                export_markdown(index.text_buffer(), options)
+            );
         }
     }
 }

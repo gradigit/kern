@@ -17,6 +17,8 @@
 
 pub mod a11y;
 pub mod app;
+#[cfg(any(windows, test))]
+mod clipboard;
 pub mod commands;
 pub mod config;
 pub mod desktop;

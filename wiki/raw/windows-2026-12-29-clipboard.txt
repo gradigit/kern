@@ -1,0 +1,41 @@
+Windows clipboard, 2026-12-29 KST
+Paseo thread Kern editor Windows rewrite stack research, user reply
+"Yes, add Ctrl+Shift+V for plain text"
+
+The original clipboard precedence and normalization tests live in
+KernApp/Sources/Editor/NativeMarkdownTextView.swift
+KernTests/NativeEditorPasteNormalizationTests.swift
+
+Selected Microsoft documentation, opened 2026-12-29
+https://support.microsoft.com/en-us/accessibility/windows/keyboard-shortcuts-in-windows
+https://learn.microsoft.com/en-us/windows/win32/dataxchg/html-clipboard-format
+https://learn.microsoft.com/en-us/windows/win32/dataxchg/clipboard-formats
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registerclipboardformatw
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getclipboarddata
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setclipboarddata
+https://learn.microsoft.com/en-us/windows/win32/controls/em-streamin
+https://learn.microsoft.com/en-us/windows/win32/api/tom/nn-tom-itextrange2
+https://learn.microsoft.com/en-us/windows/win32/api/tom/nf-tom-itextrange-expand
+https://learn.microsoft.com/en-us/windows/win32/api/tom/nf-tom-itextrange2-geturl
+https://learn.microsoft.com/en-us/windows/win32/winstation/window-stations
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-createwindowstationw
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setprocesswindowstation
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-createdesktopw
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setthreaddesktop
+https://learn.microsoft.com/en-us/windows/win32/controls/em-getoleinterface
+https://learn.microsoft.com/en-us/windows/win32/controls/using-the-text-object-model
+https://learn.microsoft.com/en-us/windows/win32/api/tom/nf-tom-itextrange-moveend
+
+HTML Format uses UTF-8 bytes and optional selection boundaries.
+GetClipboardData blocks must be copied before closing. Rich Edit's
+EM_GETOLEINTERFACE adds a reference, and GetURL can expand the supplied
+range. For isolation, attempts to create a private station on the test
+machine returned Win32 error 5 (explicit name) and 183 (system name
+with CREATE_ONLY). Native unit tests substitute just the five clipboard
+ownership functions. No live system clipboard round-trip was attempted.
+
+Tokenizer and its upstream license, opened 2026-12-29
+https://docs.rs/html5gum/latest/html5gum/
+https://github.com/untitaker/html5gum
+https://docs.rs/crate/html5gum/latest/features
+cargo info html5gum@0.9.2 reported MIT, MSRV 1.82 and empty default features.

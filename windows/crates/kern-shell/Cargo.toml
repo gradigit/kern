@@ -26,6 +26,8 @@ kern-layout.workspace = true
 kern-view.workspace = true
 # Image widgets: pure-Rust PNG decode (no C library, same bytes on every host).
 png = "0.17"
+# Clipboard HTML tokenization, without a browser or DOM.
+html5gum = "0.9.2"
 # Config file: the settings schema is derived, the document is JSON (both
 # already in the workspace lock through kern-bench and kern-core).
 serde = { version = "1", features = ["derive"] }
@@ -50,6 +52,8 @@ roxmltree = "0.20"
 # `::windows_core` paths).
 windows = { version = "0.61", features = [
     "UI_ViewManagement",
+    "Win32_UI_Controls_RichEdit",
+    "Win32_System_Ole",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_UI_Shell",

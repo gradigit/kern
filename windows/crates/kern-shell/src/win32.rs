@@ -13,20 +13,13 @@ use std::ptr;
 use kern_view::{keymap, Key, KeyEvent, Modifiers, TextMetrics};
 
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-use windows_sys::Win32::Foundation::{GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
     EndPaint, FillRect, InvalidateRect, ScreenToClient, SelectObject, SetBkColor, SetTextColor,
     UpdateWindow, HBITMAP, HDC, HGDIOBJ, PAINTSTRUCT, SRCCOPY,
 };
-use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
-};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Memory::{
-    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
-};
-use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::UI::Controls::Dialogs::{
     CommDlgExtendedError, GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST,
     OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
@@ -86,14 +79,17 @@ use crate::paint::{PaintPlan, Painter, Redraw};
 use crate::theme::Palette;
 use crate::PlatformMetrics;
 
+use clipboard::set_clipboard;
 mod about;
 mod appearance;
+mod clipboard;
 mod context;
 mod export;
 mod find;
 mod frame;
 mod links;
 mod preferences;
+mod rtf;
 mod typography;
 
 /// Everything the window procedure owns.
@@ -1331,6 +1327,23 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
                     warning_box(hwnd, "Kern couldn't copy this text to the clipboard.");
                 }
             }
+            Effect::SetMarkdownClipboard(text) => {
+                if !clipboard::put(hwnd, &text, clipboard::Content::Markdown) {
+                    warning_box(hwnd, "Kern couldn't copy this Markdown to the clipboard.");
+                }
+            }
+            Effect::SetRichClipboard { text, html, cut } => {
+                if clipboard::put(hwnd, &text, clipboard::Content::Html(&html)) {
+                    if let Some(target) = cut {
+                        dispatch(hwnd, Event::CutCopied(target));
+                    }
+                } else {
+                    warning_box(
+                        hwnd,
+                        "Kern couldn't copy this text to the clipboard. The selection was kept.",
+                    );
+                }
+            }
             Effect::CutToClipboard { text, target } => {
                 if set_clipboard(hwnd, &text) {
                     dispatch(hwnd, Event::CutCopied(target));
@@ -1361,10 +1374,12 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
                     warning_box(hwnd, &format!("Could not open {url}"));
                 }
             }
-            Effect::RequestClipboard => {
+            Effect::RequestClipboard | Effect::RequestPlainClipboard => {
                 // Read before dispatching: the clipboard call may block and
                 // must not run inside a host borrow.
-                let text = clipboard_text(hwnd);
+                let plain = matches!(effect, Effect::RequestPlainClipboard)
+                    || with_host(hwnd, |host| host.app.find_focused()).unwrap_or(true);
+                let text = clipboard::read(hwnd, plain);
                 dispatch(hwnd, Event::Clipboard(text));
             }
             Effect::SetScrollInfo(metrics) => apply_scroll_info(hwnd, metrics),
@@ -1940,120 +1955,6 @@ fn mouse_position(lparam: LPARAM) -> (f32, f32) {
     let x = (lparam & 0xFFFF) as u16 as i16 as f32;
     let y = ((lparam >> 16) & 0xFFFF) as u16 as i16 as f32;
     (x, y)
-}
-
-/// Attempts to take the clipboard before giving up, for contention with
-/// another app.
-const CLIPBOARD_ATTEMPTS: usize = 5;
-
-/// Open the clipboard, retrying briefly while another app holds it.
-///
-/// # Safety
-///
-/// `hwnd` must be a live window or null.
-unsafe fn open_clipboard(hwnd: HWND) -> bool {
-    for _ in 0..CLIPBOARD_ATTEMPTS {
-        // SAFETY: the caller guarantees the handle; every successful open is
-        // closed by the caller.
-        if unsafe { OpenClipboard(hwnd) } != 0 {
-            return true;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    false
-}
-
-/// Put `text` on the clipboard as `CF_UNICODETEXT`.
-///
-/// The global memory is allocated and filled **before** the clipboard is
-/// opened and emptied, so allocation failure or contention leaves the previous
-/// clipboard content intact. The system takes ownership only on success.
-///
-/// # Safety
-///
-/// `hwnd` must be a live window or null.
-unsafe fn set_clipboard(hwnd: HWND, text: &str) -> bool {
-    // CF_UNICODETEXT cannot represent an embedded terminator. In particular,
-    // never acknowledge a Cut if another app would only receive its prefix.
-    if text.contains('\0') {
-        return false;
-    }
-    // SAFETY: the caller guarantees the handle; the global memory is either
-    // handed to the system or freed exactly once.
-    unsafe {
-        let units: Vec<u16> = text
-            .replace('\n', "\r\n")
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let handle = GlobalAlloc(GMEM_MOVEABLE, units.len() * std::mem::size_of::<u16>());
-        if handle.is_null() {
-            return false;
-        }
-        let pointer = GlobalLock(handle) as *mut u16;
-        if pointer.is_null() {
-            GlobalFree(handle);
-            return false;
-        }
-        std::ptr::copy_nonoverlapping(units.as_ptr(), pointer, units.len());
-        GlobalUnlock(handle);
-        if !open_clipboard(hwnd) {
-            // Contention: keep the old clipboard rather than emptying it.
-            GlobalFree(handle);
-            return false;
-        }
-        // On success the system owns the memory; on failure it is ours.
-        let transferred =
-            EmptyClipboard() != 0 && !SetClipboardData(u32::from(CF_UNICODETEXT), handle).is_null();
-        if !transferred {
-            GlobalFree(handle);
-        }
-        CloseClipboard();
-        transferred
-    }
-}
-
-/// Read the clipboard's `CF_UNICODETEXT`, `None` when it holds no text.
-///
-/// The scan is bounded by the global memory block: a foreign clipboard owner
-/// controls the buffer, so the NUL terminator is not trusted to exist
-/// (F-AR-010/F-TR-005).
-///
-/// # Safety
-///
-/// `hwnd` must be a live window or null.
-unsafe fn clipboard_text(hwnd: HWND) -> Option<String> {
-    // SAFETY: the caller guarantees the handle; the clipboard is opened and
-    // closed here and the locked memory is unlocked before closing.
-    unsafe {
-        if !open_clipboard(hwnd) {
-            return None;
-        }
-        let handle = GetClipboardData(u32::from(CF_UNICODETEXT));
-        let text = if handle.is_null() {
-            None
-        } else {
-            let pointer = GlobalLock(handle) as *const u16;
-            // Bytes of the block; without a size there is no safe bound.
-            let capacity = GlobalSize(handle) / std::mem::size_of::<u16>();
-            if pointer.is_null() || capacity == 0 {
-                if !pointer.is_null() {
-                    GlobalUnlock(handle);
-                }
-                None
-            } else {
-                let mut len = 0usize;
-                while len < capacity && *pointer.add(len) != 0 {
-                    len += 1;
-                }
-                let text = String::from_utf16_lossy(std::slice::from_raw_parts(pointer, len));
-                GlobalUnlock(handle);
-                Some(text)
-            }
-        };
-        CloseClipboard();
-        text
-    }
 }
 
 /// Translate a `WM_VSCROLL` into a scrollbar request.

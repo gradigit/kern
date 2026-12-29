@@ -85,6 +85,9 @@ impl ReplayHost {
                 | Effect::ShowWarning(_)
                 | Effect::SetClipboard(_)
                 | Effect::RequestClipboard
+                | Effect::RequestPlainClipboard
+                | Effect::SetMarkdownClipboard(_)
+                | Effect::SetRichClipboard { .. }
                 | Effect::SetScrollInfo(_)
                 | Effect::SetFindStrip(_)
                 | Effect::SetPalette(_)

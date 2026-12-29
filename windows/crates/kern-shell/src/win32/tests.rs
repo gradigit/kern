@@ -1,6 +1,8 @@
 //! Native tests use a private window on the test thread, with no system
-//! keystrokes, display setting changes, clipboard access or user files.
+//! keystrokes, display setting changes, desktop clipboard access or user files.
+mod clipboard_roundtrip;
 use super::*;
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, UnregisterClassW};
 
 unsafe extern "system" fn test_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -319,7 +321,7 @@ fn context_menu_follows_selection_and_the_third_windows_press_selects_the_line()
         };
         context::refresh(hwnd, popup);
         assert!(!enabled(201) && !enabled(203) && !enabled(204));
-        assert!(enabled(206) && enabled(301));
+        assert!(enabled(206) && enabled(214) && enabled(301));
         dispatch(hwnd, Event::Text("alpha beta".into()));
         let xy = with_host(hwnd, |host| {
             let plan = host.app.paint_plan();

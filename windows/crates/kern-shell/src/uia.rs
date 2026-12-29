@@ -1099,6 +1099,32 @@ mod tests {
     }
 
     #[test]
+    fn full_reads_work_inside_the_provider_beyond_64_mib_of_utf16() {
+        // Isolate the provider from UI Automation's cross-process channel.
+        let _com = Com::new();
+        let raw = "한🙂end\n".repeat(5_500_000);
+        let element = provider(&raw, 0, 0);
+        drop(raw);
+        // SAFETY: the COM apartment and all interfaces outlive the calls.
+        unsafe {
+            let text: ITextProvider = element.cast().unwrap();
+            let range = text.DocumentRange().unwrap();
+            let expected = 7 * 5_500_000;
+            let len = range.GetText(-1).unwrap().len();
+            assert_eq!(len, expected);
+            let value: IValueProvider = element.cast().unwrap();
+            assert_eq!(value.Value().unwrap().len(), expected);
+            assert_eq!(
+                range
+                    .MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, -1)
+                    .unwrap(),
+                -1
+            );
+            assert_eq!(range.GetText(-1).unwrap().len(), expected - 1);
+        }
+    }
+
+    #[test]
     fn ranges_read_compare_and_move() {
         let _com = Com::new();
         let shared = Arc::new(Mutex::new(Published {

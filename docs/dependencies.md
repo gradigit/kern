@@ -42,6 +42,7 @@ dependency source of truth; update it with Cargo, not by hand.
 | Cursor and editing | `unicode-segmentation` 1.14 | Extended grapheme boundaries across UTF-8 rope chunks. | `windows/crates/kern-core/Cargo.toml` |
 | Find and replace | `unicode-normalization` 0.1.26, `memchr` 2.8 | Fold accents for matching and skip unmatched ASCII text in rope chunks. | `windows/crates/kern-view/Cargo.toml` |
 | Inline label folding | `unicase` 2.10 | Direct pin for case-insensitive reference-label matching. | `windows/crates/kern-core/Cargo.toml` |
+| Rich clipboard | `html5gum` 0.9.2 (MIT), Windows Rich Edit | HTML5 token and entity decoding, and native RTF formatting runs. No browser engine. | `windows/crates/kern-shell/src/clipboard/html.rs`, `windows/crates/kern-shell/src/win32/rtf.rs` |
 | PNG images | `png` 0.17 | Pure-Rust PNG decoder on all platforms. | `windows/crates/kern-shell/Cargo.toml` |
 | Settings and benchmark JSON | `serde` 1 (derive), `serde_json` 1 | Workspace lock pins; JSON schemas derive from Rust types. | `windows/crates/kern-shell/Cargo.toml`, `windows/crates/kern-bench/Cargo.toml` |
 | Fixture identity | `sha2` 0.10 | Direct pin shared by shell benchmark metadata and `kern-bench`. | `windows/crates/kern-shell/Cargo.toml`, `windows/crates/kern-bench/Cargo.toml` |

@@ -54,6 +54,7 @@ pub(crate) const MENUS: &[(&str, &[Item])] = &[
             ctrl(204, "&Copy", 'c'),
             shifted(205, "Copy as &Markdown", 'c'),
             ctrl(206, "&Paste", 'v'),
+            shifted(214, "Paste as Plain Te&xt", 'v'),
             ctrl(207, "Select &All", 'a'),
             ctrl(208, "&Find...", 'f'),
             ctrl(209, "Rep&lace...", 'h'),

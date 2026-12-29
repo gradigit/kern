@@ -82,9 +82,15 @@ source, including syntax hidden in the rendered view. See the
   views. A client can move the caret, select one range, scroll, query
   visible bounds, hit test or replace the full value in one undo step.
   The app-drawn pickers lack individual accessible controls. Settings
-  uses native Windows controls. Reading or subscribing to the complete
-  Value can materialize the whole document.
-  Narrator and NVDA sessions still need testing.
+  uses native Windows controls. On Windows 11 build 22631, a client
+  reading a 38 MB document in a single `GetText(-1)` call received
+  `0x80040205`. Reading smaller ranges returned the complete document.
+  A client subscribed to Value changes requests full before and after
+  values on each edit. Narrator and NVDA sessions still need testing.
+- **Clipboard.** Rich paste recognizes common inline attributes in RTF
+  and HTML. HTML uses tags and inline styles. External stylesheets,
+  embedded objects and page layout do not transfer. For unusual formatting
+  or literal punctuation, use **Paste as Plain Text**.
 - **Input and DPI.** A Windows test composed and committed Korean text
   using a private input context. The native font and selection tests send
   DPI changes at 100%, 150% and 200%. The two physical displays tested
