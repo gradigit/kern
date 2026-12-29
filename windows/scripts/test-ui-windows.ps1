@@ -977,6 +977,90 @@ print(message)
 '@
     [IO.File]::WriteAllText((Join-Path $artifacts 'raster.md'),$content)
 }
+function Test-WebImages {
+    # Only the private loopback server sees this URL. Do not enable the
+    # setting on a real document or on a fixture containing external links.
+    $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
+    $listener.Start()
+    $webApp=$null
+    try {
+        $name='web-local.md'
+        $dest = "http://127.0.0.1:$($listener.LocalEndpoint.Port)/picture.png"
+        $path = Join-Path $artifacts $name
+        [IO.File]::WriteAllText($path,"# Web images`n`n![Test]($dest)`n")
+        $hash = (Get-FileHash -LiteralPath $path).Hash
+        $info.Arguments = $name
+        $webApp = [Diagnostics.Process]::Start($info)
+        for ($i=0;$i -lt 120;++$i) {
+            $webApp.Refresh()
+            if ($webApp.HasExited) { throw 'Local web test exited early' }
+            if ($webApp.MainWindowTitle -eq "$name - Kern") { break }
+            Start-Sleep -Milliseconds 80
+        }
+        if ($i -eq 120) { throw 'Local web test failed to start' }
+        $window = $webApp.MainWindowHandle
+        function Has-WebPixels([string]$frame) {
+            Save-Frame $frame
+            $bitmap = [Drawing.Bitmap]::new((Join-Path $artifacts "$frame.png"))
+            try {
+                $count=0
+                for ($y=65;$y -lt [Math]::Min(330,$bitmap.Height);$y+=4) {
+                    for ($x=12;$x -lt $bitmap.Width;$x+=4) {
+                        $c=$bitmap.GetPixel($x,$y)
+                        if ($c.R -gt 215 -and $c.G -lt 65 -and $c.B -lt 55) { $count++ }
+                    }
+                }
+                return ($count -gt 75)
+            } finally { $bitmap.Dispose() }
+        }
+        if ((Has-WebPixels 'web-default') -or $listener.Pending()) { throw 'Web images enabled by default' }
+        $dialog=Open-Settings
+        [KernUi]::Choose($dialog,2201,2)
+        $check=[KernUi]::GetDlgItem($dialog,2500)
+        Save-Frame 'settings-attachments' $dialog
+        foreach ($cancel in @($true,$false)) {
+            [KernUi]::Send($check,0xf5,0)
+            if (!(Read-TestPreferences).remote_images) { throw 'Web image opt-in lost' }
+            for ($attempt=0;$attempt -lt 120 -and !$listener.Pending();++$attempt) { Start-Sleep -Milliseconds 50 }
+            if (!$listener.Pending()) { throw 'Visible web image did not request its pixels' }
+            $client=$listener.AcceptTcpClient()
+            try {
+                $client.ReceiveTimeout=3500
+                $stream=$client.GetStream()
+                $buffer=[byte[]]::new(4096)
+                $bytes=$stream.Read($buffer,0,$buffer.Length)
+                $request=[Text.Encoding]::ASCII.GetString($buffer,0,$bytes)
+                if (!$request.StartsWith('GET /picture.png HTTP/') -or $request -match '(?i)(cookie|authorization):') {
+                    throw 'Unexpected request for the test image'
+                }
+                if ($cancel) { [KernUi]::Send($check,0xf5,0) }
+                $png=[IO.File]::ReadAllBytes((Join-Path $artifacts 'test.Png'))
+                $head=[Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Type: image/png`r`nContent-Length: $($png.Length)`r`nConnection: close`r`n`r`n")
+                $stream.Write($head,0,$head.Length)
+                $stream.Write($png,0,$png.Length)
+            } finally { $client.Dispose() }
+            if ($cancel) {
+                if (Has-WebPixels 'web-late') { throw 'Late web image appeared despite opt-out' }
+            } else {
+                for ($i=0;$i -lt 12;++$i) { if (Has-WebPixels 'web-loaded') { break } }
+                if ($i -eq 12 -or $listener.Pending()) { throw 'Web image missing or fetched twice' }
+                [KernUi]::Send($check,0xf5,0)
+                if ((Has-WebPixels 'web-off') -or (Read-TestPreferences).remote_images) { throw 'Cached web image shown after opt-out' }
+            }
+        }
+        [KernUi]::Send($dialog,0x111,1)
+        if (!$webApp.CloseMainWindow() -or !$webApp.WaitForExit(8000) -or $webApp.ExitCode -ne 0 -or
+            (Get-FileHash -LiteralPath $path).Hash -ne $hash) { throw 'Web image test did not close cleanly' }
+        Write-Host 'Web images verified with late and cached replies'
+    } finally {
+        $listener.Stop()
+        if ($webApp) {
+            if (!$webApp.HasExited) { $webApp.Kill(); [void]$webApp.WaitForExit(5000) }
+            $webApp.Dispose()
+        }
+    }
+}
+
 function Assert-RasterFrame {
     $bitmap = [Drawing.Bitmap]::new((Join-Path $artifacts 'raster.md-top.png'))
     try {
@@ -1010,7 +1094,7 @@ if ($IncludeFixtures -or $CheckImages -or $CheckLarge) {
         'mega-stress-test.md', 'native-editor-benchmark.md'
     )
     if (!$IncludeFixtures) { $cases = @() }
-    if ($CheckImages) { New-RasterFixture; $cases = @('raster.md') + $cases }
+    if ($CheckImages) { New-RasterFixture; Test-WebImages; $cases = @('raster.md') + $cases }
     if ($CheckLarge) {
         # The first emoji straddles the normal page size. Keep every
         # generated file in this run's private artifacts directory.

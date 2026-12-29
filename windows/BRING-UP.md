@@ -48,7 +48,7 @@ performance. Parser and layout measurements describe those layers only.
   `%LOCALAPPDATA%\Kern\panic.log` (`KERN_PANIC_LOG` overrides the path) and
   shows it in a message box - the release build is a GUI subsystem executable
   with no console to print to.
-- Document rendering includes local images, wrapped table cells, code panels,
+- Document rendering includes local and opt-in web images, wrapped table cells, code panels,
   Unicode math, a Mermaid flowchart subset and task checkboxes.
 - The portable ZIP and per-user Setup include the icon and version resource,
   `README.windows.md`, `USAGE.md`, `LIMITATIONS.md` and `LICENSE`. Each

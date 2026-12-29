@@ -20,16 +20,19 @@ source, including syntax hidden in the rendered view. See the
   Unicode scalar values, layout works in pages that share Markdown syntax.
   A long physical line may wrap earlier at a page boundary. The saved
   Markdown and hard-line navigation keep their original line boundaries.
-- **Images.** Local PNG, JPEG, GIF, BMP and TIFF files render relative to
-  the saved document or from an absolute local path. GIF and TIFF display
-  the first frame. Windows reads JPEG and TIFF orientation metadata. The image loader rejects URL schemes,
-  UNC and device paths. Other formats, remote references, missing files
-  and oversized inputs use placeholders. Input is capped at 64 MiB.
-  Images scale down to the column and at most 4096 pixels per side. A
-  128 MiB pixel cache also bounds the number of remembered lookups.
-  Converted screen pixels have a separate 32 MiB budget.
-  An image changed outside the editor may require reopening the document
-  if the filesystem reports identical file metadata.
+- **Images.** PNG, JPEG, GIF, BMP and TIFF render from a document's
+  folder, an absolute local path or an HTTP(S) address. Web images are
+  off by default. See [Links and images](USAGE.md#links). GIF and TIFF
+  show the first frame. The editor honors camera orientation in JPEG
+  and TIFF files. UNC and device paths remain unsupported.
+  Local files can be up to 64 MiB and web responses up to 20 MiB.
+  Each source frame can be up to 40 million pixels and 12,000 pixels
+  on either axis. Unsupported images show their alternative text.
+  Images fit the column and a height of 420 logical pixels. The width
+  limit is 760 logical pixels for local images and 560 for web images.
+  Each document caches up to 128 MiB of decoded images. Windows can
+  retain another 32 MiB of display pixels. A replaced file with identical
+  metadata may need to be reopened.
 - **Math.** Kern approximates common LaTeX using Unicode. For example,
   `\frac{a}{b}` displays as `a/b` and `\sqrt{x}` as `√x`. There are no
   stacked fractions or TeX fonts. Wide formulas can overflow. Unknown

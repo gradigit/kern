@@ -285,6 +285,13 @@ Press `Ctrl+Shift+I` to choose a local image and edit its alternative
 text. Kern uses a relative path for images inside the document folder.
 You can use `Ctrl+K` on an image to edit its description or path.
 
+Local images load in the background as they come into view. To also
+display HTTP and HTTPS images, open **Settings → Attachments** and turn
+on **Load images from the web**. This setting applies to every window.
+The image host receives the request when the image comes into view.
+Switch it off to remove downloaded images from the editor and prevent
+further requests. The original links stay in the Markdown.
+
 `Ctrl+click` a table-of-contents link such as `[Plans](#travel-plans)` to jump
 to the **Travel plans** heading. Duplicate headings use suffixes such as
 `-1` and `-2`. A link to `#` jumps to the top. A missing heading leaves the
@@ -318,7 +325,7 @@ box. Include the log file (and what you did) in a bug report.
 ## Known limitations
 
 Kern uses DirectWrite with a GDI fallback
-and supports local PNG, JPEG, BMP, GIF and TIFF images, Unicode math and a Mermaid flowchart subset.
+and supports local and opt-in web images (PNG, JPEG, BMP, GIF and TIFF), Unicode math and a Mermaid flowchart subset.
 Other image formats use placeholders. Unsupported diagrams remain editable
 code. The read-only accessibility provider exposes document text, selection
 and caret. For rendering limits, keyboard layouts and testing scope, see

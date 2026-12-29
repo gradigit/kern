@@ -1,4 +1,4 @@
-//! Local images for image widgets: path policy, raster decode, caching and the
+//! Markdown image widgets: path policy, raster decode, caching and the
 //! metrics wrapper that reserves their size.
 //!
 //! The Markdown inline model already produces
@@ -10,7 +10,7 @@
 //!   written, relative paths resolve against the document's directory and
 //!   `..` is allowed (a Markdown file may reference sibling or parent assets;
 //!   the editor only reads them).
-//! - [`ImageStore::lookup`] stats the file first (regular file, size cap),
+//! - The synchronous [`ImageStore::lookup`] path stats the file first (regular file, size cap),
 //!   reads it through a bounded reader and decodes it once per
 //!   `(path, mtime, len, identity)` key, caching success or failure.
 //! - [`ImageMetrics`] wraps a [`TextMetrics`] and answers
@@ -18,7 +18,17 @@
 //!   scaled to the column, a missing or undecodable one reserves the
 //!   placeholder text's advance and one line.
 //!
-//! Only local files are ever opened: there is no network path in this module.
+//! The Windows editor uses [`ImageStore::background`]. Only paint queues
+//! visible images. Measurement reads memory and completed requests reflow
+//! their own attachments. Web images require a separate, opt-in setting.
+mod background;
+
+pub(crate) fn is_web_widget(widget: &WidgetKind) -> bool {
+    matches!(widget, WidgetKind::Image { destination, .. } if background::web(destination))
+}
+
+#[cfg(windows)]
+mod http;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -38,8 +48,8 @@ pub const DEFAULT_MAX_IMAGE_WIDTH: f32 = 720.0;
 /// scaled down once, before it is cached (never upscaled).
 pub const MAX_IMAGE_DIMENSION: u32 = 4096;
 
-/// The most bytes one decode may hold at once: the PNG decoder's internal
-/// buffers, the input file and the RGBA frame all count against it.
+/// Frame plus input budget of the standalone decoder. Interactive
+/// attachments use the editor's dimension and pixel limits instead.
 pub const MAX_DECODE_BYTES: usize = 128 * 1024 * 1024;
 
 /// The largest image file read from disk, checked from metadata before any
@@ -162,7 +172,7 @@ impl std::fmt::Display for ImageError {
         match self {
             ImageError::EmptyDestination => write!(f, "empty image path"),
             ImageError::RemoteScheme(scheme) => {
-                write!(f, "remote images are not supported ({scheme}:)")
+                write!(f, "image scheme unavailable ({scheme}:)")
             }
             ImageError::NetworkPath => write!(f, "network and device paths are not supported"),
             ImageError::DriveRelative => {
@@ -232,13 +242,18 @@ pub struct ImageStats {
 /// are the capped source image, and the column is applied when they are
 /// measured and painted. A window resize therefore never re-decodes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct CacheKey {
-    path: PathBuf,
-    modified: Option<SystemTime>,
-    len: u64,
-    /// Extra identity beyond mtime+len (a restored file can keep both):
-    /// inode and ctime on Unix, file index and change time on Windows.
-    identity: (u64, u64),
+enum CacheKey {
+    File {
+        path: PathBuf,
+        modified: Option<SystemTime>,
+        len: u64,
+        /// Extra identity beyond mtime+len (a restored file can keep both):
+        /// inode and ctime on Unix, file index and change time on Windows.
+        identity: (u64, u64),
+    },
+    // The async store has one current version per exact destination.
+    // A URL cannot use Windows path comparison.
+    Destination(String),
 }
 
 /// One cached lookup: pixels, or a remembered failure.
@@ -254,6 +269,9 @@ struct LaidOut {
 
 #[derive(Default)]
 struct StoreInner {
+    background: Option<background::Queue>,
+    remote: bool,
+    dpi: u32,
     /// Directory of the open document: relative destinations resolve here.
     document_dir: Option<PathBuf>,
     /// Width cap of the readable column, in pixels.
@@ -304,6 +322,7 @@ impl ImageStore {
             inner: Rc::new(RefCell::new(StoreInner {
                 document_dir: None,
                 max_width: DEFAULT_MAX_IMAGE_WIDTH,
+                dpi: 96,
                 ..StoreInner::default()
             })),
         }
@@ -319,7 +338,23 @@ impl ImageStore {
     pub fn set_document_dir(&self, dir: Option<PathBuf>) {
         let mut inner = self.inner.borrow_mut();
         if inner.document_dir != dir {
+            inner.reset_background();
             inner.document_dir = dir;
+            inner.generation += 1;
+        }
+    }
+
+    /// The host supplies this before it rebuilds the text metrics. Retain
+    /// two device pixels per logical pixel for the common 100–200% moves.
+    #[cfg(windows)]
+    pub(crate) fn set_dpi(&self, dpi: u32) {
+        let mut inner = self.inner.borrow_mut();
+        let dpi = dpi.max(96);
+        if dpi.max(192) != inner.dpi.max(192) {
+            inner.reset_background();
+        }
+        if inner.dpi != dpi {
+            inner.dpi = dpi;
             inner.generation += 1;
         }
     }
@@ -339,6 +374,7 @@ impl ImageStore {
         };
         let mut inner = self.inner.borrow_mut();
         if inner.max_width != width {
+            inner.layout_snapshot.clear();
             inner.max_width = width;
             inner.generation += 1;
         }
@@ -362,6 +398,7 @@ impl ImageStore {
     /// Drop every cached decode (keeps the settings and resets counters).
     pub fn clear(&self) {
         let mut inner = self.inner.borrow_mut();
+        inner.reset_background();
         inner.cache.clear();
         inner.order.clear();
         inner.cache_bytes = 0;
@@ -380,6 +417,9 @@ impl ImageStore {
         let WidgetKind::Image { destination, .. } = widget else {
             return ImageLookup::failed(None, ImageError::NotAnImage);
         };
+        if self.inner.borrow().background.is_some() {
+            return self.lookup_cached(destination);
+        }
         let document_dir = self.document_dir();
         let path = match resolve_image_path(document_dir.as_deref(), destination) {
             Ok(path) => path,
@@ -404,7 +444,7 @@ impl ImageStore {
         }
         // Decode without holding the borrow: decoding can be slow and must
         // never run under a RefCell that another lookup could re-enter.
-        let decoded = decode_file(&path);
+        let decoded = decode_file(&path, Target::Original);
         let mut inner = self.inner.borrow_mut();
         inner.stats.misses += 1;
         match decoded {
@@ -425,7 +465,14 @@ impl ImageStore {
     /// The size `image` reserves in the column: its pixels scaled down to
     /// [`max_width`](Self::max_width), never up, at least 1x1.
     pub fn display_size(&self, image: &DecodedImage) -> WidgetSize {
-        let (width, height) = display_size(image.width, image.height, self.max_width());
+        let inner = self.inner.borrow();
+        let (width, height) = if inner.background.is_some() {
+            let remote = image.path.to_str().is_some_and(background::web);
+            let (w, h) = Target::attachment(inner.dpi, remote).bounds();
+            fit(image.width, image.height, w.min(inner.max_width), h)
+        } else {
+            display_size(image.width, image.height, inner.max_width)
+        };
         WidgetSize::new(width as f32, height as f32)
     }
 
@@ -434,8 +481,11 @@ impl ImageStore {
         let WidgetKind::Image { destination, .. } = widget else {
             return;
         };
-        let column = self.max_width().to_bits();
         let mut inner = self.inner.borrow_mut();
+        if inner.background.is_some() {
+            return;
+        }
+        let column = inner.max_width.to_bits();
         inner.layout_snapshot.insert(
             (destination.clone(), column),
             LaidOut {
@@ -455,6 +505,11 @@ impl ImageStore {
         let WidgetKind::Image { destination, .. } = widget else {
             return None;
         };
+        if self.inner.borrow().background.is_some() {
+            // Replies and the corresponding reflow share one UI turn, so
+            // paint cannot see new pixels with the previous dimensions.
+            return self.request(destination);
+        }
         let column = self.max_width().to_bits();
         let inner = self.inner.borrow();
         let laid_out = inner.layout_snapshot.get(&(destination.clone(), column))?;
@@ -484,6 +539,9 @@ pub fn display_size(width: u32, height: u32, max_width: f32) -> (u32, u32) {
 
 /// Move `key` to the most-recently-used end.
 fn touch(inner: &mut StoreInner, key: &CacheKey) {
+    if inner.order.back() == Some(key) {
+        return;
+    }
     if let Some(position) = inner.order.iter().position(|entry| entry == key) {
         inner.order.remove(position);
     }
@@ -514,6 +572,9 @@ fn insert(inner: &mut StoreInner, key: CacheKey, entry: CacheEntry) {
             inner.cache_bytes = inner
                 .cache_bytes
                 .saturating_sub(evicted.as_ref().map_or(0, |image| image.byte_len()));
+            if let (Some(queue), CacheKey::Destination(name)) = (&mut inner.background, &oldest) {
+                queue.checked.remove(name);
+            }
             inner.stats.evictions += 1;
         }
     }
@@ -527,7 +588,7 @@ fn cache_key(path: &Path) -> Result<CacheKey, ImageError> {
     let metadata = std::fs::metadata(&canonical)
         .map_err(|error| ImageError::Unreadable(format!("{}: {error}", path.display())))?;
     let identity = file_identity(&canonical, &metadata);
-    Ok(CacheKey {
+    Ok(CacheKey::File {
         path: canonical,
         modified: metadata.modified().ok(),
         len: metadata.len(),
@@ -752,7 +813,7 @@ pub fn placeholder_text(widget: &WidgetKind) -> String {
 }
 
 /// Read and decode one PNG file, bounded before and during the read.
-fn decode_file(path: &Path) -> Result<DecodedImage, ImageError> {
+fn decode_file(path: &Path, target: Target) -> Result<DecodedImage, ImageError> {
     let unreadable =
         |error: std::io::Error| ImageError::Unreadable(format!("{}: {error}", path.display()));
     // Stat first: a FIFO/device must never be opened (open blocks on a pipe),
@@ -781,11 +842,15 @@ fn decode_file(path: &Path) -> Result<DecodedImage, ImageError> {
     if bytes.len() as u64 > MAX_IMAGE_FILE_BYTES {
         return Err(ImageError::TooLarge);
     }
+    decode_bytes(path, &bytes, target)
+}
+
+fn decode_bytes(path: &Path, bytes: &[u8], target: Target) -> Result<DecodedImage, ImageError> {
     #[cfg(windows)]
-    if !is_png(&bytes) {
-        return wic::decode(path, &bytes);
+    if !is_png(bytes) {
+        return wic::decode(path, bytes, target);
     }
-    decode_png(path, &bytes)
+    decode_png_to(path, bytes, target)
 }
 
 #[cfg(any(windows, test))]
@@ -807,13 +872,17 @@ pub fn is_png(bytes: &[u8]) -> bool {
 /// [`MAX_DECODE_BYTES`], so a tiny IHDR cannot drive a huge allocation. A
 /// malformed file or one over the budget is an error.
 pub fn decode_png(path: &Path, bytes: &[u8]) -> Result<DecodedImage, ImageError> {
+    decode_png_to(path, bytes, Target::Original)
+}
+
+fn decode_png_to(path: &Path, bytes: &[u8], target: Target) -> Result<DecodedImage, ImageError> {
     if !is_png(bytes) {
         return Err(ImageError::UnsupportedFormat);
     }
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::normalize_to_color8());
     decoder.set_limits(png::Limits {
-        bytes: MAX_DECODE_BYTES,
+        bytes: target.frame_budget(),
     });
     let mut reader = decoder
         .read_info()
@@ -830,10 +899,8 @@ pub fn decode_png(path: &Path, bytes: &[u8]) -> Result<DecodedImage, ImageError>
     }
     let rgba_bytes = u128::from(width) * u128::from(height) * 4;
     let output_bytes = reader.output_buffer_size() as u128;
-    let input_bytes = bytes.len() as u128;
-    if rgba_bytes + input_bytes > MAX_DECODE_BYTES as u128
-        || output_bytes > MAX_DECODE_BYTES as u128
-    {
+    target.validate(width, height, bytes.len())?;
+    if output_bytes > target.frame_budget() as u128 {
         return Err(ImageError::TooLarge);
     }
     // Decode straight into the final allocation. Normalized RGB and
@@ -847,7 +914,7 @@ pub fn decode_png(path: &Path, bytes: &[u8]) -> Result<DecodedImage, ImageError>
     let rgba = to_rgba(buffer, info.color_type, width, height)?;
     // The dimension cap is a one-time downscale of the source pixels; the
     // column is applied later, so one decode serves every width.
-    let (dst_width, dst_height) = capped_size(width, height);
+    let (dst_width, dst_height) = target.size(width, height, false);
     let rgba = if (dst_width, dst_height) == (width, height) {
         rgba
     } else {
@@ -861,11 +928,63 @@ pub fn decode_png(path: &Path, bytes: &[u8]) -> Result<DecodedImage, ImageError>
     })
 }
 
-/// `width` x `height` scaled down to [`MAX_IMAGE_DIMENSION`] on both axes
-/// (never up).
-fn capped_size(width: u32, height: u32) -> (u32, u32) {
-    let cap = MAX_IMAGE_DIMENSION as f32;
-    let scale = (cap / width as f32).min(cap / height as f32).min(1.0);
+/// The editor uses the same logical dimensions and original frame limits
+/// as MarkdownImageAttachment. Decode once at a size that survives resizes.
+/// Keep the public fixed-size decoder for callers without a screen.
+#[derive(Clone, Copy)]
+enum Target {
+    Original,
+    Attachment(f32, f32),
+}
+
+impl Target {
+    fn attachment(dpi: u32, remote: bool) -> Self {
+        let scale = dpi as f32 / 96.;
+        Self::Attachment(if remote { 560. } else { 760. } * scale, 420. * scale)
+    }
+
+    fn bounds(self) -> (f32, f32) {
+        let cap = MAX_IMAGE_DIMENSION as f32;
+        match self {
+            Self::Original => (cap, cap),
+            Self::Attachment(w, h) => (w.min(cap), h.min(cap)),
+        }
+    }
+
+    fn frame_budget(self) -> usize {
+        match self {
+            Self::Original => MAX_DECODE_BYTES,
+            Self::Attachment(..) => 40_000_000 * 4,
+        }
+    }
+
+    fn validate(self, width: u32, height: u32, input: usize) -> Result<(), ImageError> {
+        let bytes = u128::from(width) * u128::from(height) * 4;
+        let exceeds = match self {
+            Self::Original => bytes + input as u128 > MAX_DECODE_BYTES as u128,
+            Self::Attachment(..) => {
+                width.max(height) > 12_000 || bytes > self.frame_budget() as u128
+            }
+        };
+        if exceeds {
+            Err(ImageError::TooLarge)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn size(self, width: u32, height: u32, turn: bool) -> (u32, u32) {
+        let (w, h) = self.bounds();
+        if turn {
+            fit(width, height, h, w)
+        } else {
+            fit(width, height, w, h)
+        }
+    }
+}
+
+fn fit(width: u32, height: u32, w: f32, h: f32) -> (u32, u32) {
+    let scale = (w / width as f32).min(h / height as f32).min(1.0);
     if scale >= 1.0 {
         (width, height)
     } else {
@@ -1566,7 +1685,7 @@ mod tests {
     fn failed_decodes_have_a_bounded_lru_even_when_the_pixel_cost_is_zero() {
         let store = ImageStore::new();
         let mut inner = store.inner.borrow_mut();
-        let key = |idx: usize| CacheKey {
+        let key = |idx: usize| CacheKey::File {
             path: PathBuf::from(format!("{idx}.png")),
             modified: None,
             len: 0,
@@ -1620,6 +1739,27 @@ mod tests {
         let decoded = decode_png(Path::new("wide.png"), &bytes).expect("decode");
         assert_eq!(decoded.width, MAX_IMAGE_DIMENSION);
         assert_eq!(decoded.height, 2);
+    }
+
+    #[test]
+    fn native_attachment_bounds_follow_dpi_location_and_orientation() {
+        let local = Target::attachment(96, false);
+        let web = Target::attachment(96, true);
+        assert_eq!(local.size(3200, 1600, false), (760, 380));
+        assert_eq!(web.size(3200, 1600, false), (560, 280));
+        assert_eq!(web.size(1600, 3200, false), (210, 420));
+        assert_eq!(local.size(3200, 1600, true), (420, 210));
+        assert_eq!(
+            Target::attachment(192, true).size(3200, 1600, false),
+            (1120, 560)
+        );
+        assert_eq!(local.size(64, 32, false), (64, 32));
+        for target in [local, web] {
+            assert!(target.validate(8000, 5000, 123).is_ok());
+            assert_eq!(target.validate(8000, 5001, 123), Err(ImageError::TooLarge));
+            assert_eq!(target.validate(1, 12_001, 100), Err(ImageError::TooLarge));
+            assert!(target.validate(12_000, 1, 100).is_ok());
+        }
     }
 
     #[test]

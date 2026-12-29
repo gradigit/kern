@@ -365,3 +365,128 @@ fn image_in_a_table_scales_to_its_column_and_stays_clickable_after_reflow() {
         assert_eq!(app.text(), text);
     }
 }
+
+type BackgroundApp = App<ImageMetrics<kern_shell::TabbedMetrics<MockMetrics>>>;
+
+fn background_app(
+    dir: &Path,
+    text: &str,
+) -> (BackgroundApp, ImageStore, std::sync::mpsc::Receiver<()>) {
+    let (wake, notices) = std::sync::mpsc::channel();
+    let store = ImageStore::background(move || {
+        let _ = wake.send(());
+    });
+    store.set_document_dir(Some(dir.to_owned()));
+    store.set_max_width(400.);
+    let metrics = ImageMetrics::new(
+        kern_shell::TabbedMetrics::new(MockMetrics::monospace(), 4).with_document_layout(),
+        store.clone(),
+    );
+    let app = App::from_text(metrics, text, 400., 250.).with_image_store(store.clone());
+    (app, store, notices)
+}
+
+fn ready(app: &mut BackgroundApp, notices: &std::sync::mpsc::Receiver<()>) {
+    notices
+        .recv_timeout(std::time::Duration::from_secs(6))
+        .expect("worker wake");
+    app.handle(Event::ImagesReady);
+}
+
+#[test]
+fn visible_images_load_once_and_remeasure_only_their_own_blocks() {
+    for paragraphs in [55, 2_000] {
+        let dir = image_dir("async-visible");
+        write_image(&dir, "local.png", 40, 100, [88; 4]);
+        let text = format!(
+            "intro\n\n![a](local.png) ![b](local.png)\n\nnext\n\n{}![c](offscreen.png)",
+            "more\n\n".repeat(paragraphs)
+        );
+        let (mut app, store, notices) = background_app(&dir, &text);
+        assert_eq!(store.stats().misses, 0, "layout must do no IO");
+        let plan = app.paint_plan();
+        assert!(plan.lines.iter().all(|line| line.images.is_empty()));
+        let _ = app.paint_plan();
+        assert_eq!(store.stats().misses, 1);
+        let unchanged = app.state().layout().block_generation(2);
+        let previous = app.state().layout().block_generation(1);
+        app.handle(Event::Wheel(380.));
+        let scroll_before = app.state().scroll();
+        let height = app.state().layout().block(1).unwrap().height;
+        let caret = app.state().caret();
+        ready(&mut app, &notices);
+        assert_eq!(app.state().caret(), caret);
+        assert_eq!(app.state().layout().block_generation(2), unchanged);
+        assert_ne!(app.state().layout().block_generation(1), previous);
+        let delta = app.state().layout().block(1).unwrap().height - height;
+        assert!(delta > 50.);
+        assert!((app.state().scroll() - (scroll_before + delta)).abs() < 0.001);
+        app.state_mut().scroll_to(0.);
+        let painted = app.paint_plan();
+        let line = line_with_image(&painted);
+        assert_eq!(line.images.len(), 2);
+        assert_eq!(line.images[0].rect.height, 100.);
+        assert!(std::rc::Rc::ptr_eq(
+            &line.images[0].image,
+            &line.images[1].image
+        ));
+        assert_eq!(store.stats().decodes, 1);
+        assert_eq!(app.text(), text);
+    }
+}
+
+#[test]
+fn a_worker_reply_never_seals_typing_or_breaks_a_table() {
+    let dir = image_dir("async-table");
+    write_image(&dir, "local.png", 480, 240, [77; 4]);
+    let text = "intro\n\n| Photo | Title |\n| --- | --- |\n| ![item](local.png) | A photo |\n";
+    let (mut app, store, notices) = background_app(&dir, text);
+    let _ = app.paint_plan();
+    app.handle(Event::Text("x".into()));
+    ready(&mut app, &notices);
+    app.handle(Event::Text("y".into()));
+    assert!(app.text().starts_with("xy"));
+    let plan = app.paint_plan();
+    let rect = line_with_image(&plan).images[0].rect;
+    assert!(
+        rect.right() <= app.state().layout().table_dividers(1).unwrap()[0] + app.state().inset()
+    );
+    assert!(app
+        .link_at_point(rect.x + 1., rect.y + rect.height / 2.)
+        .is_some());
+    app.state_mut().apply(kern_view::Command::Undo);
+    assert_eq!(app.text(), text);
+    assert_eq!(store.stats().decodes, 1);
+}
+
+#[test]
+fn a_folder_change_drops_even_an_already_queued_decode() {
+    let dir = image_dir("async-old");
+    let other = image_dir("async-new");
+    write_image(&dir, "local.png", 32, 32, [11; 4]);
+    write_image(&other, "local.png", 44, 88, [22; 4]);
+    let text = "intro\n\n![x](local.png)";
+    let (mut app, _, notices) = background_app(&dir, text);
+    let _ = app.paint_plan();
+    notices
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    app.open_text(other.join("doc.md"), text);
+    app.handle(Event::ImagesReady);
+    let plan = app.paint_plan();
+    assert!(plan.lines.iter().all(|line| line.images.is_empty()));
+    ready(&mut app, &notices);
+    let painted = app.paint_plan();
+    let image = &line_with_image(&painted).images[0].image;
+    assert_eq!(image.height, 88);
+    assert_eq!(image.rgba[0], 22);
+}
+
+#[test]
+fn web_loading_defaults_off_and_never_turns_a_path_into_a_request() {
+    let text = "hello\n\n![x](https://example.invalid/a) ![f](ftp://example.invalid/a)";
+    let (app, store, _) = background_app(Path::new("."), text);
+    assert!(!app.config().remote_images);
+    let _ = app.paint_plan();
+    assert_eq!(store.stats().misses, 0);
+}

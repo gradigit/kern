@@ -24,8 +24,11 @@ thread_local! {
     static DIALOG: Cell<HWND> = const { Cell::new(ptr::null_mut()) };
 }
 
-const PAGES: &[(&str, std::ops::RangeInclusive<i32>)] =
-    &[("Appearance", 2300..=2313), ("Editing", 2400..=2410)];
+const PAGES: &[(&str, std::ops::RangeInclusive<i32>)] = &[
+    ("Appearance", 2300..=2313),
+    ("Editing", 2400..=2410),
+    ("Attachments", 2500..=2501),
+];
 
 // TBM_GETPOS is the WM_USER alias omitted by windows-sys.
 const TBM_GETPOS: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_USER;
@@ -48,6 +51,7 @@ const HIT: i32 = 2407;
 const ORDERED: i32 = 2408;
 const HEADINGS: i32 = 2409;
 const AUTOSAVE: i32 = 2410;
+const REMOTE: i32 = 2500;
 
 pub(super) unsafe fn translate(message: &MSG) -> bool {
     let dialog = DIALOG.get();
@@ -251,6 +255,7 @@ unsafe fn refresh(dialog: HWND) {
     for (id, checked) in [
         (SIDEBAR, c.heading_outline),
         (AUTOSAVE, c.autosave),
+        (REMOTE, c.remote_images),
         (ORDERED, c.ordered_tasks),
         (HEADINGS, c.heading_checkboxes),
     ] {
@@ -347,6 +352,7 @@ unsafe fn changed(dialog: HWND, id: i32) {
         ORDERED => config.ordered_tasks = checked(),
         HEADINGS => config.heading_checkboxes = checked(),
         AUTOSAVE => config.autosave = checked(),
+        REMOTE => config.remote_images = checked(),
         _ => return,
     }
     dispatch(editor, Event::SettingsChanged(config));
@@ -405,7 +411,9 @@ unsafe extern "system" fn dialog_proc(dialog: HWND, msg: u32, wp: WPARAM, lp: LP
                 {
                     changed(dialog, id)
                 }
-                CHOOSE | IMPORT | SIDEBAR | ORDERED | HEADINGS | AUTOSAVE | RESET if code == 0 => {
+                CHOOSE | IMPORT | SIDEBAR | ORDERED | HEADINGS | AUTOSAVE | REMOTE | RESET
+                    if code == 0 =>
+                {
                     changed(dialog, id)
                 }
                 _ => return 0,

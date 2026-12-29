@@ -1040,6 +1040,23 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         self.reconfigure(Some(metrics), self.readable_width)
     }
 
+    /// Apply new image or diagram dimensions without sealing an undo group,
+    /// revealing syntax, moving the selection or scrolling back to the caret.
+    pub fn refresh_widgets(&mut self, changed: impl Fn(&kern_core::WidgetKind) -> bool) {
+        let pinned = self.scroll > 0.0 && self.scroll >= self.max_scroll();
+        let top = self.project_y(self.scroll).0;
+        self.scroll += self.engine.refresh_widgets(&self.index, top, &changed);
+        if let Some(other) = &mut self.alternate {
+            other.engine.refresh_widgets(&other.index, 0.0, &changed);
+        }
+        if pinned {
+            self.scroll = self.max_scroll();
+        }
+        self.desired_x = None;
+        self.clamp_scroll();
+        self.prepare_viewport();
+    }
+
     /// Apply a metrics change and/or a readable-width change with one layout.
     ///
     /// `metrics` replaces the text metrics when `Some`; `readable` is the

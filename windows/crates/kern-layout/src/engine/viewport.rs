@@ -267,6 +267,55 @@ impl<M: TextMetrics> EditorLayout<M> {
         stats
     }
 
+    /// Re-measure resident blocks containing a changed attachment. Retain
+    /// source mappings, parse caches and the heights of every other block.
+    /// Return the change in height before the block at the top of the view.
+    pub fn refresh_widgets(
+        &mut self,
+        index: &BlockIndex,
+        top: f32,
+        changed: &impl Fn(&kern_core::WidgetKind) -> bool,
+    ) -> f32 {
+        let engine = &mut self.engine;
+        let pivot = engine.heights.prefix_le(top);
+        let origin = engine.heights.prefix(pivot);
+        let width = content_width(engine.width, engine.inset);
+        let mut scratch = WrapScratch::default();
+        let mut measure = |at: usize, slot: &mut BlockSlot| {
+            if !slot.map.entries().iter().any(|entry| {
+                matches!(&entry.kind, kern_core::DisplayKind::Widget { widget, .. } if changed(widget))
+            }) {
+                return;
+            }
+            slot.atoms.clear();
+            slot.lines = slot_lines(
+                &slot.map,
+                slot.map.source(),
+                &engine.metrics,
+                width,
+                index,
+                at,
+                &slot.atoms,
+                &mut scratch,
+            );
+            slot.height = slot_height(&slot.lines);
+            slot.generation = engine.next_generation;
+            engine.next_generation += 1;
+            engine.heights.update(at, slot.height);
+            engine.line_counts.set(at, slot.lines.len());
+        };
+        if let Some(window) = &mut self.window {
+            for (&at, slot) in &mut window.slots {
+                measure(at, slot);
+            }
+        } else {
+            for (at, slot) in engine.slots.iter_mut().enumerate() {
+                measure(at, slot);
+            }
+        }
+        (engine.heights.prefix(pivot) - origin) as f32
+    }
+
     /// Pin both sides of an insertion position. A shared boundary can
     /// belong to either block, depending on the caret's affinity.
     pub fn prepare_position(&mut self, index: &BlockIndex, source: usize) {

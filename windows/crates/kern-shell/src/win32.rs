@@ -235,6 +235,10 @@ unsafe extern "system" fn wndproc(
 ) -> LRESULT {
     const CHECK_FILE_TIMER: usize = 0x4649;
     match message {
+        IMAGES_READY => {
+            dispatch(hwnd, Event::ImagesReady);
+            0
+        }
         WM_TIMER if wparam == typography::ZOOM_TIMER => {
             typography::flush_zoom(hwnd);
             0
@@ -753,6 +757,7 @@ unsafe fn change_dpi(hwnd: HWND, dpi: u32) {
         // the painter draws with): there is no second host font to
         // keep in sync. The image store survives the font swap.
         with_host(hwnd, |host| {
+            host.images.set_dpi(dpi);
             let metrics = crate::image::ImageMetrics::new(inner, host.images.clone());
             host.app.set_metrics(metrics);
         });
@@ -1003,6 +1008,8 @@ unsafe fn create_host(hwnd: HWND) -> bool {
     attach_host(hwnd, loaded)
 }
 
+const IMAGES_READY: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 38;
+
 /// Attach the editor with the supplied settings. The isolated native tests
 /// use defaults and never load the user's profile.
 unsafe fn attach_host(hwnd: HWND, loaded: crate::config::LoadedConfig) -> bool {
@@ -1011,13 +1018,24 @@ unsafe fn attach_host(hwnd: HWND, loaded: crate::config::LoadedConfig) -> bool {
     let Some(font) = GdiFont::new_at(hwnd, config.font_size) else {
         return false;
     };
-    let images = ImageStore::new();
+    let target = hwnd as usize;
+    let images = ImageStore::background(move || {
+        // A pointer-free signal. A destroyed or reused HWND cannot consume
+        // another document's data because only its receiver owns the reply.
+        windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+            target as HWND,
+            IMAGES_READY,
+            0,
+            0,
+        );
+    });
     let mut client = windows_sys::Win32::Foundation::RECT::default();
     GetClientRect(hwnd, &mut client);
     let width = (client.right - client.left) as f32;
     let height = (client.bottom - client.top) as f32;
     // Startup has no readable column yet (the config's is applied by the
     // DpiChanged dispatch below), so images scale to the full client width.
+    images.set_dpi(GetDpiForWindow(hwnd));
     images.set_max_width(width);
     let metrics = crate::image::ImageMetrics::new(
         crate::dwrite_com::platform_metrics_for(&font, config.tab_width, &config.font_family),
@@ -1118,7 +1136,7 @@ unsafe fn dispatch(hwnd: HWND, event: Event) {
 }
 
 unsafe fn dispatch_inner(hwnd: HWND, event: Event, zoom: bool) {
-    let file_tick = matches!(&event, Event::FileTick);
+    let quiet = matches!(&event, Event::FileTick | Event::ImagesReady);
     let activate_find = match &event {
         Event::FindOpen | Event::FindToggleReplace => true,
         Event::Key(key) => {
@@ -1139,7 +1157,7 @@ unsafe fn dispatch_inner(hwnd: HWND, event: Event, zoom: bool) {
     let mut notification = None;
     let mut effects = match with_host(hwnd, |host| {
         let effects = host.app.handle(event);
-        if file_tick && effects.is_empty() {
+        if quiet && effects.is_empty() {
             return effects;
         }
         // Publish the new state (no COM/UIA call) while the app is borrowed.
@@ -1152,7 +1170,7 @@ unsafe fn dispatch_inner(hwnd: HWND, event: Event, zoom: bool) {
         Some(effects) => effects,
         None => return,
     };
-    if file_tick && effects.is_empty() {
+    if quiet && effects.is_empty() {
         return;
     }
     if zoom {

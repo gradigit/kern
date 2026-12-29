@@ -249,6 +249,8 @@ pub enum Event {
     /// Periodic disk check. The worker performs file reads, encoding
     /// and preparation of autosave writes away from the input thread.
     FileTick,
+    /// The image worker has finished one or more visible requests.
+    ImagesReady,
     /// The host wrote the pending save successfully.
     Saved,
     /// The host could not write the pending save.
@@ -350,6 +352,7 @@ impl Event {
             Event::Save => "save",
             Event::LinkEdited(_, _) => "link_edited",
             Event::FileTick => "file_tick",
+            Event::ImagesReady => "images_ready",
             Event::Saved => "saved",
             Event::SaveFailed(_) => "save_failed",
             Event::SaveCancelled => "save_cancelled",
@@ -1111,6 +1114,7 @@ impl<M: TextMetrics + Clone> App<M> {
         // The caller owns the store's column: it must set it before the app is
         // built (or the app updates it on open/resize), so layout and paint
         // always decode at the same width.
+        images.set_remote_loading(self.config.remote_images);
         self.image_store = Some(images);
         self
     }
@@ -1735,6 +1739,12 @@ impl<M: TextMetrics + Clone> App<M> {
         // Custom keeps the host's palette when there is one, and has a defined
         // fallback when there is not - never a silent leftover theme.
         self.palette = Palette::resolve(&config, self.system_palette, self.custom_palette);
+        if let Some(images) = &self.image_store {
+            if self.config.remote_images != config.remote_images {
+                images.set_remote_loading(config.remote_images);
+                self.state.refresh_widgets(crate::image::is_web_widget);
+            }
+        }
         self.state.set_document_options(config.document_options());
         if config.source_mode != self.config.source_mode {
             self.state.set_source_mode(config.source_mode);
@@ -1860,6 +1870,7 @@ impl<M: TextMetrics + Clone> App<M> {
         if !matches!(
             &event,
             Event::FileTick
+                | Event::ImagesReady
                 | Event::Wheel(_)
                 | Event::ScrollBar(_)
                 | Event::Resize { .. }
@@ -2032,6 +2043,20 @@ impl<M: TextMetrics + Clone> App<M> {
             }
             Event::Save => self.save(&mut effects),
             Event::LinkEdited(draft, change) => self.commit_link(*draft, change, &mut effects),
+            Event::ImagesReady => {
+                let Some(images) = &self.image_store else {
+                    return effects;
+                };
+                let (changed, retry) = images.take_changes();
+                if !changed.is_empty() {
+                    self.state.refresh_widgets(|widget| {
+                        matches!(widget, WidgetKind::Image { destination, .. } if changed.contains(destination))
+                    });
+                } else if !retry {
+                    return effects;
+                }
+                effects.push(Effect::Repaint);
+            }
             Event::FileTick => {
                 self.file_tick(&mut effects);
                 if effects.is_empty() {
@@ -2348,6 +2373,12 @@ impl<M: TextMetrics + Clone> App<M> {
             Palette::resolve(&config, self.system_palette, self.custom_palette),
             effects,
         );
+        if let Some(images) = &self.image_store {
+            if self.config.remote_images != config.remote_images {
+                images.set_remote_loading(config.remote_images);
+                self.state.refresh_widgets(crate::image::is_web_widget);
+            }
+        }
         self.state.set_document_options(config.document_options());
         if config.source_mode != self.config.source_mode {
             self.state.set_source_mode(config.source_mode);

@@ -13,6 +13,7 @@
 //!   "readable_width": null,
 //!   "reveal_syntax": false,
 //!   "autosave": false,
+//!   "remote_images": false,
 //!   "heading_outline": true,
 //!   "recent_files": ["C:\\notes\\todo.md"]
 //! }
@@ -147,6 +148,8 @@ pub struct Config {
     pub reveal_syntax: bool,
     /// Save idle edits to an existing file after conflict checks.
     pub autosave: bool,
+    /// Allow the editor to fetch HTTP(S) images in the current view.
+    pub remote_images: bool,
     /// Show the heading sidebar in documents with headings.
     pub heading_outline: bool,
     /// Use the GFM or Kern presentation of bullet list tasks.
@@ -204,6 +207,7 @@ impl Default for Config {
             source_mode: false,
             reveal_syntax: false,
             autosave: false,
+            remote_images: false,
             heading_outline: true,
             task_rendering: TaskRendering::default(),
             checkbox_hit_target: CheckboxHitTarget::default(),
@@ -457,6 +461,7 @@ impl Config {
         field!("source_mode", config.source_mode);
         field!("reveal_syntax", config.reveal_syntax);
         field!("autosave", config.autosave);
+        field!("remote_images", config.remote_images);
         field!("heading_outline", config.heading_outline);
         field!("task_rendering", config.task_rendering);
         field!("checkbox_hit_target", config.checkbox_hit_target);

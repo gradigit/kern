@@ -1,7 +1,7 @@
 //! Windows Imaging Component. Select a Windows codec from the file
 //! signature and give it only the bytes already admitted by the local
 //! image store. No filename, URL or extension is passed to a decoder.
-use super::{capped_size, DecodedImage, ImageError, MAX_DECODE_BYTES};
+use super::{DecodedImage, ImageError, Target};
 use std::path::Path;
 use windows::core::{w, Interface, GUID};
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
@@ -81,7 +81,11 @@ fn orientation(frame: &IWICBitmapFrameDecode, codec: GUID) -> Option<WICBitmapTr
     }
 }
 
-pub(super) fn decode(path: &Path, bytes: &[u8]) -> Result<DecodedImage, ImageError> {
+pub(super) fn decode(
+    path: &Path,
+    bytes: &[u8],
+    target: Target,
+) -> Result<DecodedImage, ImageError> {
     let id = codec(bytes)?;
     if bytes.len() as u64 > super::MAX_IMAGE_FILE_BYTES {
         return Err(ImageError::TooLarge);
@@ -114,13 +118,11 @@ pub(super) fn decode(path: &Path, bytes: &[u8]) -> Result<DecodedImage, ImageErr
         if width == 0 || height == 0 {
             return Err(ImageError::Decode("empty image".into()));
         }
-        if u128::from(width) * u128::from(height) * 4 + bytes.len() as u128
-            > MAX_DECODE_BYTES as u128
-        {
-            return Err(ImageError::TooLarge);
-        }
+        target.validate(width, height, bytes.len())?;
         let mut source: IWICBitmapSource = frame.cast().map_err(invalid)?;
-        let (w, h) = capped_size(width, height);
+        let rotation = orientation(&frame, id);
+        let turn = rotation.is_some_and(|r| r.0 & WICBitmapTransformRotate90.0 != 0);
+        let (w, h) = target.size(width, height, turn);
         if (width, height) != (w, h) {
             let scaled = factory.CreateBitmapScaler().map_err(invalid)?;
             scaled
@@ -128,7 +130,7 @@ pub(super) fn decode(path: &Path, bytes: &[u8]) -> Result<DecodedImage, ImageErr
                 .map_err(invalid)?;
             source = scaled.cast().map_err(invalid)?;
         }
-        if let Some(rotation) = orientation(&frame, id) {
+        if let Some(rotation) = rotation {
             let oriented = factory.CreateBitmapFlipRotator().map_err(invalid)?;
             oriented.Initialize(&source, rotation).map_err(invalid)?;
             source = oriented.cast().map_err(invalid)?;
@@ -183,12 +185,15 @@ mod tests {
     fn windows_codec_reads_bounded_memory_and_preserves_rgb_order() {
         let p = Path::new("no-such-file.other");
         for width in [2, 4097] {
-            let image = decode(p, &solid_bmp(width)).unwrap();
+            let image = decode(p, &solid_bmp(width), Target::Original).unwrap();
             assert_eq!((image.width, image.height), (width.min(4096), 1));
             assert_eq!(image.path, p);
             assert_eq!(&image.rgba[..4], &[239, 25, 7, 255]);
         }
-        assert_eq!(decode(p, b"<svg/>"), Err(ImageError::UnsupportedFormat));
+        assert_eq!(
+            decode(p, b"<svg/>", Target::Original),
+            Err(ImageError::UnsupportedFormat)
+        );
         for bytes in [
             b"GIF89a".as_slice(),
             b"BM",
@@ -196,7 +201,10 @@ mod tests {
             b"MM\0*",
             b"\xff\xd8\xff",
         ] {
-            assert!(matches!(decode(p, bytes), Err(ImageError::Decode(_))));
+            assert!(matches!(
+                decode(p, bytes, Target::Original),
+                Err(ImageError::Decode(_))
+            ));
         }
     }
 }

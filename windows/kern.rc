@@ -102,4 +102,7 @@ BEGIN
     AUTOCHECKBOX    "Show checkboxes in &numbered lists", 2408, 118, 108, 264, 13
     AUTOCHECKBOX    "Show checkboxes in &headings", 2409, 118, 130, 264, 13
     AUTOCHECKBOX    "&Autosave named documents", 2410, 118, 152, 264, 13
+
+    AUTOCHECKBOX    "Load images from the &web", 2500, 118, 12, 264, 13
+    LTEXT           "Websites can see your IP address when an image loads. Local images always load from disk.", 2501, 130, 29, 244, 28
 END

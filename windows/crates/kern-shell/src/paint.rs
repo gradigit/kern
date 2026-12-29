@@ -218,7 +218,7 @@ pub struct SelectionSpan {
 pub struct ImagePaint {
     /// The cell rectangle in window pixels (already scrolled).
     pub rect: Rect,
-    /// The resolved local path the pixels came from.
+    /// The resolved path or web address the pixels came from.
     pub source: String,
     /// The Markdown alt text of the widget.
     pub alt: String,

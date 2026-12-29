@@ -1,6 +1,8 @@
 # Event log
 
 ## 2026-12-29
+* **Windows**: Load visible local and optional web images off the Windows UI thread
+  - [Projection tests](../windows/crates/kern-shell/tests/images.rs) cover duplicate image references, undo coalescing, folder changes and scroll anchoring. [The native gate](../windows/scripts/test-ui-windows.ps1) checks opt-in, cancellation and opt-out with a loopback PNG.
 * **Windows**: Reuse Markdown references across edits in unrelated paragraphs
   - The [block scanner](../windows/crates/kern-core/src/block_index.rs) keeps untouched reference owners across paragraph splits and handles a trailing backslash safely. [Generated edits](../windows/crates/kern-core/tests/definition_edits.rs) compare the cached map with independent resolution. See [Windows measurements](raw/windows-2026-12-29-references-runs.csv) and [conditions](raw/windows-2026-12-29-references-environment.json).
 * **Windows**: Provide modeless native Settings and Mac task rendering preferences.
