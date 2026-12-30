@@ -556,6 +556,10 @@ box. Include the log file (and what you did) in a bug report.
 
 ## Accessibility
 
+The insertion point uses the Windows caret width. It stays steady as you
+type and follows the Windows blink setting when you pause. The command,
+heading and recent-file filters each show their own insertion point.
+
 Windows UI Automation reads the Markdown source, including hidden syntax.
 A screen reader or other client can query the caret and visible text,
 select a range and scroll it into view. Selecting an empty range moves the

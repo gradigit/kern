@@ -4,6 +4,7 @@ mod clipboard_roundtrip;
 mod clipboard_timing;
 mod code_headers;
 mod line_breaks;
+mod native_caret;
 mod presentation;
 mod spelling;
 use super::*;

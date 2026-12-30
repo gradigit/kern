@@ -39,23 +39,30 @@ pub(super) fn recent(uia: &IUIAutomation, root: &IUIAutomationElement) -> Result
         query.SetValue(&BSTR::from("Open recent file"))?;
         phase("CommandFilter");
         let row = w.GetFirstChildElement(&list)?;
+        phase("CommandRow");
         assert_eq!(row.CurrentName()?.to_string(), "Open recent file");
         let run: IUIAutomationInvokePattern = row.GetCurrentPatternAs(UIA_InvokePatternId)?;
+        phase("CommandInvoke");
         run.Invoke()?;
+        phase("CommandPosted");
         wait(|| {
             picker(&w, root)
                 .and_then(|(_, l)| l.CurrentName())
                 .is_ok_and(|n| n == "Recent files")
         });
+        phase("RecentVisible");
         let (edit, list) = picker(&w, root)?;
         let query: IUIAutomationValuePattern = edit.GetCurrentPatternAs(UIA_ValuePatternId)?;
         phase("Recent");
         query.SetValue(&BSTR::from("sample.md"))?;
         phase("RecentFilter");
         let row = w.GetFirstChildElement(&list)?;
+        phase("RecentRow");
         assert!(row.CurrentName()?.to_string().starts_with("sample.md "));
         let run: IUIAutomationInvokePattern = row.GetCurrentPatternAs(UIA_InvokePatternId)?;
+        phase("RecentInvoke");
         run.Invoke()?;
+        phase("RecentPosted");
         wait(|| picker(&w, root).is_err());
         phase("RecentOpened");
         println!("Recent=OK");
@@ -170,6 +177,7 @@ pub(super) fn exercise(uia: &IUIAutomation, root: &IUIAutomationElement) -> Resu
         events.verify();
         phase("Events");
         run.Invoke()?;
+        phase("OutlinePosted");
         wait(|| {
             picker(&w, root)
                 .and_then(|(_, l)| l.CurrentName())
@@ -183,13 +191,16 @@ pub(super) fn exercise(uia: &IUIAutomation, root: &IUIAutomationElement) -> Resu
         query.SetValue(&BSTR::from("relations"))?;
         phase("HeadingFilter");
         let row = w.GetFirstChildElement(&list)?;
+        phase("HeadingRow");
         assert_eq!(row.CurrentName()?.to_string(), "Relationships");
         let pos: IUIAutomationElement4 = row.cast()?;
         assert_eq!(pos.CurrentPositionInSet()?, 1);
         assert_eq!(pos.CurrentSizeOfSet()?, 1);
         assert_eq!(pos.CurrentLevel()?, 2);
         let run: IUIAutomationInvokePattern = row.GetCurrentPatternAs(UIA_InvokePatternId)?;
+        phase("HeadingInvoke");
         run.Invoke()?;
+        phase("HeadingPosted");
         wait(|| picker(&w, root).is_err());
         let head = doc.GetSelection()?.GetElement(0)?;
         let position = super::offset_of(&doc.DocumentRange()?, &head)?;

@@ -1,7 +1,7 @@
 //! Coalesce editor requests without marking the entire client dirty.
 //! Extend any Windows expose region with the changed document band and
 //! lower controls before BeginPaint computes the destination clip.
-use super::{code, Host, PaintPlan, Redraw, HWND, RECT};
+use super::{caret, code, Host, PaintPlan, Redraw, HWND, RECT};
 use std::ptr;
 use windows_sys::Win32::Graphics::Gdi::{
     InvalidateRect, RedrawWindow, RDW_INTERNALPAINT, RDW_NOCHILDREN,
@@ -23,13 +23,19 @@ pub(super) struct Frame {
     pub plan: PaintPlan,
     pub redraw: Redraw,
     pub client: RECT,
+    pub caret: Option<caret::Placement>,
 }
 
 impl Frame {
     pub(super) unsafe fn prepare(hwnd: HWND, host: &mut Host) -> Self {
         code::refresh(hwnd, host);
         host.spelling.refresh(hwnd, &host.app);
-        let plan = host.app.paint_plan_with_spelling(host.spelling.issues());
+        let mut plan = host.app.paint_plan_with_spelling(host.spelling.issues());
+        if let Some(picker) = &mut plan.overlay {
+            let font = host.app.state().metrics().base().base().inner().gdi_font();
+            (picker.query, picker.preedit) = host.app.native_picker_header(&font, &picker.count);
+        }
+        let caret = caret::prepare(hwnd, host, &mut plan);
         let redraw = host
             .buffer
             .frame
@@ -41,6 +47,7 @@ impl Frame {
             plan,
             redraw,
             client,
+            caret,
         }
     }
 

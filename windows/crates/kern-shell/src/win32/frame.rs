@@ -862,6 +862,9 @@ unsafe extern "system" fn frame_proc(
         WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
             let palette = appearance::system(true);
             for page in documents(window) {
+                if message == WM_SETTINGCHANGE {
+                    caret::settings_changed(page);
+                }
                 if let Some(effects) = with_host(page, |h| h.app.set_system_palette(palette)) {
                     apply_effects(page, effects);
                 }

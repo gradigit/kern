@@ -1,0 +1,115 @@
+Kern Windows caret, 2026-12-30 KST
+Local sources
+KernApp/Sources/Editor/NativeMarkdownTextView.swift subclasses NSTextView.
+KernApp/Sources/Editor/NativeEditorViewController.swift assigns the insertion point the link color.
+windows/crates/kern-shell/src/win32/caret.rs
+windows/crates/kern-shell/src/win32/tests/native_caret.rs
+windows/crates/kern-shell/src/gdi.rs
+windows/scripts/test-ui-windows.ps1
+windows/crates/kern-shell/examples/uia_probe/picker.rs
+
+API sources opened 2026-12-30 KST
+https://developer.apple.com/documentation/appkit/nstextview/insertionpointcolor
+https://developer.apple.com/documentation/appkit/nstextview/updateinsertionpointstateandrestarttimer(_:)
+https://learn.microsoft.com/en-us/windows/win32/menurc/using-carets
+https://learn.microsoft.com/en-us/windows/win32/menurc/about-carets
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-createcaret
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setcaretpos
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-showcaret
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-destroycaret
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getguithreadinfo
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-guithreadinfo
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-systemparametersinfow
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-systemparametersinfofordpi
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-beginpaint
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-endpaint
+https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-createbitmap
+
+Implementation and measurements
+One system caret per input queue. ShowCaret hands flashing to Windows. The editor tracks GetFocus and the owner reported by GUIThreadInfo. BeginPaint and EndPaint temporarily hide and restore that mark. Shape changes happen outside those calls. Bitmap lifetime extends through DestroyCaret. No change to system blink or width preferences. Width is SPI_GETCARETWIDTH in pixels.
+Document presets use the link accent. Other palettes retain their insertion color. A private 40 by 24 nonactivating test window got GetPixel COLORREF white, 0x65bf27, white before, during and after showing an RGB 27bf65 XOR bitmap on white. The matching solid caret gave white, black, white. The mask inverts relative to the intended background over other colors.
+The earlier Windows build painted a static insertion point. A direct implementation moving a visible Win32 caret after every keystroke increased typing medians by about 0.36 ms here, or 0.33 ms when repositioned during WM_PAINT. Final choice after tests with hidden shapes and position updates is to keep the system position current, show a steady mark in the text pass through a 120 ms pause, then return drawing to Windows. No ongoing application blink timer. Experimental versions that dropped or froze the system location were faster and discarded.
+Exploratory MSVC release x64, DirectWrite, 37,890,301 bytes. See windows-2026-12-30-caret-environment.json and windows-2026-12-30-caret-runs.csv. From a3eace6 control to this candidate over 13 alternating pairs with 72 keys per run, median of typing p50 values 0.633 to 0.765 ms and p95 0.872 to 1.043 ms. First key 1.224 to 1.600 ms. Each key includes the window message and synchronous paint, excluding composition and scanout. No comparative product claim.
+
+Windows 11 22631, two displays at 96 DPI. Each backend passed 13 MSVC tests, including the installed Korean input method with private contexts, system width, focus handoff, retained frame pixels and simulated DPI changes. The interactive desktop clipboard was untouched. Physical candidate selection and mixed-scale displays remain untested.
+Actual -CheckCaret outputs from DirectWrite (-CheckGeometry -CheckPickers -PickerRounds 10 -CheckProduct -CheckTabs) and GDI (-CheckGeometry -CheckPickers)
+{
+  "directwrite": {
+    "document": {
+      "left": 47,
+      "top": 19,
+      "right": 48,
+      "bottom": 56
+    },
+    "right": {
+      "left": 61,
+      "top": 19,
+      "right": 62,
+      "bottom": 56
+    },
+    "palette": {
+      "left": 56,
+      "top": 182,
+      "right": 57,
+      "bottom": 201
+    },
+    "filtered": {
+      "left": 87,
+      "top": 263,
+      "right": 88,
+      "bottom": 282
+    },
+    "find": {
+      "left": 6,
+      "top": 2,
+      "right": 7,
+      "bottom": 21
+    },
+    "restored": {
+      "left": 47,
+      "top": 19,
+      "right": 48,
+      "bottom": 56
+    }
+  },
+  "gdi": {
+    "document": {
+      "left": 42,
+      "top": 17,
+      "right": 43,
+      "bottom": 50
+    },
+    "right": {
+      "left": 57,
+      "top": 17,
+      "right": 58,
+      "bottom": 50
+    },
+    "palette": {
+      "left": 56,
+      "top": 196,
+      "right": 57,
+      "bottom": 215
+    },
+    "filtered": {
+      "left": 87,
+      "top": 269,
+      "right": 88,
+      "bottom": 288
+    },
+    "find": {
+      "left": 6,
+      "top": 2,
+      "right": 7,
+      "bottom": 21
+    },
+    "restored": {
+      "left": 42,
+      "top": 17,
+      "right": 43,
+      "bottom": 50
+    }
+  }
+}
+
+An early candidate had one 13,218 ms recent picker check, 13,001 ms between CommandFilter and Recent, 1,608,761 us inside a presentation sample, and a subsequent gap before overlay_select. Root cause UNVERIFIED. We added elapsed phases to the client around list reads, Invoke, and posted activation. No probe timeout adjustment. The next 20 rounds and a diagnostic build's 30 rounds all passed. Current directwrite candidate took 121 ms median for the whole recent client, maximum 131 ms across 10 launches. Headings and commands took 159.5 ms median and 185 ms maximum. GDI recent 130 ms and commands with headings 173 ms. Times include starting separate UI Automation clients from the test directory.

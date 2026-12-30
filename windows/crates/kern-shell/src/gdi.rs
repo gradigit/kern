@@ -26,13 +26,13 @@ use windows_sys::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject,
     ExcludeClipRect, ExtTextOutW, FillRect, GetDC, GetStockObject, GetTextExtentExPointW,
-    GetTextExtentPoint32W, GetTextMetricsW, IntersectClipRect, LineTo, MoveToEx, Polygon, Polyline,
-    Rectangle, ReleaseDC, RestoreDC, RoundRect, SaveDC, SelectObject, SetBkMode, SetBrushOrgEx,
-    SetDCBrushColor, SetDCPenColor, SetStretchBltMode, SetTextColor, StretchDIBits, TextOutW,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, DC_BRUSH, DC_PEN, DEFAULT_CHARSET,
-    DIB_RGB_COLORS, ETO_RTLREADING, FF_MODERN, FF_ROMAN, FF_SWISS, FW_BOLD, FW_NORMAL, HALFTONE,
-    HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, PS_DOT, PS_SOLID, SRCCOPY, TEXTMETRICW, TMPF_FIXED_PITCH,
-    TRANSPARENT,
+    GetTextExtentPoint32W, GetTextMetricsW, IntersectClipRect, LineTo, MoveToEx, PatBlt, Polygon,
+    Polyline, Rectangle, ReleaseDC, RestoreDC, RoundRect, SaveDC, SelectObject, SetBkMode,
+    SetBrushOrgEx, SetDCBrushColor, SetDCPenColor, SetStretchBltMode, SetTextColor, StretchDIBits,
+    TextOutW, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, DC_BRUSH, DC_PEN,
+    DEFAULT_CHARSET, DIB_RGB_COLORS, ETO_RTLREADING, FF_MODERN, FF_ROMAN, FF_SWISS, FW_BOLD,
+    FW_NORMAL, HALFTONE, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, PATINVERT, PS_DOT, PS_SOLID, SRCCOPY,
+    TEXTMETRICW, TMPF_FIXED_PITCH, TRANSPARENT,
 };
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 
@@ -690,6 +690,7 @@ pub struct GdiBrushes {
     find_bar: HBRUSH,
     composition: HBRUSH,
     caret: HBRUSH,
+    insertion_mask: HBRUSH,
     marker: HBRUSH,
     diagram_node_fill: HBRUSH,
     surface: HBRUSH,
@@ -748,6 +749,12 @@ impl GdiBrushes {
                 palette.background.mix(palette.text, 56)
             }),
             colorref(palette.background.mix(surfaces.quote[0], 217)),
+            // Same RGB XOR as the bitmap passed to CreateCaret. A zero
+            // mask means the system uses an inverting solid caret.
+            match colorref(palette.insertion_color()) ^ colorref(palette.background) {
+                0 => 0x00ff_ffff,
+                mask => mask,
+            },
         ];
         // (width, style, color) of every pen.
         let pen_specs = [
@@ -758,7 +765,7 @@ impl GdiBrushes {
         ];
         // SAFETY: plain GDI object creation/deletion on owned handles.
         unsafe {
-            let mut brushes: [HBRUSH; 12] = [std::ptr::null_mut(); 12];
+            let mut brushes: [HBRUSH; 13] = [std::ptr::null_mut(); 13];
             for (brush, color) in brushes.iter_mut().zip(brush_colors) {
                 *brush = CreateSolidBrush(color);
                 if brush.is_null() {
@@ -800,6 +807,7 @@ impl GdiBrushes {
                 surface: brushes[9],
                 border: brushes[10],
                 quote: brushes[11],
+                insertion_mask: brushes[12],
                 images: Default::default(),
                 diagram_node_border: pens[0],
                 diagram_edge: pens[1],
@@ -825,6 +833,7 @@ impl Drop for GdiBrushes {
                 self.find_bar,
                 self.composition,
                 self.caret,
+                self.insertion_mask,
                 self.marker,
                 self.diagram_node_fill,
                 self.surface,
@@ -1454,7 +1463,22 @@ impl Painter for GdiPainter<'_> {
                         right: (caret.x + caret.width.max(1.0)).round() as i32,
                         bottom: (caret.y + caret.height).round() as i32,
                     };
-                    FillRect(self.dc, &rect, brushes.caret);
+                    let previous = SelectObject(self.dc, brushes.insertion_mask);
+                    let ok = !previous.is_null()
+                        && PatBlt(
+                            self.dc,
+                            rect.left,
+                            rect.top,
+                            rect.right - rect.left,
+                            rect.bottom - rect.top,
+                            PATINVERT,
+                        ) != 0;
+                    if !previous.is_null() {
+                        SelectObject(self.dc, previous);
+                    }
+                    if !ok {
+                        FillRect(self.dc, &rect, brushes.caret);
+                    }
                 }
                 if clip != 0 {
                     RestoreDC(self.dc, clip);

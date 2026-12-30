@@ -1,7 +1,7 @@
 # GUI regression gate. Targets only the window this script creates.
 # No foreground keystrokes, user settings, or system clipboard are needed.
 [CmdletBinding()]
-param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct, [switch]$CheckSpelling, [switch]$CheckPickers, [ValidateRange(1,100)][int]$PickerRounds=1, [switch]$CheckRich, [switch]$CheckDiagrams, [switch]$CheckMath, [switch]$CheckImages, [switch]$CheckFiles, [switch]$CheckExport, [switch]$CheckLarge, [switch]$CheckPreferences, [switch]$CheckLinks, [switch]$CheckTabs, [switch]$CheckSidebar, [switch]$CheckStartup)
+param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckCaret, [switch]$CheckProduct, [switch]$CheckSpelling, [switch]$CheckPickers, [ValidateRange(1,100)][int]$PickerRounds=1, [switch]$CheckRich, [switch]$CheckDiagrams, [switch]$CheckMath, [switch]$CheckImages, [switch]$CheckFiles, [switch]$CheckExport, [switch]$CheckLarge, [switch]$CheckPreferences, [switch]$CheckLinks, [switch]$CheckTabs, [switch]$CheckSidebar, [switch]$CheckStartup)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (!$Executable) { $Executable = Join-Path $root 'target\release\kern-shell.exe' }
@@ -21,6 +21,27 @@ public static class KernUi {
     [DllImport("user32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
     public static extern IntPtr FindWindowExW(IntPtr parent,IntPtr after,string name,string title);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint processId);
+    [StructLayout(LayoutKind.Sequential)] struct UiThread {
+        public int size,flags;
+        public IntPtr active,focus,capture,menu,move,owner;
+        public Rect caret;
+    }
+    [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint id,ref UiThread info);
+    [DllImport("user32.dll")] static extern bool RedrawWindow(IntPtr h,IntPtr rect,IntPtr region,uint flags);
+    public static bool ReadCaret(IntPtr frame,IntPtr owner,int expectedProcess,out Rect caret) {
+        caret=new Rect();
+        uint process;
+        var thread=GetWindowThreadProcessId(frame,out process);
+        if(thread==0 || process!=expectedProcess || owner==IntPtr.Zero)
+            throw new Exception("Invalid test window for caret probe");
+        if(!RedrawWindow(frame,IntPtr.Zero,IntPtr.Zero,0x180)) // UPDATENOW | ALLCHILDREN
+            throw new Exception("Cannot flush the editor");
+        Send(frame,0,0);
+        var info=new UiThread{size=Marshal.SizeOf(typeof(UiThread))};
+        if(!GetGUIThreadInfo(thread,ref info) || info.focus!=owner || info.owner!=owner) return false;
+        caret=info.caret;
+        return caret.right>caret.left && caret.bottom>caret.top;
+    }
     [DllImport("user32.dll", CharSet=CharSet.Unicode, ExactSpelling=true)]
     public static extern uint RegisterWindowMessageW(string name);
     public static IntPtr Tray(int processId) {
@@ -606,6 +627,39 @@ function Test-Theme {
 function Enter-Text([string]$value) {
     foreach ($c in $value.ToCharArray()) { [KernUi]::Send($window,0x102,[int]$c) }
 }
+function Read-TestCaret([IntPtr]$owner, [string]$stage) {
+    $rect = New-Object KernUi+Rect
+    for ($attempt=0; $attempt -lt 100; ++$attempt) {
+        if ([KernUi]::ReadCaret($window,$owner,$app.Id,[ref]$rect)) { return $rect }
+        Start-Sleep -Milliseconds 20
+    }
+    throw "No Windows caret at $stage"
+}
+function Test-EditorCaret {
+    $editor = [KernUi]::ActiveEditor($window)
+    $first = Read-TestCaret $editor 'document'
+    [KernUi]::Send($window,0x100,0x27)
+    $second = Read-TestCaret $editor 'right arrow'
+    if ($second.left -le $first.left) { throw 'Unmoved text caret' }
+    [KernUi]::Send($window,0x100,0x25)
+    Invoke-MenuItem 403
+    $prompt = Read-TestCaret $editor 'palette'
+    Enter-Text 'open'
+    $filtered = Read-TestCaret $editor 'filter'
+    if ($filtered.left -le $prompt.left) { throw 'Unmoved palette caret' }
+    [KernUi]::Send($window,0x100,0x1b)
+    Invoke-MenuItem 208
+    $query = [KernUi]::GetDlgItem($editor,1001)
+    $field = Read-TestCaret $query 'Find'
+    [KernUi]::Send($query,0x100,0x1b)
+    $restored = Read-TestCaret $editor 'Find closed'
+    if ($restored.left -ne $first.left -or $restored.top -ne $first.top) {
+        throw 'Document caret did not return to the initial position'
+    }
+    [ordered]@{ document=$first; right=$second; palette=$prompt; filtered=$filtered; find=$field; restored=$restored } |
+        ConvertTo-Json | Set-Content -Encoding utf8 -LiteralPath (Join-Path $artifacts 'caret.json')
+    Write-Host 'Native caret tracked document, palette and Find focus'
+}
 function Test-EditorPopup([string]$name, [string]$language = '') {
     $editor = [KernUi]::ActiveEditor($window)
     if ($editor -eq [IntPtr]::Zero) { throw "Missing editor for $name" }
@@ -860,6 +914,7 @@ try {
     # The pixel tests look for the blue of the original Windows light theme.
     Invoke-MenuItem 830
     Save-Frame 'document'
+    if ($CheckCaret) { Test-EditorCaret }
     if ($CheckPreferences) {
         $prefsPath = Join-Path $artifacts 'Kern\config.json'
         # Partial wheel deltas add up to one step, plus the View command.

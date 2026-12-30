@@ -91,21 +91,26 @@ For a build without UI Automation, omit both `-UiaProbe` and `-CheckPickers`.
 
 ```powershell
 $probe = '.\target\release\examples\uia_probe.exe'
-.\scripts\test-ui-windows.ps1 -UiaProbe $probe -IncludeFixtures -CheckGeometry -CheckProduct -CheckPickers -CheckRich -CheckImages -CheckFiles -CheckLarge -CheckPreferences -CheckLinks -CheckTabs -CheckSidebar -CheckExport -CheckStartup
+.\scripts\test-ui-windows.ps1 -UiaProbe $probe -IncludeFixtures -CheckGeometry -CheckCaret -CheckProduct -CheckPickers -CheckRich -CheckImages -CheckFiles -CheckLarge -CheckPreferences -CheckLinks -CheckTabs -CheckSidebar -CheckExport -CheckStartup
 $previous = $env:KERN_TEXT_BACKEND
 try {
     $env:KERN_TEXT_BACKEND = 'gdi'
-    .\scripts\test-ui-windows.ps1 -UiaProbe $probe
+    .\scripts\test-ui-windows.ps1 -UiaProbe $probe -CheckCaret
 } finally {
     $env:KERN_TEXT_BACKEND = $previous
 }
 ```
 
+Use `-CheckCaret` to verify the Windows caret in the document, the command
+filter and the native Find field. It records the client rectangles from
+GetGUIThreadInfo in `caret.json`. The private window tests also check
+system width, clipping, IME placement and the exact pixels during typing.
+
 To repeat the picker tests, combine `-CheckPickers` with `-PickerRounds 20`.
 Each pass uses fresh UI Automation clients for the command and heading
 sequence and the recent file sequence. The output includes both elapsed
 times. Each client writes cumulative `ElapsedMs` measurements for setup,
-picker commands, document verification and COM shutdown. The script adds
+reading and invoking a result, list changes, document verification and COM shutdown. The script adds
 `HostMs` timings for argument setup, process creation and completion. On
 a timeout, check the last completed operation in the partial probe output
 and the latency log in the reported UI artifact directory.
@@ -470,7 +475,7 @@ column line, a nesting note, then rows for the instrumented phases (`event`,
 `open`, `edit`, `layout`, `find`, `decoration`, `raster`, `present`, `save`).
 `decoration` measures the paint plan. For a native paint, `raster` covers
 drawing or reusing the retained bitmap. `present` covers the final copy
-through the return of EndPaint. Desktop composition and display scanout
+through EndPaint and restoration of the blinking caret. Desktop composition and display scanout
 are outside this measurement. `monotonic_us` marks the end of a section
 in microseconds (start = value - `dur_us`) on a monotonic clock and
 continues from the last timestamp in the file across sequential launches.

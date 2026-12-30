@@ -82,6 +82,7 @@ use crate::PlatformMetrics;
 use clipboard::set_clipboard;
 mod about;
 mod appearance;
+mod caret;
 mod clipboard;
 mod code;
 mod context;
@@ -106,6 +107,7 @@ struct Host {
     app: App<PlatformMetrics>,
     spelling: spelling::Session,
     code: code::Hover,
+    caret: caret::State,
     tips: Option<code::tips::Window>,
     pending_menu: Option<context::Pending>,
     headings: crate::outline::sidebar::HeadingIndex,
@@ -342,6 +344,10 @@ unsafe extern "system" fn wndproc(
         }
         WM_TIMER if matches!(wparam, code::LEAVE | code::FEEDBACK) => {
             code::tick(hwnd, wparam);
+            0
+        }
+        WM_TIMER if wparam == caret::TIMER => {
+            caret::timer(hwnd);
             0
         }
         WM_TIMER if wparam == spelling::TIMER => {
@@ -795,10 +801,12 @@ unsafe extern "system" fn wndproc(
             DefWindowProcW(hwnd, message, wparam, lparam)
         }
         WM_SETFOCUS => {
+            caret::settings_changed(hwnd);
             dispatch(hwnd, Event::Focus(true));
             0
         }
         WM_KILLFOCUS => {
+            caret::release(hwnd);
             if GetCapture() == hwnd {
                 ReleaseCapture();
             }
@@ -859,6 +867,13 @@ unsafe extern "system" fn wndproc(
             // BeginPaint can re-enter the host. Release the borrow
             // before Windows computes the update region and asks for erase.
             let frame = with_host(hwnd, |host| present::Frame::prepare(hwnd, host));
+            let mark = frame.as_ref().and_then(|f| f.caret);
+            // Hide the native mark before painting a steady one. When
+            // resuming blinking, erase the painted mark first.
+            let blinking = mark.is_some_and(|at| !at.steady);
+            if !blinking {
+                caret::sync(hwnd, mark);
+            }
             if let Some(frame) = &frame {
                 frame.invalidate(hwnd);
             }
@@ -869,6 +884,9 @@ unsafe extern "system" fn wndproc(
                     with_host(hwnd, |host| render_frame(dc, host, frame)).flatten()
                 });
                 EndPaint(hwnd, &paint);
+                if blinking {
+                    caret::sync(hwnd, mark);
+                }
                 if let Some(start) = copy {
                     let elapsed = start.elapsed();
                     with_host(hwnd, |host| {
@@ -890,6 +908,7 @@ unsafe extern "system" fn wndproc(
             0
         }
         WM_DESTROY => {
+            caret::release(hwnd);
             let pointer = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Host;
             if !pointer.is_null() {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -1095,9 +1114,10 @@ unsafe fn render_frame(
 /// target change. Present immediately, under the same host borrow.
 unsafe fn draw_buffer(dc: HDC, host: &mut Host, frame: present::Frame) -> Option<HDC> {
     let present::Frame {
-        mut plan,
+        plan,
         redraw,
         client,
+        ..
     } = frame;
     let width = (client.right - client.left).max(1);
     let height = (client.bottom - client.top).max(1);
@@ -1122,12 +1142,6 @@ unsafe fn draw_buffer(dc: HDC, host: &mut Host, frame: present::Frame) -> Option
             metrics.base().tab_width(),
         )
     };
-    if let Some(picker) = &mut plan.overlay {
-        if let Some((query, cell)) = host.app.native_picker_input(&font) {
-            picker.query = query;
-            picker.preedit = Some(cell);
-        }
-    }
     // Retain exactly one drawing surface. GDI and DirectWrite can share
     // the bitmap target's memory DC. This avoids a pair of full-width
     // copies and a pipeline flush for every visible line.
@@ -1303,6 +1317,7 @@ unsafe fn attach_host(hwnd: HWND, loaded: crate::config::LoadedConfig) -> bool {
         headings: Default::default(),
         spelling: Default::default(),
         code: Default::default(),
+        caret: Default::default(),
         tips: None,
         pending_menu: None,
         find_fields: None,
@@ -1398,7 +1413,14 @@ unsafe fn dispatch_inner(hwnd: HWND, event: Event, zoom: bool) {
     let mut notification = None;
     let mut effects = match with_host(hwnd, |host| {
         let was_active = host.ime.is_composing() && !host.app.composition_abandoned();
+        let typing = matches!(
+            &event,
+            Event::Key(_) | Event::Text(_) | Event::Composition(_)
+        );
         let effects = host.app.handle(event);
+        if typing && effects.contains(&Effect::Repaint) {
+            caret::typing(hwnd, host);
+        }
         abandon = was_active && host.app.composition_abandoned();
         if quiet && effects.is_empty() {
             return effects;

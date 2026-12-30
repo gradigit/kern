@@ -66,16 +66,25 @@ impl<M: TextMetrics + Clone> App<M> {
         self.picker.preedit.as_ref()?;
         let overlay = &self.picker.overlay;
         let count = format!("{}/{}", overlay.len(), overlay.items().len());
+        let (query, cell) = self.native_picker_header(font, &count);
+        Some((query, cell?))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn native_picker_header(
+        &self,
+        font: &crate::gdi::GdiFont,
+        count: &str,
+    ) -> (String, Option<Rect>) {
         let (query, cell) =
-            self.picker_header(&self.overlay_layout(), &count, font.ui_height(), |s| {
+            self.picker_header(&self.overlay_layout(), count, font.ui_height(), |s| {
                 font.ui_width(s)
             });
-        let cell = cell?;
         // The GDI panel rounds its origin before it draws the prefix.
-        Some((
+        (
             query,
-            Rect::new(cell.x.round(), cell.y.round(), cell.width, cell.height),
-        ))
+            cell.map(|c| Rect::new(c.x.round(), c.y.round(), c.width, c.height)),
+        )
     }
 
     #[cfg(windows)]

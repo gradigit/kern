@@ -211,6 +211,17 @@ pub struct Palette {
 }
 
 impl Palette {
+    /// The AppKit editor uses the link accent of the document theme.
+    /// A system or custom palette can specify a separate insertion color.
+    #[cfg(windows)]
+    pub(crate) fn insertion_color(self) -> Color {
+        if self.document.is_some() {
+            self.link
+        } else {
+            self.caret
+        }
+    }
+
     /// Distinct spelling waves on light and dark backgrounds. Preserve
     /// the user's foreground in high contrast or unusual custom themes.
     pub fn spelling_color(&self) -> Color {
