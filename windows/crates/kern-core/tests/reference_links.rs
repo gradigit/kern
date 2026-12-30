@@ -46,17 +46,24 @@ fn block_link_spans(index: &BlockIndex, definitions: &DefinitionMap) -> Vec<Inli
 /// but [`InlineKind::Autolink`] spans in the core.
 fn document_link_spans(text: &str) -> Vec<InlineSpan> {
     let mut spans = Vec::new();
-    for (event, range) in Parser::new_ext(text, GFM).into_offset_iter() {
-        let kind = match event {
+    for (event, mut range) in Parser::new_ext(text, GFM).into_offset_iter() {
+        let (kind, link_type) = match event {
             Event::Start(Tag::Link { link_type, .. }) => {
                 if matches!(link_type, LinkType::Autolink | LinkType::Email) {
                     continue;
                 }
-                InlineKind::Link
+                (InlineKind::Link, link_type)
             }
-            Event::Start(Tag::Image { .. }) => InlineKind::Image,
+            Event::Start(Tag::Image { link_type, .. }) => (InlineKind::Image, link_type),
             _ => continue,
         };
+        // The pinned parser reports a collapsed resolution, but its
+        // offset excludes the empty brackets that it consumed. Check the
+        // exact input bytes before requiring the whole construct below.
+        if link_type == LinkType::Collapsed {
+            assert_eq!(&text[range.end..range.end + 2], "[]");
+            range.end += 2;
+        }
         spans.push(InlineSpan { kind, range });
     }
     spans
@@ -172,7 +179,7 @@ fn full_collapsed_shortcut_and_image_references_resolve() {
     let kinds: Vec<InlineKind> = spans.iter().map(|span| span.kind).collect();
     assert_eq!(
         texts,
-        vec!["[text][ref]", "[ref]", "[ref]", "![alt][img]", "![img]"]
+        vec!["[text][ref]", "[ref][]", "[ref]", "![alt][img]", "![img]"]
     );
     assert_eq!(
         kinds,

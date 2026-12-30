@@ -584,6 +584,29 @@ function Test-Links {
     Invoke-MenuItem 103
     Assert-Document '![An image](<Photos/My picture.png>)'
     Invoke-MenuItem 207
+    foreach ($prefix in '', '!') {
+        Invoke-MenuItem 501
+        Invoke-MenuItem 207
+        Enter-Text '[Photo]: old.png'
+        [KernUi]::Send($window,0x100,13)
+        [KernUi]::Send($window,0x100,13)
+        Enter-Text ($prefix + '[Photo][]')
+        Invoke-MenuItem 501
+        [KernUi]::Send($window,0x100,0x24)
+        $dlg = Open-LinkEditor
+        if ([KernUi]::Read([KernUi]::GetDlgItem($dlg,2102)) -cne 'old.png') {
+            throw 'Missing address for collapsed reference'
+        }
+        [KernUi]::Fill($dlg,2102,'new.png')
+        Close-LinkEditor $dlg 1
+        Invoke-MenuItem 103
+        $head = '[Photo]: old.png' + $nl + $nl + $prefix
+        Assert-Document ($head + '[Photo](new.png)')
+        Invoke-MenuItem 201
+        Invoke-MenuItem 103
+        Assert-Document ($head + '[Photo][]')
+        Invoke-MenuItem 207
+    }
     Write-Host 'Link and image edits verified'
 }
 $path = Join-Path $artifacts 'sample.md'

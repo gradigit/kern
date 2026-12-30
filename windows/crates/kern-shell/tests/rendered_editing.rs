@@ -34,6 +34,19 @@ fn apply(app: &mut Editor, edit: Command) {
 }
 
 #[test]
+fn a_collapsed_reference_hides_one_suffix_preserves_literal_brackets_and_deletes_cleanly() {
+    let raw = "[ref]: /url\n\n[ref][][]";
+    let mut app = editor(raw);
+    assert_eq!(plain(&app), "ref[]");
+    let at = raw.rfind("[ref]").unwrap() + 1;
+    select(&mut app, at..at + 3);
+    apply(&mut app, Command::Delete);
+    assert_eq!(app.text(), "[ref]: /url\n\n[]");
+    apply(&mut app, Command::Undo);
+    assert_eq!(app.text(), raw);
+}
+
+#[test]
 fn render_is_stable_and_the_three_modes_share_history() {
     let text = "# Heading\n\nAn **important** [link](dest)";
     let mut app = editor(text);

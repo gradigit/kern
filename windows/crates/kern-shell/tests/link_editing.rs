@@ -92,6 +92,24 @@ fn edit_and_unlink_preserve_the_original_formatted_label_and_title() {
 }
 
 #[test]
+fn collapsed_reference_dialog_replaces_the_suffix_and_undo_restores_it() {
+    for prefix in ["", "!"] {
+        let original = format!("{prefix}[Photo][] and [Photo]\n\n[Photo]: old.png");
+        let mut app = editor(&original, 0, 0);
+        let d = draft(&mut app, false);
+        assert!(d.existing());
+        assert_eq!(d.image(), !prefix.is_empty());
+        submit(&mut app, d, change("New", "new.png"));
+        assert_eq!(
+            app.text(),
+            format!("{prefix}[New](new.png) and [Photo]\n\n[Photo]: old.png")
+        );
+        app.state_mut().apply(Command::Undo);
+        assert_eq!(app.text(), original);
+    }
+}
+
+#[test]
 fn reference_edit_detaches_one_occurrence_and_unchanged_ok_preserves_spelling() {
     let original = "[One][id] and [Two][id]\n\n[id]: path \"Shared\"";
     let mut app = editor(original, 2, 2);

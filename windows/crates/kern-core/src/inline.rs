@@ -827,6 +827,20 @@ fn fold_frames<'a, F: BrokenLinkCallback<'a>>(
     frames
 }
 
+/// Pulldown 0.13.6 consumes the empty suffix of a collapsed reference but
+/// ends its offset at the label's closing bracket. Include those two bytes
+/// in the source owned by this link or image. Literal brackets after a full
+/// reference or an inline link belong to the surrounding text.
+fn link_range(source: &str, kind: LinkType, mut range: Range<usize>) -> Range<usize> {
+    if matches!(kind, LinkType::Collapsed | LinkType::CollapsedUnknown)
+        && source[range.end..].starts_with("[]")
+        && !source[range.clone()].ends_with("][]")
+    {
+        range.end += 2;
+    }
+    range
+}
+
 fn fold_frames_into<'a, F: BrokenLinkCallback<'a>>(
     source: &str,
     parser: Parser<'a, F>,
@@ -865,6 +879,7 @@ fn fold_frames_into<'a, F: BrokenLinkCallback<'a>>(
                     } else {
                         InlineKind::Link
                     };
+                    let range = link_range(source, link_type, range);
                     if let Some(idx) = push_frame(frames, &mut stack, kind, range) {
                         if collect {
                             frames[idx].link =
@@ -878,6 +893,7 @@ fn fold_frames_into<'a, F: BrokenLinkCallback<'a>>(
                     title,
                     id,
                 } => {
+                    let range = link_range(source, link_type, range);
                     if let Some(idx) = push_frame(frames, &mut stack, InlineKind::Image, range) {
                         if collect {
                             frames[idx].link =
@@ -2315,6 +2331,36 @@ mod tests {
             }
         );
         assert_eq!(parse.links[0].text, "https://x");
+    }
+
+    #[test]
+    fn collapsed_references_own_exactly_one_empty_bracket_pair() {
+        for prefix in ["", "!"] {
+            let paragraph =
+                format!("한 {prefix}[ref][][] {prefix}[ref][] {prefix}[x][ref][] {prefix}[ref]");
+            let document = format!("[ref]: /url\n\n{paragraph}\n");
+            let index = BlockIndex::new(&document);
+            let tree = parse_inline_tree(&index, 1);
+            let expected =
+                ["[ref][]", "[ref][]", "[x][ref]", "[ref]"].map(|s| format!("{prefix}{s}"));
+            assert_eq!(tree.links.len(), expected.len());
+            for (link, wanted) in tree.links.iter().zip(&expected) {
+                assert_eq!(&document[link.range.clone()], wanted);
+                assert_eq!(&document[link.label.clone()], link.text);
+                assert!(tree.nodes.iter().any(|n| n.range == link.range));
+            }
+            assert_eq!(tree.spans, parse_inlines(&index, 1));
+
+            // Definitions can also be local to the parser's input.
+            let tree = parse_inline_tree_in_block(&document, 12);
+            assert_eq!(tree.links.len(), expected.len());
+            for (link, wanted) in tree.links.iter().zip(&expected) {
+                assert_eq!(
+                    &document[link.range.start - 12..link.range.end - 12],
+                    wanted
+                );
+            }
+        }
     }
 
     #[test]
