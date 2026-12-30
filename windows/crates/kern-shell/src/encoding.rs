@@ -54,6 +54,8 @@
 //! the planned "Open as encoding..." menu is the escape hatch, and a clean
 //! save passes the original bytes through untouched.
 
+use memchr::{memchr, memchr_iter};
+
 /// How a file stores its text as bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Encoding {
@@ -201,85 +203,99 @@ pub fn decode_file(bytes: &[u8]) -> DecodedFile {
 /// Decode owned file bytes, returning the decoded document and the original
 /// bytes only when a clean save needs them.
 ///
-/// For the common case (valid BOM-less UTF-8 with LF line endings) this reuses
-/// the caller's allocation instead of copying the whole document, and skips
-/// the re-encode comparison because the bytes are known to round-trip.
+/// A valid UTF-8 file with uniform endings, with or without a BOM, can
+/// reuse its file allocation. Inspect the endings before mutating anything
+/// because a mixed or repaired document needs the exact input bytes.
 pub fn decode_file_owned(bytes: Vec<u8>) -> (DecodedFile, Option<Vec<u8>>) {
-    let has_bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF])
-        || bytes.starts_with(&[0xFF, 0xFE])
-        || bytes.starts_with(&[0xFE, 0xFF]);
-    if !has_bom && !bytes.as_slice().contains(&b'\r') {
-        match String::from_utf8(bytes) {
-            Ok(text) => {
-                return (
-                    DecodedFile {
-                        text,
-                        meta: FileMeta {
-                            encoding: Encoding::Utf8,
-                            line_ending: LineEnding::Lf,
-                        },
-                        repaired: false,
-                        round_trips: true,
-                    },
-                    None,
-                );
-            }
-            Err(err) => {
-                let bytes = err.into_bytes();
-                let decoded = decode_borrowed(&bytes);
-                let original = if decoded.round_trips {
-                    None
-                } else {
-                    Some(bytes)
-                };
-                return (decoded, original);
-            }
+    let raw = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) => {
+            let bytes = error.into_bytes();
+            let decoded = decode_non_utf8(&bytes);
+            let original = (!decoded.round_trips).then_some(bytes);
+            return (decoded, original);
         }
-    }
-    let decoded = decode_borrowed(&bytes);
-    let original = if decoded.round_trips {
-        None
+    };
+    let encoding = if raw.starts_with('\u{feff}') {
+        Encoding::Utf8Bom
     } else {
-        Some(bytes)
+        Encoding::Utf8
+    };
+    let body = &raw[bom(encoding).len()..];
+    let (line_ending, uniform) = line_ending_info(body);
+    let (text, original) = if uniform {
+        (normalize_owned(raw, bom(encoding).len(), line_ending), None)
+    } else {
+        (normalize_line_endings(body), Some(raw.into_bytes()))
+    };
+    let decoded = DecodedFile {
+        text,
+        meta: FileMeta {
+            encoding,
+            line_ending,
+        },
+        repaired: false,
+        round_trips: uniform,
     };
     (decoded, original)
 }
 
-/// Borrowed-input decoder shared by [`decode_file`] and the owned fallback.
 fn decode_borrowed(bytes: &[u8]) -> DecodedFile {
-    if let Some(body) = bytes.strip_prefix(bom(Encoding::Utf8Bom)) {
-        let (raw, repaired) = match std::str::from_utf8(body) {
-            Ok(text) => (text.to_owned(), false),
-            Err(_) => (String::from_utf8_lossy(body).into_owned(), true),
-        };
-        return finish_decoded(Encoding::Utf8Bom, raw, repaired);
+    match std::str::from_utf8(bytes) {
+        Ok(raw) => match raw.strip_prefix('\u{feff}') {
+            Some(body) => decode_text(body, Encoding::Utf8Bom),
+            None => decode_text(raw, Encoding::Utf8),
+        },
+        Err(_) => decode_non_utf8(bytes),
     }
-    if let Some(body) = bytes.strip_prefix(bom(Encoding::Utf16Le)) {
-        let (raw, repaired) = decode_utf16(body, true);
-        return finish_decoded(Encoding::Utf16Le, raw, repaired);
-    }
-    if let Some(body) = bytes.strip_prefix(bom(Encoding::Utf16Be)) {
-        let (raw, repaired) = decode_utf16(body, false);
-        return finish_decoded(Encoding::Utf16Be, raw, repaired);
-    }
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        return finish_decoded(Encoding::Utf8, text.to_owned(), false);
-    }
-    let raw: String = bytes.iter().map(|&byte| char::from(byte)).collect();
-    finish_decoded(Encoding::Latin1, raw, false)
 }
 
-/// Normalize decoded text to LF and compute its line-ending metadata and
-/// whether the original line breaks were uniform (needed for `round_trips`).
-fn finish_decoded(encoding: Encoding, raw: String, repaired: bool) -> DecodedFile {
-    let (text, line_ending, uniform) = if raw.as_bytes().contains(&b'\r') {
-        normalize_and_detect(&raw)
+/// The caller already knows the encoding. A leading U+FEFF here is content.
+pub(crate) fn decode_text(raw: &str, encoding: Encoding) -> DecodedFile {
+    let (line_ending, uniform) = line_ending_info(raw);
+    DecodedFile {
+        text: if uniform && line_ending == LineEnding::Lf {
+            raw.to_owned()
+        } else {
+            normalize_line_endings(raw)
+        },
+        meta: FileMeta {
+            encoding,
+            line_ending,
+        },
+        repaired: false,
+        round_trips: uniform,
+    }
+}
+
+/// A UTF-16 BOM cannot start valid UTF-8. Invalid UTF-8 with a UTF-8 BOM
+/// must be repaired, while unmarked input follows the Latin-1 fallback.
+fn decode_non_utf8(bytes: &[u8]) -> DecodedFile {
+    let (encoding, raw, repaired) = if let Some(body) = bytes.strip_prefix(bom(Encoding::Utf8Bom)) {
+        (
+            Encoding::Utf8Bom,
+            String::from_utf8_lossy(body).into_owned(),
+            true,
+        )
+    } else if let Some(body) = bytes.strip_prefix(bom(Encoding::Utf16Le)) {
+        let (text, repaired) = decode_utf16(body, true);
+        (Encoding::Utf16Le, text, repaired)
+    } else if let Some(body) = bytes.strip_prefix(bom(Encoding::Utf16Be)) {
+        let (text, repaired) = decode_utf16(body, false);
+        (Encoding::Utf16Be, text, repaired)
     } else {
-        // No CR: every line break is LF (or there are none), so the dominant
-        // style is LF and the text is already normalized in place.
-        (raw, LineEnding::Lf, true)
+        (
+            Encoding::Latin1,
+            bytes.iter().copied().map(char::from).collect(),
+            false,
+        )
     };
-    let round_trips = !repaired && uniform && encoding.effective_for(&text) == encoding;
+    let (line_ending, uniform) = line_ending_info(&raw);
+    let text = if uniform {
+        normalize_owned(raw, 0, line_ending)
+    } else {
+        normalize_line_endings(&raw)
+    };
     DecodedFile {
         text,
         meta: FileMeta {
@@ -287,7 +303,7 @@ fn finish_decoded(encoding: Encoding, raw: String, repaired: bool) -> DecodedFil
             line_ending,
         },
         repaired,
-        round_trips,
+        round_trips: !repaired && uniform,
     }
 }
 
@@ -305,181 +321,194 @@ pub fn encode(text: &str, meta: &FileMeta) -> Vec<u8> {
 /// [`encode`], also reporting the encoding actually written (Latin-1 may
 /// upgrade to UTF-8).
 pub fn encode_with_encoding(text: &str, meta: &FileMeta) -> (Vec<u8>, Encoding) {
-    let normalized_owned = if text.as_bytes().contains(&b'\r') {
-        Some(normalize_line_endings(text))
+    let normalized;
+    let text = if memchr(b'\r', text.as_bytes()).is_some() {
+        normalized = normalize_line_endings(text);
+        &normalized
     } else {
-        None
+        text
     };
-    let normalized = normalized_owned.as_deref().unwrap_or(text);
-    let expanded_owned = match meta.line_ending {
-        LineEnding::Lf => None,
-        separator => Some(normalized.replace('\n', separator.as_str())),
+    let encoding = meta.encoding.effective_for(text);
+    let format = FileMeta { encoding, ..*meta };
+    let extra = if meta.line_ending == LineEnding::CrLf {
+        memchr_iter(b'\n', text.as_bytes()).count()
+    } else {
+        0
     };
-    let expanded = expanded_owned.as_deref().unwrap_or(normalized);
-    let encoding = meta.encoding.effective_for(expanded);
-    let mut bytes = Vec::with_capacity(expanded.len() + bom(encoding).len());
-    bytes.extend_from_slice(bom(encoding));
-    match encoding {
-        Encoding::Utf8 | Encoding::Utf8Bom => bytes.extend_from_slice(expanded.as_bytes()),
-        Encoding::Utf16Le => push_utf16(&mut bytes, expanded, true),
-        Encoding::Utf16Be => push_utf16(&mut bytes, expanded, false),
-        Encoding::Latin1 => {
-            let latin1 = latin1_bytes(expanded)
-                .expect("effective_for only keeps Latin-1 when every character fits");
-            bytes.extend_from_slice(&latin1);
-        }
-    }
+    let mut bytes = Vec::with_capacity(format.byte_count(text.len(), extra));
+    bytes.extend_from_slice(format.prefix());
+    format.append(&mut bytes, text);
     (bytes, encoding)
 }
 
-/// Encode a persistent document snapshot. UTF-8 and UTF-8 with a BOM
-/// write directly from rope chunks to the final byte array. An embedder
-/// can still supply non-normalized input, which needs the full codec.
+impl FileMeta {
+    pub(crate) fn prefix(self) -> &'static [u8] {
+        bom(self.encoding)
+    }
+
+    fn byte_count(self, units: usize, extra: usize) -> usize {
+        let width = match self.encoding {
+            Encoding::Utf16Le | Encoding::Utf16Be => 2,
+            _ => 1,
+        };
+        self.prefix().len() + width * (units + extra)
+    }
+
+    /// The rope tracks all three sizes. The saved snapshot is LF-normalized
+    /// and, for Latin-1, has already been checked for representability.
+    pub(crate) fn encoded_len(self, buffer: &kern_core::TextBuffer) -> usize {
+        let units = match self.encoding {
+            Encoding::Utf8 | Encoding::Utf8Bom => buffer.len_bytes(),
+            Encoding::Utf16Le | Encoding::Utf16Be => buffer.len_utf16(),
+            Encoding::Latin1 => buffer.len_chars(),
+        };
+        let extra = if self.line_ending == LineEnding::CrLf {
+            buffer.len_lines().saturating_sub(1)
+        } else {
+            0
+        };
+        self.byte_count(units, extra)
+    }
+
+    /// Append a normalized chunk without a BOM. Used both to produce a
+    /// save and to verify the previous save point against a file on disk.
+    pub(crate) fn append(self, out: &mut Vec<u8>, chunk: &str) {
+        if self.line_ending == LineEnding::Lf {
+            self.append_text(out, chunk);
+            return;
+        }
+        let mut start = 0;
+        for i in memchr_iter(b'\n', chunk.as_bytes()) {
+            self.append_text(out, &chunk[start..i]);
+            self.append_text(out, self.line_ending.as_str());
+            start = i + 1;
+        }
+        self.append_text(out, &chunk[start..]);
+    }
+
+    #[inline]
+    fn append_text(self, out: &mut Vec<u8>, text: &str) {
+        match self.encoding {
+            Encoding::Utf8 | Encoding::Utf8Bom => out.extend_from_slice(text.as_bytes()),
+            Encoding::Utf16Le => push_utf16(out, text, true),
+            Encoding::Utf16Be => push_utf16(out, text, false),
+            Encoding::Latin1 => {
+                debug_assert!(self.encoding.can_represent(text));
+                out.extend(text.chars().map(|c| c as u8));
+            }
+        }
+    }
+}
+
+/// Encode directly from the rope into a single, exactly sized byte array.
+/// An embedder can supply non-normalized input. In that case use the full
+/// codec to handle CRLF split across two chunks as one line ending.
 pub(crate) fn encode_buffer(
     buffer: &kern_core::TextBuffer,
     meta: &FileMeta,
 ) -> (Vec<u8>, Encoding) {
-    let encoding = meta.encoding;
-    if !matches!(encoding, Encoding::Utf8 | Encoding::Utf8Bom) {
-        return encode_with_encoding(&buffer.to_string(), meta);
+    let mut format = *meta;
+    if format.encoding == Encoding::Latin1
+        && !buffer.chunks().all(|s| Encoding::Latin1.can_represent(s))
+    {
+        format.encoding = Encoding::Utf8;
     }
-    let prefix = bom(encoding);
-    let extra = if meta.line_ending == LineEnding::CrLf {
-        buffer.len_lines().saturating_sub(1)
-    } else {
-        0
-    };
-    let mut out = Vec::with_capacity(prefix.len() + buffer.len_bytes() + extra);
-    out.extend_from_slice(prefix);
+    let mut out = Vec::with_capacity(format.encoded_len(buffer));
+    out.extend_from_slice(format.prefix());
     for chunk in buffer.chunks() {
-        if chunk.as_bytes().contains(&b'\r') {
+        if memchr(b'\r', chunk.as_bytes()).is_some() {
+            drop(out);
             return encode_with_encoding(&buffer.to_string(), meta);
         }
-        if meta.line_ending == LineEnding::Lf {
-            out.extend_from_slice(chunk.as_bytes());
-        } else {
-            let mut rest = chunk;
-            while let Some((line, next)) = rest.split_once('\n') {
-                out.extend_from_slice(line.as_bytes());
-                out.extend_from_slice(meta.line_ending.as_str().as_bytes());
-                rest = next;
-            }
-            out.extend_from_slice(rest.as_bytes());
-        }
+        format.append(&mut out, chunk);
     }
-    (out, encoding)
+    debug_assert_eq!(out.len(), format.encoded_len(buffer));
+    (out, format.encoding)
 }
 
 /// The dominant line-ending style of `text`: the most frequent of LF, CRLF
 /// and CR; a tie goes to the tied style that appears first; no line break at
 /// all is LF.
 pub fn detect_line_ending(text: &str) -> LineEnding {
-    let mut counts = [0usize; 3];
-    let mut first_seen = [usize::MAX; 3];
-    let bytes = text.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        let (slot, width) = match bytes[index] {
-            b'\r' if bytes.get(index + 1) == Some(&b'\n') => (1, 2),
-            b'\r' => (2, 1),
-            b'\n' => (0, 1),
-            _ => {
-                index += 1;
-                continue;
-            }
-        };
-        counts[slot] += 1;
-        if first_seen[slot] == usize::MAX {
-            first_seen[slot] = index;
-        }
-        index += width;
-    }
-    dominant_line_ending(counts, first_seen)
+    line_ending_info(text).0
 }
 
-/// The earliest of the styles tied at the maximum count, LF when none occur.
-fn dominant_line_ending(counts: [usize; 3], first_seen: [usize; 3]) -> LineEnding {
-    let max = counts.iter().copied().max().unwrap_or(0);
-    if max == 0 {
-        return LineEnding::Lf;
+/// Count CRLF and lone CR while scanning the CR positions. Counting all
+/// LF bytes separately lets the common CRLF case use a vectorized count.
+/// Only mixed inputs can need the position of the first standalone LF.
+fn line_ending_info(text: &str) -> (LineEnding, bool) {
+    let bytes = text.as_bytes();
+    let Some(first) = memchr(b'\r', bytes) else {
+        return (LineEnding::Lf, true);
+    };
+    let mut counts = [0usize; 3];
+    let mut first_seen = [usize::MAX; 3];
+    for offset in memchr_iter(b'\r', &bytes[first..]) {
+        let i = first + offset;
+        let slot = if bytes.get(i + 1) == Some(&b'\n') {
+            1
+        } else {
+            2
+        };
+        counts[slot] += 1;
+        first_seen[slot] = first_seen[slot].min(i);
+    }
+    counts[0] = memchr_iter(b'\n', bytes).count() - counts[1];
+    let styles = [LineEnding::Lf, LineEnding::CrLf, LineEnding::Cr];
+    let uniform = counts.iter().filter(|&&n| n > 0).count() == 1;
+    let max = counts[1].max(counts[2]);
+    if counts[0] > max {
+        return (LineEnding::Lf, false);
+    }
+    if counts[0] == max {
+        first_seen[0] = memchr_iter(b'\n', bytes)
+            .find(|&i| i == 0 || bytes[i - 1] != b'\r')
+            .expect("at least one standalone LF");
     }
     let slot = (0..3)
         .filter(|&slot| counts[slot] == max)
         .min_by_key(|&slot| first_seen[slot])
-        .unwrap_or(0);
-    [LineEnding::Lf, LineEnding::CrLf, LineEnding::Cr][slot]
+        .unwrap();
+    (styles[slot], uniform)
 }
 
-/// One pass over `text` (which must contain at least one CR): normalize every
-/// CRLF and CR to LF while counting line-ending styles and whether they are
-/// uniform.
-fn normalize_and_detect(text: &str) -> (String, LineEnding, bool) {
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(bytes.len());
-    let mut counts = [0usize; 3];
-    let mut first_seen = [usize::MAX; 3];
-    let mut chunk_start = 0;
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'\r' => {
-                out.push_str(&text[chunk_start..index]);
-                out.push('\n');
-                if bytes.get(index + 1) == Some(&b'\n') {
-                    counts[1] += 1;
-                    if first_seen[1] == usize::MAX {
-                        first_seen[1] = index;
-                    }
-                    index += 2;
-                } else {
-                    counts[2] += 1;
-                    if first_seen[2] == usize::MAX {
-                        first_seen[2] = index;
-                    }
-                    index += 1;
-                }
-                chunk_start = index;
-            }
-            b'\n' => {
-                counts[0] += 1;
-                if first_seen[0] == usize::MAX {
-                    first_seen[0] = index;
-                }
-                index += 1;
-            }
-            _ => index += 1,
+/// Remove a BOM and normalize uniform endings in place. Each write occurs
+/// at or behind the read cursor and removes only ASCII bytes from the body.
+fn normalize_owned(mut raw: String, prefix: usize, ending: LineEnding) -> String {
+    if ending == LineEnding::Lf {
+        if prefix != 0 {
+            raw.drain(..prefix);
         }
+        return raw;
     }
-    out.push_str(&text[chunk_start..]);
-    let style = dominant_line_ending(counts, first_seen);
-    let uniform = counts.iter().filter(|&&count| count > 0).count() <= 1;
-    (out, style, uniform)
+    let mut bytes = raw.into_bytes();
+    let mut read = prefix;
+    let mut write = 0;
+    let width = ending.as_str().len();
+    while let Some(n) = memchr(b'\r', &bytes[read..]) {
+        if read != write {
+            bytes.copy_within(read..read + n, write);
+        }
+        bytes[write + n] = b'\n';
+        write += n + 1;
+        read += n + width;
+    }
+    bytes.copy_within(read.., write);
+    bytes.truncate(write + bytes.len() - read);
+    String::from_utf8(bytes).expect("normalizing ASCII breaks preserves UTF-8")
 }
 
 /// The buffer convention: every CRLF and CR becomes LF.
 pub fn normalize_line_endings(text: &str) -> String {
-    if !text.as_bytes().contains(&b'\r') {
-        return text.to_owned();
-    }
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(bytes.len());
-    let mut chunk_start = 0;
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'\r' {
-            out.push_str(&text[chunk_start..index]);
-            out.push('\n');
-            index += if bytes.get(index + 1) == Some(&b'\n') {
-                2
-            } else {
-                1
-            };
-            chunk_start = index;
-        } else {
-            index += 1;
-        }
+    let mut start = 0;
+    for i in memchr_iter(b'\r', bytes) {
+        out.push_str(&text[start..i]);
+        out.push('\n');
+        start = i + 1 + usize::from(bytes.get(i + 1) == Some(&b'\n'));
     }
-    out.push_str(&text[chunk_start..]);
+    out.push_str(&text[start..]);
     out
 }
 
@@ -488,23 +517,67 @@ pub fn normalize_line_endings(text: &str) -> String {
 /// An odd trailing byte is dropped and unpaired surrogates become U+FFFD;
 /// the flag reports either repair.
 fn decode_utf16(body: &[u8], little_endian: bool) -> (String, bool) {
-    let mut units = Vec::with_capacity(body.len() / 2);
-    for pair in body.chunks_exact(2) {
-        units.push(if little_endian {
-            u16::from_le_bytes([pair[0], pair[1]])
-        } else {
-            u16::from_be_bytes([pair[0], pair[1]])
-        });
-    }
-    let odd = body.len() % 2 != 0;
-    match String::from_utf16(&units) {
-        Ok(text) => (text, odd),
-        Err(_) => (String::from_utf16_lossy(&units), true),
+    if little_endian {
+        decode_units(body, u16::from_le_bytes)
+    } else {
+        decode_units(body, u16::from_be_bytes)
     }
 }
 
-/// Append `text` as UTF-16 code units in the requested byte order.
+/// Read directly from the payload without staging a second file-sized
+/// array of u16s. Passing the byte order as a function specializes both
+/// loops at compile time.
+fn decode_units(body: &[u8], read: impl Fn([u8; 2]) -> u16) -> (String, bool) {
+    let mut repaired = body.len() % 2 != 0;
+    let mut rest = &body[..body.len() / 2 * 2];
+    let mut text = String::with_capacity(rest.len() / 2);
+    while !rest.is_empty() {
+        // A fixed batch lets the compiler combine ASCII checks and narrow
+        // the low bytes in parallel. Check every high byte, including BE.
+        if let Some(batch) = rest.get(..32) {
+            let mut ascii = [0; 16];
+            let mut bits = 0;
+            for (dst, pair) in ascii.iter_mut().zip(batch.chunks_exact(2)) {
+                let unit = read([pair[0], pair[1]]);
+                bits |= unit;
+                *dst = unit as u8;
+            }
+            if bits < 0x80 {
+                text.push_str(std::str::from_utf8(&ascii).expect("all units were ASCII"));
+                rest = &rest[32..];
+                continue;
+            }
+        }
+
+        // Keep the standard decoder running for longer on multilingual
+        // text. Never leave a high surrogate at a non-final batch boundary.
+        let mut end = rest.len().min(256);
+        if end < rest.len() && (0xd800..=0xdbff).contains(&read([rest[end - 2], rest[end - 1]])) {
+            end -= 2;
+        }
+        let units = rest[..end].chunks_exact(2).map(|b| read([b[0], b[1]]));
+        for decoded in char::decode_utf16(units) {
+            text.push(decoded.unwrap_or_else(|_| {
+                repaired = true;
+                char::REPLACEMENT_CHARACTER
+            }));
+        }
+        rest = &rest[end..];
+    }
+    (text, repaired)
+}
+
+/// Append text as UTF-16 code units in the requested byte order.
 fn push_utf16(bytes: &mut Vec<u8>, text: &str, little_endian: bool) {
+    if text.is_ascii() {
+        let start = bytes.len();
+        bytes.resize(start + 2 * text.len(), 0);
+        let low = usize::from(!little_endian);
+        for (pair, byte) in bytes[start..].chunks_exact_mut(2).zip(text.bytes()) {
+            pair[low] = byte;
+        }
+        return;
+    }
     for unit in text.encode_utf16() {
         let pair = if little_endian {
             unit.to_le_bytes()
@@ -513,13 +586,6 @@ fn push_utf16(bytes: &mut Vec<u8>, text: &str, little_endian: bool) {
         };
         bytes.extend_from_slice(&pair);
     }
-}
-
-/// Latin-1 bytes of `text`, `None` when a character does not fit.
-fn latin1_bytes(text: &str) -> Option<Vec<u8>> {
-    text.chars()
-        .map(|ch| u8::try_from(u32::from(ch)).ok())
-        .collect()
 }
 
 #[cfg(test)]

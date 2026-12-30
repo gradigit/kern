@@ -35,10 +35,10 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Compare an open document's last save point with the current file. A
 /// replacement file can be arbitrarily large. Never allocate based on its
 /// size, and keep the common UTF-8 case in the existing rope chunks.
-pub(crate) fn file_matches<'a>(
+pub(crate) fn file_matches(
     path: &Path,
     size: usize,
-    expected: impl IntoIterator<Item = &'a [u8]>,
+    check: impl FnOnce(&mut FileComparison) -> io::Result<bool>,
 ) -> io::Result<bool> {
     let meta = match path.metadata() {
         Ok(meta) => meta,
@@ -48,23 +48,32 @@ pub(crate) fn file_matches<'a>(
     if !meta.is_file() || meta.len() != size as u64 {
         return Ok(false);
     }
-    let mut reader = match File::open(path) {
+    let reader = match File::open(path) {
         Ok(file) => BufReader::with_capacity(size.clamp(8 * 1024, 256 * 1024), file),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e),
     };
-    for mut chunk in expected {
+    let mut file = FileComparison(reader);
+    Ok(check(&mut file)? && file.0.fill_buf()?.is_empty())
+}
+
+/// Compare consecutive byte slices, including ones borrowed from a reusable
+/// encoding buffer. The caller can stop at the first mismatched chunk.
+pub(crate) struct FileComparison(BufReader<File>);
+
+impl FileComparison {
+    pub(crate) fn matches(&mut self, mut chunk: &[u8]) -> io::Result<bool> {
         while !chunk.is_empty() {
-            let actual = reader.fill_buf()?;
+            let actual = self.0.fill_buf()?;
             let count = actual.len().min(chunk.len());
             if count == 0 || actual[..count] != chunk[..count] {
                 return Ok(false);
             }
-            reader.consume(count);
+            self.0.consume(count);
             chunk = &chunk[count..];
         }
+        Ok(true)
     }
-    Ok(reader.fill_buf()?.is_empty())
 }
 
 /// Write `contents` to `path` atomically: a sibling temp file is written and

@@ -24,6 +24,7 @@ uia = [
 kern-core.workspace = true
 kern-layout.workspace = true
 kern-view.workspace = true
+memchr = "2.8"
 # Image widgets: pure-Rust PNG decode (no C library, same bytes on every host).
 png = "0.17"
 # Clipboard HTML tokenization, without a browser or DOM.

@@ -686,6 +686,113 @@ fn raw_in(encoding: Encoding, text: &str) -> Vec<u8> {
 }
 
 #[test]
+fn utf16_matches_the_standard_decoder_at_every_batch_boundary() {
+    for pad in 0..=258 {
+        for tail in [
+            &[0xd83c, 0xdf0a, 0xd800, 0xdc00, 0xdbff, 0xdfff][..],
+            &[0xd83c, 0xd83c, 0xdf0a, 0xdf0a],
+            &[0xdc00, 0x08, 0xd800],
+            &[0xfffd, 0xfeff, 0x0080, 0x007f, 0x0000],
+        ] {
+            for lead in [b'a' as u16, '한' as u16] {
+                let mut units = vec![lead; pad];
+                units.extend_from_slice(tail);
+                let expected = String::from_utf16_lossy(&units);
+                let malformed = String::from_utf16(&units).is_err();
+                for le in [false, true] {
+                    let encoding = if le {
+                        Encoding::Utf16Le
+                    } else {
+                        Encoding::Utf16Be
+                    };
+                    let mut bytes = raw_in(encoding, "");
+                    for &unit in &units {
+                        let pair = if le {
+                            unit.to_le_bytes()
+                        } else {
+                            unit.to_be_bytes()
+                        };
+                        bytes.extend_from_slice(&pair);
+                    }
+                    let (decoded, original) = decode_file_owned(bytes.clone());
+                    assert_eq!(decoded.text, expected, "{pad} {encoding:?} {tail:?}");
+                    assert_eq!(decoded.repaired, malformed);
+                    assert_eq!(decoded.meta.encoding, encoding);
+                    if malformed {
+                        assert_eq!(original, Some(bytes.clone()));
+                    } else {
+                        assert_eq!(encode(&expected, &decoded.meta), bytes);
+                    }
+                    bytes.push(17);
+                    let (decoded, original) = decode_file_owned(bytes.clone());
+                    assert!(decoded.repaired);
+                    assert_eq!(decoded.text, expected);
+                    assert_eq!(original, Some(bytes));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn owned_utf8_reuses_the_file_allocation_for_every_uniform_ending() {
+    for encoding in [Encoding::Utf8, Encoding::Utf8Bom] {
+        for line_ending in [LineEnding::Lf, LineEnding::CrLf, LineEnding::Cr] {
+            for text in ["\n", "한글\n🙂\n\nend", &"café🦀\n".repeat(4096)] {
+                let meta = FileMeta {
+                    encoding,
+                    line_ending,
+                };
+                let bytes = encode(text, &meta);
+                let allocation = bytes.as_ptr();
+                let (decoded, original) = decode_file_owned(bytes);
+                assert_eq!(decoded.text, text);
+                assert_eq!(decoded.meta, meta);
+                assert!(decoded.round_trips && original.is_none());
+                assert_eq!(decoded.text.as_ptr(), allocation, "{meta:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn mixed_endings_preserve_the_bytes_and_resolve_all_first_seen_ties() {
+    let endings = [LineEnding::Lf, LineEnding::CrLf, LineEnding::Cr];
+    for mut key in 0..3usize.pow(7) {
+        let mut counts = [0; 3];
+        let mut order = Vec::new();
+        let mut raw = String::new();
+        for _ in 0..7 {
+            let index = key % 3;
+            key /= 3;
+            if counts[index] == 0 {
+                order.push(index);
+            }
+            counts[index] += 1;
+            raw.push_str("川🙂");
+            raw.push_str(endings[index].as_str());
+        }
+        let most = counts.into_iter().max().unwrap();
+        let preferred = *order.iter().find(|&&i| counts[i] == most).unwrap();
+        assert_eq!(detect_line_ending(&raw), endings[preferred]);
+        for encoding in [
+            Encoding::Utf8,
+            Encoding::Utf8Bom,
+            Encoding::Utf16Le,
+            Encoding::Utf16Be,
+        ] {
+            let bytes = raw_in(encoding, &raw);
+            let (decoded, original) = decode_file_owned(bytes.clone());
+            assert_eq!(decoded, decode_file(&bytes));
+            assert_eq!(decoded.text, "川🙂\n".repeat(7));
+            assert_eq!(decoded.meta.line_ending, endings[preferred]);
+            assert_eq!(decoded.round_trips, most == 7);
+            assert_eq!(original, (most < 7).then_some(bytes));
+        }
+    }
+}
+
+#[test]
 fn round_trip_flag_matches_encode_and_owned_decode_matches_borrowed() {
     let raw_samples = [
         "",

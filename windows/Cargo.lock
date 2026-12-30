@@ -156,6 +156,7 @@ dependencies = [
  "kern-core",
  "kern-layout",
  "kern-view",
+ "memchr",
  "miniz_oxide 0.9.1",
  "png",
  "roxmltree",

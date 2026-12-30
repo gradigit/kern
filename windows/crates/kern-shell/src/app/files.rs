@@ -57,13 +57,31 @@ pub(super) fn matches_saved(
     original: Option<&[u8]>,
 ) -> io::Result<bool> {
     if let Some(bytes) = original {
-        file_matches(path, bytes.len(), [bytes])
-    } else if *meta == FileMeta::default() {
-        file_matches(path, saved.len_bytes(), saved.chunks().map(str::as_bytes))
-    } else {
-        let bytes = encode_buffer(saved, meta).0;
-        file_matches(path, bytes.len(), [bytes.as_slice()])
+        return file_matches(path, bytes.len(), |file| file.matches(bytes));
     }
+    // A committed save point is normalized and representable in its file
+    // encoding. Size, including the BOM, comes from the rope's summary.
+    file_matches(path, meta.encoded_len(saved), |file| {
+        if !file.matches(meta.prefix())? {
+            return Ok(false);
+        }
+        let direct = matches!(meta.encoding, Encoding::Utf8 | Encoding::Utf8Bom)
+            && meta.line_ending == crate::encoding::LineEnding::Lf;
+        let mut encoded = Vec::new();
+        for chunk in saved.chunks() {
+            let bytes = if direct {
+                chunk.as_bytes()
+            } else {
+                encoded.clear();
+                meta.append(&mut encoded, chunk);
+                &encoded
+            };
+            if !file.matches(bytes)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })
 }
 
 struct Request {
@@ -447,6 +465,53 @@ mod tests {
     fn settle(app: &mut Editor) {
         for _ in 0..5 {
             tick(app);
+        }
+    }
+
+    #[test]
+    fn conflict_checks_compare_the_entire_encoded_snapshot_including_the_bom() {
+        use crate::encoding::LineEnding;
+        let path = crate::test_dirs::scratch_dir("watch").join("saved.md");
+        for encoding in [
+            Encoding::Utf8,
+            Encoding::Utf8Bom,
+            Encoding::Latin1,
+            Encoding::Utf16Le,
+            Encoding::Utf16Be,
+        ] {
+            let line = if encoding == Encoding::Latin1 {
+                "ÄÉ across chunks\n\n"
+            } else {
+                "ÄÉ across chunks 한글 🙂\n\n"
+            };
+            let text = line.repeat(18_000);
+            let saved = TextBuffer::from_text(&text);
+            for line_ending in [LineEnding::Lf, LineEnding::CrLf, LineEnding::Cr] {
+                let meta = FileMeta {
+                    encoding,
+                    line_ending,
+                };
+                let mut bytes = encode(&text, &meta);
+                assert_eq!(bytes.len(), meta.encoded_len(&saved));
+                let check = |bytes: &[u8], expected| {
+                    std::fs::write(&path, bytes).unwrap();
+                    assert_eq!(
+                        matches_saved(&path, &saved, &meta, None).unwrap(),
+                        expected,
+                        "{meta:?}, len={}",
+                        bytes.len()
+                    );
+                };
+                check(&bytes, true);
+                check(&bytes[..bytes.len() - 1], false);
+                for at in [0, 262_143, bytes.len() / 2, bytes.len() - 1] {
+                    bytes[at] ^= 1;
+                    check(&bytes, false);
+                    bytes[at] ^= 1;
+                }
+                bytes.push(0);
+                check(&bytes, false);
+            }
         }
     }
 

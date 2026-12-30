@@ -1,6 +1,7 @@
 # Event log
 
 ## 2026-12-30
+* **Windows**: Reuse the UTF-8 file allocation for uniform line breaks and compare [saved bytes](windows-rewrite.md#review-notes-for-the-windows-editor) incrementally. [Uniform and mixed line-ending measurements](windows-benchmark-harness.md#timing-the-application).
 * **Windows**: Reuse the decoded file for [reference resolution](windows-rewrite.md) and limit the parser input when the surrounding Markdown allows it. [Paired desktop runs](windows-benchmark-harness.md#timing-the-application).
 * **Windows**: Compute large block summaries concurrently and refresh page metadata on edit. [Timing and CPU tradeoffs](windows-benchmark-harness.md#timing-the-application).
 * **Windows**: Wait for actual raster pixels and completed exports in the [native regression suite](windows-bring-up.md).

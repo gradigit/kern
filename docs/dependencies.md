@@ -42,7 +42,7 @@ dependency source of truth; update it with Cargo, not by hand.
 | Mixed-direction text | `unicode-bidi` 0.3.18 (MIT or Apache-2.0) | Resolve embedding levels in visible paragraphs. Reorder shaped clusters after wrapping. | `windows/crates/kern-layout/src/bidi.rs` |
 | Cursor and editing | `unicode-segmentation` 1.14 | Extended grapheme boundaries across UTF-8 rope chunks. | `windows/crates/kern-core/Cargo.toml` |
 | Find and replace | `unicode-normalization` 0.1.26 | Fold accents for matching. | `windows/crates/kern-view/Cargo.toml` |
-| Byte search | `memchr` 2.8 | Locate potential reference sections and skip unmatched ASCII text during Find. | `windows/crates/kern-core/Cargo.toml`, `windows/crates/kern-view/Cargo.toml` |
+| Byte search | `memchr` 2.8 | Locate potential reference sections, skip unmatched ASCII text during Find and scan line endings in file codecs. | `windows/crates/kern-core/Cargo.toml`, `windows/crates/kern-view/Cargo.toml`, `windows/crates/kern-shell/Cargo.toml` |
 | Inline label folding | `unicase` 2.10 | Direct pin for case-insensitive reference-label matching. | `windows/crates/kern-core/Cargo.toml` |
 | Rich clipboard | `html5gum` 0.9.2 (MIT), Windows Rich Edit | HTML5 token and entity decoding, and native RTF formatting runs. No browser engine. | `windows/crates/kern-shell/src/clipboard/html.rs`, `windows/crates/kern-shell/src/win32/rtf.rs` |
 | PNG images | `png` 0.17 | Pure-Rust PNG decoder on all platforms. | `windows/crates/kern-shell/Cargo.toml` |

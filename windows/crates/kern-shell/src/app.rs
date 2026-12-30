@@ -141,8 +141,8 @@ mod links;
 mod search;
 mod table_scroll;
 use crate::encoding::{
-    decode_file_owned, detect_line_ending, encode, encode_buffer, normalize_line_endings,
-    DecodedFile, Encoding, FileMeta,
+    decode_file_owned, decode_text, encode, encode_buffer, normalize_line_endings, DecodedFile,
+    Encoding, FileMeta,
 };
 use crate::image::{placeholder_text, ImageStore};
 use crate::latency::{LatencyLog, Phase};
@@ -1257,18 +1257,9 @@ impl<M: TextMetrics + Clone> App<M> {
     /// [`App::handle`] also reports the title and scrollbar changes).
     pub fn open_text(&mut self, path: PathBuf, text: &str) {
         let start = self.latency_start();
-        let normalized = normalize_line_endings(text);
-        let meta = FileMeta {
-            encoding: Encoding::Utf8,
-            line_ending: detect_line_ending(text),
-        };
-        let decoded = DecodedFile {
-            round_trips: encode(&normalized, &meta) == text.as_bytes(),
-            text: normalized,
-            meta,
-            repaired: false,
-        };
-        self.open_decoded(path, decoded, Some(text.as_bytes().to_vec()));
+        let decoded = decode_text(text, Encoding::Utf8);
+        let original = (!decoded.round_trips).then(|| text.as_bytes().to_vec());
+        self.open_decoded(path, decoded, original);
         self.latency_record("open_text", Phase::Open, start);
     }
 
