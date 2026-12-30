@@ -301,6 +301,11 @@ or `PageUp`/`PageDown`, press `Enter` to accept or `Escape` to close.
 Click a row to select it, click it again or double-click to accept,
 click outside the list to close, or use the wheel to scroll.
 
+When you use an input method (IME), the filter underlines text while you
+compose. Results change when you confirm the text. Cancelling composition
+keeps the previous filter. Switching lists or closing the filter discards
+any unfinished input. Backspace removes one visible character.
+
 ## Command palette
 
 Use the palette for file, navigation, view and window commands, including

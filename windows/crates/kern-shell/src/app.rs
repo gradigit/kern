@@ -140,6 +140,7 @@ mod export;
 pub use export::{ExportStyle, MarkdownExport};
 mod files;
 mod links;
+mod picker_input;
 mod save_point;
 mod search;
 mod table_scroll;
@@ -894,8 +895,8 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
     /// save is coalesced and emitted when the sheet closes (or the window
     /// does), so holding a key does not fsync per step.
     pending_config_save: Option<Config>,
-    /// A composition was typed into the modal sheet and dropped: swallow its
-    /// commit when the IME delivers it after the sheet closed.
+    /// The original composition target lost focus. Discard its remaining
+    /// results, including a commit and update in the same Windows message.
     dropped_composition: bool,
     /// Uncommitted input belongs to exactly one search field. It is only
     /// displayed there, never used to change matches or edit the document.
@@ -1021,6 +1022,8 @@ impl PickerPage {
 struct Picker {
     kind: PickerPage,
     overlay: ListOverlay,
+    /// Provisional text stays out of filtering and the UIA value until commit.
+    preedit: Option<String>,
     #[cfg(all(windows, feature = "uia"))]
     invoked: Option<usize>,
     /// The row the last mouse press landed on: a release on a row that was
@@ -1051,6 +1054,7 @@ impl Default for Picker {
         Self {
             kind: PickerPage::Files,
             overlay: ListOverlay::default(),
+            preedit: None,
             #[cfg(all(windows, feature = "uia"))]
             invoked: None,
             press: None,
@@ -1291,6 +1295,7 @@ impl<M: TextMetrics + Clone> App<M> {
     /// reproduce them: then a clean save must write them unchanged instead of
     /// rewriting the file (mixed endings, a repair, a misdetected encoding).
     fn open_decoded(&mut self, path: PathBuf, decoded: DecodedFile, original: Option<Vec<u8>>) {
+        self.abandon_input();
         let width = self.state.width();
         // The find bar closes; the status line stays. The new document gets
         // the whole area above the status line.
@@ -1557,11 +1562,11 @@ impl<M: TextMetrics + Clone> App<M> {
         self.picker.overlay.is_open()
     }
 
-    /// Whether a modal layer without text input is open: the settings sheet or
+    /// Whether a modal layer owns editor input: the settings sheet or
     /// the list overlay ([`picker_open`](Self::picker_open)).
     ///
-    /// This is what blocks links and IME composition under the overlay; the
-    /// find strip is not included because it edits text.
+    /// This blocks document links and typing beneath the overlay. The find
+    /// strip can coexist with document input.
     pub fn modal_open(&self) -> bool {
         self.sheet.is_some() || self.picker_open()
     }
@@ -2058,13 +2063,10 @@ impl<M: TextMetrics + Clone> App<M> {
                 return self.report_state_changes(find_was_open, find_was_focused, effects);
             }
             Some(ModalLayer::Picker) => {
-                // The list overlay is modal too, one layer under the sheet.
-                // The query is a plain string, so a composition is dropped
-                // like the sheet's.
-                self.track_dropped_composition(&event);
                 let resync_scroll = matches!(&event, Event::ScrollBar(_));
                 match event {
                     Event::Key(key) => self.handle_overlay_key(key, &mut effects),
+                    Event::Composition(input) => self.handle_composition(input, &mut effects),
                     Event::Text(text) => self.overlay_append_text(&text, &mut effects),
                     Event::Mouse(mouse) => self.handle_overlay_mouse(mouse, &mut effects),
                     Event::Wheel(delta) => self.handle_overlay_wheel(delta, &mut effects),
@@ -2415,6 +2417,11 @@ impl<M: TextMetrics + Clone> App<M> {
         }) {
             self.find_composition = None;
             self.dropped_composition = true;
+            effects.push(Effect::Repaint);
+        }
+        if (!self.picker_open() || self.sheet.is_some() || !self.focused)
+            && self.drop_picker_input()
+        {
             effects.push(Effect::Repaint);
         }
         // The find strip follows whether the bar is open, whoever opened or
@@ -2893,21 +2900,29 @@ impl<M: TextMetrics + Clone> App<M> {
     /// composition started (so a selection made before it is replaced even if
     /// the selection moved since).
     fn handle_composition(&mut self, event: CompositionEvent, effects: &mut Vec<Effect>) {
-        // A composition that ran while the sheet was modal was typed into the
-        // sheet: its text is discarded, including a commit the IME delivers
-        // after the sheet closed. A fresh Start ends the dropped one.
+        // A result can be followed immediately by another preedit from the
+        // same IME session. Only End (Cancel) or a fresh Start resets ownership.
         if self.dropped_composition {
             match &event {
                 CompositionEvent::Start => self.dropped_composition = false,
-                CompositionEvent::Update(_) => return,
-                CompositionEvent::Commit(_) | CompositionEvent::Cancel => {
-                    self.dropped_composition = false;
-                    effects.push(Effect::Repaint);
-                    let outcome = self.state.cancel_composition();
-                    self.note_outcome(outcome, effects);
+                _ => {
+                    if matches!(event, CompositionEvent::Cancel) {
+                        self.dropped_composition = false;
+                        effects.push(Effect::Repaint);
+                    }
+                    // The old result is a cancellation for the document.
+                    // Keep its command trace empty even after a later edit.
+                    if !self.picker_open() && !self.find_focused() {
+                        let outcome = self.state.cancel_composition();
+                        self.note_outcome(outcome, effects);
+                    }
                     return;
                 }
             }
+        }
+        if self.picker_open() {
+            self.picker_composition(event, effects);
+            return;
         }
         if self.find_focused() {
             let field = self.find_field().expect("a focused bar has a field");
@@ -4160,10 +4175,9 @@ impl<M: TextMetrics + Clone> App<M> {
         }
         self.focused = focused;
         if !focused {
-            self.state.seal_history();
             // The IME usually cancels first; a composition that outlives focus
             // would keep swallowing characters and commit at a stale anchor.
-            self.state.cancel_composition();
+            self.abandon_input();
             self.drag_anchor = None;
         }
         effects.push(Effect::Repaint);
@@ -4273,13 +4287,9 @@ impl<M: TextMetrics + Clone> App<M> {
         if self.sheet.is_some() {
             return;
         }
-        // A live IME composition is editor input: end it before the sheet
-        // takes the keyboard, and remember that its result must never commit
-        // behind the sheet later.
-        if self.state.composition().is_some() {
-            self.dropped_composition = true;
+        if self.abandon_input() {
+            effects.push(Effect::Repaint);
         }
-        self.state.cancel_composition();
         // The sheet takes the mouse: a pending overlay press dies here, so
         // its release cannot accept after a sheet round trip.
         self.picker.press = None;
@@ -4468,18 +4478,24 @@ impl<M: TextMetrics + Clone> App<M> {
         }
     }
 
+    /// Losing the input target discards provisional text in any of the
+    /// three editors. Its remaining IME messages belong to that old target.
+    fn abandon_input(&mut self) -> bool {
+        let document = self.state.composition().is_some();
+        // This also seals typing history when a picker or sheet takes focus.
+        self.state.cancel_composition();
+        let find = self.find_composition.take().is_some();
+        let picker = self.picker.preedit.take().is_some();
+        let active = document || find || picker;
+        self.dropped_composition |= active;
+        active
+    }
+
     /// Remember a composition typed into a modal overlay so its commit cannot
     /// land in the document after the overlay closes.
     fn track_dropped_composition(&mut self, event: &Event) {
         if let Event::Composition(composition) = event {
-            match composition {
-                CompositionEvent::Start | CompositionEvent::Update(_) => {
-                    self.dropped_composition = true;
-                }
-                CompositionEvent::Commit(_) | CompositionEvent::Cancel => {
-                    self.dropped_composition = false;
-                }
-            }
+            self.dropped_composition = !matches!(composition, CompositionEvent::Cancel);
         }
     }
 
@@ -4493,12 +4509,7 @@ impl<M: TextMetrics + Clone> App<M> {
         if self.picker.kind == kind && self.picker.overlay.is_open() {
             return;
         }
-        // A live composition is editor input: end it before the overlay takes
-        // the keyboard, and remember that its result must never commit later.
-        if self.state.composition().is_some() {
-            self.dropped_composition = true;
-        }
-        self.state.cancel_composition();
+        self.abandon_input();
         if let Some(find) = &mut self.find {
             find.focused = false;
             find.last_replacement = None;
@@ -4704,12 +4715,7 @@ impl<M: TextMetrics + Clone> App<M> {
     /// point, encoding, kept original bytes) and the recent-files list is left
     /// untouched: an untitled buffer is never a recent file.
     fn new_document(&mut self, effects: &mut Vec<Effect>) {
-        // A live composition belongs to the old document: end it, and swallow
-        // the commit the IME may still deliver (as the pickers do).
-        if self.state.composition().is_some() {
-            self.dropped_composition = true;
-        }
-        self.state.cancel_composition();
+        self.abandon_input();
         let metrics = self.state.metrics().clone();
         let width = self.state.width();
         let height = (self.client_height - self.status_height()).max(0.0);
@@ -4798,24 +4804,18 @@ impl<M: TextMetrics + Clone> App<M> {
 
     /// Replace the overlay query ([`Event::OverlayQueryChanged`]).
     fn overlay_set_query(&mut self, text: String, effects: &mut Vec<Effect>) {
+        self.drop_picker_input();
         self.overlay_edit(|overlay| overlay.set_query(text), effects);
     }
 
     /// Append text to the query (the trusted-text path; control characters,
     /// line breaks included, are dropped - the query is one line).
     fn overlay_append_text(&mut self, text: &str, effects: &mut Vec<Effect>) {
-        let text: String = text.chars().filter(|ch| !ch.is_control()).collect();
-        if text.is_empty() {
+        if text.chars().all(char::is_control) {
             return;
         }
-        self.overlay_edit(
-            |overlay| {
-                for ch in text.chars() {
-                    overlay.push_query(ch);
-                }
-            },
-            effects,
-        );
+        self.drop_picker_input();
+        self.overlay_edit(|overlay| overlay.append_query(text), effects);
     }
 
     /// Move the selection one row ([`Event::OverlayMove`]).
@@ -4905,6 +4905,14 @@ impl<M: TextMetrics + Clone> App<M> {
     where
         M: ConfigMetrics,
     {
+        // Candidate navigation and confirmation belong to the IME. A raw
+        // Enter must never activate an item while provisional text is live.
+        if self.picker.preedit.is_some() && !key.modifiers.ctrl && !key.modifiers.alt {
+            if key.key == Key::Escape && self.drop_picker_input() {
+                effects.push(Effect::Repaint);
+            }
+            return;
+        }
         match shell_shortcut(key) {
             Some(ShellAction::QuickOpen) => {
                 if !self.desktop && self.picker.kind == PickerPage::Files {
@@ -5209,17 +5217,11 @@ impl<M: TextMetrics + Clone> App<M> {
         let total = overlay.items().len();
         let filtered = overlay.len();
         let count = format!("{filtered}/{total}");
-        let count_width = metrics.run_advance(&count);
-        let gap = metrics.advance(' ').max(0.0);
-        // The painter draws "> " before the query and the count right-aligned
-        // on the same row: the query's budget is what is left after all
-        // three, so they can never overlap (F-TR-001).
+        let (query, preedit) = self.picker_header(&layout, &count, metrics.line_height(), |s| {
+            metrics.run_advance(s)
+        });
         let marker_width = metrics.run_advance("> ");
-        let query = elide(
-            overlay.query(),
-            (content_width - marker_width - gap - count_width).max(0.0),
-            metrics,
-        );
+        let gap = metrics.advance(' ').max(0.);
         let selected = overlay.selected();
         let start = window_start(selected.unwrap_or(0), filtered, layout.visible_rows);
         let rows = overlay
@@ -5270,6 +5272,7 @@ impl<M: TextMetrics + Clone> App<M> {
             query_y: layout.rect.y + OVERLAY_PADDING,
             header_height: layout.header_height,
             query,
+            preedit,
             count,
             filtered_count: filtered,
             total_count: total,
@@ -5954,7 +5957,9 @@ fn elide_measured(text: &str, budget: f32, measure: impl Fn(&str) -> f32) -> (St
     width = measure(&out);
     while width > budget && out.len() > '…'.len_utf8() {
         out.pop();
-        let last = kern_core::buffer::grapheme_starts(&out).last().unwrap_or(0);
+        let last = kern_core::buffer::grapheme_starts(&out)
+            .next_back()
+            .unwrap_or(0);
         out.truncate(last);
         out.push('…');
         width = measure(&out);

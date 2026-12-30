@@ -23,7 +23,7 @@ pub fn graphemes(text: &str) -> impl Iterator<Item = &str> {
 
 /// Boundaries of extended grapheme clusters within a visible text run.
 /// Shapers can report smaller clusters for a font fallback sequence.
-pub fn grapheme_starts(text: &str) -> impl Iterator<Item = usize> + '_ {
+pub fn grapheme_starts(text: &str) -> impl DoubleEndedIterator<Item = usize> + '_ {
     text.grapheme_indices(true).map(|(start, _)| start)
 }
 

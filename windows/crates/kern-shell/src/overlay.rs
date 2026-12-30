@@ -220,9 +220,22 @@ impl ListOverlay {
         }
     }
 
-    /// Remove the last character of the query.
+    /// One input method result can contain many characters. Re-rank once so
+    /// a partial prefix never changes the selection during the commit.
+    pub(crate) fn append_query(&mut self, text: &str) {
+        let query = Arc::make_mut(&mut self.query);
+        let old_len = query.len();
+        query.extend(text.chars().filter(|c| !c.is_control()));
+        if query.len() != old_len {
+            self.refilter();
+        }
+    }
+
+    /// Remove one visible character, including combining marks and joined emoji.
     pub fn pop_query(&mut self) {
-        if Arc::make_mut(&mut self.query).pop().is_some() {
+        let last = kern_core::buffer::grapheme_starts(&self.query).next_back();
+        if let Some(start) = last {
+            Arc::make_mut(&mut self.query).truncate(start);
             self.refilter();
         }
     }

@@ -1,6 +1,7 @@
 # Event log
 
 ## 2026-12-30
+* **Windows**: Added [IME input to all three Windows filters](raw/windows-2026-12-30-filter-ime.txt) and prevented late compositions from editing a new input target.
 * **Windows**: Restored whole labels in [narrow Windows flowcharts](raw/windows-2026-12-30-flowcharts.txt) and kept graphemes together through wrapping and shortening.
 * **Windows**: Combined grouped Undo and Redo into single index updates, narrowed exact dirty comparisons and [verified the desktop histories](raw/windows-2026-12-30-history.txt).
 * **Windows**: Reused Source search pages, the sidebar index and link definitions. [Windows timings and controls](windows-benchmark-harness.md) include both views.

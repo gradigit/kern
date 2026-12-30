@@ -1,0 +1,42 @@
+Kern Windows input methods, 2026-12-30 KST
+The maintainer in this session on matching native text input in painted filters
+“Yes, support IME typing in all three filters”
+
+Original Microsoft material consulted 2026-12-30
+https://learn.microsoft.com/en-us/windows/win32/intl/wm-ime-composition
+https://learn.microsoft.com/en-us/windows/win32/intl/wm-ime-startcomposition
+https://learn.microsoft.com/en-us/windows/win32/intl/wm-ime-endcomposition
+https://learn.microsoft.com/en-us/windows/win32/intl/wm-ime-setcontext
+https://learn.microsoft.com/en-us/windows/win32/api/imm/ns-imm-candidateform
+https://learn.microsoft.com/en-us/windows/win32/api/imm/nf-imm-immsetcandidatewindow
+https://learn.microsoft.com/en-us/windows/win32/api/imm/nf-imm-immgetcandidatewindow
+https://learn.microsoft.com/en-us/windows/win32/api/imm/nf-imm-immsetcompositionstringw
+https://learn.microsoft.com/en-us/windows/win32/api/imm/nf-imm-immnotifyime
+A composition message may carry more than one flag. Kern reads the result and pending text before dispatching either. CFS_EXCLUDE describes a rectangle for the candidate window to avoid. CPS_CANCEL discards the pending string and CPS_COMPLETE completes it.
+
+Before this change, all three new filter tests failed on 6e4eaaa. Additional failures showed that a stale commit after focus loss inserted 取消 in a document, and Backspace split decomposed Hangul. The first underline comparison truncated a fractional cell position where the GDI painter rounds the panel. The native composition cell now uses the same whole pixels.
+Kern shell app tests and targeted suites on WSL, 441 passed including seeded edit replay. Windows target Clippy passed. The Mac typing and spec scripts exited 127 at xcodegen on WSL.
+Native Windows, current input method Korean. The test uses a hidden window with a private context and no global keystrokes. The first and second operations are cancel and commit. IMM=1 means that ImmGetCandidateWindow returned the position and exclusion rectangle and the test checked both. Physical keystrokes and displayed candidate selection still need interactive testing. Other languages are model-tested.
+
+directwrite
+Korean IME document committed once
+Korean IME commands operation=4 cell=Rect { x: 146.0, y: 182.0, width: 28.0, height: 19.0 } IMM=1 candidate=(146,182)
+Korean IME commands operation=1 cell=Rect { x: 146.0, y: 182.0, width: 28.0, height: 19.0 } IMM=1 candidate=(146,182)
+Korean IME outline operation=4 cell=Rect { x: 146.0, y: 287.0, width: 28.0, height: 19.0 } IMM=1 candidate=(146,287)
+Korean IME outline operation=1 cell=Rect { x: 146.0, y: 287.0, width: 28.0, height: 19.0 } IMM=1 candidate=(146,287)
+Korean IME recent operation=4 cell=Rect { x: 146.0, y: 287.0, width: 28.0, height: 19.0 } IMM=1 candidate=(146,287)
+Korean IME recent operation=1 cell=Rect { x: 146.0, y: 287.0, width: 28.0, height: 19.0 } IMM=1 candidate=(146,287)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 277 filtered out; finished in 4.37s
+gdi
+Korean IME document committed once
+Korean IME commands operation=4 cell=Rect { x: 146.0, y: 196.0, width: 28.0, height: 19.0 } IMM=1 candidate=(146,196)
+Korean IME commands operation=1 cell=Rect { x: 146.0, y: 196.0, width: 28.0, height: 19.0 } IMM=1 candidate=(146,196)
+Korean IME outline operation=4 cell=Rect { x: 146.0, y: 290.0, width: 28.0, height: 19.0 } IMM=1 candidate=(146,290)
+Korean IME outline operation=1 cell=Rect { x: 146.0, y: 290.0, width: 28.0, height: 19.0 } IMM=1 candidate=(146,290)
+Korean IME recent operation=4 cell=Rect { x: 146.0, y: 290.0, width: 28.0, height: 19.0 } IMM=1 candidate=(146,290)
+Korean IME recent operation=1 cell=Rect { x: 146.0, y: 290.0, width: 28.0, height: 19.0 } IMM=1 candidate=(146,290)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 277 filtered out; finished in 4.29s
+
+Windows MSVC release 48295F84E39CB1257C2FE5026D128A895A22144C10D83A1D9F93DAF70CD13262
+test-ui-windows.ps1 -CheckGeometry -CheckPickers -CheckProduct -CheckTabs -CheckPreferences -CheckLarge
+1675fa28-82fe-4a1a-a347-221f2aebdbe2 UI TEST OK

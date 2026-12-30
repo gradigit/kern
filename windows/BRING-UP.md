@@ -289,6 +289,11 @@ Also exercise the actual keyboard and candidate UI.
       inserting leftover characters after dismissal.
 - [ ] Compose in the native query and replacement fields and check that
       the document stays unchanged until a replacement command.
+- [ ] Open the outline, command palette and **Open recent file** in turn.
+      Confirm that candidates appear by the underlined filter and the
+      selection stays put until a result commits. Try a long filter and
+      zoom the document before reopening the list. Cancel composition,
+      then switch lists mid-composition and check for stray document edits.
 
 ## 11. DPI
 

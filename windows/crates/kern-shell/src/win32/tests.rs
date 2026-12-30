@@ -171,6 +171,64 @@ fn native_composition_commits_then_updates_and_recovers_from_cancellation() {
     }
 }
 
+#[test]
+fn native_picker_ime_anchors_to_the_filter_and_suppresses_character_echoes() {
+    let window = Window::new("KernPickerIme");
+    let hwnd = window.0;
+    let source = "# Intro\n\n## 한글";
+    // SAFETY: the test thread owns this hidden window. Only the IMM string
+    // payload is injected. The surrounding messages go through its WndProc.
+    unsafe {
+        with_host(hwnd, |host| {
+            host.app.open_text(std::env::current_exe().unwrap(), source);
+        })
+        .unwrap();
+        for page in ["commands", "outline", "recent"] {
+            if page == "outline" {
+                dispatch(hwnd, Event::OutlineRequested);
+            } else {
+                dispatch(hwnd, Event::CommandPaletteRequested);
+                if page == "recent" {
+                    dispatch(hwnd, Event::OverlayQueryChanged("Open recent file".into()));
+                    dispatch(hwnd, Event::OverlayAccept);
+                    with_host(hwnd, |h| assert!(h.app.quick_open().is_some())).unwrap();
+                }
+            }
+            SendMessageW(hwnd, WM_IME_STARTCOMPOSITION, 0, 0);
+            deliver_composition(hwnd, None, Some("ㅎ".into()));
+            SendMessageW(hwnd, WM_KEYDOWN, 13, 0);
+            with_host(hwnd, |h| {
+                let query = h.app.paint_plan().overlay.unwrap();
+                assert_eq!(query.query, "ㅎ", "{page}");
+                let cell = composition_cell(h).unwrap();
+                assert_eq!(cell.y, query.query_y.round());
+                assert!(cell.x > query.rect.x && cell.right() < query.rect.right());
+                assert!(cell.width > 0.);
+                assert_eq!(h.app.picker().unwrap().1.query(), "");
+            })
+            .unwrap();
+            deliver_composition(hwnd, Some("한".into()), Some("ㄱ".into()));
+            SendMessageW(hwnd, WM_IME_CHAR, '한' as usize, 0);
+            SendMessageW(hwnd, WM_CHAR, '한' as usize, 0);
+            with_host(hwnd, |h| {
+                assert_eq!(h.app.picker().unwrap().1.query(), "한");
+                assert_eq!(h.app.paint_plan().overlay.unwrap().query, "한ㄱ");
+            })
+            .unwrap();
+            deliver_composition(hwnd, Some("글".into()), None);
+            SendMessageW(hwnd, WM_IME_ENDCOMPOSITION, 0, 0);
+            with_host(hwnd, |h| {
+                assert_eq!(h.app.picker().unwrap().1.query(), "한글");
+                assert!(composition_cell(h).is_none());
+                assert_eq!(h.app.text(), source);
+                assert!(!h.app.is_dirty());
+            })
+            .unwrap();
+            dispatch(hwnd, Event::OverlayCancel);
+        }
+    }
+}
+
 /// Exercise the installed input method using a private context. No messages
 /// are manufactured for this test and no global keystrokes are generated.
 #[test]
@@ -215,29 +273,99 @@ fn korean_imm_round_trip() {
         assert_ne!(ImmIsIME(keyboard), 0);
         let context = ImmCreateContext();
         assert!(!context.is_null());
-        let old = ImmAssociateContext(hwnd, context);
+        struct PrivateInput(HWND, HIMC, HIMC);
+        impl Drop for PrivateInput {
+            fn drop(&mut self) {
+                // SAFETY: declared after the test window and destroyed first.
+                unsafe {
+                    ImmAssociateContext(self.0, self.1);
+                    ImmDestroyContext(self.2);
+                }
+            }
+        }
+        let _guard = PrivateInput(hwnd, ImmAssociateContext(hwnd, context), context);
         SetFocus(hwnd);
         pump();
         let input: Vec<u16> = "한글".encode_utf16().collect();
-        let accepted = ImmSetCompositionStringW(
-            context,
-            SCS_SETSTR,
-            input.as_ptr().cast(),
-            (input.len() * 2) as u32,
-            ptr::null(),
-            0,
-        );
-        pump();
+        let compose = || {
+            let accepted = ImmSetCompositionStringW(
+                context,
+                SCS_SETSTR,
+                input.as_ptr().cast(),
+                (input.len() * 2) as u32,
+                ptr::null(),
+                0,
+            );
+            pump();
+            assert_ne!(accepted, 0);
+            assert_eq!(
+                read_composition_string(context, GCS_COMPSTR).as_deref(),
+                Some("한글")
+            );
+        };
+        let finish = |operation| {
+            assert_ne!(ImmNotifyIME(context, NI_COMPOSITIONSTR, operation, 0), 0);
+            pump();
+        };
+        compose();
         let composing = with_host(hwnd, |h| h.app.state().composition().cloned()).flatten();
-        let active = read_composition_string(context, GCS_COMPSTR);
-        let completed = ImmNotifyIME(context, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
-        pump();
-        let text = with_host(hwnd, |h| h.app.text()).unwrap();
-        ImmAssociateContext(hwnd, old);
-        ImmDestroyContext(context);
-        eprintln!("SCS_SETSTR={accepted} active={active:?} preedit={composing:?} CPS_COMPLETE={completed} document={text:?}");
-        assert_eq!(text, "한글");
         assert_eq!(composing.unwrap().text, "한글");
+        finish(CPS_COMPLETE);
+        assert_eq!(with_host(hwnd, |h| h.app.text()).unwrap(), "한글");
+        eprintln!("Korean IME document committed once");
+        with_host(hwnd, |h| {
+            h.app.open_text(std::env::current_exe().unwrap(), "# 한글")
+        })
+        .unwrap();
+
+        for page in ["commands", "outline", "recent"] {
+            if page == "outline" {
+                dispatch(hwnd, Event::OutlineRequested);
+            } else {
+                dispatch(hwnd, Event::CommandPaletteRequested);
+                if page == "recent" {
+                    dispatch(hwnd, Event::OverlayQueryChanged("Open recent file".into()));
+                    dispatch(hwnd, Event::OverlayAccept);
+                    with_host(hwnd, |h| assert!(h.app.quick_open().is_some())).unwrap();
+                }
+            }
+            for operation in [CPS_CANCEL, CPS_COMPLETE] {
+                compose();
+                let cell = with_host(hwnd, |h| {
+                    let plan = h.app.paint_plan().overlay.unwrap();
+                    assert_eq!(plan.query, "한글");
+                    assert_eq!(h.app.picker().unwrap().1.query(), "");
+                    assert!(h.app.state().composition().is_none());
+                    composition_cell(h).unwrap()
+                })
+                .unwrap();
+                use windows_sys::Win32::UI::Input::Ime::ImmGetCandidateWindow;
+                let mut form = CANDIDATEFORM::default();
+                let positioned = ImmGetCandidateWindow(context, 0, &mut form);
+                eprintln!("Korean IME {page} operation={operation} cell={cell:?} IMM={positioned} candidate=({},{})", form.ptCurrentPos.x, form.ptCurrentPos.y);
+                if positioned != 0 {
+                    assert_eq!(form.dwStyle, CFS_EXCLUDE);
+                    assert_eq!(form.ptCurrentPos.x, cell.x as i32);
+                    assert_eq!(form.ptCurrentPos.y, cell.y as i32);
+                    assert!(form.rcArea.right >= cell.right() as i32);
+                    assert!(form.rcArea.bottom >= cell.bottom() as i32);
+                }
+                finish(operation);
+                with_host(hwnd, |h| {
+                    let expected = if operation == CPS_CANCEL {
+                        ""
+                    } else {
+                        "한글"
+                    };
+                    assert_eq!(h.app.picker().unwrap().1.query(), expected);
+                    assert!(composition_cell(h).is_none());
+                    assert_eq!(h.app.text(), "# 한글");
+                    assert!(!h.app.is_dirty());
+                })
+                .unwrap();
+            }
+            dispatch(hwnd, Event::OverlayCancel);
+        }
     }
 }
 
@@ -551,6 +679,32 @@ fn retained_frame_equals_fresh_pixels_after_typing_and_undo() {
             })
             .unwrap();
         }
+        dispatch(hwnd, Event::OutlineRequested);
+        dispatch(hwnd, Event::OverlayQueryChanged("K".into()));
+        let before = with_host(hwnd, capture).unwrap();
+        SendMessageW(hwnd, WM_IME_STARTCOMPOSITION, 0, 0);
+        deliver_composition(hwnd, None, Some("한".into()));
+        with_host(hwnd, |host| {
+            let cell = composition_cell(host).unwrap();
+            let frame = capture(host);
+            let changed = (cell.y as i32..cell.bottom() as i32).any(|y| {
+                let row = y as usize * r.right as usize;
+                (cell.x as usize..cell.right() as usize).all(|x| frame[row + x] != before[row + x])
+            });
+            assert!(changed, "no underline at candidate exclusion {cell:?}");
+            host.buffer.frame = None;
+            compare(&frame, &capture(host), "stale composition pixels");
+        })
+        .unwrap();
+        SendMessageW(hwnd, WM_IME_ENDCOMPOSITION, 0, 0);
+        with_host(hwnd, |host| {
+            compare(
+                &before,
+                &capture(host),
+                "cancelled input left marks in the picker",
+            );
+        })
+        .unwrap();
         SelectObject(out, stock);
         DeleteObject(bitmap);
         DeleteDC(out);

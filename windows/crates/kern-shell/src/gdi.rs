@@ -385,6 +385,14 @@ impl GdiFont {
         self.inner.ui().variants[Variant::Regular.index()]
     }
 
+    pub(crate) fn ui_width(&self, text: &str) -> f32 {
+        text_width(self.inner.ui().dc, text) as f32
+    }
+
+    pub(crate) fn ui_height(&self) -> f32 {
+        self.inner.ui().text_metrics[Variant::Regular.index()].tmHeight as f32
+    }
+
     pub(crate) fn ui_bold_handle(&self) -> HFONT {
         self.inner.ui().variants[Variant::Bold.index()]
     }
@@ -1618,6 +1626,16 @@ impl Painter for GdiPainter<'_> {
                 let right = panel.right - OVERLAY_TEXT_MARGIN as i32;
                 let query_y = overlay.query_y.round() as i32;
                 draw_text(self.dc, left, query_y, &format!("> {}", overlay.query));
+                if let Some(cell) = overlay.preedit {
+                    let y = query_y + ui_metrics.tmAscent + 1;
+                    let underline = RECT {
+                        left: cell.x.round() as i32,
+                        top: y,
+                        right: cell.right().round() as i32,
+                        bottom: y + 1,
+                    };
+                    FillRect(self.dc, &underline, brushes.composition);
+                }
                 draw_right(self.dc, right, query_y, &overlay.count);
                 for (offset, row) in overlay.rows.iter().enumerate() {
                     if row.selected {

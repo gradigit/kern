@@ -532,6 +532,8 @@ pub struct OverlayPaint {
     pub header_height: f32,
     /// The query text (elided to the panel, marker and count included).
     pub query: String,
+    /// Cell occupied by the provisional suffix of the displayed query.
+    pub preedit: Option<Rect>,
     /// The count text, right-aligned on the query row: `filtered/total`.
     ///
     /// Formatted once here so the painter and the plan cannot disagree about
@@ -1035,6 +1037,7 @@ mod tests {
             query_y: 60.0,
             header_height: 22.0,
             query: "q".into(),
+            preedit: None,
             count: "3/3".into(),
             filtered_count: 3,
             total_count: 3,

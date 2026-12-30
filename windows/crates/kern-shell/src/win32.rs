@@ -491,9 +491,8 @@ unsafe extern "system" fn wndproc(
         }
         WM_IME_STARTCOMPOSITION => {
             with_host(hwnd, |host| host.ime.handle(ImeMessage::StartComposition));
-            if modal_open(hwnd) {
-                // A modal overlay owns the keyboard: drop the composition
-                // instead of showing it and discarding its text later.
+            if with_host(hwnd, |host| host.app.settings_sheet().is_some()).unwrap_or(false) {
+                // The settings sheet is the only non-text overlay.
                 cancel_ime_composition(hwnd);
             } else {
                 dispatch(hwnd, Event::Composition(CompositionEvent::Start));
@@ -515,9 +514,7 @@ unsafe extern "system" fn wndproc(
                     commit: flags & GCS_RESULTSTR != 0,
                 })
             });
-            if modal_open(hwnd) {
-                // A result string composed over a modal overlay is discarded
-                // here, never inserted after it closes.
+            if with_host(hwnd, |host| host.app.settings_sheet().is_some()).unwrap_or(false) {
                 cancel_ime_composition(hwnd);
                 return 0;
             }
@@ -983,7 +980,7 @@ impl Drop for BackBuffer {
 ///
 /// `hwnd` must be a live window and `dc` a live paint device context.
 unsafe fn paint_frame(hwnd: HWND, dc: HDC, host: &mut Host) {
-    let plan = host.app.paint_plan();
+    let mut plan = host.app.paint_plan();
     let mut client = RECT::default();
     // SAFETY: `hwnd` is live and `client` is a valid out pointer.
     unsafe { GetClientRect(hwnd, &mut client) };
@@ -1009,6 +1006,12 @@ unsafe fn paint_frame(hwnd: HWND, dc: HDC, host: &mut Host) {
             metrics.base().tab_width(),
         )
     };
+    if let Some(picker) = &mut plan.overlay {
+        if let Some((query, cell)) = host.app.native_picker_input(&font) {
+            picker.query = query;
+            picker.preedit = Some(cell);
+        }
+    }
     // Retain exactly one drawing surface. GDI and DirectWrite can share
     // the bitmap target's memory DC. This avoids a pair of full-width
     // copies and a pipeline flush for every visible line.
@@ -1248,6 +1251,8 @@ unsafe fn dispatch(hwnd: HWND, event: Event) {
 }
 
 unsafe fn dispatch_inner(hwnd: HWND, event: Event, zoom: bool) {
+    let reposition = matches!(event, Event::Resize { .. } | Event::DpiChanged(_));
+    let mut abandon = false;
     let quiet = matches!(
         &event,
         Event::FileTick | Event::ImagesReady | Event::FindReady
@@ -1271,7 +1276,9 @@ unsafe fn dispatch_inner(hwnd: HWND, event: Event, zoom: bool) {
     #[cfg(feature = "uia")]
     let mut notification = None;
     let mut effects = match with_host(hwnd, |host| {
+        let was_active = host.ime.is_composing() && !host.app.composition_abandoned();
         let effects = host.app.handle(event);
+        abandon = was_active && host.app.composition_abandoned();
         if quiet && effects.is_empty() {
             return effects;
         }
@@ -1287,6 +1294,13 @@ unsafe fn dispatch_inner(hwnd: HWND, event: Event, zoom: bool) {
     };
     if quiet && effects.is_empty() {
         return;
+    }
+    // IMM can synchronously deliver another window message. Release the host
+    // borrow before asking it to discard input that lost its original target.
+    if abandon {
+        cancel_ime_composition(hwnd);
+    } else if reposition && with_host(hwnd, |h| h.ime.is_composing()).unwrap_or(false) {
+        position_composition_window(hwnd);
     }
     if zoom {
         typography::coalesce_zoom(hwnd, &mut effects);
@@ -1853,32 +1867,47 @@ unsafe fn read_composition_string(context: HIMC, kind: u32) -> Option<String> {
     Some(String::from_utf16_lossy(&units))
 }
 
+/// The input cell belongs to whichever control owns the keyboard.
+fn composition_cell(host: &Host) -> Option<kern_view::Rect> {
+    let app = &host.app;
+    let state = app.state();
+    let height = state.metrics().line_height();
+    if app.picker_open() {
+        // A completed or abandoned filter composition has no document
+        // caret. Leave the candidate at its last position in that case.
+        let font = state.metrics().base().base().inner().gdi_font();
+        return app.native_picker_input(&font).map(|(_, cell)| cell);
+    }
+    if app.find_focused() {
+        let replace = app.find_field() == Some(crate::FindField::Replace);
+        let y = state.viewport_height() + 4.0 + if replace { height } else { 0.0 };
+        return Some(kern_view::Rect::new(
+            (height * 4.0).min(state.width()),
+            y,
+            0.,
+            height,
+        ));
+    }
+    Some(state.caret_rect().map_or_else(
+        || kern_view::Rect::new(state.inset(), 0., 0., height),
+        |rect| kern_view::Rect::new(rect.x, rect.y - state.scroll(), 0., rect.height),
+    ))
+}
+
 /// Move the IME composition/candidate window to the caret.
 ///
 /// # Safety
 ///
 /// `hwnd` must be a live window.
 unsafe fn position_composition_window(hwnd: HWND) {
+    let Some(cell) = with_host(hwnd, |host| composition_cell(host)).flatten() else {
+        return;
+    };
     let context = ImmGetContext(hwnd);
     if context.is_null() {
         return;
     }
-    let (x, y, height) = with_host(hwnd, |host| {
-        let app = &host.app;
-        let state = app.state();
-        let height = state.metrics().line_height();
-        if app.find_focused() {
-            let replace = app.find_field() == Some(crate::FindField::Replace);
-            let y = state.viewport_height() + 4.0 + if replace { height } else { 0.0 };
-            return ((height * 4.0).min(state.width()), y, height);
-        }
-        state
-            .caret_rect()
-            .map_or((state.inset(), 0.0, height), |rect| {
-                (rect.x, rect.y - state.scroll(), rect.height)
-            })
-    })
-    .unwrap_or((0.0, 0.0, 1.0));
+    let (x, y, height) = (cell.x, cell.y, cell.height);
     let form = COMPOSITIONFORM {
         dwStyle: CFS_POINT,
         ptCurrentPos: POINT {
@@ -1894,7 +1923,7 @@ unsafe fn position_composition_window(hwnd: HWND) {
         ptCurrentPos: form.ptCurrentPos,
         rcArea: RECT {
             left: x.floor() as i32,
-            right: x.ceil() as i32 + 1,
+            right: cell.right().ceil() as i32 + 1,
             top: y.floor() as i32,
             bottom: (y + height).ceil() as i32,
         },
