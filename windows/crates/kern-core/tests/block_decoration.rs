@@ -1117,14 +1117,20 @@ fn indented_leaf_markers_are_claimed() {
     );
 }
 
-/// Tab-indented lines: the scanner counts a tab as one column while
-/// CommonMark expands it to the next tab stop. The decoration never claims a
-/// leaf marker behind a tab (safe side: nothing is hidden that pulldown
-/// renders as indented-code text).
+/// A leading tab reaches column four. A second tab in a quote or
+/// list can also put apparent syntax inside indented code.
 #[test]
 fn tab_indented_lines_are_not_over_hidden() {
-    for doc in ["\t# h\n", "> \t# h\n", "\t[a]: /u\n"] {
+    for doc in [
+        "\t# h\n",
+        "  \t# h\n",
+        "> \t\t# h\n",
+        "-\t\t# h\n",
+        "\t[a]: /u\n",
+        "\t~~~\n",
+    ] {
         let index = BlockIndex::new(doc);
+        assert_eq!(index.blocks()[0].leaf, BlockKind::IndentedCode, "{doc:?}");
         for block_index in 0..index.blocks().len() {
             let pieces = decorate_block(&index, block_index, Reveal::NONE);
             assert!(
@@ -1137,6 +1143,67 @@ fn tab_indented_lines_are_not_over_hidden() {
                 "{doc:?} claimed a marker behind a tab: {pieces:?}"
             );
             assert_tiling(doc, &block_range(&index, block_index), &pieces);
+        }
+    }
+}
+
+#[test]
+fn tabs_within_three_columns_of_a_container_allow_leaf_syntax() {
+    for doc in [
+        "> \t# h\n",
+        ">\t# h\n",
+        "-\t# h\n",
+        "> -\t# h\n",
+        "- item\n\n\t# h\n",
+    ] {
+        let index = BlockIndex::new(doc);
+        let n = index.blocks().len() - 1;
+        assert_eq!(index.blocks()[n].leaf, BlockKind::AtxHeading(1), "{doc:?}");
+        let pieces = decorate_block(&index, n, Reveal::NONE);
+        let hash = doc.find('#').unwrap();
+        assert!(
+            hidden_blocks(&pieces).contains(&(hash..hash + 2, BlockMarkerRole::HeadingHash)),
+            "{doc:?}: {pieces:?}"
+        );
+        assert_tiling(doc, &block_range(&index, n), &pieces);
+    }
+    for doc in ["> \t~~~rust\n> x\n> \t~~~\n", "-\t~~~rust\n\tcode\n\t~~~\n"] {
+        let index = BlockIndex::new(doc);
+        assert_eq!(index.blocks().len(), 1, "{doc:?}");
+        let pieces = decorate_block(&index, 0, Reveal::NONE);
+        assert_eq!(
+            hidden_blocks(&pieces)
+                .iter()
+                .filter(|(_, role)| *role == BlockMarkerRole::CodeFence)
+                .count(),
+            2,
+            "{doc:?}: {pieces:?}"
+        );
+    }
+}
+
+#[test]
+fn diagram_fences_share_tab_stops_and_reveal_every_source_line() {
+    for prefix in [">\t", "> \t", "-\t"] {
+        let next = if prefix == "-\t" { "\t" } else { prefix };
+        let doc = format!(
+            "한글\n\n{prefix}~~~mermaid\r\n{next}graph TD\r\n{next}\tA --> B\r\n{next}~~~\r\n\nend"
+        );
+        let index = BlockIndex::new(&doc);
+        let widget = |caret| {
+            decorate_block(&index, 1, caret).iter().any(|piece| {
+                matches!(&piece.kind, PieceKind::Widget { widget, .. } if matches!(widget.as_ref(), WidgetKind::Mermaid { .. }))
+            })
+        };
+        assert!(widget(Reveal::NONE), "{doc:?}");
+        let buffer = index.text_buffer();
+        for line in 0..buffer.len_lines() {
+            let offset = buffer.char_to_byte(buffer.line_to_char(line).unwrap());
+            assert_eq!(
+                widget(Reveal::caret(offset)),
+                !(2..6).contains(&line),
+                "{doc:?} {line}"
+            );
         }
     }
 }

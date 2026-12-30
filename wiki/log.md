@@ -1,6 +1,7 @@
 # Event log
 
 ## 2026-12-30
+* **Windows**: Apply [four-column Markdown tab stops](raw/windows-2026-12-30-tab-stops.txt) to the Windows editor, heading sidebar and export.
 * **Windows**: Separated UI Automation test client startup, picker operations and COM shutdown in [native timings](windows-bring-up.md).
 * **Windows**: Preserved Markdown for rendered Copy and Cut, including attachments and selected inline formatting. [Windows command checks and timings](raw/windows-2026-12-30-clipboard-private.txt).
 * **Windows**: Matched Mac heading anchors with the approved legacy fallback. Fixed sidebar navigation and stale keyboard previews. [External Windows probes](raw/windows-2026-12-30-anchors.txt) and [local lookup measurements](raw/windows-2026-12-30-anchors.csv).

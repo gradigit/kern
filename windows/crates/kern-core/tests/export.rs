@@ -120,6 +120,107 @@ fn list_continuations_and_nested_lists_keep_their_depth_when_width_changes() {
 }
 
 #[test]
+fn changing_a_list_prefix_keeps_tabbed_children_in_the_same_container() {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+
+    for (text, expected) in [
+        (
+            "*\ttop\n\t- child\n\t- child2\n",
+            "- top\n  - child\n  - child2\n",
+        ),
+        ("+   top\n\t# 하위\n", "- top\n  # 하위\n"),
+        (
+            "*\ttop\n\n\t\tcode\tliteral\n",
+            "- top\n\n      code\tliteral\n",
+        ),
+        (">\t-\ttop\n>\t\t+ branch\n", ">\t- top\n>\t  - branch\n"),
+        (
+            "9. item\n2. two\n\t- inner\n",
+            "9. item\n10. two\n     - inner\n",
+        ),
+        ("*\t\tfoo\tinside\n", "-   \tfoo\tinside\n"),
+    ] {
+        // Compare actual parser events as well as the spelling. List
+        // digits, bullets and indentation have no text of their own.
+        let events = |s: &str| {
+            Parser::new_ext(s, Options::ENABLE_TASKLISTS)
+                .filter(|e| {
+                    matches!(
+                        e,
+                        Event::Start(
+                            Tag::Item
+                                | Tag::BlockQuote(_)
+                                | Tag::CodeBlock(_)
+                                | Tag::Heading { .. }
+                        ) | Event::Text(_)
+                            | Event::End(_)
+                    )
+                })
+                .map(|e| format!("{e:?}"))
+                .collect::<Vec<_>>()
+        };
+        for style in [Gfm, Portable, Lint] {
+            let out = render(text, style);
+            assert_eq!(events(&out), events(text), "{text:?} -> {out:?}");
+            assert_eq!(out, expected, "{text:?}");
+        }
+        let exact = ExportOptions {
+            style: Kern,
+            preserve_numbers: true,
+            ..Default::default()
+        };
+        assert_eq!(export_markdown(&TextBuffer::from_text(text), exact), text);
+    }
+}
+
+#[test]
+fn mixed_indentation_export_preserves_structure_and_code_text() {
+    use pulldown_cmark::{Event, Parser};
+    let shape = |s: &str| {
+        let mut out = String::new();
+        for e in Parser::new(s) {
+            match e {
+                Event::Text(t) => out.push_str(&t),
+                _ => out.push_str(&format!("{e:?}")),
+            }
+        }
+        out
+    };
+    let mut mismatch = Vec::new();
+    for (parent, prefix) in [
+        ("-\t", ""),
+        ("-   ", ""),
+        (" > \t-\t", " > "),
+        ("-    ", ""),
+        ("1.\t", ""),
+        ("  -   ", ""),
+        ("> -\t", "> "),
+        (">\t-\t", ">\t"),
+        ("- -\t", "  "),
+        ("-\t- ", "\t"),
+    ] {
+        for mask in 1u32..256 {
+            let gap: String = (0..mask.ilog2())
+                .map(|i| if (mask >> i) & 1 == 1 { '\t' } else { ' ' })
+                .collect();
+            for body in ["# 제목", "- item", "code\tliteral", "> # Title"] {
+                let doc = format!("{parent}top\n\n{prefix}{gap}{body}\n");
+                let output = render(&doc, Gfm);
+                if shape(&doc) != shape(&output) {
+                    mismatch.push(format!("{doc:?} -> {output:?}"));
+                }
+            }
+        }
+    }
+    assert!(
+        mismatch.is_empty(),
+        "{} failures\n{}",
+        mismatch.len(),
+        mismatch.join("\n")
+    );
+}
+
+#[test]
 fn callout_aliases_fold_suffix_and_quoted_body() {
     let text = "> [!danger]+ Stop\n> Body `203.0.113.0/29`.\n";
     for style in [Portable, Lint] {

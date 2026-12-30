@@ -380,6 +380,13 @@ fn enter_continues_real_list_and_quote_prefixes_without_copying_checked_state() 
         ("plain - text", "plain - text\n\n"),
         ("1.2 decimal", "1.2 decimal\n\n"),
         ("---", "---\n\n"),
+        ("\t- code", "\t- code\n"),
+        ("  \t> # 제목", "  \t> # 제목\n"),
+        ("-\t\t- code", "-\t\t- code\n"),
+        ("-\t- nested", "-\t- nested\n \t- "),
+        ("-\tparent\n\t+ nested", "-\tparent\n\t+ nested\n\t+ "),
+        (">\t-\t[x] 완료", ">\t-\t[x] 완료\n>\t-\t[ ] "),
+        ("1.\t2.\tplan", "1.\t2.\tplan\n  \t3.\t"),
         ("    - code", "    - code\n"),
         ("~~~\n- [x] code", "~~~\n- [x] code\n"),
     ] {

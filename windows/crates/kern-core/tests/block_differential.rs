@@ -120,6 +120,96 @@ fn index_roles(index: &BlockIndex) -> Vec<Option<Role>> {
     roles
 }
 
+/// CommonMark and GFM 2.2 define a structural tab by the spaces
+/// needed to reach the next multiple of four. Use expanded source as
+/// an independent reference for every mixed prefix up to five bytes.
+fn expanded(source: &str) -> String {
+    let mut column = 0;
+    let mut result = String::new();
+    for ch in source.chars() {
+        match ch {
+            '\n' => {
+                result.push(ch);
+                column = 0;
+            }
+            '\t' => {
+                let spaces = 4 - column % 4;
+                result.push_str(&"    "[..spaces]);
+                column += spaces;
+            }
+            _ => {
+                result.push(ch);
+                column += 1;
+            }
+        }
+    }
+    result
+}
+
+fn syntax(source: &str) -> Vec<BlockKind> {
+    Parser::new_ext(source, GFM)
+        .filter_map(|event| match event {
+            Event::Start(Tag::Heading { level, .. }) => Some(BlockKind::AtxHeading(level as u8)),
+            Event::Start(Tag::CodeBlock(pulldown_cmark::CodeBlockKind::Indented)) => {
+                Some(BlockKind::IndentedCode)
+            }
+            Event::Start(Tag::CodeBlock(_)) => Some(BlockKind::FencedCode),
+            Event::Rule => Some(BlockKind::ThematicBreak),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn tab_stops_match_the_block_parser_inside_nested_prefixes() {
+    for parent in [
+        "",
+        ">",
+        "> ",
+        "- ",
+        "-\t",
+        "1. ",
+        "   > ",
+        "> - ",
+        "- > ",
+        "> > ",
+        "- item\n\n",
+        "  - item\n\n",
+        "-\titem\n\n",
+        ">\t-\titem\n>\n> ",
+        "- first\n  - child\n- ",
+        "- first\n  - child\n-\t",
+        "> - first\n>   - child\n> -\t",
+        "1. first\n   - child\n2.\t",
+    ] {
+        for pattern in 1u32..64 {
+            let indent: String = (0..pattern.ilog2())
+                .map(|i| if (pattern >> i) & 1 == 1 { '\t' } else { ' ' })
+                .collect();
+            for suffix in ["## 제목", "~~~rs", "___", "> # H", "1. # H"] {
+                let doc = format!("{parent}{indent}{suffix}\n");
+                let expected = syntax(&expanded(&doc));
+                let index = BlockIndex::new(&doc);
+                let actual: Vec<_> = index
+                    .blocks()
+                    .iter()
+                    .map(|b| b.leaf)
+                    .filter(|k| {
+                        matches!(
+                            k,
+                            BlockKind::AtxHeading(_)
+                                | BlockKind::IndentedCode
+                                | BlockKind::FencedCode
+                                | BlockKind::ThematicBreak
+                        )
+                    })
+                    .collect();
+                assert_eq!(actual, expected, "{doc:?} expanded to {:?}", expanded(&doc));
+            }
+        }
+    }
+}
+
 /// A frozen, accepted difference: `(document, line, pulldown, block index)`.
 type Divergence = (&'static str, usize, Option<Role>, Option<Role>);
 
@@ -152,6 +242,11 @@ const CORPUS: &[(&str, &str)] = &[
     ("fence_in_list", "- ```\n  code\n  ```\n"),
     ("indented", "    code\n    more\n\ntext\n"),
     ("indented_after_blank", "    code\n\n    more\n"),
+    ("tab_code", "\t## tab\n\t# two\n\n\tx\n\n# heading\n"),
+    ("tab_after_spaces_code", "    one\n\t## x\n    three\n\nend"),
+    ("tab_paragraph", "paragraph\n\t# still prose\n\t---\n"),
+    ("tab_fence", "\t```rust\n\tfn x() {}\n\t```\n"),
+    ("tab_ref", "\t[a]: /not-a-definition\n\n[a]\n"),
     ("list", "- one\n- two\n\n1. first\n2. second\n"),
     ("list_nested", "- one\n  - two\n- three\n"),
     ("list_task", "- [ ] todo\n- [x] done\n"),

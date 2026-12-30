@@ -99,7 +99,13 @@ pub(crate) fn continuation(
             // '- - item' continues its inner list as '  - ', without
             // introducing a second top-level item.
             ListMarker | TaskBox { .. } => {
-                prefix.replace_range(span.clone(), &" ".repeat(span.len()))
+                // A tab can be several columns of the outer marker.
+                // Keep its padding at the same physical column.
+                let marker = line[span.clone()].trim_end_matches([' ', '\t']);
+                prefix.replace_range(
+                    span.start..span.start + marker.len(),
+                    &" ".repeat(marker.len()),
+                )
             }
             _ => {}
         }

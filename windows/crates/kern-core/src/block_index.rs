@@ -41,10 +41,12 @@ use std::sync::{Arc, OnceLock};
 use crate::buffer::TextBuffer;
 use crate::definitions::DefinitionMap;
 
+mod indent;
 mod pages;
 mod section;
 mod summary;
 
+pub(crate) use indent::Prefix;
 pub(crate) use pages::has_markup;
 use pages::{Page, LITERAL_THRESHOLD};
 pub use section::{DocumentBlock, DocumentSection};
@@ -100,6 +102,8 @@ pub struct Container {
     pub content_indent: usize,
     /// Byte column of the container's marker (`>` or the list bullet).
     pub marker_indent: usize,
+    /// Continuation width in columns relative to this container's parent.
+    pub width: u8,
 }
 
 /// One indexed block: a stable id, its outermost kind, its leaf construct,
@@ -1436,15 +1440,15 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    fn can_continue_lazily(&self, text: &str, pos: usize) -> bool {
-        let rest = text.get(pos..).unwrap_or("");
+    fn can_continue_lazily(&self, text: &str, pos: Prefix) -> bool {
+        let rest = &text[pos.byte..];
         // A reference definition is paragraph-like for lazy continuation: its
         // title can continue without the container marker, as in pulldown.
         matches!(
             self.state.leaf,
             Leaf::Paragraph | Leaf::ReferenceDefinition(_)
         ) && !is_blank(rest)
-            && !starts_new_block(rest, true)
+            && !starts_new_block(text, pos, true)
     }
 
     #[cfg(test)]
@@ -1494,27 +1498,21 @@ impl<'a> Scanner<'a> {
         self.containers_changed = false;
 
         // 1. Match the containers that are already open.
-        let mut pos = 0usize;
+        let mut pos = Prefix::default();
         let mut matched = 0usize;
         let mut lazy = false;
         let mut new_item = false;
-        let mut saw_list_marker = false;
         while matched < self.state.containers.len() {
             let container = self.state.containers[matched];
             match container.kind {
                 ContainerKind::BlockQuote => {
-                    let p = skip_spaces(bytes, pos, 3);
-                    if bytes.get(p) == Some(&b'>') {
+                    if let Some((marker, content)) = pos.quote(bytes) {
                         self.containers_changed = true;
-                        let container = &mut self.state.containers[matched];
-                        container.marker_indent = p;
-                        pos = p + 1;
-                        if matches!(bytes.get(pos), Some(b' ' | b'\t')) {
-                            pos += 1;
-                        }
-                        container.content_indent = pos;
+                        self.state.containers[matched] =
+                            Container::at(ContainerKind::BlockQuote, pos, marker, content);
+                        pos = content;
                         matched += 1;
-                    } else if !new_item && self.can_continue_lazily(text, pos) {
+                    } else if self.can_continue_lazily(text, pos) {
                         lazy = true;
                         break;
                     } else {
@@ -1522,47 +1520,39 @@ impl<'a> Scanner<'a> {
                     }
                 }
                 ContainerKind::List { ordered, .. } => {
-                    if is_blank(text.get(pos..).unwrap_or("")) {
-                        matched += 1;
-                        continue;
-                    }
-                    let indent = count_spaces(bytes, pos);
-                    if pos + indent >= container.content_indent {
-                        pos = container.content_indent.min(text.len());
+                    let width = usize::from(container.width);
+                    let at = pos.indent(bytes, width);
+                    let indent = at.column - pos.column;
+                    if indent == width || at.byte == bytes.len() {
+                        pos = at;
                         matched += 1;
                     } else {
-                        // A sibling marker sits at most three columns past the
-                        // parent content start. A deeper marker is not an item:
-                        // it is lazy paragraph text or indented code
-                        // (CommonMark examples 312/313).
-                        //
-                        // `count_spaces` counts a tab as one column while
-                        // CommonMark expands it to the next tab stop, so on
-                        // tab-indented lines this guard can be off by a few
-                        // columns (F-AR-004); erring toward "not a marker"
-                        // never hides indented-code text.
-                        let marker = if indent <= 3 {
-                            parse_list_marker(text, pos + indent)
+                        // The indentation already scanned for a continuation
+                        // also locates a possible sibling. A rule wins over
+                        // a bullet even immediately after another item.
+                        let sibling = if indent < 4 && !is_thematic_break(&text[at.byte..]) {
+                            parse_list_marker(text, at)
                         } else {
                             None
                         };
-                        if let Some(marker) = marker {
+                        if let Some(marker) = sibling {
                             if marker.ordered != ordered {
                                 break;
                             }
                             self.containers_changed = true;
-                            let container = &mut self.state.containers[matched];
-                            container.marker_indent = pos + indent;
-                            container.content_indent = marker.content_start;
-                            container.kind = ContainerKind::List {
+                            let kind = ContainerKind::List {
                                 ordered,
                                 task: marker.task,
                             };
-                            pos = marker.content_start.min(text.len());
+                            self.state.containers[matched] =
+                                Container::at(kind, pos, at, marker.content);
+                            pos = marker.content;
                             matched += 1;
                             new_item = true;
-                            saw_list_marker = true;
-                        } else if !new_item && self.can_continue_lazily(text, pos) {
+                            // A sibling ends the old item's descendants.
+                            // Parse any new children against its own prefix.
+                            break;
+                        } else if self.can_continue_lazily(text, pos) {
                             lazy = true;
                             break;
                         } else {
@@ -1588,13 +1578,15 @@ impl<'a> Scanner<'a> {
             self.state.leaf = Leaf::None;
         }
 
-        let content = text.get(pos..).unwrap_or("");
+        let content = &text[pos.byte..];
 
         // 3. Continue the leaf that is open, if any.
         match self.state.leaf {
             Leaf::Fence { ch, len } => {
-                let p = skip_spaces(content.as_bytes(), 0, 3);
-                if fence_close(&content[p..], ch, len) {
+                if pos
+                    .marker(bytes)
+                    .is_some_and(|p| fence_close(&text[p.byte..], ch, len))
+                {
                     self.append_line(end);
                     self.close_current();
                     self.state.leaf = Leaf::None;
@@ -1617,7 +1609,6 @@ impl<'a> Scanner<'a> {
                 return;
             }
             Leaf::IndentedCode => {
-                let indent = count_spaces(content.as_bytes(), 0);
                 if is_blank(content) {
                     if self.pending_blank.is_none() {
                         self.pending_blank = Some(start);
@@ -1625,7 +1616,7 @@ impl<'a> Scanner<'a> {
                     self.append_line(end);
                     return;
                 }
-                if indent >= 4 {
+                if pos.marker(bytes).is_none() {
                     self.pending_blank = None;
                     self.append_line(end);
                     return;
@@ -1641,7 +1632,7 @@ impl<'a> Scanner<'a> {
             Leaf::Table => {
                 // pulldown keeps a table open over any non-blank line that is
                 // not a block start - a pipe-less line is just a one-cell row.
-                if !is_blank(content) && !starts_new_block(content, false) {
+                if !is_blank(content) && !starts_new_block(text, pos, false) {
                     self.append_line(end);
                     return;
                 }
@@ -1652,7 +1643,7 @@ impl<'a> Scanner<'a> {
                 let line = if is_blank(content) {
                     RefDefLine::Stop
                 } else {
-                    refdef_line(state, content)
+                    refdef_line(state, text, pos)
                 };
                 match line {
                     RefDefLine::Continue(next) => {
@@ -1677,7 +1668,7 @@ impl<'a> Scanner<'a> {
 
         // 4. Blank line: ends paragraphs and tables, keeps containers.
         if is_blank(content) {
-            if saw_list_marker && self.current.is_none() {
+            if new_item && self.current.is_none() {
                 self.start_block(BlockKind::Paragraph, start, end);
                 self.append_line(end);
                 self.close_current();
@@ -1690,60 +1681,66 @@ impl<'a> Scanner<'a> {
 
         // 5. Open new containers (blockquote first, then lists; a thematic
         //    break or a setext underline wins over a list marker).
-        loop {
-            let rest = text.get(pos..).unwrap_or("");
-            let p = skip_spaces(rest.as_bytes(), 0, 3);
-            let after = &rest[p..];
+        let after = loop {
+            let at = pos.indent(bytes, 4);
+            if at.column == pos.column + 4 {
+                break at;
+            }
+            let after = &text[at.byte..];
             if after.starts_with('>') {
                 self.close_current();
                 self.state.leaf = Leaf::None;
                 self.containers_changed = true;
-                let marker = pos + p;
-                pos = marker + 1;
-                if matches!(text.as_bytes().get(pos), Some(b' ' | b'\t')) {
-                    pos += 1;
-                }
-                self.state.containers.push(Container {
-                    kind: ContainerKind::BlockQuote,
-                    content_indent: pos,
-                    marker_indent: marker,
-                });
+                let content = at.ascii(1).indent(bytes, 1);
+                self.state.containers.push(Container::at(
+                    ContainerKind::BlockQuote,
+                    pos,
+                    at,
+                    content,
+                ));
+                pos = content;
                 continue;
             }
+            // No other byte can start a list. Leave ordinary prose and
+            // every non-list marker to the leaf parser below.
+            if !matches!(
+                after.as_bytes().first(),
+                Some(b'-' | b'+' | b'*' | b'0'..=b'9')
+            ) {
+                break at;
+            }
             if self.state.leaf == Leaf::Paragraph && setext_level(after).is_some() {
-                break;
+                break at;
             }
             if is_thematic_break(after) {
-                break;
+                break at;
             }
-            if let Some(marker) = parse_list_marker(text, pos + p) {
+            if let Some(marker) = parse_list_marker(text, at) {
                 // CommonMark: a list interrupts a paragraph only if the item
                 // is non-empty and an ordered list starts at 1.
                 if self.state.leaf == Leaf::Paragraph && !marker_interrupts_paragraph(&marker, text)
                 {
-                    break;
+                    break at;
                 }
                 self.close_current();
                 self.state.leaf = Leaf::None;
                 self.containers_changed = true;
-                self.state.containers.push(Container {
-                    kind: ContainerKind::List {
-                        ordered: marker.ordered,
-                        task: marker.task,
-                    },
-                    content_indent: marker.content_start,
-                    marker_indent: pos + p,
-                });
-                pos = marker.content_start.min(text.len());
+                let kind = ContainerKind::List {
+                    ordered: marker.ordered,
+                    task: marker.task,
+                };
+                self.state
+                    .containers
+                    .push(Container::at(kind, pos, at, marker.content));
+                pos = marker.content;
                 continue;
             }
-            break;
-        }
+            break at;
+        };
 
         // 6. Start or continue a leaf.
-        let rest = text.get(pos..).unwrap_or("");
-        let indent = count_spaces(rest.as_bytes(), 0);
-        let body = &rest[indent..];
+        let indent = after.column - pos.column;
+        let body = &text[after.byte..];
 
         if indent < 4 {
             if let Some(level) = atx_heading(body) {
@@ -1994,16 +1991,8 @@ pub(crate) fn skip_spaces(bytes: &[u8], mut pos: usize, max: usize) -> usize {
     pos
 }
 
-pub(crate) fn count_spaces(bytes: &[u8], mut pos: usize) -> usize {
-    let start = pos;
-    while matches!(bytes.get(pos), Some(b' ' | b'\t')) {
-        pos += 1;
-    }
-    pos - start
-}
-
 pub(crate) fn is_blank(text: &str) -> bool {
-    text.chars().all(|ch| ch == ' ' || ch == '\t')
+    text.bytes().all(|b| matches!(b, b' ' | b'\t'))
 }
 
 pub(crate) fn atx_heading(text: &str) -> Option<u8> {
@@ -2067,12 +2056,15 @@ pub(crate) fn fence_close(text: &str, ch: u8, open_len: usize) -> bool {
 }
 
 pub(crate) fn is_thematic_break(text: &str) -> bool {
+    if text.len() < 3 || !matches!(text.as_bytes()[0], b'-' | b'*' | b'_') {
+        return false;
+    }
     let mut marker = None;
     let mut count = 0usize;
-    for ch in text.chars() {
+    for ch in text.bytes() {
         match ch {
-            ' ' | '\t' => continue,
-            '-' | '*' | '_' => {
+            b' ' | b'\t' => continue,
+            b'-' | b'*' | b'_' => {
                 if marker.is_some_and(|prev| prev != ch) {
                     return false;
                 }
@@ -2086,6 +2078,9 @@ pub(crate) fn is_thematic_break(text: &str) -> bool {
 }
 
 pub(crate) fn setext_level(text: &str) -> Option<u8> {
+    if !matches!(text.as_bytes().first(), Some(b'-' | b'=')) {
+        return None;
+    }
     let trimmed = text.trim_end_matches([' ', '\t']);
     if trimmed.is_empty() {
         return None;
@@ -2104,13 +2099,12 @@ pub(crate) struct ListMarker {
     /// Ordered-list start number (0 for bullets).
     pub(crate) start: u64,
     pub(crate) task: bool,
-    /// Byte column where the item content starts.
-    pub(crate) content_start: usize,
+    pub(crate) content: Prefix,
 }
 
-pub(crate) fn parse_list_marker(text: &str, pos: usize) -> Option<ListMarker> {
+pub(crate) fn parse_list_marker(text: &str, pos: Prefix) -> Option<ListMarker> {
     let bytes = text.as_bytes();
-    let mut i = pos;
+    let mut i = pos.byte;
     let mut start = 0u64;
     let ordered = match bytes.get(i) {
         Some(b'-' | b'+' | b'*') => {
@@ -2137,33 +2131,31 @@ pub(crate) fn parse_list_marker(text: &str, pos: usize) -> Option<ListMarker> {
         Some(b' ' | b'\t') => {}
         _ => return None,
     }
-    let marker_end = i;
-    let mut content_start = i;
-    let mut spaces = 0usize;
-    while spaces < 5 && matches!(bytes.get(content_start), Some(b' ' | b'\t')) {
-        content_start += 1;
-        spaces += 1;
+    let end = pos.ascii(i - pos.byte);
+    let mut content = end.indent(bytes, 5);
+    // Empty items establish one padding column, even with no space
+    // after the bullet. Five columns or more leave the excess for code.
+    if content.byte == bytes.len() {
+        // Keep all trailing whitespace in the rendered marker, while
+        // requiring just one padding column on the next line.
+        content.column = end.column + 1;
+        content.extra = 0;
+    } else if content.column >= end.column + 5 {
+        content = end.indent(bytes, 1);
     }
-    // An empty item, or 5+ spaces after the marker, puts content one column
-    // after the marker.
-    if spaces == 0 || spaces > 4 {
-        content_start = marker_end + 1;
-    }
-    let rest = text.get(content_start..).unwrap_or("");
-    // GFM task items exist in both bullet and ordered lists.
-    let task = is_task_marker(rest);
+    let task = content.extra == 0 && is_task_marker(&text[content.byte..]);
     Some(ListMarker {
         ordered,
         start,
         task,
-        content_start,
+        content,
     })
 }
 
 /// CommonMark: a list interrupts a paragraph only when the item is not empty
 /// and an ordered list starts at 1.
 fn marker_interrupts_paragraph(marker: &ListMarker, text: &str) -> bool {
-    let empty = text.get(marker.content_start..).map_or(true, is_blank);
+    let empty = is_blank(&text[marker.content.byte..]);
     !empty && (!marker.ordered || marker.start == 1)
 }
 
@@ -2328,7 +2320,8 @@ fn refdef_first_line(after_destination: &str) -> RefDefLine {
 
 /// What `content` (a line after its containers) contributes to a definition
 /// in `state`.
-fn refdef_line(state: RefDefState, content: &str) -> RefDefLine {
+fn refdef_line(state: RefDefState, text: &str, pos: Prefix) -> RefDefLine {
+    let content = &text[pos.byte..];
     match state {
         RefDefState::AfterDestination => {
             let rest = content.trim_start_matches([' ', '\t']);
@@ -2347,7 +2340,7 @@ fn refdef_line(state: RefDefState, content: &str) -> RefDefLine {
         RefDefState::Title(close) => {
             if title_closes(content, close) {
                 RefDefLine::Finish
-            } else if starts_new_block(content, false) {
+            } else if starts_new_block(text, pos, false) {
                 RefDefLine::Stop
             } else {
                 RefDefLine::Continue(RefDefState::Title(close))
@@ -2647,10 +2640,11 @@ pub(crate) fn is_table_delimiter(text: &str) -> bool {
 /// `in_paragraph` enables the CommonMark interruption rules: type-7 HTML and
 /// non-qualifying list items do not interrupt a paragraph, and a setext
 /// underline is never a lazy-continuation boundary.
-fn starts_new_block(text: &str, in_paragraph: bool) -> bool {
-    let bytes = text.as_bytes();
-    let p = skip_spaces(bytes, 0, 3);
-    let rest = &text[p..];
+fn starts_new_block(text: &str, pos: Prefix, in_paragraph: bool) -> bool {
+    let Some(p) = pos.marker(text.as_bytes()) else {
+        return false;
+    };
+    let rest = &text[p.byte..];
     atx_heading(rest).is_some()
         || fence_open(rest).is_some()
         || is_thematic_break(rest)
@@ -2874,7 +2868,8 @@ mod tests {
                 Container {
                     kind: ContainerKind::BlockQuote,
                     content_indent: n,
-                    marker_indent: n + 1
+                    marker_indent: n + 1,
+                    width: 2,
                 };
                 n
             ];

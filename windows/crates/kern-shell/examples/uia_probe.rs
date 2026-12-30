@@ -87,7 +87,10 @@ fn main() -> windows::core::Result<()> {
                 let value: IUIAutomationValuePattern =
                     element.GetCurrentPatternAs(UIA_ValuePatternId)?;
                 let old = value.CurrentValue()?.to_string();
-                assert_eq!(old, "# Alpha\n\nFirst\n\n### **Beta**\n\n> ## Gamma\n");
+                assert_eq!(
+                    old,
+                    "# Alpha\n\nFirst\n\n### **Beta**\n\n> ## Gamma\n\n\t## Code, absent from the outline\n"
+                );
                 value.SetValue(&windows::core::BSTR::from(format!("# Added\n\n{old}")))?;
             }
             sidebar::exercise(&uia, &side, &select)?;

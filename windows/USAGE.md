@@ -186,7 +186,10 @@ one. In a list or quote, Enter continues the marker,
 increments ordered numbers and starts new tasks unchecked. Press it on an
 empty item to exit. In a code block it inserts one line break. Use
 `Shift+Enter` for a single line break anywhere. `Tab` and `Shift+Tab` also
-work across selected lines.
+work across selected lines. For Markdown structure, a tab advances to the
+next multiple of four columns, including inside lists and quotes. A tab at
+the beginning of a new block starts indented code. Saving preserves the
+authored tabs.
 
 In rendered view, word shortcuts skip hidden Markdown, including link
 destinations. You can select a word even when only part of it is styled.

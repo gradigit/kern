@@ -881,7 +881,25 @@ fn block_lines<'a>(source: &'a str, block_range: &Range<usize>) -> Vec<(usize, &
     lines
 }
 
-/// Skip at most `max` spaces (tabs are not spaces, matching the scanner).
+/// Independent oracle. Expand tab stops before parsing a prefix, tracking
+/// which source byte ends each column. A tag can use part of a tab.
+fn expanded_line(line: &str) -> (String, Vec<usize>) {
+    let mut bytes = Vec::new();
+    let mut source_offset = vec![0];
+    for (i, b) in line.trim_end_matches(['\r', '\n']).bytes().enumerate() {
+        if b == b'\t' {
+            let end = bytes.len() + 4 - bytes.len() % 4;
+            bytes.resize(end, b' ');
+            source_offset.resize(end + 1, i + 1);
+        } else {
+            bytes.push(b);
+            source_offset.push(i + 1);
+        }
+    }
+    (String::from_utf8(bytes).unwrap(), source_offset)
+}
+
+/// Skip at most three expanded spaces before a possible block marker.
 fn skip_upto_three_spaces(bytes: &[u8], mut pos: usize) -> usize {
     let mut count = 0;
     while count < 3 && bytes.get(pos) == Some(&b' ') {
@@ -891,7 +909,7 @@ fn skip_upto_three_spaces(bytes: &[u8], mut pos: usize) -> usize {
     pos
 }
 
-/// Columns of leading spaces/tabs (the scanner counts a tab as one column).
+/// Length in source bytes of a whitespace run.
 fn count_indent(bytes: &[u8], mut pos: usize) -> usize {
     let start = pos;
     while matches!(bytes.get(pos), Some(b' ' | b'\t')) {
@@ -945,10 +963,8 @@ fn match_list_marker(text: &str, pos: usize) -> Option<usize> {
 /// implied by the block model must be hidden in the no-caret decoration.
 ///
 /// This re-derives the prefix grammar from CommonMark rather than reading the
-/// decoration's claims. `count_indent` counts a tab as one column (the block
-/// scanner's model) while CommonMark expands tabs to the next tab stop, so on
-/// tab-indented lines the three-column guard can be off; that only ever makes
-/// this check require *less* hiding, never more.
+/// decoration's claims. Compare the independently expanded markers to
+/// their original UTF-8 byte ranges.
 fn block_marker_error(
     source: &str,
     index: &BlockIndex,
@@ -978,8 +994,10 @@ fn block_marker_error(
     };
 
     let mut content_starts = Vec::with_capacity(lines.len());
+    let mut closing_marker = 0;
     for (line_start, line) in &lines {
-        let bytes = line.as_bytes();
+        let (expanded, at) = expanded_line(line);
+        let bytes = expanded.as_bytes();
         let mut pos = 0usize;
         for container in containers {
             match container.kind {
@@ -992,7 +1010,7 @@ fn block_marker_error(
                     if matches!(bytes.get(end), Some(b' ' | b'\t')) {
                         end += 1;
                     }
-                    let marker = (*line_start + p)..(*line_start + end);
+                    let marker = (*line_start + at[p])..(*line_start + at[end]);
                     if !is_hidden(&marker) {
                         return Some(format!(
                             "quote marker {marker:?} {:?} is visible",
@@ -1003,13 +1021,15 @@ fn block_marker_error(
                 }
                 ContainerKind::List { .. } => {
                     let indent = count_indent(bytes, pos);
-                    if pos + indent >= container.content_indent {
-                        pos = container.content_indent.min(line.len());
+                    let width = usize::from(container.width);
+                    if indent >= width {
+                        pos += width;
                     } else if *line_start == block_range.start && indent <= 3 {
-                        let Some(content_start) = match_list_marker(line, pos + indent) else {
+                        let Some(content_start) = match_list_marker(&expanded, pos + indent) else {
                             break;
                         };
-                        let marker = (*line_start + pos + indent)..(*line_start + content_start);
+                        let marker =
+                            (*line_start + at[pos + indent])..(*line_start + at[content_start]);
                         if !is_hidden(&marker) {
                             return Some(format!(
                                 "list marker {marker:?} {:?} is visible",
@@ -1023,7 +1043,8 @@ fn block_marker_error(
                 }
             }
         }
-        content_starts.push(pos);
+        closing_marker = at[skip_upto_three_spaces(bytes, pos)];
+        content_starts.push(at[pos]);
     }
 
     let line_at = |i: usize| -> Option<(usize, &str, usize)> {
@@ -1096,10 +1117,10 @@ fn block_marker_error(
                 ));
             }
             if lines.len() > 1 {
-                let Some((line_start, line, pos)) = line_at(lines.len() - 1) else {
+                let Some((line_start, line, _)) = line_at(lines.len() - 1) else {
                     return Some("fenced code with no last line".into());
                 };
-                let p = skip_upto_three_spaces(line.as_bytes(), pos);
+                let p = closing_marker;
                 let run = line[p..].bytes().take_while(|&b| b == ch).count();
                 let rest = &line[p + run..];
                 if run >= open_run && rest.chars().all(|c| matches!(c, ' ' | '\t' | '\r' | '\n')) {

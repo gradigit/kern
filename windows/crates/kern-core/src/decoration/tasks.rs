@@ -1,8 +1,8 @@
 //! Task boxes and callouts are native presentation options. Strict parsing and decoration
 //! stay independent of the editor and its source-preserving extensions.
 use super::{
-    atx_heading, container_prefix_claims, skip_spaces, task_box_range, BlockKind, BlockMarkerRole,
-    DecorationPiece, PieceKind, Reveal, StyleSet,
+    atx_heading, task_box_range, BlockKind, BlockMarkerRole, DecorationPiece, PieceKind, Reveal,
+    StyleSet,
 };
 use crate::Block;
 use std::ops::Range;
@@ -17,10 +17,9 @@ pub fn document_task_prefix(content: &str, block: &Block) -> Option<(Range<usize
     ) {
         return None;
     }
-    let mut claims = Vec::new();
-    let pos = container_prefix_claims(content, 0, block.container_path(), 0, &mut claims);
+    let pos = super::Prefix::content(content, block.container_path());
     let bytes = content.as_bytes();
-    let mut pos = skip_spaces(bytes, pos, 3);
+    let mut pos = pos.marker(bytes)?.byte;
     if matches!(block.semantic_leaf(), BlockKind::AtxHeading(_)) {
         pos += atx_heading(content.get(pos..)?)? as usize;
         while matches!(bytes.get(pos), Some(b' ' | b'\t')) {

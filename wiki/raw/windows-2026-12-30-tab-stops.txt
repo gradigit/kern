@@ -1,0 +1,98 @@
+Windows Markdown indentation, 2026-12-30 KST
+Paseo conversation "Kern editor: Windows rewrite stack research".
+Question
+Mac Kern treats a leading tab as code. Windows can mistake it for a heading. With mixed spaces and tabs inside lists or quotes, Mac sometimes differs from CommonMark and GitHub. Your porting instructions ask me to confirm differences. Which rule should Windows use for mixed indentation? Both choices preserve the original tabs in saved files.
+The maintainer's reply
+"Use CommonMark and GitHub’s four-column tab stops"
+
+Mac source
+KernApp/Sources/Editor/NativeMarkdownCodec.swift (parseIndentedCodeBlock, parseLeadingIndent, parseBlockquotePrefix, canStartIndentedCode)
+Specifications opened 2026-12-30
+https://spec.commonmark.org/0.31.2/#tabs
+https://github.github.com/gfm/#tabs
+Both use four-column stops for structural indentation. Literal tabs in text are retained.
+
+
+Checks
+Before this change (bb090f4), block_differential identified eight extra heading, code, rule, paragraph or definition mismatches on the tab cases. No expansion of ALLOWED_DIVERGENCES.
+Portable tests on the final sources in this change
+cargo test --locked --offline -p kern-core --no-fail-fast -- --test-threads=1
+cargo test --locked --offline -p kern-view -p kern-shell --test rendered_editing --test document_layout --test editing --test commands --test outline --test docs --test reveal --test selection --test undo_redo --no-fail-fast -- --test-threads=1
+565 passed. One ignored golden fixture generator. 5,670 generated block cases with mixed tab and space indentation and 10,200 export cases comparing parsed structure and literal text.
+cargo fmt --all -- --check
+cargo clippy --offline --locked -p kern-core -p kern-view -p kern-shell --all-targets -- -D warnings
+The Mac typing PR gate and spec runner both exited 127 before tests on WSL, xcodegen unavailable.
+SPEC-CONFORMANCE commonmark-0.31.2 examples=652 blocks=999 inline_nodes=423 caret_runs=4199 pieces=2587 text_pieces=1401 hidden_pieces=683 hidden_block_pieces=481 hidden_inline_bytes=1447 hidden_block_bytes=2938 widgets=22 definition_spans=82
+SPEC-CONFORMANCE-DISPLAY commonmark-0.31.2 maps=4199 entries=19179 text_entries=9211 hidden_entries=4189 widget_entries=48 break_entries=5731 hidden_breaks=754 lines=5731 units=49710 max_units=167 astral_text_entries=0
+SPEC-CONFORMANCE gfm-0.29.0.gfm.13 examples=670 blocks=1029 inline_nodes=426 caret_runs=4322 pieces=2699 text_pieces=1499 hidden_pieces=689 hidden_block_pieces=489 hidden_inline_bytes=1452 hidden_block_bytes=3051 widgets=22 definition_spans=83
+SPEC-CONFORMANCE-DISPLAY gfm-0.29.0.gfm.13 maps=4322 entries=19844 text_entries=9625 hidden_entries=4252 widget_entries=48 break_entries=5919 hidden_breaks=777 lines=5919 units=54033 max_units=167 astral_text_entries=0
+SPEC-CONFORMANCE total examples=1322 blocks=2028 inline_nodes=849 caret_runs=8521 pieces=5286 text_pieces=2900 hidden_pieces=1372 hidden_block_pieces=970 hidden_inline_bytes=2899 hidden_block_bytes=5989 widgets=44 definition_spans=165
+SPEC-CONFORMANCE-DISPLAY total maps=8521 entries=39023 text_entries=18836 hidden_entries=8441 widget_entries=96 break_entries=11650 hidden_breaks=1531 lines=11650 units=103743 max_units=167 astral_text_entries=0
+
+Timing on WSL x64
+Two cargo build --release binaries. Eight pairs in alternating order. First of seven iterations per fixture excluded. Following values per process are medians in ms for index then export of an existing index. tabsold = bb090f4, tabsfast = scanner and export changes before removing scratch allocations from diagram and task marker lookups. Not desktop or Windows timings.
+use std::{hint::black_box,time::Instant};
+use kern_core::{BlockIndex,Container};
+fn main(){
+ let d=std::fs::read_to_string("../test-fixtures/native-editor-benchmark.md").unwrap();
+ let md=vec![d.as_str();10].join("\n");
+ let tasks="- [x] t\n  - nested\n\n> 1. One\n>    - [ ] next\n>    - [x] next\n\n## End\n\n".repeat(36_000);
+ println!("size {}", std::mem::size_of::<Container>());
+ for (id,s) in [("sample",&md),("lists",&tasks)] {
+  for j in 0..7 {
+   let time=Instant::now(); let index=black_box(BlockIndex::interactive_for_layout(black_box(s),false));
+   let ms=time.elapsed().as_secs_f64()*1000.;
+   let time=Instant::now();let raw=kern_core::export::export_index(&index,Default::default());
+   let ems=time.elapsed().as_secs_f64()*1000.;
+   println!("{id} {j} {ms:.3} {ems:.3} {} {}",index.blocks().len(),raw.len());
+  }
+ }
+}
+
+tabsold size 24 sample ['270960', '37890179']
+0 tabsold sample 65.5235 94.7575
+tabsold size 24 lists ['216000', '2520000']
+0 tabsold lists 14.866 109.125
+tabsfast size 24 sample ['270960', '37890179']
+0 tabsfast sample 67.71799999999999 87.6805
+tabsfast size 24 lists ['216000', '2520000']
+0 tabsfast lists 15.174 96.7935
+1 tabsfast sample 57.0625 84.5095
+1 tabsfast lists 15.114999999999998 97.91550000000001
+1 tabsold sample 57.409000000000006 90.7705
+1 tabsold lists 14.780000000000001 103.12950000000001
+2 tabsold sample 57.231 91.3985
+2 tabsold lists 14.7995 103.6505
+2 tabsfast sample 58.2395 86.2365
+2 tabsfast lists 15.1975 103.2415
+3 tabsfast sample 63.102000000000004 88.4745
+3 tabsfast lists 14.989999999999998 96.10849999999999
+3 tabsold sample 57.661 91.2525
+3 tabsold lists 14.742 104.02799999999999
+4 tabsold sample 60.828 91.479
+4 tabsold lists 15.156500000000001 103.90100000000001
+4 tabsfast sample 57.6035 85.737
+4 tabsfast lists 14.846 94.6015
+5 tabsfast sample 57.085499999999996 89.7435
+5 tabsfast lists 15.6865 107.417
+5 tabsold sample 66.511 106.299
+5 tabsold lists 16.7065 118.394
+6 tabsold sample 64.402 104.3375
+6 tabsold lists 16.480999999999998 119.58500000000001
+6 tabsfast sample 60.400499999999994 94.78399999999999
+6 tabsfast lists 16.4635 105.90899999999999
+7 tabsfast sample 68.765 94.274
+7 tabsfast lists 15.299 95.6805
+7 tabsold sample 58.625 94.8845
+7 tabsold lists 15.466000000000001 105.94800000000001
+median tabsold sample 59.7265 93.11824999999999
+median tabsold lists 15.01125 104.988
+median tabsfast sample 59.31999999999999 88.0775
+median tabsfast lists 15.185749999999999 97.3545
+
+Windows MSVC x64 release app D950616E223FD2E26F4A1AA50B5E4D1DC303893B29672F071D7350AE6A9A62E0
+UI Automation probe 5fb81ef6c955d60926aabf1ad90674543be62dbba41f45519b70adcf61632c8a
+DirectWrite at 96 DPI, separate test settings and documents. First run with a stale exact source guard in the probe stopped before prepending a heading. Both runs below used the corrected guard.
+test-ui-windows.ps1 -CheckSidebar -CheckImages -CheckExport -CheckRich
+test-ui-windows.ps1 -CheckSidebar -CheckProduct -CheckGeometry -CheckLinks
+Both UI TEST OK. Heading list contained Alpha|Beta|Gamma despite a tab-indented ## after Gamma, then Added|Alpha|Beta|Gamma after editing and the original three after Undo. The probe compared the entire source including the tab.

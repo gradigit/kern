@@ -1389,7 +1389,7 @@ if ($CheckTabs) { Test-Tabs }
 
 function Test-Sidebar {
     $path = Join-Path $artifacts 'outline.md'
-    $doc = "# Alpha`n`nFirst`n`n### **Beta**`n`n> ## Gamma`n"
+    $doc = "# Alpha`n`nFirst`n`n### **Beta**`n`n> ## Gamma`n`n`t## Code, absent from the outline`n"
     $beta = $doc.IndexOf('Beta')
     [IO.File]::WriteAllText($path,$doc)
     $info.Arguments = 'outline.md'

@@ -428,18 +428,18 @@ mod tests {
     }
 
     #[test]
-    fn tab_indented_heading_is_a_known_core_divergence() {
-        // F-AR-001 (deferred): kern-core counts a tab as one column, so this
-        // is treated as an ATX heading although CommonMark expands the tab to
-        // four columns (indented code). Pinned so a kern-core tab-stop fix
-        // fails this test and updates the outline's expectations with it.
-        let extracted = items("\t## tab\n");
-        assert_eq!(extracted.len(), 1);
-        assert_eq!(extracted[0].level, 2);
-        // The leading tab is visible text, not a hidden marker, so the
-        // content start stays at the block start.
-        assert_eq!(extracted[0].text, "## tab");
-        assert_eq!(extracted[0].source, 0);
+    fn a_leading_tab_marks_code_or_paragraph_text_instead_of_a_heading() {
+        for doc in ["\t## tab\n", "para\n\t## tab\n", "\t# a\n\t## b\n"] {
+            assert!(items(doc).is_empty(), "{doc:?}");
+        }
+        let mut index = BlockIndex::new("# A\n\n## 제목\n\n# C\n");
+        assert_eq!(outline_rows(&index).len(), 3);
+        index.apply_edit(5..5, "\t");
+        let entries = outline_rows(&index);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].label, "C");
+        index.apply_edit(5..6, "");
+        assert_eq!(outline_rows(&index)[1].label, "  제목");
     }
 
     #[test]

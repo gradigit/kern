@@ -302,6 +302,31 @@ fn opening_and_closing_a_fence() {
 }
 
 #[test]
+fn tabs_promote_and_demote_indented_code_while_typing() {
+    for syntax in [
+        "## 제목",
+        "~~~md",
+        "===",
+        "1. first",
+        "<div>",
+        "[a]: /x",
+        "---",
+    ] {
+        replay(
+            &format!("a\n\n{syntax}\n\n\tmore\n\nend\n"),
+            &[
+                (3..3, "\t"),
+                (3..4, "    "),
+                (3..7, "\t"),
+                (2..3, ""),
+                (2..2, "\n"),
+                (3..4, ""),
+            ],
+        );
+    }
+}
+
+#[test]
 fn setext_promotion_and_demotion() {
     replay(
         "title\n\nbody\n",

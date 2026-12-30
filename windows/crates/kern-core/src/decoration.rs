@@ -102,9 +102,8 @@
 use std::ops::{BitOr, Range};
 
 use crate::block_index::{
-    atx_heading, count_spaces, fence_close, fence_open, is_blank, is_table_delimiter,
-    is_task_marker, parse_list_marker, setext_level, skip_spaces, BlockIndex, BlockKind, Container,
-    ContainerKind,
+    atx_heading, fence_close, fence_open, is_table_delimiter, is_task_marker, setext_level,
+    skip_spaces, BlockIndex, BlockKind, Container, Prefix,
 };
 use crate::buffer::TextBuffer;
 use crate::cache::InlineCache;
@@ -883,7 +882,7 @@ pub(crate) struct DecorationScratch {
     /// Block lines in document order.
     lines: Vec<BlockLine>,
     /// Content start offset of each line after its container prefix.
-    content_starts: Vec<usize>,
+    content_starts: Vec<Prefix>,
     /// Ranges of widget pieces (used by `subtract_widgets`).
     widgets: Vec<Range<usize>>,
     /// Claims after widget subtraction (swapped with `claims`).
@@ -1172,23 +1171,15 @@ fn collect_claims(
 /// The leaf content after the scanner's up-to-three-column indent strip, and
 /// its absolute byte start.
 ///
-/// Returns `None` when the scanner would not consider this a leaf start (four
-/// or more columns) or when the indentation contains a tab. The block scanner
-/// counts a tab as one column while CommonMark expands it to the next tab
-/// stop, so the two models disagree about tab-indented lines (F-AR-004);
-/// claiming no marker there is the safe side, because hiding nothing never
-/// hides indented-code text.
+/// Residual columns of a tab belong to the child of the container.
 fn leaf_body<'a>(
     line: &BlockLine,
     source: &'a str,
-    content_start: usize,
+    content_start: Prefix,
 ) -> Option<(&'a str, usize)> {
-    let rest = line.content(source).get(content_start..)?;
-    let indent = count_spaces(rest.as_bytes(), 0);
-    if indent >= 4 || rest.as_bytes()[..indent].contains(&b'\t') {
-        return None;
-    }
-    Some((&rest[indent..], line.start + content_start + indent))
+    let raw = line.content(source);
+    let at = content_start.marker(raw.as_bytes())?;
+    Some((&raw[at.byte..], line.start + at.byte))
 }
 
 /// Extend a definition span over the rest of its last line when only
@@ -1215,12 +1206,6 @@ fn definition_line_range(buffer: &TextBuffer, span: &Range<usize>) -> Range<usiz
     span.start..buffer.char_to_byte(end)
 }
 
-/// First byte after any enclosing quote or list prefix. Exports need
-/// this on closing fence lines, whose indent can differ from the opener.
-pub(crate) fn content_start(line: &str, containers: &[Container]) -> usize {
-    container_prefix_claims(line, 0, containers, 0, &mut Vec::new())
-}
-
 /// Marker spans in one physical line, in byte offsets relative to that line.
 /// Editing uses the same prefix rules as decoration, even while the caret
 /// reveals the syntax as ordinary text.
@@ -1228,101 +1213,46 @@ pub fn container_markers(
     content: &str,
     containers: &[Container],
 ) -> Vec<(Range<usize>, BlockMarkerRole)> {
-    let mut claims = Vec::new();
-    container_prefix_claims(content, 0, containers, 0, &mut claims);
-    claims
-        .into_iter()
-        .filter_map(|claim| match claim.role {
-            ClaimRole::Marker(role) => Some((claim.range, role)),
-            ClaimRole::TablePipe => None,
-        })
-        .collect()
+    let mut markers = Vec::new();
+    visit_markers(content, containers, |span, role| markers.push((span, role)));
+    markers
 }
 
-/// Claim the open-container prefix of one line; returns where content starts.
-///
-/// This mirrors the block scanner's container matching (up to three spaces
-/// before `>`, one space after it, list markers versus continuation
-/// indentation) so decoration and block classification cannot disagree about
-/// which bytes are prefix.
-///
-/// The matching *policy* is duplicated on purpose: the scanner's loop is
-/// intertwined with mutable state (lazy continuation, new-item updates,
-/// convergence) and extracting it would change the incremental parser's core
-/// for a decoration concern. The low-level matchers are shared, and the
-/// differential tests in `tests/block_decoration.rs` assert the two agree on
-/// which bytes each role owns; this function is the single place
-/// decoration-side policy lives.
+/// Return the column and byte after the last matching container.
+fn visit_markers(
+    content: &str,
+    containers: &[Container],
+    mut visit: impl FnMut(Range<usize>, BlockMarkerRole),
+) -> Prefix {
+    Prefix::walk(content, containers, |_, at, next, item| {
+        let span = at.byte..next.byte;
+        if let Some(item) = item {
+            visit(span, BlockMarkerRole::ListMarker);
+            if item.task {
+                if let Some((task, checked)) = task_box_range(content, next.byte) {
+                    visit(task, BlockMarkerRole::TaskBox { checked });
+                }
+            }
+        } else {
+            visit(span, BlockMarkerRole::QuoteMarker);
+        }
+    })
+}
+
 fn container_prefix_claims(
     content: &str,
     line_start: usize,
     containers: &[Container],
     line: usize,
     claims: &mut Vec<Claim>,
-) -> usize {
-    let bytes = content.as_bytes();
-    let mut pos = 0usize;
-    for container in containers {
-        match container.kind {
-            ContainerKind::BlockQuote => {
-                let p = skip_spaces(bytes, pos, 3);
-                if bytes.get(p) != Some(&b'>') {
-                    break;
-                }
-                let mut end = p + 1;
-                if matches!(bytes.get(end), Some(b' ' | b'\t')) {
-                    end += 1;
-                }
-                claims.push(Claim::marker(
-                    (line_start + p)..(line_start + end),
-                    BlockMarkerRole::QuoteMarker,
-                    Some(line),
-                ));
-                pos = end;
-            }
-            ContainerKind::List { .. } => {
-                if is_blank(content.get(pos..).unwrap_or("")) {
-                    continue;
-                }
-                let indent = count_spaces(bytes, pos);
-                if pos + indent >= container.content_indent {
-                    pos = container.content_indent.min(content.len());
-                } else {
-                    // Mirror the scanner: a marker more than three columns
-                    // past the parent content start is not a list item.
-                    // Tabs count as one column here (F-AR-004), the same
-                    // approximation the scanner makes.
-                    let marker = if indent <= 3 {
-                        parse_list_marker(content, pos + indent)
-                    } else {
-                        None
-                    };
-                    let Some(marker) = marker else {
-                        break;
-                    };
-                    let start = pos + indent;
-                    let end = marker.content_start.min(content.len());
-                    claims.push(Claim::marker(
-                        (line_start + start)..(line_start + end),
-                        BlockMarkerRole::ListMarker,
-                        Some(line),
-                    ));
-                    if marker.task {
-                        if let Some((task, checked)) = task_box_range(content, marker.content_start)
-                        {
-                            claims.push(Claim::marker(
-                                (line_start + task.start)..(line_start + task.end),
-                                BlockMarkerRole::TaskBox { checked },
-                                Some(line),
-                            ));
-                        }
-                    }
-                    pos = marker.content_start.min(content.len());
-                }
-            }
-        }
-    }
-    pos
+) -> Prefix {
+    visit_markers(content, containers, |span, role| {
+        claims.push(Claim::marker(
+            line_start + span.start..line_start + span.end,
+            role,
+            Some(line),
+        ));
+    })
 }
 
 /// Range and checked state of a task checkbox at `pos` (`[ ]`, `[x]` or
@@ -1389,7 +1319,7 @@ fn atx_heading_claims(body: &str, body_start: usize, line: usize, claims: &mut V
 fn fence_claims(
     lines: &[BlockLine],
     source: &str,
-    content_starts: &[usize],
+    content_starts: &[Prefix],
     claims: &mut Vec<Claim>,
 ) {
     let (Some(first), Some(first_start)) = (lines.first(), content_starts.first()) else {
@@ -1411,12 +1341,12 @@ fn fence_claims(
     }
     let last = lines.last().expect("checked len");
     let last_start = content_starts.last().expect("parallel");
-    let body = &last.content(source)[*last_start..];
-    // The scanner allows up to three spaces (not tabs) before a closing run.
-    let p = skip_spaces(body.as_bytes(), 0, 3);
-    if fence_close(&body[p..], ch, len) {
+    let Some((body, at)) = leaf_body(last, source, *last_start) else {
+        return;
+    };
+    if fence_close(body, ch, len) {
         claims.push(Claim::marker(
-            (last.start + last_start + p)..last.end,
+            at..last.end,
             BlockMarkerRole::CodeFence,
             Some(last.number),
         ));
@@ -1445,116 +1375,51 @@ fn mermaid_block_widget(
     if block.leaf != BlockKind::FencedCode {
         return None;
     }
-    if source.is_empty() {
-        return None;
-    }
     let containers = block.container_path();
-    // Check the opening fence and info word first: the overwhelming majority
-    // of code fences are not Mermaid, so skip the line table and line-number
-    // lookups for them.
-    let first_len = source.find('\n').map_or(source.len(), |pos| pos + 1);
-    let first_raw = &source[..first_len];
-    let first_content_raw = first_raw.strip_suffix('\n').unwrap_or(first_raw);
-    let first_content = first_content_raw
-        .strip_suffix('\r')
-        .unwrap_or(first_content_raw);
-    let mut discard_claims = Vec::new();
-    let first_content_start = container_prefix_claims(
-        first_content,
-        block_range.start,
-        containers,
-        0,
-        &mut discard_claims,
-    );
-    let first_line = BlockLine {
-        start: block_range.start,
-        end: block_range.start + first_len,
-        content_start: 0,
-        content_end: first_content.len(),
-        number: 0,
-    };
-    let (body, body_start) = leaf_body(&first_line, source, first_content_start)?;
+    let mut lines = source
+        .split_terminator('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .peekable();
+    let first = lines.next()?;
+    let prefix = Prefix::content(first, containers);
+    let marker = prefix.marker(first.as_bytes())?;
+    let body = &first[marker.byte..];
     let (fence, fence_len) = fence_open(body)?;
-    // Indentation the fence itself carries: content lines strip up to it.
-    let indent = body_start.saturating_sub(first_line.start + first_content_start);
-    let info_raw = &body[fence_len..];
-    let info = info_raw.trim_start();
-    let info_word = info.split_whitespace().next().unwrap_or("");
-    if !info_word.eq_ignore_ascii_case("mermaid") {
+    let info = body[fence_len..].trim_start();
+    let word = info.split_whitespace().next()?;
+    if !word.eq_ignore_ascii_case("mermaid") {
         return None;
     }
-    // The rest of the opening line after the info word (usually empty).
-    let first_line_content = &info[info_word.len()..];
-
-    // Split the block into lines, like `block_claims` does. Line numbers only
-    // feed the caret-line reveal test, so skip the rope lookups without one.
-    let buffer = index.text_buffer();
-    let mut lines: Vec<BlockLine> = Vec::new();
-    let mut local = 0usize;
-    while local < source.len() {
-        let rest = &source[local..];
-        let line_len = rest.find('\n').map_or(rest.len(), |pos| pos + 1);
-        let raw = &rest[..line_len];
-        let content = raw.strip_suffix('\n').unwrap_or(raw);
-        let content = content.strip_suffix('\r').unwrap_or(content);
-        let start = block_range.start + local;
-        lines.push(BlockLine {
-            start,
-            end: start + line_len,
-            content_start: local,
-            content_end: local + content.len(),
-            number: if caret_line.is_some() {
-                buffer.char_to_line(buffer.byte_to_char(start))
-            } else {
-                0
-            },
-        });
-        local += line_len;
-    }
+    // The scanner already counted these lines. One seek suffices even
+    // when the caret is revealing a very long diagram.
     if let Some(caret) = caret_line {
-        let first_number = lines.first()?.number;
-        let last_number = lines.last()?.number;
-        if caret >= first_number && caret <= last_number {
+        let start = index.text_buffer().char_to_line(block.range.start);
+        if (start..start + block.physical_lines()).contains(&caret) {
             return None;
         }
     }
-    // Where each line's content starts after the container prefix.
-    let mut content_starts: Vec<usize> = Vec::with_capacity(lines.len());
-    let mut scratch_claims = Vec::new();
-    for line in &lines {
-        scratch_claims.clear();
-        content_starts.push(container_prefix_claims(
-            line.content(source),
-            line.start,
-            containers,
-            line.number,
-            &mut scratch_claims,
-        ));
-    }
-    // The closing fence is not content.
-    let mut content_end = lines.len();
-    if lines.len() > 1 {
-        let last = lines.last()?;
-        let last_content = *content_starts.last()?;
-        let tail = &last.content(source)[last_content..];
-        let p = skip_spaces(tail.as_bytes(), 0, 3);
-        if fence_close(&tail[p..], fence, fence_len) {
-            content_end -= 1;
+
+    let indent = marker.column - prefix.column;
+    let mut text = info[word.len()..].trim_end().to_owned();
+    while let Some(line) = lines.next() {
+        let prefix = Prefix::content(line, containers);
+        let bytes = line.as_bytes();
+        if lines.peek().is_none()
+            && prefix
+                .marker(bytes)
+                .is_some_and(|p| fence_close(&line[p.byte..], fence, fence_len))
+        {
+            break;
         }
-    }
-    let mut text = String::new();
-    for (i, line) in lines.iter().enumerate().take(content_end) {
-        let content = if i == 0 {
-            first_line_content
-        } else {
-            let rest = &line.content(source)[content_starts[i]..];
-            let strip = count_spaces(rest.as_bytes(), 0).min(indent);
-            &rest[strip..]
-        };
         if !text.is_empty() {
             text.push('\n');
         }
-        text.push_str(content.trim_end());
+        let at = prefix.indent(bytes, indent);
+        let content = line[at.byte..].trim_end();
+        if !content.is_empty() {
+            text.push_str(&"   "[..at.extra]);
+            text.push_str(content);
+        }
     }
     let diagram = if index.interactive_syntax() {
         crate::mermaid::parse_editor(&text)?
@@ -1580,12 +1445,13 @@ fn mermaid_block_widget(
 fn table_claims(
     lines: &[BlockLine],
     source: &str,
-    content_starts: &[usize],
+    content_starts: &[Prefix],
     claims: &mut Vec<Claim>,
     first: bool,
 ) {
     for (line_number, (line, content_start)) in lines.iter().zip(content_starts).enumerate() {
-        let body = &line.content(source)[*content_start..];
+        let content_start = content_start.byte;
+        let body = &line.content(source)[content_start..];
         if first && line_number == 1 && is_table_delimiter(body) {
             claims.push(Claim::marker(
                 (line.start + content_start)..line.end,
