@@ -104,8 +104,11 @@ try {
 To repeat the picker tests, combine `-CheckPickers` with `-PickerRounds 20`.
 Each pass uses fresh UI Automation clients for the command and heading
 sequence and the recent file sequence. The output includes both elapsed
-times. On a timeout, check the partial probe output and the latency log
-in the reported UI artifact directory.
+times. Each client writes cumulative `ElapsedMs` measurements for setup,
+picker commands, document verification and COM shutdown. The script adds
+`HostMs` timings for argument setup, process creation and completion. On
+a timeout, check the last completed operation in the partial probe output
+and the latency log in the reported UI artifact directory.
 
 For a single command, run `.\scripts\smoke-windows.ps1`. It runs the Rust
 checks and the desktop test with `-IncludeFixtures`. This opens copies of

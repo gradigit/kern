@@ -1,5 +1,6 @@
 //! Exercise only the throwaway sample and its already open palette.
 //! All changes go through the actual out-of-process UI Automation client.
+use super::phase;
 use std::time::{Duration, Instant};
 use windows::core::{Interface, Result, BSTR};
 use windows::Win32::UI::Accessibility::*;
@@ -34,7 +35,9 @@ pub(super) fn recent(uia: &IUIAutomation, root: &IUIAutomationElement) -> Result
         let w = uia.ControlViewWalker()?;
         let (edit, list) = picker(&w, root)?;
         let query: IUIAutomationValuePattern = edit.GetCurrentPatternAs(UIA_ValuePatternId)?;
+        phase("Commands");
         query.SetValue(&BSTR::from("Open recent file"))?;
+        phase("CommandFilter");
         let row = w.GetFirstChildElement(&list)?;
         assert_eq!(row.CurrentName()?.to_string(), "Open recent file");
         let run: IUIAutomationInvokePattern = row.GetCurrentPatternAs(UIA_InvokePatternId)?;
@@ -46,12 +49,15 @@ pub(super) fn recent(uia: &IUIAutomation, root: &IUIAutomationElement) -> Result
         });
         let (edit, list) = picker(&w, root)?;
         let query: IUIAutomationValuePattern = edit.GetCurrentPatternAs(UIA_ValuePatternId)?;
+        phase("Recent");
         query.SetValue(&BSTR::from("sample.md"))?;
+        phase("RecentFilter");
         let row = w.GetFirstChildElement(&list)?;
         assert!(row.CurrentName()?.to_string().starts_with("sample.md "));
         let run: IUIAutomationInvokePattern = row.GetCurrentPatternAs(UIA_InvokePatternId)?;
         run.Invoke()?;
         wait(|| picker(&w, root).is_err());
+        phase("RecentOpened");
         println!("Recent=OK");
     }
     Ok(())
@@ -81,7 +87,9 @@ pub(super) fn exercise(uia: &IUIAutomation, root: &IUIAutomationElement) -> Resu
         let control = uia.ControlViewWalker()?;
         let (_, control_list) = picker(&control, root)?;
         assert!(uia.CompareElements(&list, &control_list)?.as_bool());
+        phase("Commands");
         let events = listeners::Subscription::new(uia, root)?;
+        phase("Subscribed");
         let document: IUIAutomationValuePattern = root.GetCurrentPatternAs(UIA_ValuePatternId)?;
         assert!(document.CurrentIsReadOnly()?.as_bool());
         assert!(document
@@ -138,6 +146,7 @@ pub(super) fn exercise(uia: &IUIAutomation, root: &IUIAutomationElement) -> Resu
         assert!(!last.CurrentIsOffscreen()?.as_bool());
         scroll.SetScrollPercent(UIA_ScrollPatternNoScroll, 0.)?;
         assert_eq!(scroll.CurrentVerticalScrollPercent()?, 0.);
+        phase("Scroll");
         println!("Picker.Scroll=OK");
         value.SetValue(&BSTR::from("한글🙂\r\n"))?;
         assert_eq!(value.CurrentValue()?.to_string(), "한글🙂");
@@ -157,7 +166,9 @@ pub(super) fn exercise(uia: &IUIAutomation, root: &IUIAutomationElement) -> Resu
         value.SetValue(&BSTR::default())?;
         assert_eq!(row.CurrentName()?.to_string(), "Outline");
         println!("Picker.Filter=OK");
+        phase("CommandFilter");
         events.verify();
+        phase("Events");
         run.Invoke()?;
         wait(|| {
             picker(&w, root)
@@ -168,7 +179,9 @@ pub(super) fn exercise(uia: &IUIAutomation, root: &IUIAutomationElement) -> Resu
         let (edit, list) = picker(&w, root)?;
         let query: IUIAutomationValuePattern = edit.GetCurrentPatternAs(UIA_ValuePatternId)?;
         assert!(query.CurrentValue()?.is_empty());
+        phase("Headings");
         query.SetValue(&BSTR::from("relations"))?;
+        phase("HeadingFilter");
         let row = w.GetFirstChildElement(&list)?;
         assert_eq!(row.CurrentName()?.to_string(), "Relationships");
         let pos: IUIAutomationElement4 = row.cast()?;
@@ -186,10 +199,14 @@ pub(super) fn exercise(uia: &IUIAutomation, root: &IUIAutomationElement) -> Resu
         assert_eq!(position, target, "heading activation moved the caret");
         assert_eq!(doc.DocumentRange()?.GetText(-1)?.to_string(), source);
         events.invoked();
+        phase("Invoked");
         old.Select()?;
         println!("Picker.Heading={position}");
         assert!(!document.CurrentIsReadOnly()?.as_bool());
         println!("Pickers=OK");
+        phase("Restored");
+        drop(events);
+        phase("Unsubscribed");
     }
     Ok(())
 }

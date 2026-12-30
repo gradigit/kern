@@ -22,6 +22,22 @@ mod ranges;
 #[path = "uia_probe/sidebar.rs"]
 mod sidebar;
 
+/// Separate process startup and COM teardown from actual provider calls.
+/// A partial report still identifies the last successful client operation.
+#[cfg(windows)]
+fn phase(name: &str) {
+    use std::{io::Write, sync::OnceLock, time::Instant};
+    static START: OnceLock<Option<Instant>> = OnceLock::new();
+    if let Some(start) = START.get_or_init(|| {
+        std::env::args()
+            .any(|a| matches!(a.as_str(), "--pickers" | "--recent-picker"))
+            .then(Instant::now)
+    }) {
+        println!("ElapsedMs.{}={}", name, start.elapsed().as_millis());
+        std::io::stdout().flush().unwrap();
+    }
+}
+
 #[cfg(windows)]
 fn main() -> windows::core::Result<()> {
     use windows::Win32::Foundation::HWND;
@@ -35,6 +51,7 @@ fn main() -> windows::core::Result<()> {
         UIA_ValuePatternId,
     };
 
+    phase("Started");
     let hwnd: isize = std::env::args()
         .nth(1)
         .and_then(|arg| arg.parse().ok())
@@ -49,13 +66,17 @@ fn main() -> windows::core::Result<()> {
                 // SAFETY: balance initialization on this thread after
                 // all COM interface variables below have gone out of scope.
                 unsafe {
+                    phase("Released");
                     windows::Win32::System::Com::CoUninitialize();
+                    phase("Uninitialized");
                 }
             }
         }
         let _apartment = Apartment;
         let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+        phase("Client");
         let element: IUIAutomationElement = uia.ElementFromHandle(HWND(hwnd as *mut _))?;
+        phase("Window");
         if let Some(i) = std::env::args().position(|arg| arg == "--sidebar") {
             let mut args = std::env::args().skip(i + 1);
             let list = args.next().unwrap().parse::<isize>().unwrap();
@@ -109,6 +130,7 @@ fn main() -> windows::core::Result<()> {
         if std::env::args().any(|arg| arg == "--directions") {
             exercise_directions(&element)?;
         }
+        phase("Document");
         println!("Name={:?}", element.CurrentName()?);
         println!("ControlType={:?}", element.CurrentControlType()?);
         println!(
@@ -227,6 +249,7 @@ fn main() -> windows::core::Result<()> {
         println!("Selection.Move(3)={:?}", range.Move(TextUnit_Character, 3)?);
         println!("Selection.Moved.Text={:?}", range.GetText(-1)?);
         println!("Probe=OK");
+        phase("Verified");
     }
     Ok(())
 }

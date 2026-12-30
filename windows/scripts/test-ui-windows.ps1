@@ -248,6 +248,7 @@ function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$se
     if (!$UiaProbe) { return }
     # Rust writes UTF-8 to redirected stdout. Windows PowerShell 5.1
     # otherwise decodes native output through the current console code page.
+    $clock = [Diagnostics.Stopwatch]::StartNew()
     $probeInfo = New-Object Diagnostics.ProcessStartInfo
     $probeInfo.FileName = (Resolve-Path -LiteralPath $UiaProbe).ProviderPath
     $probeInfo.Arguments = [string]$window.ToInt64()
@@ -270,7 +271,9 @@ function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$se
     $probeInfo.CreateNoWindow = $true
     $probeInfo.RedirectStandardOutput = $true
     $probeInfo.StandardOutputEncoding = [Text.UTF8Encoding]::new($false, $true)
+    $readyMs = $clock.ElapsedMilliseconds
     $probe = [Diagnostics.Process]::Start($probeInfo)
+    $startedMs = $clock.ElapsedMilliseconds
     try {
         $read = $probe.StandardOutput.ReadToEndAsync()
         if (!$probe.WaitForExit(15000)) {
@@ -282,6 +285,9 @@ function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$se
         }
         $result = $read.GetAwaiter().GetResult().Replace("`r","")
         $exit = $probe.ExitCode
+        if ($Pickers -or $Recent) {
+            $result += "HostMs.Ready=$readyMs`nHostMs.Started=$startedMs`nHostMs.Finished=$($clock.ElapsedMilliseconds)`n"
+        }
     } finally { $probe.Dispose() }
     [IO.File]::WriteAllText((Join-Path $artifacts "$name.txt"),$result)
     $expected = $expected.Replace("`r","")
