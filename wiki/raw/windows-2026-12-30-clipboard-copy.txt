@@ -1,0 +1,22 @@
+Windows 11 build 22631, MSVC x64, 2026-12-30 KST.
+Test command from windows (both builds)
+cargo test --offline --locked --release -p kern-shell --lib large_clipboard_timing -- --ignored --nocapture --test-threads=1
+
+before is 4f46084 with the timing test only. stage1 includes the streaming incremental scan, extension prefilter, SIMD indices, input normalization and clipboard codec. Test builds use an isolated clipboard with real movable global blocks and format registration. Mock text metrics with desktop document layout. No user files or clipboard content. This excludes OS clipboard contention and drawing.
+
+Three pairs of processes, before first on odd pairs, stage1 first on even pairs. Each has one warmup and five retained iterations. See windows-2026-12-30-clipboard-stage1.csv. Each step verifies the copied text, decoded CRLF form and pasted LF text. The fixture is ten copies of test-fixtures/native-editor-benchmark.md with one LF between copies. Full payload 37,890,179 UTF-8 bytes. Partial formatted selection is the first 3,789,017 bytes. Times are milliseconds. Sums use per-iteration timings before taking medians.
+
+before 87415c9dee83ea2780001914dbbfac645f1257de88a12d105b2d63d9b5874761
+n = 15 medians [('export_ms', 297.422), ('write_ms', 68.035), ('markdown_ms', 12.646), ('plain_ms', 65.782), ('paste_ms', 355.917), ('partial_ms', 132.151)]
+export+write 364.432 read+paste 421.76599999999996
+stage1 46a3697ec6d46d94a4790e5c110807725d0be95979186c3d80b6a97233fe5eaa
+n = 15 medians [('export_ms', 87.386), ('write_ms', 26.532), ('markdown_ms', 5.376), ('plain_ms', 23.394), ('paste_ms', 85.247), ('partial_ms', 129.106)]
+export+write 114.584 read+paste 109.758
+fixture b353c617164bc3e8adcbdcee7d55eee02dcb2261f7ebeca2977b1714fdb364ca
+
+Process and fixture SHA-256 above. Local observations, not controlled comparison with other products. CPU scheduling varied between runs.
+
+Linux
+372 active kern-core tests passed. One golden regenerator ignored. Independent line reader matched resumed scans at every stopping line including LF, CRLF, trailing CR, empty and unterminated last lines, checkpoints and Unicode chunk boundaries.
+34 targeted shell tests passed including broken UTF-16 and every alignment of a multilingual string. Clippy passed with warnings denied on Linux and x86_64-pc-windows-gnu. Third party notice check passed. Added a direct edge to str_indices 0.4.4 already in Cargo.lock and the notices.
+The macOS typing PR and conformance scripts returned 127 on WSL (xcodegen unavailable).

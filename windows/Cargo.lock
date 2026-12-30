@@ -163,6 +163,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "str_indices",
  "windows",
  "windows-core",
  "windows-sys",

@@ -712,7 +712,7 @@ impl BlockIndex {
         scanner.interactive = self.interactive;
         // Old block containing the current scan offset; the offset only grows.
         let mut cursor = from_idx;
-        let stop_line = scanner.scan_until(from_line, self.source_mode, |offset, scanner| {
+        let stopped = scanner.scan_until(line_start, self.source_mode, |offset, scanner| {
             if offset < new_end {
                 return false;
             }
@@ -759,23 +759,9 @@ impl BlockIndex {
         let next_id = scanner.next_id;
         let reparse_len = new_blocks.len();
 
-        let stop_offset = self
-            .buffer
-            .line_to_char(stop_line)
-            .unwrap_or_else(|| self.buffer.len_chars());
-        let suffix_idx = if stop_line < self.buffer.len_lines() {
-            let old_offset = (stop_offset as isize - delta) as usize;
-            // Both accepted stop rules proved the old suffix from `cursor`
-            // (the block containing the stop line) is exactly what a full
-            // parse would produce.
-            Some(
-                self.blocks
-                    .partition_point(|block| block.range.start <= old_offset)
-                    .saturating_sub(1),
-            )
-        } else {
-            None
-        };
+        // Both stop rules require the exact start of the block under
+        // cursor. It is the first block of the untouched suffix.
+        let suffix_idx = stopped.then_some(cursor);
 
         // Splice: keep the prefix, replace the dirty region, keep (and shift)
         // the converged suffix in place. Resume checkpoints ride along with
@@ -857,11 +843,20 @@ impl BlockIndex {
                     .filter(|b| b.definition_candidate())
                     .map(candidate_key));
         self.next_id = self.next_id.max(next_id);
-        self.blocks.splice(from_idx..suffix_start, new_blocks);
-        self.convergeable
-            .splice(from_idx..suffix_start, new_convergeable);
-        self.checkpoints
-            .splice(from_idx..suffix_start, scanner.checkpoints);
+        if from_idx == 0 && suffix_start == self.blocks.len() {
+            // A complete replacement can take ownership of the scanner's
+            // vectors. In particular a large paste into an empty document
+            // never has two copies of the new block table.
+            self.blocks = new_blocks;
+            self.convergeable = new_convergeable;
+            self.checkpoints = scanner.checkpoints;
+        } else {
+            self.blocks.splice(from_idx..suffix_start, new_blocks);
+            self.convergeable
+                .splice(from_idx..suffix_start, new_convergeable);
+            self.checkpoints
+                .splice(from_idx..suffix_start, scanner.checkpoints);
+        }
         let suffix_new_start = from_idx + reparse_len;
         if delta != 0 {
             for block in &mut self.blocks[suffix_new_start..] {
@@ -1285,38 +1280,57 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    /// Scan lines until `stop` accepts a line boundary.
-    ///
-    /// `stop` is called at the start of each line after the first with the
-    /// line's char offset and the scanner's current state; returning `true`
-    /// ends the scan at that line. Returns the line reached (the stop line, or
-    /// EOF).
+    /// Scan lines from a known line start. Return true if `stop` accepted
+    /// the scanner state and character offset before a subsequent line,
+    /// or false when we reached EOF and closed the final block.
     fn scan_until(
         &mut self,
-        from_line: usize,
+        mut start: usize,
         source_mode: bool,
         mut stop: impl FnMut(usize, &Scanner<'_>) -> bool,
-    ) -> usize {
-        let total = self.buffer.len_lines();
-        let mut line = from_line;
-        let mut line_buf = String::new();
-        while line < total {
-            if line > from_line {
-                let offset = self
-                    .buffer
-                    .line_to_char(line)
-                    .unwrap_or_else(|| self.buffer.len_chars());
-                if stop(offset, self) {
+    ) -> bool {
+        // Resume with one rope seek. Borrow complete lines and stitch
+        // together just the ones crossing chunks. Test the stop condition
+        // *before* reading the next line, which can be arbitrarily long.
+        let (chunks, mut skip) = self.buffer.chunks_at(start);
+        let mut partial = String::new();
+        for mut chunk in chunks {
+            if skip != 0 {
+                chunk = &chunk[ropey::str_utils::char_to_byte_idx(chunk, skip)..];
+                skip = 0;
+            }
+            for part in chunk.split_inclusive('\n') {
+                if !part.ends_with('\n') {
+                    partial.push_str(part);
+                    continue;
+                }
+                let raw = if partial.is_empty() {
+                    part
+                } else {
+                    partial.push_str(part);
+                    &partial
+                };
+                start = self.process_raw_line(start, raw, source_mode);
+                partial.clear();
+                if stop(start, self) {
                     // A resumed open block belongs to the untouched suffix.
                     summarize(self.buffer, &mut self.blocks);
-                    return line;
+                    return true;
                 }
             }
-            self.process(line, &mut line_buf, source_mode);
-            line += 1;
         }
+        // A final LF leaves a last, empty line in the buffer.
+        self.process_raw_line(start, &partial, source_mode);
         self.finish();
-        line
+        false
+    }
+
+    fn process_raw_line(&mut self, start: usize, raw: &str, source_mode: bool) -> usize {
+        let end = start + raw.chars().count();
+        let body = raw.strip_suffix('\n').unwrap_or(raw);
+        let body = body.strip_suffix('\r').unwrap_or(body);
+        self.process_line(start, end, body, source_mode);
+        end
     }
 
     fn finish(&mut self) {
@@ -1408,6 +1422,7 @@ impl<'a> Scanner<'a> {
             && !starts_new_block(rest, true)
     }
 
+    #[cfg(test)]
     fn process(&mut self, line: usize, line_buf: &mut String, source_mode: bool) {
         let start = self.buffer.line_to_char(line).expect("line start");
         let end = self
@@ -1902,33 +1917,7 @@ fn scan_document(
     scanner.blocks.reserve(reserve);
     scanner.convergeable.reserve(reserve);
     scanner.checkpoints.reserve(reserve);
-    // Borrow most lines directly. Copy only lines that straddle a rope
-    // boundary. Keep CRLF bytes in the range and out of the content,
-    // matching the incremental scan at both EOF and interior boundaries.
-    let mut start = 0;
-    let mut partial = String::new();
-    let mut process = |raw: &str| {
-        let end = start + raw.chars().count();
-        let body = raw.strip_suffix('\n').unwrap_or(raw);
-        let body = body.strip_suffix('\r').unwrap_or(body);
-        scanner.process_line(start, end, body, source_mode);
-        start = end;
-    };
-    for chunk in buffer.chunks() {
-        for part in chunk.split_inclusive('\n') {
-            if !part.ends_with('\n') {
-                partial.push_str(part);
-            } else if partial.is_empty() {
-                process(part);
-            } else {
-                partial.push_str(part);
-                process(&partial);
-                partial.clear();
-            }
-        }
-    }
-    process(&partial);
-    scanner.finish();
+    scanner.scan_until(0, source_mode, |_, _| false);
     (scanner.blocks, scanner.convergeable, scanner.checkpoints)
 }
 
@@ -3306,7 +3295,11 @@ mod tests {
             for source in [false, true] {
                 let (blocks, flags, _) = full_scan(&buffer, source);
                 let mut line_scanner = Scanner::resume(&buffer, Vec::new(), 0);
-                line_scanner.scan_until(0, source, |_, _| false);
+                let mut scratch = String::new();
+                for line in 0..buffer.len_lines() {
+                    line_scanner.process(line, &mut scratch, source);
+                }
+                line_scanner.finish();
                 assert_eq!(blocks, line_scanner.blocks);
                 assert_eq!(flags, line_scanner.convergeable);
                 for block in blocks {
@@ -3316,6 +3309,49 @@ mod tests {
                         block.physical_lines as usize,
                         raw.split_inclusive('\n').count()
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_resumed_scan_stops_at_exact_character_offsets_across_chunks() {
+        for ending in ["", "\n", "\r", "\r\n"] {
+            let doc = format!(
+                "{}\n한글\r\n{}\r\n- [ ] task\n\n[link]: <a>\n{}{}",
+                "🙂 abc".repeat(152),
+                "가🙂bc".repeat(2000),
+                "字".repeat(1500),
+                ending
+            );
+            let mut buffer = TextBuffer::from_text(&doc);
+            buffer.insert(52, "字🙂");
+            let total = buffer.len_lines();
+            for literal in [false, true] {
+                for from in 0..total {
+                    for end in from + 1..=total {
+                        let offset = buffer.line_to_char(from).unwrap();
+                        let mut actual = Scanner::resume(&buffer, Vec::new(), 0);
+                        let mut boundary = from;
+                        let stopped = actual.scan_until(offset, literal, |at, _| {
+                            boundary += 1;
+                            assert_eq!(buffer.line_to_char(boundary), Some(at));
+                            boundary == end
+                        });
+                        assert_eq!(stopped, end < total);
+                        let mut reference = Scanner::resume(&buffer, Vec::new(), 0);
+                        let mut scratch = String::new();
+                        for line in from..end {
+                            reference.process(line, &mut scratch, literal);
+                        }
+                        if stopped {
+                            summarize(&buffer, &mut reference.blocks);
+                        } else {
+                            reference.finish();
+                        }
+                        assert_eq!(actual.blocks, reference.blocks);
+                        assert_eq!(actual.convergeable, reference.convergeable);
+                    }
                 }
             }
         }

@@ -31,6 +31,31 @@ fn mac_task_and_heading_examples() {
 }
 
 #[test]
+fn ordinary_links_do_not_trigger_an_export_parse_but_later_task_boxes_still_do() {
+    use kern_core::{export::export_index, BlockIndex};
+
+    let raw = "# [Example](one)\n\n[alpha](url) and ![alt](two)\n\n> [link][id]\n";
+    let index = BlockIndex::new(raw);
+    assert!(index.cached_definitions().is_none());
+    assert_eq!(export_index(&index, ExportOptions::default()), raw);
+    assert!(index.cached_definitions().is_none());
+
+    for (marker, expected) in [
+        ("[]", "[ ]"),
+        ("[ ]", "[ ]"),
+        ("[x]", "[x]"),
+        ("[X]", "[x]"),
+    ] {
+        let raw = format!("[link](two) 한\n{marker} task [link](url)\n");
+        assert_eq!(
+            render(&raw, Gfm),
+            format!("[link](two) 한\n- {expected} task [link](url)\n")
+        );
+    }
+    assert_eq!(render("> [!hint] note\n", Gfm), "> [!TIP] note\n");
+}
+
+#[test]
 fn tasks_honor_disabled_extensions() {
     let text = "1. [X] one\n\n## [ ] Heading\n";
     let options = ExportOptions {

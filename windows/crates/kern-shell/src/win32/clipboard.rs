@@ -2,6 +2,7 @@
 //! converter, then release the clipboard before entering Rich Edit or the
 //! document. On Cut, only a complete Unicode transfer authorizes deletion.
 use super::rtf;
+use crate::encoding::clipboard as unicode;
 #[cfg(test)]
 use isolated::{
     close as CloseClipboard, empty as EmptyClipboard, get as GetClipboardData,
@@ -86,8 +87,7 @@ impl Clipboard {
             let units = unsafe {
                 std::slice::from_raw_parts(bytes.as_ptr().cast::<u16>(), bytes.len() / 2)
             };
-            let len = units.iter().position(|u| *u == 0).unwrap_or(units.len());
-            String::from_utf16_lossy(&units[..len])
+            unicode::read(units)
         })
     }
 }
@@ -109,7 +109,8 @@ pub(super) fn read(hwnd: HWND, plain: bool) -> Option<String> {
     let formats = formats();
     if let Some(markdown) = clip
         .read(formats.kern, |bytes| {
-            let data = bytes.split(|b| *b == 0).next()?;
+            let end = memchr::memchr(0, bytes).unwrap_or(bytes.len());
+            let data = &bytes[..end];
             std::str::from_utf8(data)
                 .ok()
                 .filter(|s| !s.is_empty())
@@ -156,30 +157,12 @@ impl Block {
     }
 
     fn unicode(text: &str) -> Option<Self> {
-        // CF_UNICODETEXT cannot represent embedded nulls. Never acknowledge
-        // a Cut when another app would only receive the prefix.
-        if text.contains('\0') {
-            return None;
-        }
-        let breaks = text.as_bytes().iter().filter(|b| **b == b'\n').count();
-        let len = text
-            .encode_utf16()
-            .count()
-            .checked_add(breaks)?
-            .checked_add(1)?;
+        let len = unicode::size(text)?;
         Self::filled(len.checked_mul(2)?, |p| {
-            // SAFETY: filled allocated len u16 units, including one extra
-            // CR per LF and the trailing zero from GMEM_ZEROINIT.
+            // SAFETY: filled allocated len aligned u16 units, including
+            // one extra CR per LF and the trailing zero.
             let out = unsafe { std::slice::from_raw_parts_mut(p.cast::<u16>(), len) };
-            let mut i = 0;
-            for code in text.encode_utf16() {
-                if code == 10 {
-                    out[i] = 13;
-                    i += 1;
-                }
-                out[i] = code;
-                i += 1;
-            }
+            unicode::write(text, out);
         })
     }
 

@@ -1,6 +1,7 @@
 //! Native tests use a private window on the test thread, with no system
 //! keystrokes, display setting changes, desktop clipboard access or user files.
 mod clipboard_roundtrip;
+mod clipboard_timing;
 use super::*;
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, UnregisterClassW};

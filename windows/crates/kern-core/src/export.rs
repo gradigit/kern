@@ -115,6 +115,19 @@ impl Numbering {
     }
 }
 
+/// Only these byte sequences can introduce task boxes or callouts.
+/// Look through the entire block, including continuation lines. The
+/// decorator remains responsible for position, nesting and link precedence.
+fn possible_extension(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    memchr::memchr_iter(b'[', bytes).any(|i| {
+        matches!(
+            &bytes[i + 1..],
+            [b']' | b'!', ..] | [b' ' | b'x' | b'X', b']', ..]
+        )
+    })
+}
+
 struct Writer {
     options: ExportOptions,
     numbering: Numbering,
@@ -146,7 +159,7 @@ impl Writer {
         // decoration pass excludes link references, code and escaped syntax.
         self.pieces.clear();
         let base = if matches!(block.leaf, BlockKind::AtxHeading(_) | BlockKind::Paragraph)
-            && raw.as_bytes().contains(&b'[')
+            && possible_extension(raw)
         {
             self.decorator.block(
                 index,

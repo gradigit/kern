@@ -56,6 +56,9 @@
 
 use memchr::{memchr, memchr_iter};
 
+#[cfg(any(windows, test))]
+pub(crate) mod clipboard;
+
 /// How a file stores its text as bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Encoding {
@@ -481,17 +484,31 @@ fn normalize_owned(mut raw: String, prefix: usize, ending: LineEnding) -> String
         }
         return raw;
     }
+    normalize_cr(raw, prefix, Some(ending.as_str().len()))
+}
+
+/// Input events already own the text. Keep that allocation through
+/// ordinary typing and pastes, including a mix of CR, LF and CRLF.
+pub(crate) fn normalize_input(raw: String) -> String {
+    if memchr(b'\r', raw.as_bytes()).is_none() {
+        raw
+    } else {
+        normalize_cr(raw, 0, None)
+    }
+}
+
+fn normalize_cr(raw: String, prefix: usize, width: Option<usize>) -> String {
     let mut bytes = raw.into_bytes();
     let mut read = prefix;
     let mut write = 0;
-    let width = ending.as_str().len();
     while let Some(n) = memchr(b'\r', &bytes[read..]) {
         if read != write {
             bytes.copy_within(read..read + n, write);
         }
         bytes[write + n] = b'\n';
         write += n + 1;
-        read += n + width;
+        read +=
+            n + width.unwrap_or_else(|| 1 + usize::from(bytes.get(read + n + 1) == Some(&b'\n')));
     }
     bytes.copy_within(read.., write);
     bytes.truncate(write + bytes.len() - read);
@@ -590,6 +607,20 @@ fn push_utf16(bytes: &mut Vec<u8>, text: &str, little_endian: bool) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn normalize_input_reuses_its_storage_for_all_combinations_of_line_breaks() {
+        for a in ["", "\n", "\r", "\r\n", "\r\r", "한🙂", "e\u{301}"] {
+            for b in ["", "\n", "\r", "\r\n", "\r\r", "한🙂", "e\u{301}"] {
+                let raw = format!("한글{a}{b}🙂").repeat(256);
+                let expected = normalize_line_endings(&raw);
+                let data = raw.as_ptr();
+                let normalized = normalize_input(raw);
+                assert_eq!(normalized.as_ptr(), data);
+                assert_eq!(normalized, expected);
+            }
+        }
+    }
+
     #[test]
     fn encoding_a_rope_snapshot_matches_the_full_codec_for_every_format() {
         for text in ["", "x\n", "a\rb\r\nc", &"café 🌊\n한글\n".repeat(800)] {

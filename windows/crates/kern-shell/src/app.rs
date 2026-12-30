@@ -146,8 +146,8 @@ mod save_point;
 mod search;
 mod table_scroll;
 use crate::encoding::{
-    decode_file_owned, decode_text, encode, encode_buffer, normalize_line_endings, DecodedFile,
-    Encoding, FileMeta,
+    decode_file_owned, decode_text, encode, encode_buffer, normalize_input, DecodedFile, Encoding,
+    FileMeta,
 };
 use crate::image::{placeholder_text, ImageStore};
 use crate::latency::{LatencyLog, Phase};
@@ -2110,8 +2110,7 @@ impl<M: TextMetrics + Clone> App<M> {
                     // The buffer convention is LF: an IME or automation commit
                     // with CRLF/CR must not make a clean document disagree with
                     // the file a save writes.
-                    let outcome =
-                        self.apply_edit(Command::Insert(normalize_line_endings(&text)), "text");
+                    let outcome = self.apply_edit(Command::Insert(normalize_input(text)), "text");
                     self.note_outcome(outcome, &mut effects);
                 }
             }
@@ -2883,11 +2882,7 @@ impl<M: TextMetrics + Clone> App<M> {
                 effects.push(Effect::Repaint);
             }
             AccessibleAction::SetValue(value) => {
-                let text = if value.contains('\r') {
-                    normalize_line_endings(&value)
-                } else {
-                    value
-                };
+                let text = normalize_input(value);
                 let range = 0..self.state.index().text_buffer().len_bytes();
                 let outcome =
                     self.apply_edit(Command::ReplaceRange { range, text }, "uia_set_value");
@@ -2950,7 +2945,7 @@ impl<M: TextMetrics + Clone> App<M> {
                 }))
             }
             CompositionEvent::Update(text) => {
-                let text = normalize_line_endings(&text);
+                let text = normalize_input(text);
                 if self.state.composition().is_some() {
                     self.state.update_composition(&text)
                 } else {
@@ -2962,7 +2957,7 @@ impl<M: TextMetrics + Clone> App<M> {
                 }
             }
             CompositionEvent::Commit(text) => {
-                let text = normalize_line_endings(&text);
+                let text = normalize_input(text);
                 if self.state.composition().is_some() {
                     let start = self.latency_start();
                     let outcome = self.state.commit_composition_with(&text);
@@ -3467,7 +3462,7 @@ impl<M: TextMetrics + Clone> App<M> {
             self.append_find_text(&text, effects);
             return;
         }
-        let outcome = self.apply_edit(Command::InsertPaste(normalize_line_endings(&text)), "paste");
+        let outcome = self.apply_edit(Command::InsertPaste(normalize_input(text)), "paste");
         self.note_outcome(outcome, effects);
     }
 

@@ -184,39 +184,19 @@ pub fn text_changed(
 
 /// The number of UTF-16 code units in `text`.
 pub fn utf16_len(text: &str) -> usize {
-    text.encode_utf16().count()
-}
-
-/// `byte` clamped to `text`'s length and snapped down to a char boundary.
-fn clamp_boundary(text: &str, byte: usize) -> usize {
-    let mut byte = byte.min(text.len());
-    while !text.is_char_boundary(byte) {
-        byte -= 1;
-    }
-    byte
+    str_indices::utf16::count(text)
 }
 
 /// The UTF-16 offset of the UTF-8 byte offset `byte` (clamped to a char
 /// boundary).
 pub fn byte_to_utf16(text: &str, byte: usize) -> usize {
-    text[..clamp_boundary(text, byte)].encode_utf16().count()
+    str_indices::utf16::from_byte_idx(text, byte)
 }
 
 /// The UTF-8 byte offset of the UTF-16 offset `offset` (clamped; an offset
 /// inside a surrogate pair snaps to the start of that character).
 pub fn utf16_to_byte(text: &str, offset: usize) -> usize {
-    let mut utf16 = 0;
-    for (byte, ch) in text.char_indices() {
-        if utf16 >= offset {
-            return byte;
-        }
-        let next = utf16 + ch.len_utf16();
-        if next > offset {
-            return byte;
-        }
-        utf16 = next;
-    }
-    text.len()
+    str_indices::utf16::to_byte_idx(text, offset)
 }
 
 /// The substring between two UTF-16 offsets, clamped to the text and snapped
@@ -839,6 +819,27 @@ mod tests {
         assert_eq!(utf16_slice(text, 2, 4), "😀é");
         // A non-boundary byte snaps down.
         assert_eq!(byte_to_utf16(text, 3), 1);
+    }
+
+    #[test]
+    fn utf16_positions_match_scalar_boundaries_for_every_alignment() {
+        let raw = "A".repeat(32) + &"文🙂 e\u{301}한😊abcd".repeat(20);
+        for pad in 0..32 {
+            let text = &raw[pad..];
+            let mut units = 0;
+            for (byte, ch) in text.char_indices() {
+                for i in 0..ch.len_utf8() {
+                    assert_eq!(byte_to_utf16(text, byte + i), units);
+                }
+                for i in 0..ch.len_utf16() {
+                    assert_eq!(utf16_to_byte(text, units + i), byte);
+                }
+                units += ch.len_utf16();
+            }
+            assert_eq!(utf16_len(text), units);
+            assert_eq!(byte_to_utf16(text, usize::MAX), units);
+            assert_eq!(utf16_to_byte(text, usize::MAX), text.len());
+        }
     }
 
     #[test]

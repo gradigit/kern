@@ -41,6 +41,7 @@ dependency source of truth; update it with Cargo, not by hand.
 | Markdown parser | `pulldown-cmark` 0.13.6 | Vendored under `windows/vendor/pulldown-cmark` and redirected with `[patch.crates-io]`; only documented allocation-capacity tuning is patched. Workspace dependency disables the unused default `html` and `getopts` features. | `windows/Cargo.toml`, `windows/vendor/pulldown-cmark/PATCHES.md` |
 | Mixed-direction text | `unicode-bidi` 0.3.18 (MIT or Apache-2.0) | Resolve embedding levels in visible paragraphs. Reorder shaped clusters after wrapping. | `windows/crates/kern-layout/src/bidi.rs` |
 | Cursor and editing | `unicode-segmentation` 1.14 | Extended grapheme boundaries across UTF-8 rope chunks. | `windows/crates/kern-core/Cargo.toml` |
+| Windows text offsets | `str_indices` 0.4.4 | Count UTF-16 units for the clipboard and map positions for accessibility. Shares Ropey's existing dependency and enables SIMD without changing its line breaks. | `windows/crates/kern-shell/Cargo.toml` |
 | Find and replace | `unicode-normalization` 0.1.26 | Fold accents for matching. | `windows/crates/kern-view/Cargo.toml` |
 | Byte search | `memchr` 2.8 | Locate potential reference sections, skip unmatched ASCII text during Find and scan line endings in file codecs. | `windows/crates/kern-core/Cargo.toml`, `windows/crates/kern-view/Cargo.toml`, `windows/crates/kern-shell/Cargo.toml` |
 | Inline label folding | `unicase` 2.10 | Direct pin for case-insensitive reference-label matching. | `windows/crates/kern-core/Cargo.toml` |
