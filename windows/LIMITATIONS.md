@@ -7,8 +7,7 @@ source, including syntax hidden in the rendered view. See the
 ## Markdown display
 
 - **Formatting and blocks.** Headings, quotes, list markers, task boxes,
-  rules, tables and fenced code have native presentation. Inline
-  formatting shortcuts operate on a single line. Tables with consistent
+  rules, tables and fenced code have native presentation. Tables with consistent
   separators wrap within columns by default. Large wrapped tables use
   equal widths across pages. With horizontal scrolling enabled, column
   widths can expand as more rows or images load. Irregular rows can fall

@@ -160,10 +160,15 @@ Save, Save As and autosave always keep the original Markdown markers.
 
 Kern keeps Markdown hidden while you type. Choose **View → Reveal Syntax at
 Caret** to inspect or edit the local Markdown. Kern remembers this preference
-when you open another file. Select part of a single line
-and choose **Format** to wrap it in markers, or use the same command inside
-an existing style to remove its markers. With no selection, press a shortcut before typing to start the style. Press
-it again to continue in plain text. Kern leaves code blocks alone.
+when you open another file. Select text on one or more lines and choose
+**Format**. If the first selected text already has the style, Kern removes
+that style across the selection. Otherwise it applies the style. Headings,
+list markers, table separators and code blocks keep their structure.
+One undo restores the whole selection. If Markdown can’t apply the style
+without changing the text, Kern leaves the selection intact and briefly
+shows “Text unchanged” in the status bar. With no selection, press a
+shortcut before typing to start the style. Press it again to continue in
+plain text.
 
 Choose **View → Markdown Source** to see and edit every marker, link
 destination and blank line in a monospaced font. In this view, Enter inserts
@@ -259,8 +264,8 @@ matches. **Replace** changes one match and **Replace all** changes all
 matches in a single undo step. Narrow windows hide the buttons to keep
 the text fields usable. The shortcuts still work.
 
-Press `Escape` to close the strip and restore the earlier selection when
-the document is unchanged.
+Press `Escape` to close the strip. The current match stays selected so you
+can edit it immediately. Press `F3` to continue from that selection.
 
 ### Heading sidebar
 

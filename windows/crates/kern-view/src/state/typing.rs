@@ -67,7 +67,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let parsed = self.index.is_source().then(|| self.index.reindexed(false));
         let index = parsed.as_ref().unwrap_or(&self.index);
         let block = Self::block_in(index, self.selection.range().start);
-        if Self::code_at(index, self.caret.offset) {
+        if self.selection.is_collapsed() && Self::code_at(index, self.caret.offset) {
             return;
         }
         let definitions = if parsed.is_some() {
@@ -75,7 +75,8 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         } else {
             &self.definitions
         };
-        if let Some(edit) = format.edit(index, block, self.selection, definitions) {
+        if let Some(edit) = format.edit(index, block, self.selection, definitions, !self.rendered())
+        {
             if armed && edit.range.is_empty() {
                 self.history.seal();
                 self.typing.toggle(format);
@@ -90,6 +91,8 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 Some(edit.selection),
                 outcome,
             );
+        } else {
+            outcome.format_unavailable = true;
         }
     }
 

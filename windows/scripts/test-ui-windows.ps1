@@ -906,6 +906,46 @@ try {
         Enter-Text ' plain'
         Invoke-MenuItem 103
         Assert-Document '**two words** plain'
+        # Apply one style across a heading, task, link and both table cells.
+        # Enter the literal Markdown in Source so Enter cannot continue a list.
+        Invoke-MenuItem 501
+        Invoke-MenuItem 207
+        $lines = @('# Header', '', ('> - [ ] ' + $text), '', '[Link](url)', '', '| a | b |', '|---|---|', '| c | d |')
+        for ($i=0; $i -lt $lines.Length; ++$i) {
+            if ($i) { [KernUi]::Send($window,0x100,13) }
+            Enter-Text $lines[$i]
+        }
+        Invoke-MenuItem 501
+        Invoke-MenuItem 207
+        Invoke-MenuItem 301
+        Invoke-MenuItem 103
+        $bold = @('# **Header**', '', ("> - [ ] **$text**"), '', '[**Link**](url)', '', '| **a** | **b** |', '|---|---|', '| **c** | **d** |') -join $nl
+        Assert-Document $bold
+        Invoke-MenuItem 201
+        Invoke-MenuItem 103
+        Assert-Document ($lines -join $nl)
+        Invoke-MenuItem 202
+        Invoke-MenuItem 103
+        Assert-Document $bold
+        Invoke-MenuItem 301
+        Invoke-MenuItem 103
+        Assert-Document ($lines -join $nl)
+        Invoke-MenuItem 207
+        # Find just the punctuation. An impossible emphasis operation must
+        # preserve that selection and the saved text and briefly explain why.
+        Enter-Text 'a?b'
+        Invoke-MenuItem 103
+        Invoke-MenuItem 208
+        $query = [KernUi]::GetDlgItem($editor,1001)
+        [KernUi]::SendAt($query,0xB1,0,-1)
+        [KernUi]::Send($query,0x102,[int][char]'?')
+        [KernUi]::Send($query,0x100,27)
+        Assert-AccessibleDocument 'format-before' 'a?b' '?' 1
+        Invoke-MenuItem 301
+        Save-Frame 'format-notice'
+        Assert-AccessibleDocument 'format-after' 'a?b' '?' 1
+        Invoke-MenuItem 103
+        Assert-Document 'a?b'
         Invoke-MenuItem 207
     }
     if ($CheckRich) {

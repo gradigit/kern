@@ -234,12 +234,23 @@ fn pulldown_visible_ranges(source: &str) -> Vec<Range<usize>> {
             Event::Text(_) | Event::SoftBreak | Event::HardBreak | Event::InlineHtml(_) => {
                 ranges.push(range);
             }
-            Event::Code(_) => {
+            Event::Code(payload) => {
                 let text = &source[range.clone()];
                 let open = text.bytes().take_while(|&byte| byte == b'`').count();
                 let close = text.bytes().rev().take_while(|&byte| byte == b'`').count();
                 if open > 0 && close >= open && open + close <= text.len() {
-                    ranges.push((range.start + open)..(range.end - close));
+                    let inner = range.start + open..range.end - close;
+                    // Pulldown's offsets include padding, its payload does not.
+                    // Check the parser result directly for single-line spans.
+                    if source[inner.clone()]
+                        .strip_prefix(' ')
+                        .and_then(|s| s.strip_suffix(' '))
+                        == Some(payload.as_ref())
+                    {
+                        ranges.push(inner.start + 1..inner.end - 1);
+                    } else {
+                        ranges.push(inner);
+                    }
                 } else {
                     ranges.push(range);
                 }

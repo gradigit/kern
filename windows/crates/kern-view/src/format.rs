@@ -6,6 +6,8 @@ use std::ops::Range;
 use crate::{Caret, Selection};
 use kern_core::{BlockIndex, InlineKind};
 
+mod selection;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InlineFormat {
     Bold,
@@ -45,22 +47,21 @@ impl InlineFormat {
         block: Option<usize>,
         selection: Selection,
         definitions: &kern_core::DefinitionMap,
+        literal: bool,
     ) -> Option<FormatEdit> {
+        if !selection.is_collapsed() {
+            return selection::edit(
+                self,
+                index,
+                block?,
+                selection,
+                selection.range(),
+                definitions,
+                literal,
+            );
+        }
         let (marker, kind) = self.marker();
-        let buffer = index.text_buffer();
-        let backwards = selection.anchor.offset > selection.head.offset;
-        let mut range = selection.range();
-        let selected = buffer.slice_bytes(range.clone())?;
-        let body = selected.trim();
-        if !range.is_empty() && body.is_empty() {
-            return None;
-        }
-        range.start += selected.len() - selected.trim_start().len();
-        range.end = range.start + body.len();
-        // Inline delimiters cannot span paragraph boundaries.
-        if body.contains('\n') || body.contains('\r') {
-            return None;
-        }
+        let range = selection.range();
 
         if let Some(block) = block {
             let parsed = index.parse_inline_tree_with(block, definitions);
@@ -74,59 +75,31 @@ impl InlineFormat {
                 if node.kind != kind {
                     continue;
                 }
-                let source = buffer.slice_bytes(node.range.clone())?;
-                let delimiter = match self {
-                    Self::Code => source.len() - source.trim_start_matches('`').len(),
-                    Self::Strike if !source.starts_with("~~") => 1,
-                    _ => marker.len(),
-                };
-                if delimiter == 0 || delimiter * 2 > source.len() {
-                    continue;
-                }
-                let mut inner = &source[delimiter..source.len() - delimiter];
-                let mut prefix = delimiter;
-                if self == Self::Code
-                    && inner.starts_with(' ')
-                    && inner.ends_with(' ')
-                    && !inner.trim().is_empty()
-                {
-                    inner = &inner[1..inner.len() - 1];
-                    prefix += 1;
-                }
-                let start = node.range.start;
-                let content = start + prefix..start + prefix + inner.len();
-                let after = if range == node.range || range == content {
-                    start..start + inner.len()
-                } else if range.is_empty() && (content.start..=content.end).contains(&range.start) {
-                    let at = range.start - prefix;
-                    at..at
-                } else {
+                let Some(content) = node.body_range(&parsed.nodes) else {
                     continue;
                 };
-                return Some(FormatEdit {
-                    range: node.range.clone(),
-                    replacement: inner.to_owned(),
-                    selection: oriented(after, backwards),
-                });
+                if !(content.start..=content.end).contains(&range.start) {
+                    continue;
+                }
+                // Turning off an existing wrapper at the caret has the same
+                // Markdown constraints as selecting its body. Keep the caret
+                // collapsed and map its position through any required escapes.
+                return selection::edit(
+                    self,
+                    index,
+                    block,
+                    selection,
+                    content,
+                    definitions,
+                    literal,
+                );
             }
         }
-        let (open, close) = if self == Self::Code {
-            // A longer fence keeps literal backticks in the selected text.
-            let longest = body.split(|c| c != '`').map(str::len).max().unwrap_or(0);
-            let fence = "`".repeat(longest + 1);
-            if body.starts_with('`') || body.ends_with('`') {
-                (format!("{fence} "), format!(" {fence}"))
-            } else {
-                (fence.clone(), fence)
-            }
-        } else {
-            (marker.to_owned(), marker.to_owned())
-        };
-        let start = range.start + open.len();
+        let at = range.start + marker.len();
         Some(FormatEdit {
             range,
-            replacement: format!("{open}{body}{close}"),
-            selection: oriented(start..start + body.len(), backwards),
+            replacement: marker.repeat(2),
+            selection: Selection::caret(Caret::before(at)),
         })
     }
 }

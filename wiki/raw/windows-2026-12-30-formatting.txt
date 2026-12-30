@@ -1,0 +1,42 @@
+2026-12-30 KST
+Paseo thread “Kern editor: Windows rewrite stack research”
+Question about a selection that cannot keep both visible text and style
+The maintainer’s answer, verbatim
+Keep the text unchanged and show a brief status message
+
+Windows MSVC x64 release SHA-256
+22D5A03C71E23E173CCC7CFF14E72496F29296B2BE11F79BBB9060F6AF5CC586
+windows/scripts/test-ui-windows.ps1 -Executable <release> -UiaProbe <release probe> -CheckProduct -CheckLinks -CheckGeometry -CheckRich -CheckLarge
+Private application profile, DirectWrite, 96 dpi
+Before the desktop Find fix the same sequence gave Selection.Offset=3 and Selection.Text= (empty) after Escape.
+After the fix, format-before.txt and format-after.txt were byte-identical.
+The test found the punctuation, closed Find, issued Bold and verified the saved text.
+The status bar in format-notice.png read “Markdown can’t format this selection. Text unchanged.”
+
+Name=Kern document
+ControlType=UIA_CONTROLTYPE_ID(50030)
+IsKeyboardFocusable=BOOL(1)
+HasKeyboardFocus=BOOL(1)
+Value=a?b ReadOnly=BOOL(0)
+TextPattern2=OK Caret.Active=BOOL(1) Caret.Text= Caret.Offset=2
+Geometry=OK Rectangles=1 First=[2634.8187522888184, 71.0, 24.718753814697266, 33.62437438964844]
+DocumentText.len=3 "a?b"
+Document.Length=1
+Selection.Length=1
+Selection.Text=?
+Selection.Offset=1
+Selection.EndOffset=2
+Selection.Start.Cmp=1
+Selection.End.Cmp=1
+Clone.Compare=0
+Selection.Move(3)=2
+Selection.Moved.Text=
+Probe=OK
+
+Link and image edits verified
+Verified giant-line.md (41EFA215ACA18EEAD3C2BFA38902B3BA4B7E0E707E65667FBD396FB3F714C54A)
+Verified giant-fence.md (9BE2C6CA48A124088B4FBCC7E888911A23455CE3F6329E1F0E4CB0A47B444A9A)
+Verified giant-rich.md (F3BFC0A9388573FEC9F401D5351110FA4417960D3CE5354FE8B6198B74576B40)
+Verified diagrams.md (5F9EFE80E8A396936EE015C1D4ABE1E276643D9B79CA6113F49D95D647185EDB)
+Verified math.md (A891F9852ED36ED58156921E4C00160C7A92EDBD655AB69FFACF26E26E6EFC0E)
+UI TEST OK

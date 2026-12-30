@@ -601,7 +601,7 @@ pub enum FindField {
 }
 
 /// The find bar's headless state: query, replacement, matches, active match,
-/// field focus and the selection to restore when it closes.
+/// field focus and the optional selection to restore when it closes.
 ///
 /// Native controls send whole-field changes. The keyboard path also works
 /// headlessly and provides a fallback if a control cannot be created.
@@ -609,11 +609,9 @@ pub enum FindField {
 pub struct FindBar {
     state: FindState,
     pending: Option<search::Pending>,
-    /// The selection when the bar opened: Escape restores it while the
-    /// document revision is unchanged.
-    pre_find_selection: Selection,
-    /// The document revision the pre-find selection belongs to.
-    pre_find_revision: u64,
+    /// The standalone headless API restores the opening selection on
+    /// Escape. The desktop keeps the current match selected for editing.
+    restore_on_close: Option<(u64, Selection)>,
     /// A selected hidden marker temporarily reveals its enclosing syntax.
     reveal_match: bool,
     /// Whether the find bar owns the keyboard (the editor does not).
@@ -855,6 +853,8 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
     client_height: f32,
     /// A transient status-line message (a refused link, a warning).
     status_message: Option<String>,
+    /// A failed style toggle occupies the status row for four timer ticks.
+    format_notice_ticks: u8,
     /// Cached "the buffer still fits Latin-1" answer, keyed by document
     /// revision: the encoding scan is O(document) and the status line asks
     /// every frame.
@@ -916,6 +916,7 @@ const FIND_STRIP_PADDING: f32 = 8.0;
 
 /// Vertical padding of the status line around its one row of text.
 const STATUS_PADDING: f32 = 4.0;
+const FORMAT_NOTICE: &str = "Markdown can’t format this selection. Text unchanged.";
 
 /// Margin between the settings sheet panel and the client edges.
 const SHEET_MARGIN: f32 = 16.0;
@@ -1154,6 +1155,7 @@ impl<M: TextMetrics + Clone> App<M> {
             dpi: 96,
             client_height: height,
             status_message: None,
+            format_notice_ticks: 0,
             latin1_fits: Cell::new(None),
             drag_anchor: None,
             table_drag: None,
@@ -1313,6 +1315,7 @@ impl<M: TextMetrics + Clone> App<M> {
         self.dirty = false;
         self.error = None;
         self.status_message = None;
+        self.format_notice_ticks = 0;
         self.pending_save = None;
         self.file_meta = decoded.meta;
         self.original_bytes = if decoded.round_trips {
@@ -1645,9 +1648,9 @@ impl<M: TextMetrics + Clone> App<M> {
             selection_chars: range_chars(buffer, self.state.selection().range()),
             encoding: meta.encoding,
             line_ending: meta.line_ending,
-            message: self
-                .disk
-                .warning
+            message: (self.format_notice_ticks > 0)
+                .then_some(FORMAT_NOTICE)
+                .or(self.disk.warning)
                 .map(str::to_owned)
                 .or_else(|| self.status_message.clone()),
         }
@@ -1684,8 +1687,17 @@ impl<M: TextMetrics + Clone> App<M> {
     fn status_paint(&self) -> StatusPaint {
         StatusPaint {
             rect: self.status_rect(),
-            items: self.status_info().items(),
+            items: if self.format_notice_ticks > 0 {
+                vec![("message".into(), FORMAT_NOTICE.into())]
+            } else {
+                self.status_info().items()
+            },
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn needs_file_tick(&self) -> bool {
+        self.path.is_some() || self.format_notice_ticks > 0
     }
 
     /// The settings in use.
@@ -1960,6 +1972,12 @@ impl<M: TextMetrics + Clone> App<M> {
             }
         }
         let mut effects = Vec::new();
+        if matches!(event, Event::FileTick) && self.format_notice_ticks > 0 {
+            self.format_notice_ticks -= 1;
+            if self.format_notice_ticks == 0 {
+                effects.push(Effect::Repaint);
+            }
+        }
         if !matches!(
             &event,
             Event::FileTick
@@ -2696,7 +2714,7 @@ impl<M: TextMetrics + Clone> App<M> {
     /// Plain characters and Backspace edit the focused field (query or
     /// replacement), Enter walks the matches (query) or replaces one
     /// (replacement), Tab switches fields, Alt+R replaces one, Alt+A replaces
-    /// all, Escape closes and restores the selection. File shortcuts still
+    /// all, Escape closes the strip. File shortcuts still
     /// work; every other key is swallowed so it cannot edit the document
     /// behind the bar.
     fn handle_find_key(&mut self, key: KeyEvent, effects: &mut Vec<Effect>)
@@ -2767,6 +2785,11 @@ impl<M: TextMetrics + Clone> App<M> {
     /// Re-derive the dirty flag after a document change and request a repaint
     /// when anything moved.
     fn note_outcome(&mut self, outcome: EditOutcome, effects: &mut Vec<Effect>) {
+        if outcome.format_unavailable {
+            self.format_notice_ticks = 4;
+        } else if outcome.document_changed || outcome.selection_changed {
+            self.format_notice_ticks = 0;
+        }
         if outcome.document_changed {
             // The document moved on: a transient status message (a refused
             // link) describes the old state.
@@ -3465,14 +3488,13 @@ impl<M: TextMetrics + Clone> App<M> {
             self.find_focus_with(replace_visible, effects);
             return;
         }
-        let pre_find_selection = self.state.selection();
         self.find = Some(FindBar {
             // An empty query matches nothing, so the document is not
             // materialized just to open the bar.
             pending: None,
             state: FindState::new(FindQuery::smart_case(""), "", DEFAULT_MATCH_CAP),
-            pre_find_selection,
-            pre_find_revision: self.state.index().revision(),
+            restore_on_close: (!self.desktop)
+                .then(|| (self.state.index().revision(), self.state.selection())),
             reveal_match: false,
             focused: true,
             field: if replace_visible {
@@ -3579,8 +3601,7 @@ impl<M: TextMetrics + Clone> App<M> {
         self.note_outcome(outcome, effects);
     }
 
-    /// Close the find bar, restore the editor viewport and the selection from
-    /// before it opened.
+    /// Return the viewport to the editor and leave the desktop match selected.
     fn close_find(&mut self, effects: &mut Vec<Effect>) {
         self.search.close();
         let Some(find) = self.find.take() else {
@@ -3594,16 +3615,11 @@ impl<M: TextMetrics + Clone> App<M> {
             "find_strip",
         );
         self.note_outcome(outcome, effects);
-        // The saved selection is only meaningful in the document it was taken
-        // from. After an edit its raw offsets can cover different text, so it
-        // is validated by revision and either restored (then clamped by
-        // `set_selection`) or the current legal selection is kept.
-        let selection = if self.state.index().revision() == find.pre_find_revision {
-            find.pre_find_selection
-        } else {
-            self.state.selection()
-        };
-        self.state.set_selection(selection);
+        if let Some((revision, selection)) = find.restore_on_close {
+            if self.state.index().revision() == revision {
+                self.state.set_selection(selection);
+            }
+        }
         self.last_query = find.state.into_query().text;
         effects.push(Effect::Repaint);
     }
@@ -4659,6 +4675,7 @@ impl<M: TextMetrics + Clone> App<M> {
         self.dirty = false;
         self.error = None;
         self.status_message = None;
+        self.format_notice_ticks = 0;
         self.pending_save = None;
         self.file_meta = FileMeta::default();
         self.original_bytes = None;

@@ -398,9 +398,8 @@ pub struct LinkInfo {
     pub target: LinkTarget,
     /// Display text of the construct: the link label or image alt text,
     /// flattened from the parser's text events (nested constructs flattened,
-    /// escapes resolved). It is raw source, not a rendered string - entities
-    /// stay encoded and code padding is kept - and the destination is not
-    /// included.
+    /// escapes resolved). Entities stay encoded. Syntax, including code
+    /// padding and the destination, is excluded.
     pub text: String,
 }
 
@@ -557,7 +556,7 @@ pub fn parse_inline_tree_with(
     let source = buffer.slice(block.range.clone());
     let start_byte = buffer.char_to_byte(block.range.start);
     if index.interactive_syntax() && block.leaf == crate::BlockKind::Table {
-        parse_table_tree(&source, start_byte, definitions, &mut Vec::new())
+        parse_inline_tree_in_table_with(&source, start_byte, definitions)
     } else {
         parse_inline_tree_in_block_with(&source, start_byte, definitions)
     }
@@ -605,6 +604,16 @@ pub fn parse_inline_tree_in_block_with(
 ) -> InlineParse {
     let mut frames = Vec::new();
     parse_inline_tree_in_block_with_scratch(source, start_byte, definitions, &mut frames)
+}
+
+/// Like [`parse_inline_tree_in_block_with`], with the interactive editor's
+/// table rules. Used to check edits before applying them to the document.
+pub fn parse_inline_tree_in_table_with(
+    source: &str,
+    start_byte: usize,
+    definitions: &DefinitionMap,
+) -> InlineParse {
+    parse_table_tree(source, start_byte, definitions, &mut Vec::new())
 }
 
 /// The native editor treats a pipe inside a code span as text. The GFM
@@ -709,7 +718,7 @@ pub fn parse_inlines_with(
     let source = buffer.slice(block.range.clone());
     let start_byte = buffer.char_to_byte(block.range.start);
     if index.interactive_syntax() && block.leaf == crate::BlockKind::Table {
-        parse_table_tree(&source, start_byte, definitions, &mut Vec::new()).spans
+        parse_inline_tree_in_table_with(&source, start_byte, definitions).spans
     } else {
         parse_inlines_in_block_with(&source, start_byte, definitions)
     }
@@ -1414,7 +1423,7 @@ fn math_content(source: &str, range: &Range<usize>) -> Range<usize> {
     range.clone()
 }
 
-/// The text range of a code span: everything between the backtick runs.
+/// The text range of a code span, excluding fences and paired padding.
 ///
 /// `pulldown-cmark` reports the whole code span (backticks included) as the
 /// event range, so the content is derived from the source. When the range is
@@ -1425,7 +1434,14 @@ fn code_content(source: &str, range: &Range<usize>) -> Range<usize> {
     let open = text.bytes().take_while(|&byte| byte == b'`').count();
     let close = text.bytes().rev().take_while(|&byte| byte == b'`').count();
     if open > 0 && close >= open && open + close <= text.len() {
-        let content = (range.start + open)..(range.end - close);
+        let mut content = (range.start + open)..(range.end - close);
+        // Padding lets literal backticks and leading or trailing spaces
+        // survive a Markdown round trip. Keep whitespace-only spans intact.
+        let inner = &source[content.clone()];
+        if inner.starts_with(' ') && inner.ends_with(' ') && !inner.trim().is_empty() {
+            content.start += 1;
+            content.end -= 1;
+        }
         if content.start < content.end {
             return content;
         }
@@ -2188,6 +2204,24 @@ mod tests {
         assert_eq!(parse.nodes[strong].range, 1..6);
         // The text `x` belongs to the strong node.
         assert_eq!(parse.nodes[strong].content, range_list(3..4));
+    }
+
+    #[test]
+    fn code_hides_one_padding_space_on_each_side_only_for_nonblank_content() {
+        for (source, expected) in [
+            ("` abc `", "abc"),
+            ("`  한🙂  `", " 한🙂 "),
+            ("`` `edge` ``", "`edge`"),
+            ("`   `", "   "),
+            ("` x`", " x"),
+            ("`x `", "x "),
+        ] {
+            let parsed = tree(source);
+            let content = parsed.nodes[0].body_range(&parsed.nodes).unwrap();
+            assert_eq!(&source[content], expected, "{source:?}");
+        }
+        let parsed = tree("[`` `edge` ``](url)");
+        assert_eq!(parsed.links[0].text, "`edge`");
     }
 
     #[test]

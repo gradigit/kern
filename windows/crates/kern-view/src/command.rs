@@ -184,6 +184,8 @@ pub enum Command {
 /// What one [`Command`] changed.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EditOutcome {
+    /// The requested style has no equivalent Markdown for this selection.
+    pub format_unavailable: bool,
     /// The document text changed (an edit, or undo/redo).
     pub document_changed: bool,
     /// The caret or selection changed.
@@ -203,7 +205,8 @@ pub struct EditOutcome {
 impl EditOutcome {
     /// Whether the shell has to repaint.
     pub fn needs_repaint(&self) -> bool {
-        self.document_changed
+        self.format_unavailable
+            || self.document_changed
             || self.selection_changed
             || self.layout_rebuilt
             || self.viewport_changed

@@ -25,6 +25,34 @@ fn replace_all(app: &mut Editor, text: &str) {
 }
 
 #[test]
+fn close_keeps_the_current_match_selected_for_editing_and_f3() {
+    for source in [false, true] {
+        for escape in [false, true] {
+            let original = "a?b and c?d";
+            let mut app = open(original);
+            app.state_mut().set_source_mode(source);
+            search(&mut app, "?");
+            assert_eq!(app.state().selection().range(), 1..2);
+            if escape {
+                app.handle(Event::Key(KeyEvent::new(Key::Escape)));
+            } else {
+                app.handle(Event::FindClose);
+            }
+            assert!(app.find().is_none());
+            assert_eq!(app.state().selection().range(), 1..2);
+            app.handle(Event::FindCommand(kern_shell::desktop::FindCommand::Next));
+            app.handle(Event::FindClose);
+            assert_eq!(app.state().selection().range(), 9..10);
+            app.handle(Event::Text("!".into()));
+            assert_eq!(app.text(), "a?b and c!d");
+            ctrl(&mut app, 'z');
+            assert_eq!(app.text(), original);
+            assert_eq!(app.state().selection().range(), 9..10);
+        }
+    }
+}
+
+#[test]
 fn rendered_find_and_source_find_use_their_own_revision() {
     let original = "# Café\n\n**CAFÉ** and [Cafe\u{301}](https://cafe.test/)\n";
     let mut app = open(original);
@@ -158,9 +186,16 @@ fn latest_query_wins_and_navigation_retains_its_anchor() {
     app.handle(Event::FindClose);
     app.handle(Event::FindCommand(FindCommand::Next));
     collect(&mut app, &rx);
-    assert_eq!(app.find().unwrap().active_index(), Some(0));
+    assert_eq!(app.find().unwrap().active_index(), Some(2));
     assert_eq!(app.state().selected_source(), "Édit");
     app.handle(Event::FindClose);
+    app.handle(Event::FindCommand(FindCommand::Previous));
+    collect(&mut app, &rx);
+    assert_eq!(app.find().unwrap().active_index(), Some(1));
+    assert_eq!(app.state().selected_source(), "edit");
+    app.handle(Event::FindCommand(FindCommand::Previous));
+    collect(&mut app, &rx);
+    assert_eq!(app.find().unwrap().active_index(), Some(0));
     app.handle(Event::FindCommand(FindCommand::Previous));
     collect(&mut app, &rx);
     assert_eq!(app.find().unwrap().active_index(), Some(2799));

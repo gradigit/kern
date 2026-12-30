@@ -23,7 +23,7 @@ use crate::inline::{parse_inline_tree_in_block_with_scratch, Frame, InlineParse,
 ///
 /// Bump this whenever span or tree output changes for the same input, so
 /// cached entries from an older parser can never be reused.
-pub const INLINE_PARSER_VERSION: u16 = 4;
+pub const INLINE_PARSER_VERSION: u16 = 5;
 
 /// Everything a cached inline parse depends on.
 ///

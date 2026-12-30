@@ -297,8 +297,10 @@ unsafe extern "system" fn wndproc(
             // The window owns its timer. No timer callback holds the host
             // across a modal call and DestroyWindow retires the timer.
             if !frame::closing(hwnd)
-                && with_host(hwnd, |host| !host.in_size_move && host.app.path().is_some())
-                    .unwrap_or(false)
+                && with_host(hwnd, |host| {
+                    !host.in_size_move && host.app.needs_file_tick()
+                })
+                .unwrap_or(false)
             {
                 dispatch(hwnd, Event::FileTick);
             }

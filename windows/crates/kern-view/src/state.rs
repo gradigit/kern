@@ -1345,7 +1345,12 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                     );
                 }
             }
-            Command::ToggleFormat(format) => self.toggle_format(format, &mut outcome),
+            Command::ToggleFormat(format) => {
+                self.toggle_format(format, &mut outcome);
+                if outcome.format_unavailable {
+                    return outcome;
+                }
+            }
             Command::Insert(text) => self.insert_text(&text, &mut outcome),
             Command::InsertPaste(text) => self.insert_paste(&text, &mut outcome),
             Command::Backspace => self.backspace(&mut outcome),

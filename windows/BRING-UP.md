@@ -145,8 +145,11 @@ In a scratch document:
 - [ ] Edit a heading line: the markers (`#`, `**`, `` ` ``) appear on the caret
       line and hide again when it moves.
 - [ ] Task list, table, quote and fenced code render as their block forms.
-- [ ] Apply bold, italic, strike and code with the Format menu. Toggle each
-      off, undo and redo. Verify the saved Markdown.
+- [ ] Apply bold, italic, strike and code with the Format menu. Include
+      a selection across a heading, a task, a link and a table. Toggle each
+      off, undo and redo. Verify the saved Markdown and selection direction.
+- [ ] Select only `?` in `a?b` and press Ctrl+B. The selection stays
+      in place, “Text unchanged” appears briefly and undo history stays intact.
 - [ ] Enter continues tasks, ordered lists and quotes. Enter again on an
       empty item to exit. Shift+Enter inserts one line break.
 - [ ] Insert three empty paragraphs. Navigate through them with all four
@@ -181,13 +184,14 @@ In a scratch document:
 - [ ] Ctrl+F opens the strip and focuses the query; the viewport shrinks.
 - [ ] Type a query: matches are counted, Enter/Shift+Enter walk them with wrap,
       the active match is highlighted and scrolled into view.
-- [ ] Smart case: `Foo` is case-sensitive, `foo` is not.
+- [ ] Search for `Cafe` and verify that both `Café` and `CAFÉ` match.
+      Only Source mode should match a hidden link destination.
 - [ ] Ctrl+H shows the replacement row; Tab switches fields; Alt+R replaces
       one; Alt+A replaces all; one Ctrl+Z restores a replace-all.
-- [ ] Replace-all on a capped match list is refused with a message.
+- [ ] Replace more than 10,000 results and undo the entire replacement.
 - [ ] Editing while the bar is open refreshes the match count.
-- [ ] Escape restores the selection from before the bar opened (when the
-      document did not change) and restores the viewport height.
+- [ ] Escape keeps the current match selected and restores the viewport
+      height. F3 continues from the selected match.
 - [ ] Ctrl+Backspace edits the query word; Escape with focus in the editor
       still closes the bar.
 
