@@ -32,6 +32,7 @@ mod history;
 mod input;
 mod line_edit;
 mod paragraphs;
+mod parallel;
 mod state;
 
 pub use caret::{Caret, Selection};
@@ -43,7 +44,9 @@ pub use find::{
 pub use format::InlineFormat;
 pub use history::{AppliedEdit, History};
 pub use input::{keymap, Key, KeyEvent, Modifiers};
-pub use state::{link_url, CompositionPaint, EditorState, LineSelection, SearchSnapshot};
+pub use state::{
+    link_url, CompositionPaint, EditorState, LineSelection, SearchSnapshot, SelectedRuns,
+};
 
 pub use kern_core::{Affinity, BlockIndex, LinkInfo, LinkTarget, Reveal};
 pub use kern_layout::{

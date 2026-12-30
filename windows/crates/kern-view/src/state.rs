@@ -59,6 +59,8 @@ impl SearchSnapshot {
 mod bidi;
 mod navigation;
 mod rendered;
+mod selection;
+pub use selection::SelectedRuns;
 mod table;
 mod typing;
 mod words;
@@ -492,86 +494,6 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let mut out = String::new();
         self.visit_selected_text(|_, _, _, text| out.push_str(text));
         out
-    }
-
-    /// Visit visible text with its absolute source position, block kind
-    /// and inline attributes. Both clipboard formats use the same spans,
-    /// including blank paragraphs and selections inside a formatted run.
-    pub fn visit_selected_text(&self, mut emit: impl FnMut(usize, BlockKind, StyleSet, &str)) {
-        let range = self.selection.range();
-        if range.is_empty() {
-            return;
-        }
-        if self.index.is_source() {
-            emit(
-                range.start,
-                BlockKind::SourceLine,
-                StyleSet::EMPTY,
-                &self.selected_source(),
-            );
-            return;
-        }
-        let layout = self.layout();
-        let first = layout.block_at_source(range.start).unwrap_or(0);
-        let mut cursor = range.start;
-        let preserve_gap =
-            |emit: &mut dyn FnMut(usize, BlockKind, StyleSet, &str), cursor: usize, end: usize| {
-                if self.metrics().document_layout() && end > cursor {
-                    // The block scanner skips paragraph separators.
-                    if let Some(mut gap) = self.index.text_buffer().slice_bytes(cursor..end) {
-                        gap.retain(|ch| matches!(ch, '\n' | '\r'));
-                        if !gap.is_empty() {
-                            emit(cursor, BlockKind::Paragraph, StyleSet::EMPTY, &gap);
-                        }
-                    }
-                }
-            };
-        for block in first..self.index.blocks().len() {
-            let Some(source) = layout.block_source_range(block) else {
-                break;
-            };
-            if source.start >= range.end {
-                break;
-            }
-            let clipped = source.start.max(range.start)..source.end.min(range.end);
-            if clipped.start >= clipped.end {
-                continue;
-            }
-            let Some(map) = self.block_map(block, Reveal::NONE) else {
-                continue;
-            };
-            preserve_gap(&mut emit, cursor, clipped.start);
-            cursor = clipped.end;
-            let leaf = self.index.blocks()[block].semantic_leaf();
-            let base = map.block().start;
-            let entries = map.entries();
-            let first = entries.partition_point(|e| e.source.end <= clipped.start);
-            for entry in &entries[first..] {
-                if entry.source.start >= clipped.end {
-                    break;
-                }
-                if entry.display.is_empty() {
-                    continue;
-                }
-                let start = entry.source.start.max(clipped.start);
-                let end = entry.source.end.min(clipped.end);
-                let source = || &map.source()[start - base..end - base];
-                match &entry.kind {
-                    DisplayKind::Text { styles } => emit(start, leaf, *styles, source()),
-                    DisplayKind::LineBreak => emit(start, leaf, StyleSet::EMPTY, source()),
-                    // Map both endpoints with downstream affinity. A
-                    // selection starting inside an atom skips that atom.
-                    DisplayKind::Widget { .. } if start == entry.source.start => {
-                        emit(start, leaf, StyleSet::EMPTY, "\u{fffc}")
-                    }
-                    DisplayKind::Math { styles, text } if start == entry.source.start => {
-                        emit(start, leaf, *styles, text)
-                    }
-                    _ => {}
-                }
-            }
-        }
-        preserve_gap(&mut emit, cursor, range.end);
     }
 
     /// The clipboard payload of the selection in `flavor`.

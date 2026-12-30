@@ -1,0 +1,13 @@
+Windows 11 build 22631, x64 MSVC, 2026-12-30 KST.
+Same command and private clipboard protocol as windows-2026-12-30-clipboard-copy.txt. Five pairs. The first process in each pair alternates with before first in odd pairs. One warmup and five retained samples per process. Raw rows in windows-2026-12-30-clipboard-stage2.csv.
+before is 4f46084 plus the timing test. stage2 adds the f4fb3ea changes and the new selection reader and clipboard collector. Timed partial selection is 3,789,017 bytes out of 37,890,179 and produces 5,061,547 bytes in the Windows HTML format. Partial timings measure construction of the clipboard effect. There is no system clipboard or paint timing.
+before 87415c9dee83ea2780001914dbbfac645f1257de88a12d105b2d63d9b5874761
+n = 25 medians [('export_ms', 331.272), ('write_ms', 71.951), ('markdown_ms', 13.265), ('plain_ms', 72.874), ('paste_ms', 380.427), ('partial_ms', 147.696)]
+export+write 399.398 read+paste 450.44899999999996
+stage2 df47d1ce38e6375177bf90c504c6fbc4b4fe1f7c39b1ac20520bac8da43dd88c
+n = 25 medians [('export_ms', 100.116), ('write_ms', 30.65), ('markdown_ms', 5.765), ('plain_ms', 26.896), ('paste_ms', 92.158), ('partial_ms', 18.878)]
+export+write 129.11 read+paste 120.258
+fixture b353c617164bc3e8adcbdcee7d55eee02dcb2261f7ebeca2977b1714fdb364ca
+
+Medians above are in ms and hashes are SHA-256. Local observations only. The 1.0 MB synthetic multilingual selection test additionally compares all plain and HTML bytes against serial output. It contains 50 inline images, links with nested strong text, multiline gaps, math and escaped characters. Nested labels also compared with the editor's independent link hit test.
+Linux: 228 kern-view tests, five app clipboard tests and 80 focused shell tests for formatting, editing, oversized blocks, virtual layout and links passed. Clippy passed for the Linux and Windows GNU targets (GNU resource compiler unavailable).

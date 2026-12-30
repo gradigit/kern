@@ -576,11 +576,21 @@ pub fn decorate_block_with_source_into(
 /// every block or looking up a tree that will never be requested again.
 #[derive(Default)]
 pub struct DocumentDecorator {
+    strict: bool,
     frames: Vec<crate::inline::Frame>,
     scratch: DecorationScratch,
 }
 
 impl DocumentDecorator {
+    /// Apply standard decoration without the document task, callout and
+    /// equation extensions, as in the plain layout's display map.
+    pub fn without_extensions() -> Self {
+        Self {
+            strict: true,
+            ..Self::default()
+        }
+    }
+
     /// Write the same pieces as the rendered desktop document. Use the
     /// inline tree to associate hidden punctuation with its visible body.
     /// `start` and `source` come from [`BlockIndex::visit_block_sources`].
@@ -612,15 +622,17 @@ impl DocumentDecorator {
             &mut self.scratch,
             pieces,
         );
-        apply_document_extensions(
-            index,
-            position,
-            source,
-            start,
-            definitions,
-            Reveal::NONE,
-            pieces,
-        );
+        if !self.strict {
+            apply_document_extensions(
+                index,
+                position,
+                source,
+                start,
+                definitions,
+                Reveal::NONE,
+                pieces,
+            );
+        }
         tree
     }
 }

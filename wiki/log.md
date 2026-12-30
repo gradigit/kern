@@ -1,6 +1,7 @@
 # Event log
 
 ## 2026-12-30
+* **Windows**: Reading formatted selections reuses parsed links and can process independent blocks concurrently. [Isolated Windows results](raw/windows-2026-12-30-clipboard-selection.txt).
 * **Windows**: Faster large selections, whole-document Markdown export and paste. [Windows clipboard measurements](raw/windows-2026-12-30-clipboard-copy.txt).
 * **Windows**: Word selection, movement and deletion follow visible Markdown across styles, links, table cells and page boundaries. [Native and model results](raw/windows-2026-12-30-rendered-words.txt).
 * **Windows**: Recorded [120 repeated picker checks](raw/windows-2026-12-30-picker-rounds.csv) after an intermittent external UI Automation timeout.

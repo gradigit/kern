@@ -23,10 +23,40 @@ impl<M: TextMetrics + Clone> App<M> {
     }
 
     pub(super) fn rendered_clipboard(&self, cut: Option<CutTarget>) -> Option<Effect> {
-        let mut text = String::new();
+        let Fragment { text, html, styled } = self
+            .state
+            .selected_runs()
+            .collect(Fragment::read, Fragment::append);
+        if text.is_empty() {
+            return None;
+        }
+        Some(if styled {
+            Effect::SetRichClipboard {
+                text,
+                html: cf_html(&html),
+                cut,
+            }
+        } else if let Some(target) = cut {
+            Effect::CutToClipboard { text, target }
+        } else {
+            Effect::SetClipboard(text)
+        })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Fragment {
+    text: String,
+    html: String,
+    styled: bool,
+}
+
+impl Fragment {
+    fn read(runs: &kern_view::SelectedRuns<'_>) -> Self {
+        let mut text = String::with_capacity(runs.range().len());
         let mut html = String::new();
         let mut styled = false;
-        self.state.visit_selected_text(|offset, leaf, styles, raw| {
+        runs.visit(|_, leaf, styles, raw, link| {
             text.push_str(raw);
             let bold = styles.contains(StyleSet::STRONG)
                 || matches!(leaf, BlockKind::AtxHeading(_) | BlockKind::SetextHeading(_));
@@ -34,19 +64,16 @@ impl<M: TextMetrics + Clone> App<M> {
             let code = styles.contains(StyleSet::CODE)
                 || matches!(leaf, BlockKind::FencedCode | BlockKind::IndentedCode);
             let strike = styles.contains(StyleSet::STRIKETHROUGH);
-            let link = if styles.contains(StyleSet::LINK) {
-                self.state.link_at(offset)
-            } else {
-                None
-            };
+
             if !styled {
                 if !(bold || italic || code || strike || link.is_some()) {
                     return;
                 }
+                html.reserve(runs.range().len());
                 escape(&mut html, &text[..text.len() - raw.len()]);
                 styled = true;
             }
-            if let Some(link) = &link {
+            if let Some(link) = link {
                 html.push_str("<a href=\"");
                 escape(&mut html, link_url(link));
                 html.push_str("\">");
@@ -72,20 +99,20 @@ impl<M: TextMetrics + Clone> App<M> {
                 html.push_str("</a>");
             }
         });
-        if text.is_empty() {
-            return None;
-        }
-        Some(if styled {
-            Effect::SetRichClipboard {
-                text,
-                html: cf_html(&html),
-                cut,
+        Self { text, html, styled }
+    }
+
+    fn append(&mut self, next: Self) {
+        if next.styled {
+            if !self.styled {
+                escape(&mut self.html, &self.text);
+                self.styled = true;
             }
-        } else if let Some(target) = cut {
-            Effect::CutToClipboard { text, target }
-        } else {
-            Effect::SetClipboard(text)
-        })
+            self.html.push_str(&next.html);
+        } else if self.styled {
+            escape(&mut self.html, &next.text);
+        }
+        self.text.push_str(&next.text);
     }
 }
 
@@ -185,6 +212,67 @@ mod tests {
                 vec![Effect::SetMarkdownClipboard(raw.into())]
             );
         }
+    }
+
+    #[test]
+    fn joining_large_selections_preserves_all_formatting_and_blank_lines() {
+        let plain = format!("{} < < & \"\n\n", "한a🙂".repeat(120)).repeat(354);
+        let rich = "[link **text**][id] *끝* $x^2$ ![img](file.png)\n\n".repeat(50);
+        let raw = format!(
+            "시작\n\n{plain}\n \n{rich}  \n{plain}\n\n**bold**\n\n{plain}끝\n\n[id]: https://example.org/?a=2&b=1\n"
+        );
+        let mut app = open(&raw);
+        let begin = raw.find("한a").unwrap() + "한".len();
+        let end = raw.rfind("끝").unwrap();
+        select(&mut app, begin..end);
+        let runs = app.state().selected_runs();
+        let expected = Fragment::read(&runs);
+        let mut count = 1;
+        let actual = runs.collect(Fragment::read, |out, next| {
+            count += 1;
+            out.append(next);
+        });
+        assert!(count >= 3);
+        assert_eq!(actual.text, expected.text);
+        assert_eq!(actual.html, expected.html);
+        assert_eq!(actual.styled, expected.styled);
+        assert!(actual.html.starts_with("a🙂"));
+        assert!(actual.html.contains("&lt; &lt; &amp; &quot;"));
+        assert!(actual
+            .html
+            .contains("<a href=\"https://example.org/?a=2&amp;b=1\"><strong>text</strong></a>"));
+        assert_eq!(actual.text.matches('\u{fffc}').count(), 50);
+        assert!(actual.text.contains("\n\n\n\nlink text"));
+        assert_eq!(app.text(), raw);
+    }
+
+    #[test]
+    fn link_targets_are_borrowed_in_order_across_interleaved_styles_and_images() {
+        let raw = "ab [**A** ![B](b.png) C](one.md) [D][second] [E](3) f\n\n[second]: dir/2\n";
+        let mut app = open(raw);
+        let begin = raw.find("A**").unwrap();
+        let end = raw.find(" f\n").unwrap();
+        select(&mut app, begin..end);
+        let mut links = Vec::new();
+        app.state().selected_runs().visit(|at, _, _, s, link| {
+            if let Some(link) = link {
+                assert_eq!(*link, app.state().link_at(at).unwrap());
+                links.push((s.to_owned(), link_url(link).to_owned()));
+            }
+        });
+        assert_eq!(
+            links
+                .iter()
+                .map(|(s, t)| (s.as_str(), t.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("A", "one.md"),
+                (" ", "one.md"),
+                (" C", "one.md"),
+                ("D", "dir/2"),
+                ("E", "3")
+            ]
+        );
     }
 
     #[test]
