@@ -71,7 +71,8 @@ STYLE 0x80C808C0
 CAPTION "Kern Settings"
 FONT 9, "Segoe UI"
 BEGIN
-    LISTBOX         2201, 10, 10, 95, 186, 0x50A10101
+    LTEXT           "Cate&gories", 2204, 10, 12, 95, 11
+    LISTBOX         2201, 10, 26, 95, 170, 0x50A10101
     LTEXT           "Changes apply to all windows.", 2202, 119, 184, 264, 15
     PUSHBUTTON      "Restore &defaults", 2203, 10, 208, 95, 18
     DEFPUSHBUTTON   "Done", 1, 323, 208, 62, 18

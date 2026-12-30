@@ -106,6 +106,12 @@ filter and the native Find field. It records the client rectangles from
 GetGUIThreadInfo in `caret.json`. The private window tests also check
 system width, clipping, IME placement and the exact pixels during typing.
 
+With `-UiaProbe`, run `-CheckProduct -CheckPreferences -CheckLinks` to
+verify native field names, control types and bounds. `uia-*.txt` records
+the names for Find, Replace, Settings, links and images. The probe also
+reads back the editable values in the search and link dialogs. It checks
+that a label keeps its identity when the field contains text.
+
 To repeat the picker tests, combine `-CheckPickers` with `-PickerRounds 20`.
 Each pass uses fresh UI Automation clients for the command and heading
 sequence and the recent file sequence. The output includes both elapsed

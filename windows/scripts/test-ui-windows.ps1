@@ -283,7 +283,7 @@ function Invoke-CheckedTask([string]$frame = 'document') {
         throw 'Checked task missing in the captured frame'
     } finally { $image.Dispose() }
 }
-function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$selection = '', [int]$start = 0, [switch]$Exercise, [switch]$Directions, [switch]$Pickers, [switch]$Recent, [string]$Heading, [string]$ChooseHeading, [switch]$PrependHeading, [IntPtr]$Popup = [IntPtr]::Zero, [string]$CodeLanguage = '') {
+function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$selection = '', [int]$start = 0, [switch]$Exercise, [switch]$Directions, [switch]$Pickers, [switch]$Recent, [string]$Controls, [IntPtr]$ControlParent = [IntPtr]::Zero, [string]$Heading, [string]$ChooseHeading, [switch]$PrependHeading, [IntPtr]$Popup = [IntPtr]::Zero, [string]$CodeLanguage = '') {
     if (!$UiaProbe) { return }
     # Rust writes UTF-8 to redirected stdout. Windows PowerShell 5.1
     # otherwise decodes native output through the current console code page.
@@ -300,6 +300,10 @@ function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$se
     }
     if ($Pickers) {
         $probeInfo.Arguments = [string]([KernUi]::ActiveEditor($window)).ToInt64() + ' --pickers'
+    }
+    if ($Controls) {
+        if ($ControlParent -eq [IntPtr]::Zero) { throw 'Missing control parent' }
+        $probeInfo.Arguments = [string]$ControlParent.ToInt64() + " --controls $Controls"
     }
     if ($Recent) {
         $probeInfo.Arguments = [string]([KernUi]::ActiveEditor($window)).ToInt64() + ' --recent-picker'
@@ -350,6 +354,12 @@ function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$se
     if ($CodeLanguage) {
         if ($exit -or !$result.Contains("CodeRange=$CodeLanguage`n")) {
             throw "Code button or linked Markdown range missing. $result"
+        }
+        return
+    }
+    if ($Controls) {
+        if ($exit -or !$result.Contains("Controls=$Controls`n")) {
+            throw "UI Automation could not identify the $Controls controls. $result"
         }
         return
     }
@@ -482,6 +492,10 @@ function Test-About {
     [KernUi]::Send($dialog,0x111,1)
 }
 function Test-EditorPreferences([IntPtr]$dialog) {
+    Assert-AccessibleDocument 'uia-settings' '' -Controls settings -ControlParent $dialog
+    [KernUi]::Choose($dialog,2201,2)
+    Assert-AccessibleDocument 'uia-attachment-settings' '' -Controls attachments -ControlParent $dialog
+    [KernUi]::Choose($dialog,2201,0)
     [KernUi]::Face($dialog,'System default')
     [KernUi]::Choose($dialog,2315,1)
     if ((Read-TestPreferences).font_design -ne 'rounded') { throw 'No Rounded design' }
@@ -790,6 +804,7 @@ function Test-Links {
     $dlg = Open-LinkEditor
     if ([KernUi]::IsWindowVisible([KernUi]::GetDlgItem($dlg,2103))) { throw 'Can remove an absent link' }
     [KernUi]::Fill($dlg,2102,'https://example.org')
+    Assert-AccessibleDocument 'uia-link-controls' '' -Controls link -ControlParent $dlg
     Close-LinkEditor $dlg 1
     Invoke-MenuItem 103
     Assert-Document '[Label](https://example.org)'
@@ -819,6 +834,7 @@ function Test-Links {
     $dlg = Open-LinkEditor
     [KernUi]::Fill($dlg,2101,'An image')
     [KernUi]::Fill($dlg,2102,'Photos/My picture.png')
+    Assert-AccessibleDocument 'uia-image-controls' '' -Controls image -ControlParent $dlg
     Close-LinkEditor $dlg 1
     Invoke-MenuItem 103
     Assert-Document '![An image](<Photos/My picture.png>)'
@@ -1096,6 +1112,7 @@ try {
     $width = $rect.right - $rect.left
     if (![KernUi]::SetWindowPos($window,[IntPtr]::Zero,0,0,460,$height,22)) { throw 'Resize failed' }
     Save-Frame 'find-narrow'
+    if ($CheckProduct) { Assert-AccessibleDocument 'uia-find-fields' '' -Controls find -ControlParent $editor }
     # At higher scale factors the sample diagram may be below the fold.
     if ($CheckGeometry -and [KernUi]::GetDpiForWindow($window) -eq 96 -and $height -ge 680) {
         Assert-FlowchartLabels 'find-narrow'

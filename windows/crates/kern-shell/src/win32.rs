@@ -415,6 +415,15 @@ unsafe extern "system" fn wndproc(
             find::notification(hwnd, wparam, lparam as HWND);
             0
         }
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_CTLCOLORSTATIC => {
+            let dc = wparam as HDC;
+            with_host(hwnd, |host| {
+                SetTextColor(dc, crate::gdi::colorref(host.palette.text));
+                SetBkColor(dc, crate::gdi::colorref(host.palette.find_bar));
+                host.brushes.panel() as LRESULT
+            })
+            .unwrap_or(0)
+        }
         WM_CTLCOLOREDIT => {
             let dc = wparam as HDC;
             with_host(hwnd, |host| {
@@ -1667,6 +1676,9 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
                         Some(brushes) => {
                             host.palette = palette;
                             host.brushes = brushes;
+                            if let Some(fields) = &host.find_fields {
+                                fields.invalidate_colors();
+                            }
                         }
                         None => brushes_failed = true,
                     }

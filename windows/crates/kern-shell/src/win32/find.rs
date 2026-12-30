@@ -42,6 +42,7 @@ const ACTIONS: [(i32, &str); 5] = [
 pub(super) struct Fields {
     query: HWND,
     replace: HWND,
+    labels: [HWND; 2],
     actions: [HWND; ACTIONS.len()],
     /// Space for the count between the query and the first button.
     pub(super) count_bounds: (i32, i32),
@@ -62,42 +63,14 @@ struct Snapshot {
 
 impl Fields {
     unsafe fn new(parent: HWND, font: GdiFont) -> Option<Self> {
-        let create = |id| {
-            let edit = CreateWindowExW(
-                0,
-                wide("EDIT").as_ptr(),
-                ptr::null(),
-                WS_CHILD | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
-                0,
-                0,
-                0,
-                0,
-                parent,
-                id as _,
-                GetModuleHandleW(ptr::null()),
-                ptr::null(),
-            );
-            if edit.is_null() {
-                return None;
-            }
-            if SetWindowSubclass(edit, Some(edit_proc), 1, 0) == 0 {
-                DestroyWindow(edit);
-                return None;
-            }
-            SendMessageW(edit, EM_SETLIMITTEXT, 0, 0);
-            Some(edit)
-        };
-        let query = create(QUERY)?;
-        let Some(replace) = create(REPLACE) else {
-            DestroyWindow(query);
-            return None;
-        };
-        let actions = ACTIONS.map(|(id, title)| {
+        use windows_sys::Win32::UI::Controls::{WC_BUTTONW, WC_EDITW, WC_STATICW};
+
+        let create = |class, caption: &str, id: i32, style| {
             CreateWindowExW(
                 0,
-                wide("BUTTON").as_ptr(),
-                wide(title).as_ptr(),
-                WS_CHILD,
+                class,
+                wide(caption).as_ptr(),
+                WS_CHILD | style,
                 0,
                 0,
                 0,
@@ -107,18 +80,37 @@ impl Fields {
                 GetModuleHandleW(ptr::null()),
                 ptr::null(),
             )
-        });
-        if actions.iter().any(|h| h.is_null()) {
-            for child in actions.into_iter().chain([query, replace]) {
+        };
+        // The Windows edit provider uses the immediately preceding static
+        // label as its accessible name. Keep this order on every resize.
+        const SS_CENTERIMAGE: u32 = 0x200;
+        let edit = WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32;
+        let find_label = create(WC_STATICW, "Find", 1008, SS_CENTERIMAGE);
+        let query = create(WC_EDITW, "", QUERY, edit);
+        let replace_label = create(WC_STATICW, "Replace", 1009, SS_CENTERIMAGE);
+        let replace = create(WC_EDITW, "", REPLACE, edit);
+        let labels = [find_label, replace_label];
+        let actions = ACTIONS.map(|(id, title)| create(WC_BUTTONW, title, id, 0));
+        let children = || actions.into_iter().chain(labels).chain([query, replace]);
+        if children().any(|h| h.is_null())
+            || [query, replace]
+                .into_iter()
+                .any(|field| SetWindowSubclass(field, Some(edit_proc), 1, 0) == 0)
+        {
+            for child in children() {
                 if !child.is_null() {
                     DestroyWindow(child);
                 }
             }
             return None;
         }
+        for field in [query, replace] {
+            SendMessageW(field, EM_SETLIMITTEXT, 0, 0);
+        }
         Some(Self {
             query,
             replace,
+            labels,
             actions,
             count_bounds: (0, 0),
             font,
@@ -126,12 +118,19 @@ impl Fields {
         })
     }
 
+    pub(super) unsafe fn invalidate_colors(&self) {
+        use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
+        for child in self.labels.into_iter().chain([self.query, self.replace]) {
+            InvalidateRect(child, ptr::null(), 1);
+        }
+    }
+
     unsafe fn update(&mut self, hwnd: HWND, snapshot: Snapshot, activate: bool) {
         let controls = [self.query, self.replace];
         let geometry = (snapshot.rect, snapshot.show_replace);
         let focused = GetFocus();
         if self.geometry.is_none() || self.font.ui_handle() != snapshot.font.ui_handle() {
-            for child in controls.into_iter().chain(self.actions) {
+            for child in controls.into_iter().chain(self.labels).chain(self.actions) {
                 SendMessageW(child, WM_SETFONT, snapshot.font.ui_handle() as usize, 1);
             }
             self.font = snapshot.font;
@@ -170,6 +169,9 @@ impl Fields {
                     SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
                 );
             };
+            for (row, label) in self.labels.into_iter().enumerate() {
+                place(label, 8., left - 2., row);
+            }
             place(self.query, left, field_right, 0);
             place(
                 self.replace,
@@ -275,6 +277,7 @@ pub(super) unsafe fn sync(hwnd: HWND, activate: bool) {
             for child in fields
                 .actions
                 .into_iter()
+                .chain(fields.labels)
                 .chain([fields.query, fields.replace])
             {
                 DestroyWindow(child);

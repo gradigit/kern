@@ -433,7 +433,9 @@ fn korean_imm_round_trip() {
 #[test]
 fn find_native_controls_keep_selection_and_edit_the_document_only_on_replace() {
     use windows_sys::Win32::UI::Controls::{EM_GETSEL, EM_SETSEL};
-    use windows_sys::Win32::UI::WindowsAndMessaging::GetDlgItem;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetDlgItem, GetWindow, GetWindowTextW, GW_HWNDPREV, WM_GETFONT,
+    };
     let window = Window::new("KernTestFindControls");
     let hwnd = window.0;
     // SAFETY: the control handles belong to this thread's private editor,
@@ -481,11 +483,26 @@ fn find_native_controls_keep_selection_and_edit_the_document_only_on_replace() {
         SendMessageW(query, WM_KEYDOWN, VK_TAB.into(), 0);
         let replace = GetDlgItem(hwnd, find::REPLACE);
         assert!(!replace.is_null());
+        let check_label = |edit, expected: &str| {
+            let label = GetWindow(edit, GW_HWNDPREV);
+            let mut name = [0u16; 32];
+            let len = GetWindowTextW(label, name.as_mut_ptr(), name.len() as i32);
+            assert_eq!(String::from_utf16_lossy(&name[..len as usize]), expected);
+            assert_eq!(
+                SendMessageW(label, WM_GETFONT, 0, 0),
+                SendMessageW(edit, WM_GETFONT, 0, 0)
+            );
+            label
+        };
+        let first = check_label(query, "Find");
+        let second = check_label(replace, "Replace");
         SendMessageW(replace, WM_CHAR, 'K' as usize, 0);
         SendMessageW(replace, WM_KEYDOWN, VK_RETURN.into(), 0);
         SendMessageW(replace, WM_KEYDOWN, VK_ESCAPE.into(), 0);
         assert!(GetDlgItem(hwnd, find::QUERY).is_null());
         assert!(GetDlgItem(hwnd, find::REPLACE).is_null());
+        assert_eq!(IsWindow(first), 0);
+        assert_eq!(IsWindow(second), 0);
         assert_eq!(with_host(hwnd, |h| h.app.text()).unwrap(), "first K next");
         SendMessageW(hwnd, WM_COMMAND, 201, 0);
         assert_eq!(

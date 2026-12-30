@@ -1,6 +1,7 @@
 # Event log
 
 ## 2026-12-30
+* **Windows**: Verified native field names and values from a separate Windows client, including the [previously unnamed Find and Replace fields](raw/windows-2026-12-30-control-names.txt).
 * **Windows**: Kept [Find, status and picker labels](raw/windows-2026-12-30-control-font.txt) readable at all document zoom levels and showed the end of long filter text.
 * **Windows**: Verified [native caret](raw/windows-2026-12-30-caret.txt) positioning, focus transfer, clipping and IME composition on both Windows text paths.
 * **Windows**: Limited [Windows presentation](raw/windows-2026-12-30-paint.txt) to damaged rows and changes in scrollbar pixels, fixed quote overdraw and measured both wheel and Page Down.

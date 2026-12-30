@@ -1,0 +1,43 @@
+Windows 11 x64 build 22631, 2026-12-30 KST. Both monitors reported 96 DPI.
+The Mac NativeEditorViewController.swift creates native search and replacement input controls with placeholders and identifiers.
+Microsoft documentation read 2026-12-30 KST
+https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-supporteditcontroltype
+https://learn.microsoft.com/en-us/accessibility-tools-docs/items/win32/control_name
+https://learn.microsoft.com/en-us/windows/win32/winauto/static-text
+https://learn.microsoft.com/en-us/windows/win32/controls/wm-ctlcolorstatic
+https://learn.microsoft.com/en-us/windows/win32/controls/static-control-styles
+Name identifies the purpose of an edit, Value exposes its contents. Windows can derive the name from the preceding static label. The editor supplies colors and the panel brush when asked to paint the caption.
+
+Before using STATIC labels
+MSVC x64 release 4D42EA269396A3732D0FE8798B055A68D3AC7B6FB74A2AAEDD558702B2D67FE7
+External client found two missing names
+Field=1001 Name=
+Field=1002 Name=
+
+After
+MSVC x64 release AB8B6C2167F20FB74A64E44806E418902145C4CB37DDB3094451650791CB9C29
+13 native window tests passed including control creation, identity, selection, replacement and repaint.
+scripts/test-ui-windows.ps1 with uia_probe, -CheckProduct -CheckLinks -CheckPreferences -CheckGeometry passed on DirectWrite and GDI. DirectWrite also used -CheckCaret.
+The separate process checked control types, names, nonempty bounds and one occurrence of each ID. Editable Find, link and image fields additionally checked focusability, read-only state and populated values on the private test profile.
+Field=1001 Name=Find
+Field=1002 Name=Replace
+Controls=find
+Field=2101 Name=Text
+Field=2102 Name=Address
+Controls=link
+Field=2101 Name=Description
+Field=2102 Name=Path
+Controls=image
+Field=2201 Name=Categories
+Field=2301 Name=Color theme
+Field=2304 Name=Font family
+Field=2307 Name=Font size
+Controls=settings
+Field=2505 Name=CLI command
+Field=2507 Name=Puppeteer JSON
+Controls=attachments
+
+Follow-up client with CurrentLabeledBy against the same controls
+DirectWrite x64 release 1D913C296D03BB38B4576E6F202FE4EA79EF932DCDDDCF9D421A99401FE9B580
+The stock provider returned S_OK and no separate caption object on all eight EDIT queries. This includes unmodified resource dialogs. The probe records this and checks the separate caption's name on systems returning an object. Other HRESULT errors still fail the test.
+No claim of a physical screen reader test.

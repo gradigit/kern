@@ -1513,9 +1513,7 @@ impl Painter for GdiPainter<'_> {
                         "  "
                     }
                 };
-                if self.native_find.is_some() {
-                    draw_text(self.dc, 8, top, "Find");
-                } else {
+                if self.native_find.is_none() {
                     let query: String = strip.query.chars().take(80).collect();
                     draw_text(
                         self.dc,
@@ -1548,9 +1546,7 @@ impl Painter for GdiPainter<'_> {
                 }
                 if strip.replace_visible {
                     let row = top + row_height.round() as i32;
-                    if self.native_find.is_some() {
-                        draw_text(self.dc, 8, row, "Replace");
-                    } else {
+                    if self.native_find.is_none() {
                         let replace: String = strip.replace.chars().take(80).collect();
                         draw_text(
                             self.dc,
@@ -1558,8 +1554,6 @@ impl Painter for GdiPainter<'_> {
                             row,
                             &format!("{}Replace: {replace}", marker(FindField::Replace)),
                         );
-                    }
-                    if self.native_find.is_none() {
                         draw_right(self.dc, right, row, "Alt+R one  Alt+A all");
                     }
                 }

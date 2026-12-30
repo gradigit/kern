@@ -13,6 +13,9 @@
 //! ```
 
 #[cfg(windows)]
+#[path = "uia_probe/controls.rs"]
+mod controls;
+#[cfg(windows)]
 #[path = "uia_probe/picker.rs"]
 mod picker;
 #[cfg(windows)]
@@ -77,6 +80,10 @@ fn main() -> windows::core::Result<()> {
         phase("Client");
         let element: IUIAutomationElement = uia.ElementFromHandle(HWND(hwnd as *mut _))?;
         phase("Window");
+        if let Some(index) = std::env::args().position(|arg| arg == "--controls") {
+            let group = std::env::args().nth(index + 1).expect("control group");
+            return controls::check(&uia, &element, &group);
+        }
         if std::env::args().any(|arg| arg == "--code-headers") {
             use windows::Win32::UI::Accessibility::{
                 IUIAutomationInvokePattern, TreeScope_Children, UIA_ButtonControlTypeId,
