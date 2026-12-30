@@ -492,6 +492,25 @@ fn web_loading_defaults_off_and_never_turns_a_path_into_a_request() {
 }
 
 #[test]
+fn blocked_preview_paths_do_not_queue_work_or_change_markdown_even_with_web_enabled() {
+    let parent = image_dir("preview-scope");
+    let dir = parent.join("docs");
+    std::fs::create_dir_all(&dir).unwrap();
+    let outside = write_image(&parent, "neighbor.png", 22, 17, [10; 4]);
+    let absolute = outside.to_string_lossy().replace('\\', "/");
+    let text = format!("intro\n\n![top](<{absolute}>) ![out](../neighbor.png) ![encoded](%2E%2E%2Fneighbor.png)\n\n![web](HTTP://127.0.0.1:1/test) ![file](file:///pictures/one.png)");
+    let (mut app, store, _) = background_app(&dir, &text);
+    let mut config = app.config().clone();
+    config.remote_images = true;
+    app.handle(Event::SettingsChanged(config));
+    let plan = app.paint_plan();
+    assert!(plan.lines.iter().all(|line| line.images.is_empty()));
+    assert_eq!(store.stats().misses, 0);
+    assert_eq!(app.text(), text);
+    assert!(!app.is_dirty());
+}
+
+#[test]
 fn a_late_image_expands_the_same_column_on_other_resident_table_pages() {
     let dir = image_dir("paged-table-async");
     write_image(&dir, "wide.png", 480, 240, [77; 4]);

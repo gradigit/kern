@@ -1,6 +1,7 @@
 # Event log
 
 ## 2026-12-30
+* **Windows**: Limited [image previews](raw/windows-2026-12-30-preview-paths.txt) to relative paths under the document folder and opt-in HTTPS. Tested a retargeted NTFS junction and a private TLS listener.
 * **Windows**: Selected full link-time optimization for release builds after [alternating native runs](windows-benchmark-harness.md#timing-the-application) on the same fixture.
 * **Windows**: Verified [large-document UI Automation content](raw/windows-2026-12-30-range-contents.txt) across process boundaries and recorded the single-call failures.
 * **Windows**: Added [IME input to all three Windows filters](raw/windows-2026-12-30-filter-ime.txt) and prevented late compositions from editing a new input target.

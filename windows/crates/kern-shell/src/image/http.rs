@@ -62,11 +62,9 @@ fn parse(url: &str) -> Option<Url> {
         let start = (p as usize).checked_sub(wide.as_ptr() as usize)? / 2;
         wide.get(start..start.checked_add(len as usize)?)
     };
-    let flags = match parts.nScheme {
-        WINHTTP_INTERNET_SCHEME_HTTP => 0,
-        WINHTTP_INTERNET_SCHEME_HTTPS => WINHTTP_FLAG_SECURE,
-        _ => return None,
-    };
+    if parts.nScheme != WINHTTP_INTERNET_SCHEME_HTTPS {
+        return None;
+    }
     let mut host = part(parts.lpszHostName, parts.dwHostNameLength)?.to_vec();
     if host.is_empty() {
         return None;
@@ -82,7 +80,7 @@ fn parse(url: &str) -> Option<Url> {
         host,
         resource,
         port: parts.nPort,
-        flags,
+        flags: WINHTTP_FLAG_SECURE,
     })
 }
 
@@ -111,7 +109,10 @@ fn header(request: &Handle, field: u32) -> Option<Option<String>> {
 /// No error message contains a URL. A denied, expired or undecodable
 /// request just leaves its Markdown alt text in the document.
 pub(super) fn fetch(url: &str, active: impl Fn() -> bool) -> Option<Vec<u8>> {
-    let url = parse(url)?;
+    download(parse(url)?, active)
+}
+
+fn download(url: Url, active: impl Fn() -> bool) -> Option<Vec<u8>> {
     let start = Instant::now();
     let valid = || active() && start.elapsed() < RESOURCE_LIMIT;
     // SAFETY: strings and options live through their synchronous calls.
@@ -138,12 +139,19 @@ pub(super) fn fetch(url: &str, active: impl Fn() -> bool) -> Option<Vec<u8>> {
             url.flags,
         ))?;
         let disable = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
+        let redirects = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
         if WinHttpSetOption(
             request.0,
-            WINHTTP_OPTION_DISABLE_FEATURE,
-            (&disable as *const u32).cast(),
-            4,
+            WINHTTP_OPTION_REDIRECT_POLICY,
+            (&redirects as *const u32).cast(),
+            size_of_val(&redirects) as u32,
         ) == 0
+            || WinHttpSetOption(
+                request.0,
+                WINHTTP_OPTION_DISABLE_FEATURE,
+                (&disable as *const u32).cast(),
+                size_of_val(&disable) as u32,
+            ) == 0
             || !valid()
             || WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0) == 0
             || !valid()
@@ -213,6 +221,12 @@ mod tests {
             "/p%20q.png?a=%2F\0"
         );
         assert!(parse("ftp://example.com/f").is_none());
+        assert!(parse("http://example.com/p.png").is_none());
+        assert!(parse("Http://localhost:443/test.png").is_none());
+        assert_eq!(
+            parse("HTTPS://localhost:80/p.png").unwrap().flags,
+            WINHTTP_FLAG_SECURE
+        );
         assert!(parse("https://example.com/a\0b").is_none());
     }
 
@@ -234,8 +248,14 @@ mod tests {
             ("200 OK\r\nContent-Length: 4\r\n\r\nabc", false),
         ] {
             let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            let url = format!("http://{}/p%20q?a=%2F#anchor", server.local_addr().unwrap());
-            let worker = std::thread::spawn(move || fetch(&url, || true));
+            // Exercise response processing without a certificate or a
+            // public network connection. Only this loopback fixture frames
+            // the body without TLS. Production URLs always come from parse.
+            let endpoint = server.local_addr().unwrap();
+            assert!(fetch(&format!("http://{endpoint}/"), || true).is_none());
+            let mut url = parse(&format!("https://{endpoint}/p%20q?a=%2F#anchor")).unwrap();
+            url.flags = 0;
+            let worker = std::thread::spawn(move || download(url, || true));
             server.set_nonblocking(true).unwrap();
             let start = Instant::now();
             let mut stream = loop {
@@ -251,6 +271,8 @@ mod tests {
             let mut request = [0; 1024];
             let len = stream.read(&mut request).unwrap();
             assert!(request[..len].starts_with(b"GET /p%20q?a=%2F HTTP/"));
+            let headers = String::from_utf8_lossy(&request[..len]).to_ascii_lowercase();
+            assert!(!headers.contains("cookie:") && !headers.contains("authorization:"));
             let _ = write!(stream, "HTTP/1.1 {response}");
             drop(stream);
             assert_eq!(worker.join().unwrap(), expected.then(|| b"abc".to_vec()));

@@ -63,9 +63,11 @@ pub(super) unsafe fn edit(hwnd: HWND, draft: Box<LinkDraft>) {
 fn image_address(document: Option<&Path>, file: &Path) -> String {
     // The image resolver decodes percent escapes once. A literal "%20"
     // in a filename must continue to refer to those three characters.
-    document
+    let absolute = document.and_then(|path| std::path::absolute(path).ok());
+    absolute
+        .as_deref()
+        .or(document)
         .and_then(Path::parent)
-        .filter(|dir| !dir.as_os_str().is_empty())
         .and_then(|dir| file.strip_prefix(dir).ok())
         .unwrap_or(file)
         .to_string_lossy()
@@ -190,9 +192,16 @@ mod tests {
             image_address(None, file),
             "C:/project/assets/꽃 100%2520.png"
         );
-        assert_eq!(
-            image_address(Some(doc), Path::new(r"D:\art.png")),
-            "D:/art.png"
-        );
+        let outside = image_address(Some(doc), Path::new(r"D:\art.png"));
+        assert_eq!(outside, "D:/art.png");
+        assert!(crate::image::resolve_image_path(doc.parent(), &outside).is_err());
+        let here = std::env::current_dir().unwrap();
+        let chosen = here.join("images").join("a.png");
+        for relative in ["doc.md", r".\doc.md", r"sub\..\doc.md"] {
+            assert_eq!(
+                image_address(Some(Path::new(relative)), &chosen),
+                "images/a.png"
+            );
+        }
     }
 }

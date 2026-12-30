@@ -1,0 +1,24 @@
+2026-12-30 KST. Windows image destinations. Local Windows 11 x64 build 22631.
+
+User replies in the Kern Windows port conversation
+"Match Mac. Keep other paths as Markdown without loading the images."
+"HTTPS only, with web images still off by default"
+
+Reference behavior
+KernApp/Sources/Editor/MarkdownRichAttachments.swift, resolveURL, trustedAttachmentBaseDirectory and isContainedWithinTrustedBase.
+KernTests/NativeMarkdownCodecImageRenderingTests.swift exercises relative paths, symlinks and absolute destinations.
+docs/release/unsigned-dmg-security-posture.md specifies HTTPS. The Swift resolver recognizes both HTTP and HTTPS.
+
+Primary references opened 2026-12-30
+https://doc.rust-lang.org/std/fs/fn.canonicalize.html
+https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew
+https://learn.microsoft.com/en-us/windows/win32/winhttp/option-flags
+The Windows worker compares normalized paths using the opened file handle before reading pixels. WinHTTP uses WINHTTP_FLAG_SECURE and the explicit WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP policy. External links have a separate click policy.
+
+Regression observations
+Before the patch, the desktop model queued four requests for the blocked fixture in windows/crates/kern-shell/tests/images.rs. After the patch, it queued zero with the web option enabled. Markdown and the clean flag were unchanged.
+Linux kern-shell library 235 passed. All 18 image integration tests passed on Linux and native MSVC. Unix symlinks allow an internal alias and reject a sibling folder with the same prefix. On local NTFS, a new junction to docs/local was repointed to docs-other. The next background recheck removed the earlier pixels. The synchronous lookup refused the new destination. The test owns and removes its temporary tree.
+Windows image and image-dialog unit tests passed. The private HTTP response fixture in image/http.rs supplies status codes, MIME types, content lengths, chunked responses and bodies directly to the response path. The application parser rejects an HTTP address. The background test injects successful decoded pixels and a late reply, then verifies opt-out removes both.
+MSVC release SHA256 0443D6E5D1F8E4AAEB1BE1AE92A5A6ACBB533260D4FBCEA9A4B6A3B5D3A6EECA
+scripts/test-ui-windows.ps1 -CheckImages -CheckLinks passed with both DirectWrite and GDI. The DirectWrite run included -CheckProduct -CheckPreferences -CheckGeometry. Observed the HTTPS option off at startup. A loopback listener received a TLS handshake only after opt-in. A second listener for an HTTP image stayed idle. Parent and encoded parent paths showed placeholders. The original file hash was unchanged. Visible PNG, rotated JPEG, BMP, GIF and TIFF pixels passed after three DirectWrite captures and two GDI captures. No external web service, test root certificate or change to certificate validation was used. No public HTTPS download or live downgrade redirect was attempted.
+The macOS typing and Markdown gates require XcodeGen. The AppKit record and compare commands require /usr/bin/defaults. All four exited 127 under WSL before the suites could run.

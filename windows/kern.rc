@@ -108,8 +108,8 @@ BEGIN
     AUTOCHECKBOX    "&Autosave named documents", 2410, 118, 152, 264, 13
     AUTOCHECKBOX    "Scroll wide tables hori&zontally", 2411, 118, 174, 264, 13
 
-    AUTOCHECKBOX    "Load images from the &web", 2500, 118, 12, 264, 13
-    LTEXT           "Websites can see your IP address when an image loads. Local images always load from disk.", 2501, 130, 29, 244, 28
+    AUTOCHECKBOX    "Load images from the &web (HTTPS only)", 2500, 118, 12, 264, 13
+    LTEXT           "Websites see your IP address when images load. Local previews require a relative path inside the document folder.", 2501, 130, 29, 244, 28
     LTEXT           "&Mermaid diagrams", 2502, 118, 61, 81, 11
     COMBOBOX        2503, 204, 58, 181, 90, 0x00210003
     LTEXT           "CLI &command", 2504, 118, 85, 81, 11

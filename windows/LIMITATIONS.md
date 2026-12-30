@@ -21,8 +21,8 @@ source, including syntax hidden in the rendered view. See the
   Unicode scalar values, layout works in pages that share Markdown syntax.
   A long physical line may wrap earlier at a page boundary. The saved
   Markdown and hard-line navigation keep their original line boundaries.
-- **Images.** PNG, JPEG, GIF, BMP and TIFF render from a document's
-  folder, an absolute local path or an HTTP(S) address. Web images are
+- **Images.** PNG, JPEG, GIF, BMP and TIFF previews require a relative
+  path inside the document folder or an HTTPS URL. Web previews are
   off by default. See [Links and images](USAGE.md#links). GIF and TIFF
   show the first frame. The editor honors camera orientation in JPEG
   and TIFF files. UNC and device paths remain unsupported.

@@ -5,11 +5,9 @@
 //! [`WidgetKind::Image`](kern_core::WidgetKind::Image) with the destination,
 //! title and alt text; this module turns a destination into pixels:
 //!
-//! - [`resolve_image_path`] applies the path policy: network and device paths
-//!   are rejected, remote schemes are rejected, absolute paths are used as
-//!   written, relative paths resolve against the document's directory and
-//!   `..` is allowed (a Markdown file may reference sibling or parent assets;
-//!   the editor only reads them).
+//! - [`resolve_image_path`] admits document-relative paths. Before reading,
+//!   check the resolved folder, target and opened file. Web previews
+//!   additionally require an explicit opt-in and HTTPS.
 //! - The synchronous [`ImageStore::lookup`] path stats the file first (regular file, size cap),
 //!   reads it through a bounded reader and decodes it once per
 //!   `(path, mtime, len, identity)` key, caching success or failure.
@@ -67,31 +65,6 @@ const MAX_CACHE_ENTRIES: usize = 1024;
 
 /// The longest alt text a placeholder shows, in chars.
 const PLACEHOLDER_ALT_MAX: usize = 40;
-
-/// Schemes that can fetch content; any destination starting with one is
-/// refused, and so is any unknown scheme followed by `//`.
-const REMOTE_SCHEMES: &[&str] = &[
-    "about",
-    "blob",
-    "chrome",
-    "data",
-    "file",
-    "ftp",
-    "ftps",
-    "http",
-    "https",
-    "javascript",
-    "mailto",
-    "ms-msdt",
-    "resource",
-    "search-ms",
-    "shell",
-    "smb",
-    "ssh",
-    "vbscript",
-    "ws",
-    "wss",
-];
 
 /// One decoded image: capped source pixels as straight RGBA8.
 ///
@@ -152,6 +125,8 @@ pub enum ImageError {
     /// The destination is drive-relative (`C:foo.png`), which on Windows
     /// resolves against that drive's current directory, not the document's.
     DriveRelative,
+    /// The path is rooted or resolves outside the document folder.
+    OutsideDocument,
     /// A relative destination in a document with no directory (untitled).
     NoDocumentDirectory,
     /// The path is not a regular file (a directory, pipe, device, ...).
@@ -180,6 +155,7 @@ impl std::fmt::Display for ImageError {
             ImageError::DriveRelative => {
                 write!(f, "drive-relative image paths are not supported")
             }
+            ImageError::OutsideDocument => write!(f, "image must be inside the document folder"),
             ImageError::NoDocumentDirectory => {
                 write!(f, "relative image path in a document with no directory")
             }
@@ -426,15 +402,16 @@ impl ImageStore {
         if self.inner.borrow().background.is_some() {
             return self.lookup_cached(destination);
         }
-        let document_dir = self.document_dir();
-        let path = match resolve_image_path(document_dir.as_deref(), destination) {
-            Ok(path) => path,
-            Err(error) => return ImageLookup::failed(None, error),
+        let location =
+            match LocalImage::resolve(self.inner.borrow().document_dir.as_deref(), destination) {
+                Ok(location) => location,
+                Err(error) => return ImageLookup::failed(None, error),
+            };
+        let (key, opened) = match location.open() {
+            Ok(pair) => pair,
+            Err(error) => return ImageLookup::failed(Some(location.path), error),
         };
-        let key = match cache_key(&path) {
-            Ok(key) => key,
-            Err(error) => return ImageLookup::failed(Some(path), error),
-        };
+        let path = location.path;
         {
             let mut inner = self.inner.borrow_mut();
             if let Some(entry) = inner.cache.get(&key).cloned() {
@@ -450,7 +427,7 @@ impl ImageStore {
         }
         // Decode without holding the borrow: decoding can be slow and must
         // never run under a RefCell that another lookup could re-enter.
-        let decoded = decode_file(&path, Target::Original);
+        let decoded = opened.decode(&path, Target::Original);
         let mut inner = self.inner.borrow_mut();
         inner.stats.misses += 1;
         match decoded {
@@ -586,24 +563,95 @@ fn insert(inner: &mut StoreInner, key: CacheKey, entry: CacheEntry) {
     }
 }
 
-/// The cache key of `path`: canonical path, mtime, length and platform
-/// identity (file index and change time where supported).
-fn cache_key(path: &Path) -> Result<CacheKey, ImageError> {
-    let canonical = std::fs::canonicalize(path)
-        .map_err(|error| ImageError::Unreadable(format!("{}: {error}", path.display())))?;
-    let metadata = std::fs::metadata(&canonical)
-        .map_err(|error| ImageError::Unreadable(format!("{}: {error}", path.display())))?;
-    let identity = file_identity(&canonical, &metadata);
-    Ok(CacheKey::File {
-        path: canonical,
-        modified: metadata.modified().ok(),
-        len: metadata.len(),
-        identity,
-    })
+/// Keep the document folder with the path. A tab can change directories
+/// while the original request is still waiting for a worker.
+struct LocalImage {
+    dir: PathBuf,
+    path: PathBuf,
+}
+
+impl LocalImage {
+    fn resolve(dir: Option<&Path>, destination: &str) -> Result<Self, ImageError> {
+        let path = resolve_image_path(dir, destination)?;
+        let dir = dir.ok_or(ImageError::NoDocumentDirectory)?;
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        Ok(Self {
+            dir: dir.to_owned(),
+            path,
+        })
+    }
+
+    fn open(&self) -> Result<(CacheKey, RasterFile), ImageError> {
+        let root = canonical(&self.dir)?;
+        let path = canonical(&self.path)?;
+        if !path.starts_with(&root) {
+            return Err(ImageError::OutsideDocument);
+        }
+        let opened = RasterFile::open(&path)?;
+        // A link or junction can change between resolution and open. Check
+        // the same object that will supply the cache identity and pixels.
+        #[cfg(windows)]
+        if !final_path(&opened.file)?.starts_with(&root) {
+            return Err(ImageError::OutsideDocument);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let resolved = canonical(&path)?;
+            if !resolved.starts_with(&root) {
+                return Err(ImageError::OutsideDocument);
+            }
+            let current = std::fs::metadata(&resolved).map_err(|e| unreadable(&resolved, e))?;
+            if (current.dev(), current.ino()) != (opened.metadata.dev(), opened.metadata.ino()) {
+                return Err(ImageError::OutsideDocument);
+            }
+        }
+        let key = CacheKey::File {
+            path,
+            modified: opened.metadata.modified().ok(),
+            len: opened.metadata.len(),
+            identity: file_identity(&opened.file, &opened.metadata),
+        };
+        Ok((key, opened))
+    }
+}
+
+fn canonical(path: &Path) -> Result<PathBuf, ImageError> {
+    std::fs::canonicalize(path).map_err(|e| unreadable(path, e))
+}
+
+#[cfg(windows)]
+fn final_path(file: &std::fs::File) -> Result<PathBuf, ImageError> {
+    use std::ffi::OsString;
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+
+    // Flags 0 request the same normalized DOS path as fs::canonicalize.
+    let mut buf = vec![0u16; 512];
+    loop {
+        // SAFETY: the file handle is live, and the buffer length is in UTF-16 units.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+        } as usize;
+        if n == 0 {
+            return Err(ImageError::Unreadable(
+                std::io::Error::last_os_error().to_string(),
+            ));
+        }
+        if n < buf.len() {
+            return Ok(OsString::from_wide(&buf[..n]).into());
+        }
+        // An insufficient buffer returns the required length including NUL.
+        buf.resize(n + 1, 0);
+    }
 }
 
 /// A cheap identity beyond mtime+len, which a restored file can preserve.
-fn file_identity(_path: &Path, metadata: &std::fs::Metadata) -> (u64, u64) {
+fn file_identity(_file: &std::fs::File, metadata: &std::fs::Metadata) -> (u64, u64) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -613,11 +661,11 @@ fn file_identity(_path: &Path, metadata: &std::fs::Metadata) -> (u64, u64) {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::windows::fs::MetadataExt;
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{
             FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-            BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_READ_ATTRIBUTES,
+            BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO,
         };
 
         // Some redirected drives synthesize CreationTime from a timestamp
@@ -625,18 +673,9 @@ fn file_identity(_path: &Path, metadata: &std::fs::Metadata) -> (u64, u64) {
         // Filesystems which don't implement these queries still get the
         // path, modification time and length checks.
         let fallback = (metadata.creation_time(), 0);
-        if !metadata.is_file() {
-            return fallback;
-        }
-        let Ok(file) = std::fs::File::options()
-            .access_mode(FILE_READ_ATTRIBUTES)
-            .open(_path)
-        else {
-            return fallback;
-        };
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         let mut basic = FILE_BASIC_INFO::default();
-        let handle = file.as_raw_handle();
+        let handle = _file.as_raw_handle();
         // SAFETY: the file lives through both calls, and each writable
         // output has the exact type and size required by its query.
         unsafe {
@@ -663,59 +702,6 @@ fn file_identity(_path: &Path, metadata: &std::fs::Metadata) -> (u64, u64) {
         let _ = metadata;
         (0, 0)
     }
-}
-
-/// Whether `destination` names remote content.
-///
-/// A single ASCII letter is a Windows drive (`C:\dir`, `C:dir`), never a
-/// scheme. A known fetching scheme ([`REMOTE_SCHEMES`]) or any scheme followed
-/// by `//` is remote; any other `scheme:`-looking prefix is a legal local file
-/// name (`notes:v2.png`, `file.png:stream`) and is left as a path.
-fn remote_scheme(destination: &str) -> Option<String> {
-    let colon = destination.find(':')?;
-    let scheme = &destination[..colon];
-    let mut chars = scheme.chars();
-    if !chars.next().is_some_and(|ch| ch.is_ascii_alphabetic()) {
-        return None;
-    }
-    if !chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.')) {
-        return None;
-    }
-    if scheme.len() == 1 {
-        return None;
-    }
-    let scheme = scheme.to_ascii_lowercase();
-    let rest = &destination[colon + 1..];
-    if REMOTE_SCHEMES.contains(&scheme.as_str()) || rest.starts_with("//") {
-        Some(scheme)
-    } else {
-        None
-    }
-}
-
-/// Whether `destination` is a UNC, device or verbatim path.
-///
-/// `\\server\share` (SMB), `\\.\pipe\...` (device) and `\\?\UNC\...` all start
-/// with a double separator, as does the POSIX `//host` form; all are refused
-/// under the local-only policy.
-fn is_network_path(destination: &str) -> bool {
-    matches!(destination.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..])
-}
-
-/// Whether `destination` starts with a Windows drive prefix (`C:`).
-fn drive_prefix(destination: &str) -> Option<u8> {
-    let bytes = destination.as_bytes();
-    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':').then_some(bytes[0])
-}
-
-/// Whether `destination` is a Windows drive-absolute path (`C:\` or `C:/`),
-/// independent of the host platform.
-fn is_windows_drive_path(destination: &str) -> bool {
-    let bytes = destination.as_bytes();
-    bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'\\' || bytes[2] == b'/')
 }
 
 /// Percent-decode `text` as a URI reference (`%20` is a space).
@@ -748,24 +734,9 @@ pub fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Resolve a Markdown image destination to a local path.
-///
-/// Policy:
-/// - `document_dir` is the open document's directory; a relative destination
-///   resolves against it (`Path::join`). An untitled document has none, so a
-///   relative destination is an error (the placeholder is shown).
-/// - Absolute paths (POSIX, or a Windows drive path on any host) are used as
-///   written.
-/// - `..` components are allowed and resolve normally: a Markdown file may
-///   reference assets outside its own directory, and the editor only reads
-///   the file the user's document names. There is no sandbox here.
-/// - The destination is percent-decoded first (`my%20file.png` is
-///   `my file.png`), as CommonMark destinations are URI references.
-/// - Remote schemes (`http:`, `data:`, `file:`, ...) and UNC/device paths
-///   (`\\server\share`, `\\.\pipe`, `//server/share`) are rejected: nothing is
-///   ever fetched or opened over the network.
-/// - On Windows, a drive-relative destination (`C:foo.png`) is rejected: it
-///   resolves against that drive's current directory, not the document's.
+/// Validate a Markdown image path without touching the filesystem. Only
+/// relative paths with a document folder are eligible. Resolve dot segments
+/// here, then check both real paths on the image worker before reading.
 pub fn resolve_image_path(
     document_dir: Option<&Path>,
     destination: &str,
@@ -778,22 +749,40 @@ pub fn resolve_image_path(
     if destination.contains('\0') {
         return Err(ImageError::Unreadable("NUL in the path".into()));
     }
-    if let Some(scheme) = remote_scheme(&destination) {
-        return Err(ImageError::RemoteScheme(scheme));
-    }
-    if is_network_path(&destination) {
+    if matches!(destination.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..]) {
         return Err(ImageError::NetworkPath);
     }
-    if cfg!(windows) && drive_prefix(&destination).is_some() && !is_windows_drive_path(&destination)
-    {
-        return Err(ImageError::DriveRelative);
+    if destination.starts_with(['/', '\\', '~']) {
+        return Err(ImageError::OutsideDocument);
     }
-    let path = Path::new(&destination);
-    if path.is_absolute() || is_windows_drive_path(&destination) {
-        return Ok(path.to_path_buf());
+    // A colon cannot be part of a Windows filename. Reject URL schemes,
+    // streams, and drive prefixes even in later components before push()
+    // can replace the base directory.
+    if let Some((prefix, _)) = destination.split_once(':') {
+        if prefix.len() == 1 && prefix.as_bytes()[0].is_ascii_alphabetic() {
+            return Err(ImageError::DriveRelative);
+        }
+        return Err(ImageError::RemoteScheme(prefix.to_ascii_lowercase()));
     }
-    let dir = document_dir.ok_or(ImageError::NoDocumentDirectory)?;
-    Ok(dir.join(path))
+    let mut path = document_dir
+        .ok_or(ImageError::NoDocumentDirectory)?
+        .to_owned();
+    let mut depth = 0;
+    for part in destination.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." if depth == 0 => return Err(ImageError::OutsideDocument),
+            ".." => {
+                path.pop();
+                depth -= 1;
+            }
+            name => {
+                path.push(name);
+                depth += 1;
+            }
+        }
+    }
+    Ok(path)
 }
 
 /// The text drawn in place of an image that cannot be shown.
@@ -818,37 +807,52 @@ pub fn placeholder_text(widget: &WidgetKind) -> String {
     }
 }
 
-/// Read and decode one PNG file, bounded before and during the read.
+fn unreadable(path: &Path, error: std::io::Error) -> ImageError {
+    ImageError::Unreadable(format!("{}: {error}", path.display()))
+}
+
+struct RasterFile {
+    file: std::fs::File,
+    metadata: std::fs::Metadata,
+}
+
+impl RasterFile {
+    fn open(path: &Path) -> Result<Self, ImageError> {
+        fn validate(metadata: &std::fs::Metadata) -> Result<(), ImageError> {
+            if !metadata.is_file() {
+                return Err(ImageError::NotAFile);
+            }
+            if metadata.len() > MAX_IMAGE_FILE_BYTES {
+                return Err(ImageError::TooLarge);
+            }
+            Ok(())
+        }
+        // Exclude pipes and devices before open, then recheck the handle
+        // in case the file changed between the stat and open.
+        let error = |e| unreadable(path, e);
+        validate(&std::fs::metadata(path).map_err(error)?)?;
+        let file = std::fs::File::open(path).map_err(error)?;
+        let metadata = file.metadata().map_err(error)?;
+        validate(&metadata)?;
+        Ok(Self { file, metadata })
+    }
+
+    fn decode(self, path: &Path, target: Target) -> Result<DecodedImage, ImageError> {
+        let mut bytes = Vec::with_capacity(self.metadata.len() as usize + 1);
+        self.file
+            .take(MAX_IMAGE_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| unreadable(path, e))?;
+        if bytes.len() as u64 > MAX_IMAGE_FILE_BYTES {
+            return Err(ImageError::TooLarge);
+        }
+        decode_bytes(path, &bytes, target)
+    }
+}
+
+/// Only the renderer's own output cache has no Markdown destination.
 fn decode_file(path: &Path, target: Target) -> Result<DecodedImage, ImageError> {
-    let unreadable =
-        |error: std::io::Error| ImageError::Unreadable(format!("{}: {error}", path.display()));
-    // Stat first: a FIFO/device must never be opened (open blocks on a pipe),
-    // and an oversized file must never be read.
-    let metadata = std::fs::metadata(path).map_err(unreadable)?;
-    if !metadata.file_type().is_file() {
-        return Err(ImageError::NotAFile);
-    }
-    if metadata.len() > MAX_IMAGE_FILE_BYTES {
-        return Err(ImageError::TooLarge);
-    }
-    let file = std::fs::File::open(path).map_err(unreadable)?;
-    // The path may have been swapped between the stat and the open: never
-    // read a non-regular file even then.
-    let opened = file.metadata().map_err(unreadable)?;
-    if !opened.file_type().is_file() {
-        return Err(ImageError::NotAFile);
-    }
-    if opened.len() > MAX_IMAGE_FILE_BYTES {
-        return Err(ImageError::TooLarge);
-    }
-    let mut bytes = Vec::with_capacity(opened.len() as usize + 1);
-    file.take(MAX_IMAGE_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(unreadable)?;
-    if bytes.len() as u64 > MAX_IMAGE_FILE_BYTES {
-        return Err(ImageError::TooLarge);
-    }
-    decode_bytes(path, &bytes, target)
+    RasterFile::open(path)?.decode(path, target)
 }
 
 fn decode_bytes(path: &Path, bytes: &[u8], target: Target) -> Result<DecodedImage, ImageError> {
@@ -1424,16 +1428,143 @@ mod tests {
     }
 
     #[test]
+    fn changing_folders_retires_the_previous_layout_snapshot() {
+        let dir = scratch("layout-snapshot");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.png"), encode_png(1, 1, &[1, 2, 3, 255])).unwrap();
+        let widget = image_widget("a.png", "one");
+        let store = ImageStore::new();
+        store.set_document_dir(Some(dir));
+        let layout = store.lookup(&widget);
+        store.record_layout(&widget, &layout);
+        assert!(store.layout_image(&widget).is_some());
+        store.set_document_dir(None);
+        assert!(store.layout_image(&widget).is_none());
+        assert!(layout.image.is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rechecking_a_retargeted_junction_retires_pixels_from_the_old_folder() {
+        use std::{fs, process::Command, sync::mpsc, time::Duration};
+        // An NTFS junction needs a local drive even when the checkout is
+        // on a redirected share. Only this test owns the temporary tree.
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("kern-preview-{}-{nonce}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let fixture = Fixture(root);
+        let dir = fixture.0.join("docs");
+        for folder in [dir.join("local"), fixture.0.join("docs-other")] {
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("a.png"), encode_png(1, 1, &[1, 2, 3, 255])).unwrap();
+        }
+        let link = |target: &str| {
+            let output = Command::new("cmd.exe")
+                .current_dir(&dir)
+                .args(["/D", "/C", "mklink", "/J", "pictures", target])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+        };
+        link("local");
+        let (wake, notices) = mpsc::channel();
+        let store = ImageStore::background(move || wake.send(()).unwrap());
+        store.set_document_dir(Some(dir.clone()));
+        let name = "pictures/a.png";
+        let refresh = || {
+            notices
+                .recv_timeout(Duration::from_secs(5))
+                .expect("image worker");
+            assert!(!store.take_changes().0.is_empty());
+        };
+        assert!(store.request(name).is_none());
+        refresh();
+        assert!(store.request(name).is_some());
+        fs::remove_dir(dir.join("pictures")).unwrap();
+        link(r"..\docs-other");
+        assert!(dir.join(name).is_file());
+        let direct = ImageStore::new();
+        direct.set_document_dir(Some(dir));
+        assert_eq!(
+            direct.lookup(&image_widget(name, "")).error,
+            Some(ImageError::OutsideDocument)
+        );
+        store
+            .inner
+            .borrow_mut()
+            .background
+            .as_mut()
+            .unwrap()
+            .checked
+            .remove(name);
+        let _ = store.request(name);
+        refresh();
+        assert!(store.request(name).is_none());
+        assert_eq!(store.stats().decodes, 1);
+        assert_eq!(store.cache_bytes(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_checked_against_the_real_folder_even_after_a_cache_hit() {
+        use std::os::unix::fs::symlink;
+        let root = scratch("doc-links");
+        let dir = root.join("docs");
+        let outside = root.join("docs-other");
+        let alias = root.join("alias");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        symlink(&dir, &alias).unwrap();
+        for folder in [&dir, &outside] {
+            std::fs::write(folder.join("a.png"), encode_png(1, 1, &[1, 2, 3, 255])).unwrap();
+        }
+        let link = dir.join("source.png");
+        symlink("a.png", &link).unwrap();
+        let widget = image_widget("source.png", "one");
+        let store = ImageStore::new();
+        store.set_document_dir(Some(alias));
+        assert!(store.lookup(&widget).image.is_some());
+        assert!(store.lookup(&widget).image.is_some());
+        std::fs::remove_file(&link).unwrap();
+        symlink(outside.join("a.png"), &link).unwrap();
+        assert_eq!(
+            store.lookup(&widget).error,
+            Some(ImageError::OutsideDocument)
+        );
+        symlink(&outside, dir.join("subdir")).unwrap();
+        assert_eq!(
+            store.lookup(&image_widget("subdir/a.png", "")).error,
+            Some(ImageError::OutsideDocument)
+        );
+        assert_eq!(store.stats().decodes, 1);
+    }
+
+    #[test]
     fn a_relative_path_resolves_against_the_document_directory() {
         let dir = Path::new("docs").join("notes");
         assert_eq!(
             resolve_image_path(Some(&dir), "pics/a.png").unwrap(),
             dir.join("pics/a.png")
         );
-        // `..` resolves like the OS resolves it.
+        for relative in ["pics/./../a.png", "pics%2f%2e%2E%2fa.png", r"pics\..\a.png"] {
+            assert_eq!(
+                resolve_image_path(Some(&dir), relative).unwrap(),
+                dir.join("a.png")
+            );
+        }
         assert_eq!(
-            resolve_image_path(Some(&dir), "../assets/a.png").unwrap(),
-            dir.join("../assets/a.png")
+            resolve_image_path(Some(&dir), "%252e%252e/a.png").unwrap(),
+            dir.join("%2e%2e/a.png")
         );
         // No document directory: a relative path cannot resolve.
         assert_eq!(
@@ -1443,25 +1574,33 @@ mod tests {
     }
 
     #[test]
-    fn absolute_paths_are_used_as_written() {
-        // A workspace on a share has a UNC current_dir, rejected by design.
-        #[cfg(windows)]
-        let absolute = PathBuf::from(r"C:\pictures\a.png");
-        #[cfg(not(windows))]
-        let absolute = PathBuf::from("/pictures/a.png");
-        assert_eq!(
-            resolve_image_path(None, absolute.to_str().expect("utf-8")).unwrap(),
-            absolute
-        );
-        // A Windows drive path is absolute on any host.
-        assert_eq!(
-            resolve_image_path(Some(Path::new("docs")), "C:\\pics\\a.png").unwrap(),
-            PathBuf::from("C:\\pics\\a.png")
-        );
-        assert_eq!(
-            resolve_image_path(Some(Path::new("docs")), "C:/pics/a.png").unwrap(),
-            PathBuf::from("C:/pics/a.png")
-        );
+    fn a_local_destination_cannot_leave_the_document_folder() {
+        for destination in [
+            "/pictures/a.png",
+            r"\pics\a.png",
+            "C:/pics/a.png",
+            r"C:\pics\a.png",
+            "%43%3A%5Cpics%5Ca.png",
+            "%2Fpics/a.png",
+            "~/a.png",
+            "%7Euser/a.png",
+            "../assets/a.png",
+            "pics/../../a.png",
+            r"pics\..\..\a.png",
+            "..%2Fa.png",
+            "%2e%2e%5ca.png",
+            "pics/C:/a.png",
+            "pics/%44%3a%5Ca.png",
+        ] {
+            assert!(
+                resolve_image_path(Some(Path::new("docs")), destination).is_err(),
+                "{destination}"
+            );
+            assert!(
+                resolve_image_path(None, destination).is_err(),
+                "{destination}"
+            );
+        }
     }
 
     #[test]
@@ -1488,23 +1627,19 @@ mod tests {
     }
 
     #[test]
-    fn colon_file_names_stay_local_paths() {
-        let dir = Path::new("docs");
-        // Multi-letter prefixes that no fetcher owns are file names.
-        assert_eq!(
-            resolve_image_path(Some(dir), "notes:v2.png").unwrap(),
-            dir.join("notes:v2.png")
-        );
-        assert_eq!(
-            resolve_image_path(Some(dir), "file.png:stream").unwrap(),
-            dir.join("file.png:stream")
-        );
-        // A single letter is a drive, not a scheme; on unix it stays a name.
-        let single = resolve_image_path(Some(dir), "a:b.png");
-        #[cfg(windows)]
-        assert_eq!(single.unwrap_err(), ImageError::DriveRelative);
-        #[cfg(not(windows))]
-        assert_eq!(single.unwrap(), dir.join("a:b.png"));
+    fn schemes_and_drive_prefixes_cannot_be_file_names() {
+        for name in [
+            "notes:v2.png",
+            "file.png:stream",
+            "a:b.png",
+            "https%3a//example.com/test.png",
+            "sub/C:foo.png",
+        ] {
+            assert!(
+                resolve_image_path(Some(Path::new("docs")), name).is_err(),
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -1527,12 +1662,11 @@ mod tests {
     }
 
     #[test]
-    fn drive_relative_paths_are_rejected_on_windows() {
-        let result = resolve_image_path(Some(Path::new("docs")), "C:foo.png");
-        #[cfg(windows)]
-        assert_eq!(result.unwrap_err(), ImageError::DriveRelative);
-        #[cfg(not(windows))]
-        assert_eq!(result.unwrap(), PathBuf::from("docs").join("C:foo.png"));
+    fn drive_relative_paths_are_rejected() {
+        assert_eq!(
+            resolve_image_path(Some(Path::new("docs")), "C:foo.png"),
+            Err(ImageError::DriveRelative)
+        );
     }
 
     #[test]
@@ -1603,7 +1737,10 @@ mod tests {
         let store = ImageStore::new();
         store.set_document_dir(path.parent().map(Path::to_path_buf));
         let widget = image_widget(path.file_name().unwrap().to_str().unwrap(), "identity");
-        let key_before = cache_key(&path).expect("key");
+        let location =
+            LocalImage::resolve(path.parent(), path.file_name().unwrap().to_str().unwrap())
+                .unwrap();
+        let key_before = location.open().expect("key").0;
         let first = store.lookup(&widget);
         assert!(first.image.is_none());
         let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
@@ -1618,7 +1755,7 @@ mod tests {
         file.set_modified(mtime).expect("restore mtime");
         drop(file);
         // Same mtime and length, but a different platform change time.
-        let key_after = cache_key(&path).expect("key");
+        let key_after = location.open().expect("key").0;
         assert_ne!(key_before, key_after, "the rewrite is a different identity");
         let second = store.lookup(&widget);
         assert!(

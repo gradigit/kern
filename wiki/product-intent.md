@@ -3,7 +3,7 @@ type: concept
 title: Kern Product Intent
 description: Kern is a local-file, true-WYSIWYG Markdown editor that stays native and WebView-free, with deterministic round-trip and honest releases.
 tags: [product, intent, wysiwyg, markdown]
-timestamp: 2026-12-27
+timestamp: 2026-12-30
 status: stable
 ---
 # Kern Product Intent
@@ -24,7 +24,7 @@ Kern is a native WYSIWYG Markdown editor for macOS and Windows. Both apps open l
 - **Determinism:** "save back to deterministic markdown" is the core promise; idempotency is tested across option permutations. [S1][S5]
 - **Craftsmanship:** pixel-level alignment specs, snapshot matrices, hand-drawn theme preview, reproducible icon generation, real-app screenshots. [S5]
 - **Honesty and release discipline:** the unsigned/not-notarized posture is stated everywhere it matters, with an explicit "checksum is not publisher authentication" warning. [S6]
-- **Privacy:** remote images are off by default and HTTPS-only when enabled. [S6]
+- **Image privacy.** Web previews are off by default. The [release guide](../docs/release/unsigned-dmg-security-posture.md) specifies HTTPS. The [Mac resolver](../KernApp/Sources/Editor/MarkdownRichAttachments.swift) recognizes both HTTP and HTTPS. The [Windows loader](../windows/crates/kern-shell/src/image/http.rs) follows the release guide for web previews and the Mac document-folder rule for local previews. [Decision](raw/windows-2026-12-30-preview-paths.txt).
 - **Test-driven truth-seeking:** the suite is designed to fail when features are missing; exhaustive gates are treated as regression gates. [S7]
 
 ## Speed as an operational goal

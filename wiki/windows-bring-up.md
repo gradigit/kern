@@ -10,6 +10,8 @@ status: stable
 
 ## 2026-12-30 asynchronous file and image checks
 
+The [Attachments settings capture](raw/windows-2026-12-30-preview-settings.png) shows the HTTPS switch off and explains the local folder boundary. [Preview verification](raw/windows-2026-12-30-preview-paths.txt) separates the desktop loopback handshake, response parsing, cache invalidation and junction checks.
+
 The [desktop test](../windows/scripts/test-ui-windows.ps1) now checks the five visible rasters and the rotated JPEG's dimensions until they pass or the deadline expires. The earlier 180 ms capture could still show placeholders. The export test reads a complete nonempty snapshot through one handle and compares its contents exactly. A successful existence check was insufficient. Windows [Save dialogs](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/ns-commdlg-openfilenamew) can create a temporary test file and [Kern writes the copy asynchronously](../windows/crates/kern-shell/src/win32/export.rs). The exact cause of the prior transient missing file is unconfirmed. See the [native checks and negative controls](raw/windows-2026-12-30-async-checks.txt).
 
 ## 2026-12-27 release build

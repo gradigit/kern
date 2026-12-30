@@ -40,7 +40,7 @@ impl Queue {
 
 enum Work {
     File {
-        path: PathBuf,
+        location: LocalImage,
         previous: Option<Option<CacheKey>>,
         target: Target,
     },
@@ -75,18 +75,23 @@ impl Job {
         }
         let (version, change) = match self.work {
             Work::File {
-                path,
+                location,
                 previous,
                 target,
-            } => {
-                let key = cache_key(&path).ok();
-                let change = if previous.as_ref() == Some(&key) {
-                    Change::Same
-                } else {
-                    Change::Loaded(key.as_ref().and_then(|_| decode_file(&path, target).ok()))
-                };
-                (key, change)
-            }
+            } => match location.open() {
+                Ok((key, file)) => {
+                    if previous.as_ref().and_then(Option::as_ref) == Some(&key) {
+                        (Some(key), Change::Same)
+                    } else {
+                        (
+                            Some(key),
+                            Change::Loaded(file.decode(&location.path, target).ok()),
+                        )
+                    }
+                }
+                Err(_) if previous == Some(None) => (None, Change::Same),
+                Err(_) => (None, Change::Loaded(None)),
+            },
             Work::Web(target) => {
                 let CacheKey::Destination(name) = &self.key else {
                     return;
@@ -144,12 +149,9 @@ fn workers(name: &str, count: usize) -> mpsc::Sender<Job> {
 }
 
 pub(super) fn web(name: &str) -> bool {
-    let name = name.trim();
-    name.get(..7)
-        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
-        || name
-            .get(..8)
-            .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    name.trim()
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
 }
 
 impl Queue {
@@ -192,9 +194,9 @@ impl StoreInner {
     }
 
     pub(super) fn reset_background(&mut self) {
+        self.layout_snapshot.clear();
         if let Some(queue) = &mut self.background {
             *queue = Queue::new(Arc::clone(&queue.wake));
-            self.layout_snapshot.clear();
             self.cache.clear();
             self.order.clear();
             self.cache_bytes = 0;
@@ -211,7 +213,7 @@ impl ImageStore {
         store
     }
 
-    /// Only the background store can load HTTP(S) destinations. Purge all
+    /// Only the background store can load HTTPS destinations. Purge all
     /// web pixels and invalidate outstanding jobs before returning on opt-out.
     pub(crate) fn set_remote_loading(&self, enabled: bool) {
         let mut inner = self.inner.borrow_mut();
@@ -304,9 +306,9 @@ impl ImageStore {
         let target = Target::attachment(dpi.max(192), remote);
         let work = if remote {
             Work::Web(target)
-        } else if let Ok(path) = resolve_image_path(document_dir.as_deref(), name) {
+        } else if let Ok(location) = LocalImage::resolve(document_dir.as_deref(), name) {
             Work::File {
-                path,
+                location,
                 previous,
                 target,
             }
@@ -383,5 +385,59 @@ impl Changes {
             WidgetKind::Image { destination, .. } => self.images.contains(destination),
             WidgetKind::Mermaid { diagram } => self.diagrams.contains(&diagram.source),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opt_out_forgets_web_pixels_and_retires_already_completed_responses() {
+        let name = "  HtTpS://example.invalid/test.png  ";
+        assert!(web(name));
+        for other in [
+            "http://example.invalid/",
+            "ftp://example.invalid/",
+            "https%3A//example.invalid/",
+            "https:photo",
+        ] {
+            assert!(!web(other));
+        }
+        let store = ImageStore::background(|| {});
+        assert!(store.request(name).is_none());
+        assert_eq!(store.stats().misses, 0);
+        let response = || Reply {
+            key: CacheKey::Destination(name.to_owned()),
+            version: None,
+            change: Change::Loaded(Some(DecodedImage {
+                path: PathBuf::from(name),
+                width: 1,
+                height: 1,
+                rgba: vec![1, 2, 3, 255],
+            })),
+        };
+        store.set_remote_loading(true);
+        let send = store
+            .inner
+            .borrow()
+            .background
+            .as_ref()
+            .unwrap()
+            .send
+            .clone();
+        send.send(response()).unwrap();
+        assert!(!store.take_changes().0.is_empty());
+        assert!(store.request(name).is_some());
+        assert!(store.cache_bytes() > 0);
+        send.send(response()).unwrap();
+        store.set_remote_loading(false);
+        assert!(store.request(name).is_none());
+        assert_eq!(store.cache_bytes(), 0);
+        assert!(store.take_changes().0.is_empty());
+        assert!(send.send(response()).is_err());
+        store.set_remote_loading(true);
+        assert!(store.lookup_cached(name).image.is_none());
+        assert_eq!(store.stats().misses, 0);
     }
 }

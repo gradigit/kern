@@ -267,7 +267,7 @@ pub struct Config {
     /// Opt into starting at sign-in and keeping the tray after all
     /// document windows close.
     pub keep_running: bool,
-    /// Allow the editor to fetch HTTP(S) images in the current view.
+    /// Allow the editor to fetch HTTPS images in the current view.
     pub remote_images: bool,
     /// How to render Mermaid diagrams.
     pub mermaid_mode: MermaidMode,

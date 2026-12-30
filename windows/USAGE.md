@@ -387,12 +387,18 @@ Press `Ctrl+Shift+I` to choose a local image and edit its alternative
 text. Kern uses a relative path for images inside the document folder.
 You can use `Ctrl+K` on an image to edit its description or path.
 
-Local images load in the background as they come into view. To also
-display HTTP and HTTPS images, open **Settings → Attachments** and turn
-on **Load images from the web**. This setting applies to every window.
-The image host receives the request when the image comes into view.
-Switch it off to remove downloaded images from the editor and prevent
-further requests. The original links stay in the Markdown.
+Save the document before previewing local images. Use a relative path
+to an image in the same folder or one of its subfolders. Absolute paths,
+file URLs and links that lead outside the folder stay in the Markdown.
+Kern shows their alternative text without loading the image.
+
+Web previews are off by default. To display HTTPS images, open
+**Settings → Attachments** and turn on **Load images from the web**.
+This setting applies to every window. The image host receives a request
+when the image comes into view. Kern skips HTTP images and redirects
+to HTTP. Switch the setting off to remove downloaded images from the
+editor and prevent further requests. The original links stay in the
+Markdown.
 
 `Ctrl+click` a table-of-contents link such as `[Plans](#travel-plans)` to jump
 to the **Travel plans** heading. Duplicate headings use suffixes such as

@@ -1464,15 +1464,21 @@ function Test-WebImages {
     # Only the private loopback server sees this URL. Do not enable the
     # setting on a real document or on a fixture containing external links.
     $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
-    $listener.Start()
+    $plain = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
     $webApp=$null
     try {
+        $listener.Start()
+        $plain.Start()
         $name='web-local.md'
-        $dest = "http://127.0.0.1:$($listener.LocalEndpoint.Port)/picture.png"
-        $path = Join-Path $artifacts $name
-        [IO.File]::WriteAllText($path,"# Web images`n`n![Test]($dest)`n")
+        $dest = "https://127.0.0.1:$($listener.LocalEndpoint.Port)/picture.png"
+        $blocked = "http://127.0.0.1:$($plain.LocalEndpoint.Port)/blocked.png"
+        $folder = Join-Path $artifacts 'previews'
+        [void][IO.Directory]::CreateDirectory($folder)
+        $path = Join-Path $folder $name
+        $body = "# Web images`n`n![Test]($dest) ![Plain]($blocked)`n`n![Parent](../test.Png) ![Encoded](%2E%2E%2Ftest.Png)`n"
+        [IO.File]::WriteAllText($path,$body)
         $hash = (Get-FileHash -LiteralPath $path).Hash
-        $info.Arguments = $name
+        $info.Arguments = "previews\$name"
         $webApp = [Diagnostics.Process]::Start($info)
         for ($i=0;$i -lt 120;++$i) {
             $webApp.Refresh()
@@ -1496,46 +1502,40 @@ function Test-WebImages {
                 return ($count -gt 75)
             } finally { $bitmap.Dispose() }
         }
-        if ((Has-WebPixels 'web-default') -or $listener.Pending()) { throw 'Web images enabled by default' }
+        if ((Has-WebPixels 'web-default') -or $listener.Pending() -or $plain.Pending()) {
+            throw 'Unexpected request or parent-folder pixels before opt-in'
+        }
         $dialog=Open-Settings
         [KernUi]::Choose($dialog,2201,2)
         $check=[KernUi]::GetDlgItem($dialog,2500)
         Save-Frame 'settings-attachments' $dialog
-        foreach ($cancel in @($true,$false)) {
-            [KernUi]::Send($check,0xf5,0)
-            if (!(Read-TestPreferences).remote_images) { throw 'Web image opt-in lost' }
-            for ($attempt=0;$attempt -lt 120 -and !$listener.Pending();++$attempt) { Start-Sleep -Milliseconds 50 }
-            if (!$listener.Pending()) { throw 'Visible web image did not request its pixels' }
-            $client=$listener.AcceptTcpClient()
-            try {
-                $client.ReceiveTimeout=3500
-                $stream=$client.GetStream()
-                $buffer=[byte[]]::new(4096)
-                $bytes=$stream.Read($buffer,0,$buffer.Length)
-                $request=[Text.Encoding]::ASCII.GetString($buffer,0,$bytes)
-                if (!$request.StartsWith('GET /picture.png HTTP/') -or $request -match '(?i)(cookie|authorization):') {
-                    throw 'Unexpected request for the test image'
-                }
-                if ($cancel) { [KernUi]::Send($check,0xf5,0) }
-                $png=[IO.File]::ReadAllBytes((Join-Path $artifacts 'test.Png'))
-                $head=[Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Type: image/png`r`nContent-Length: $($png.Length)`r`nConnection: close`r`n`r`n")
-                $stream.Write($head,0,$head.Length)
-                $stream.Write($png,0,$png.Length)
-            } finally { $client.Dispose() }
-            if ($cancel) {
-                if (Has-WebPixels 'web-late') { throw 'Late web image appeared despite opt-out' }
-            } else {
-                for ($i=0;$i -lt 12;++$i) { if (Has-WebPixels 'web-loaded') { break } }
-                if ($i -eq 12 -or $listener.Pending()) { throw 'Web image missing or fetched twice' }
-                [KernUi]::Send($check,0xf5,0)
-                if ((Has-WebPixels 'web-off') -or (Read-TestPreferences).remote_images) { throw 'Cached web image shown after opt-out' }
+        [KernUi]::Send($check,0xf5,0)
+        if (!(Read-TestPreferences).remote_images) { throw 'Web image opt-in lost' }
+        for ($attempt=0;$attempt -lt 120 -and !$listener.Pending();++$attempt) { Start-Sleep -Milliseconds 50 }
+        if (!$listener.Pending()) { throw 'Visible HTTPS image did not initiate a connection' }
+        $client=$listener.AcceptTcpClient()
+        try {
+            # Read only the TLS record header. No private test certificate
+            # or change to the machine's trust store is needed.
+            $client.ReceiveTimeout=3500
+            $stream=$client.GetStream()
+            if ($stream.ReadByte() -ne 22 -or $stream.ReadByte() -ne 3) {
+                throw 'Expected a TLS handshake for the HTTPS image'
             }
+            if ((Has-WebPixels 'web-pending') -or $plain.Pending()) {
+                throw 'Loaded a parent-folder image or attempted HTTP while opted in'
+            }
+            [KernUi]::Send($check,0xf5,0)
+        } finally { $client.Dispose() }
+        if ((Has-WebPixels 'web-off') -or (Read-TestPreferences).remote_images -or $plain.Pending()) {
+            throw 'Unexpected preview or request after opt-out'
         }
         [KernUi]::Send($dialog,0x111,1)
         if (!$webApp.CloseMainWindow() -or !$webApp.WaitForExit(8000) -or $webApp.ExitCode -ne 0 -or
             (Get-FileHash -LiteralPath $path).Hash -ne $hash) { throw 'Web image test did not close cleanly' }
-        Write-Host 'Web images verified with late and cached replies'
+        Write-Host 'Image previews verified with opt-in TLS, blocked HTTP and parent-folder paths'
     } finally {
+        $plain.Stop()
         $listener.Stop()
         if ($webApp) {
             if (!$webApp.HasExited) { $webApp.Kill(); [void]$webApp.WaitForExit(5000) }
