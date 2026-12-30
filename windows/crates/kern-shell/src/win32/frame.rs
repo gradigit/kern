@@ -159,8 +159,19 @@ pub(super) unsafe fn run(paths: impl Iterator<Item = PathBuf>) {
         if preferences::translate(&message) {
             continue;
         }
-        if message.message == WM_KEYDOWN && window_key(message.hwnd, message.wParam as u16) {
-            continue;
+        if message.message == WM_KEYDOWN {
+            let key = message.wParam as u16;
+            if window_key(message.hwnd, key) {
+                continue;
+            }
+            if matches!(key, VK_UP | VK_DOWN | VK_HOME | VK_END | VK_PRIOR | VK_NEXT) {
+                let window = owner(message.hwnd);
+                if WINDOWS.with(|w| w.borrow().contains(&window))
+                    && sidebar::browse(window, &message)
+                {
+                    continue;
+                }
+            }
         }
         TranslateMessage(&message);
         DispatchMessageW(&message);

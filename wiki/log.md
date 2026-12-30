@@ -1,6 +1,7 @@
 # Event log
 
 ## 2026-12-30
+* **Windows**: Matched Mac heading anchors with the approved legacy fallback. Fixed sidebar navigation and stale keyboard previews. [External Windows probes](raw/windows-2026-12-30-anchors.txt) and [local lookup measurements](raw/windows-2026-12-30-anchors.csv).
 * **Windows**: Reading formatted selections reuses parsed links and can process independent blocks concurrently. [Isolated Windows results](raw/windows-2026-12-30-clipboard-selection.txt).
 * **Windows**: Faster large selections, whole-document Markdown export and paste. [Windows clipboard measurements](raw/windows-2026-12-30-clipboard-copy.txt).
 * **Windows**: Word selection, movement and deletion follow visible Markdown across styles, links, table cells and page boundaries. [Native and model results](raw/windows-2026-12-30-rendered-words.txt).

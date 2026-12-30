@@ -27,6 +27,8 @@ kern-view.workspace = true
 memchr = "2.8"
 # The same UTF-16 indices as Ropey for contiguous text at Windows API boundaries.
 str_indices = "0.4.4"
+# Heading anchors include Unicode combining marks, like Foundation.
+unicode-normalization = "0.1.26"
 # Image widgets: pure-Rust PNG decode (no C library, same bytes on every host).
 png = "0.17"
 # Clipboard HTML tokenization, without a browser or DOM.

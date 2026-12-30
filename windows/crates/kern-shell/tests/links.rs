@@ -510,6 +510,53 @@ fn fragments_resolve_unicode_inline_styles_and_duplicate_names_after_edits() {
 }
 
 #[test]
+fn mac_heading_ids_take_precedence_over_older_windows_aliases() {
+    for (fragment, expected) in [
+        ("teamnotes-plan", "Team_Notes"),
+        ("team_notes--plan", "Team_Notes"),
+        ("teamnotes-plan-1", "TeamNotes"),
+        ("teamnotes---plan", "TeamNotes"),
+        ("beta", "B_eta"),
+        ("beta-1", "Beta!"),
+        // The first Mac id wins even when two heading bases can make it.
+        ("beta-2", "Beta?"),
+        ("beta-3", "Beta-3"),
+        // The old and new spellings both resolve this heading.
+        ("x--y", "X--Y"),
+        ("x-y", "X--Y"),
+        ("café", "Cafe\u{301}"),
+        ("Cafe%CC%81", "Cafe\u{301}"),
+        ("हिन्दी", "हिन्दी"),
+        ("끝-계획", "---끝"),
+    ] {
+        let text = format!(
+            "[jump](#{fragment})\n\n# Team_Notes — Plan\n\n## TeamNotes---Plan\n\n# B_eta\n\n# Beta!\n\n# Beta?\n\n# Beta-3\n\n# X--Y\n\nSetext **Cafe\u{301}**\n===========\n\n# [Cafe\u{301}][id]\n\n# हिन्दी\n\n> # ---끝\u{a0}---계획--\n\n[id]: /home\n"
+        );
+        let mut app = app_with(&text, 520., 120.);
+        let effects = click(&mut app, 2, Modifiers::CTRL);
+        assert!(!effects.iter().any(|e| matches!(e, Effect::OpenUrl(_))));
+        assert_eq!(
+            app.state().caret().offset,
+            text.rfind(expected).unwrap(),
+            "{fragment}"
+        );
+        assert_eq!(app.text(), text);
+        assert!(!app.is_dirty());
+    }
+}
+
+#[test]
+fn a_later_mac_heading_beats_a_generated_legacy_alias() {
+    // Skip the literal Windows collision "A-1" when assigning the second
+    // legacy "A", so its alias is "a-2". The final Mac match must still win.
+    let text = "[jump](#a-2)\n\n# A\n\n## A-1\n\n> # A!\n\n### A-2";
+    let mut app = app_with(text, 410., 125.);
+    click(&mut app, 2, Modifiers::CTRL);
+    assert_eq!(app.state().caret().offset, text.rfind("A-2").unwrap());
+    assert!(!app.is_dirty());
+}
+
+#[test]
 fn a_stale_fragment_does_not_move_the_caret_and_a_top_link_clears_the_error() {
     let text = "[gone](#does-not-exist) [top](#)\n\n# Heading";
     let mut app = app_with(text, 400.0, 100.0);

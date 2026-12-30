@@ -1,0 +1,169 @@
+Kern Windows review · 2026-12-30 KST
+Policy from the maintainer in this session
+"Yes, accept both and prefer Mac matches"
+
+Reference implementation
+KernApp/Sources/Editor/HeadingAnchors.swift (GFMHeadingSlugger, HeadingOutlineIndex, HeadingAnchorIndex)
+KernApp/Sources/Editor/NativeEditorViewController.swift (rebuildHeadingOutlineFromStorage, tableViewSelectionDidChange, jumpToAnchor)
+Microsoft references opened on the date above
+https://learn.microsoft.com/en-us/accessibility-tools-docs/items/win32/list_name
+https://learn.microsoft.com/en-us/windows/win32/winauto/name-property
+https://learn.microsoft.com/en-us/windows/win32/controls/lvn-itemchanged
+https://learn.microsoft.com/en-us/windows/win32/controls/lvn-odstatechanged
+https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-supportlistitemcontroltype
+
+Release CPU test on Linux x64 in WSL. This does not time the Windows app or painting. Rust harness with document metrics (advance 8 px, line height 20, ascent 15, widget advance 24), App::from_text at 650 by 300, default settings. Fixture is ten exact repeats of test-fixtures/native-editor-benchmark.md with this prefix and suffix (Rust strings).
+"[go](#last-word) [stale](#gone-10) [first](#start)\n\n# Start\n\n"
+"\n\n# Last_word\n\n# Last Word\n"
+Order per process is first, go, stale, repeated three times. Event::LinkClick with Ctrl and the byte offset of each label. Source offset 54 for first, 37,890,248 on go and unchanged on stale. Columns below are label, round, median ms, min ms, max ms. Round 0 is first resolution, 2 is a repeat. 9 alternating pairs of processes. SHA-256 values identify local test binaries. Both use the Mac-first policy. anchor-start parsed every heading up to the winner and rebuilt on each click. anchor-final skips impossible candidates in a forward read and remembers successful and unsuccessful lookups until invalidated.
+anchor-start 3f8a3ca852544f3e48f3df819e796f5e169224c516f35bc2d3c8573810910b65
+first 0 0.047 0.035 0.162
+first 2 0.021 0.017 0.032
+go 0 79.006 77.602 97.664
+go 2 83.969 77.584 98.376
+stale 0 108.51 100.337 134.083
+stale 2 101.458 97.821 129.967
+anchor-final ec1dc53f946f3b6167bab06f13e0a73487ad12e34f4e66149478544cca55fd30
+first 0 0.049 0.04 0.057
+first 2 0.004 0.004 0.006
+go 0 5.557 4.945 7.495
+go 2 0.006 0.004 0.008
+stale 0 5.256 4.792 10.021
+stale 2 0.001 0.001 0.001
+
+Regression coverage
+25 outline unit cases, 25 link integration cases, 24 outline integration cases and the core foreground source walk test passed. The optimized resolver and full parse agreed on generated Mac and Windows spellings with duplicates, collisions, inline markup, empty headings, canonical equivalents and multilingual edits. A separate paged setext case crossed a 50,000-character line. GNU Windows target Clippy passed (windres not installed). Mac typing-behavior PR and spec scripts both stopped before build at missing xcodegen in WSL.
+
+Windows 11 x64 build 22631, private test window, both monitors 96 DPI, independent UI Automation client. The first control probe saw a selected Gamma with the caret on Beta (offset 22). Before giving the list a preceding label, its accessible name was empty. A later check found that Escape kept the caret on Beta while selection stayed on Gamma. The final gate requires agreement between the list and the document. It also checks that restoring the selected row after a whole-value edit does not navigate the editor away from the edit.
+
+MSVC x64 release SHA-256 214FC6C57D9286557F2B57F41DCC828E38AB5D706C029A8C0C4F4277BB699ED5
+
+DirectWrite -CheckSidebar -CheckTabs -CheckGeometry -CheckProduct -CheckPickers -PickerRounds 5 -CheckLinks
+uia-heading-cancel.txt
+SidebarName=Headings
+Sidebar=Alpha|Beta|Gamma
+SidebarSelected=Beta
+TextPattern2=OK Caret.Active=BOOL(1) Caret.Text= Caret.Offset=22
+Geometry=OK Rectangles=4 First=[424.0, 181.0, 76.0, 58.0]
+Selection.Offset=22
+Probe=OK
+uia-heading-choose.txt
+SidebarName=Headings
+Sidebar=Alpha|Beta|Gamma
+SidebarSelected=Gamma
+TextPattern2=OK Caret.Active=BOOL(0) Caret.Text= Caret.Offset=35
+Geometry=OK Rectangles=4 First=[424.0, 181.0, 76.0, 58.0]
+Selection.Offset=35
+Probe=OK
+uia-heading-return.txt
+SidebarName=Headings
+Sidebar=Alpha|Beta|Gamma
+SidebarSelected=Beta
+TextPattern2=OK Caret.Active=BOOL(0) Caret.Text= Caret.Offset=22
+Geometry=OK Rectangles=4 First=[424.0, 181.0, 76.0, 58.0]
+Selection.Offset=22
+Probe=OK
+uia-heading-shift.txt
+SidebarName=Headings
+Sidebar=Added|Alpha|Beta|Gamma
+SidebarSelected=Beta
+TextPattern2=OK Caret.Active=BOOL(0) Caret.Text= Caret.Offset=50
+Geometry=OK Rectangles=5 First=[424.0, 181.0, 86.0, 58.0]
+Selection.Offset=50
+Probe=OK
+uia-heading-tab.txt
+SidebarName=Headings
+Sidebar=Alpha|Beta|Gamma
+SidebarSelected=Beta
+TextPattern2=OK Caret.Active=BOOL(1) Caret.Text= Caret.Offset=22
+Geometry=OK Rectangles=4 First=[424.0, 181.0, 76.0, 58.0]
+Selection.Offset=22
+Probe=OK
+uia-heading-undo.txt
+SidebarName=Headings
+Sidebar=Alpha|Beta|Gamma
+SidebarSelected=Beta
+TextPattern2=OK Caret.Active=BOOL(0) Caret.Text= Caret.Offset=22
+Geometry=OK Rectangles=4 First=[424.0, 181.0, 76.0, 58.0]
+Selection.Offset=22
+Probe=OK
+uia-heading.txt
+SidebarName=Headings
+Sidebar=Alpha|Beta|Gamma
+SidebarSelected=Beta
+TextPattern2=OK Caret.Active=BOOL(1) Caret.Text= Caret.Offset=22
+Geometry=OK Rectangles=4 First=[424.0, 181.0, 76.0, 58.0]
+Selection.Offset=22
+Probe=OK
+
+UI Automation commands, recent files and headings verified (1, 179 ms, 133 ms)
+UI Automation commands, recent files and headings verified (2, 155 ms, 121 ms)
+UI Automation commands, recent files and headings verified (3, 145 ms, 120 ms)
+UI Automation commands, recent files and headings verified (4, 150 ms, 116 ms)
+UI Automation commands, recent files and headings verified (5, 148 ms, 116 ms)
+Link and image edits verified
+Window and tab lifecycles verified
+Heading sidebar verified
+UI TEST OK
+
+GDI -CheckGeometry -CheckSidebar -CheckTabs
+uia-heading-cancel.txt
+SidebarName=Headings
+Sidebar=Alpha|Beta|Gamma
+SidebarSelected=Beta
+TextPattern2=OK Caret.Active=BOOL(1) Caret.Text= Caret.Offset=22
+Geometry=OK Rectangles=4 First=[575.0, 337.0, 75.0, 51.0]
+Selection.Offset=22
+Probe=OK
+uia-heading-choose.txt
+SidebarName=Headings
+Sidebar=Alpha|Beta|Gamma
+SidebarSelected=Gamma
+TextPattern2=OK Caret.Active=BOOL(0) Caret.Text= Caret.Offset=35
+Geometry=OK Rectangles=4 First=[575.0, 337.0, 75.0, 51.0]
+Selection.Offset=35
+Probe=OK
+uia-heading-return.txt
+SidebarName=Headings
+Sidebar=Alpha|Beta|Gamma
+SidebarSelected=Beta
+TextPattern2=OK Caret.Active=BOOL(0) Caret.Text= Caret.Offset=22
+Geometry=OK Rectangles=4 First=[575.0, 337.0, 75.0, 51.0]
+Selection.Offset=22
+Probe=OK
+uia-heading-shift.txt
+SidebarName=Headings
+Sidebar=Added|Alpha|Beta|Gamma
+SidebarSelected=Beta
+TextPattern2=OK Caret.Active=BOOL(0) Caret.Text= Caret.Offset=50
+Geometry=OK Rectangles=5 First=[575.0, 337.0, 75.0, 51.0]
+Selection.Offset=50
+Probe=OK
+uia-heading-tab.txt
+SidebarName=Headings
+Sidebar=Alpha|Beta|Gamma
+SidebarSelected=Beta
+TextPattern2=OK Caret.Active=BOOL(1) Caret.Text= Caret.Offset=22
+Geometry=OK Rectangles=4 First=[575.0, 337.0, 75.0, 51.0]
+Selection.Offset=22
+Probe=OK
+uia-heading-undo.txt
+SidebarName=Headings
+Sidebar=Alpha|Beta|Gamma
+SidebarSelected=Beta
+TextPattern2=OK Caret.Active=BOOL(0) Caret.Text= Caret.Offset=22
+Geometry=OK Rectangles=4 First=[575.0, 337.0, 75.0, 51.0]
+Selection.Offset=22
+Probe=OK
+uia-heading.txt
+SidebarName=Headings
+Sidebar=Alpha|Beta|Gamma
+SidebarSelected=Beta
+TextPattern2=OK Caret.Active=BOOL(1) Caret.Text= Caret.Offset=22
+Geometry=OK Rectangles=4 First=[575.0, 337.0, 75.0, 51.0]
+Selection.Offset=22
+Probe=OK
+
+Window and tab lifecycles verified
+Heading sidebar verified
+UI TEST OK

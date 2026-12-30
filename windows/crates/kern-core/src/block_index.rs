@@ -484,6 +484,31 @@ impl BlockIndex {
         Some(offset)
     }
 
+    /// Walk the source of selected blocks in document order. Skip the gaps
+    /// and unselected blocks without copying them into contiguous strings.
+    /// The visitor receives the block number, absolute byte offset and raw
+    /// Markdown. Returning false stops the walk immediately.
+    pub fn visit_matching_sources(
+        &self,
+        include: impl Fn(&Block) -> bool,
+        mut visit: impl FnMut(usize, usize, &str) -> bool,
+    ) {
+        let mut reader = BlockReader::new(&self.buffer, 0);
+        let mut offset = 0;
+        let mut scratch = String::new();
+        for (i, block) in self.blocks.iter().enumerate() {
+            if !include(block) {
+                continue;
+            }
+            reader.until(block.range.start, |part| offset += part.len());
+            let text = reader.read_to(block.range.end, &mut scratch);
+            if !visit(i, offset, text) {
+                break;
+            }
+            offset += text.len();
+        }
+    }
+
     /// The document-scoped reference definitions of this index.
     ///
     /// Built by [`interactive_for_layout`](Self::interactive_for_layout) when
@@ -3120,6 +3145,25 @@ mod tests {
         index.apply_edit(20..29, "*β*\n\n 🖌️");
         let text = index.text_buffer().chunks().collect::<String>();
         let n = index.blocks().len();
+        for limit in [1, 7, n] {
+            let keep = |block: &Block| block.range.start % 3 == 0 || block.range.len() > 100;
+            let mut expected = index
+                .blocks()
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| keep(b))
+                .map(|(i, _)| i)
+                .take(limit);
+            let mut seen = 0;
+            index.visit_matching_sources(keep, |i, at, src| {
+                assert_eq!(Some(i), expected.next());
+                assert_eq!(index.block_byte_range(i), Some(at..at + src.len()));
+                assert_eq!(src, &text[at..at + src.len()]);
+                seen += 1;
+                seen < limit
+            });
+            assert_eq!(expected.next(), None);
+        }
         for range in [0..n, 1..20, n - 2..n, n..n, 0..0] {
             let mut end = if range.start == 0 {
                 0

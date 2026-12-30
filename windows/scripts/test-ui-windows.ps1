@@ -244,7 +244,7 @@ function Invoke-CheckedTask([string]$frame = 'document') {
         throw 'Checked task missing in the captured frame'
     } finally { $image.Dispose() }
 }
-function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$selection = '', [int]$start = 0, [switch]$Exercise, [switch]$Directions, [switch]$Pickers, [switch]$Recent) {
+function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$selection = '', [int]$start = 0, [switch]$Exercise, [switch]$Directions, [switch]$Pickers, [switch]$Recent, [string]$Heading, [string]$ChooseHeading, [switch]$PrependHeading) {
     if (!$UiaProbe) { return }
     # Rust writes UTF-8 to redirected stdout. Windows PowerShell 5.1
     # otherwise decodes native output through the current console code page.
@@ -256,6 +256,12 @@ function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$se
     }
     if ($Recent) {
         $probeInfo.Arguments = [string]([KernUi]::ActiveEditor($window)).ToInt64() + ' --recent-picker'
+    }
+    if ($Heading) {
+        $list = [KernUi]::GetDlgItem($window,701)
+        if (!$ChooseHeading) { $ChooseHeading = '-' }
+        $probeInfo.Arguments += " --sidebar $($list.ToInt64()) $ChooseHeading"
+        if ($PrependHeading) { $probeInfo.Arguments += ' --prepend-heading' }
     }
     if ($CheckGeometry) { $probeInfo.Arguments += ' --geometry' }
     if ($Directions) { $probeInfo.Arguments += ' --directions' }
@@ -280,6 +286,13 @@ function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$se
     [IO.File]::WriteAllText((Join-Path $artifacts "$name.txt"),$result)
     $expected = $expected.Replace("`r","")
     $end = $start + $selection.Length
+    if ($Heading -and !$result.Contains("SidebarSelected=$Heading`n")) {
+        throw "Unexpected heading selection $result"
+    }
+    if ($Heading) {
+        $names = if ($expected.StartsWith('# Added')) { 'Added|Alpha|Beta|Gamma' } else { 'Alpha|Beta|Gamma' }
+        if (!$result.Contains("Sidebar=$names`n")) { throw "Unexpected heading names $result" }
+    }
     if ($exit -or ($Recent -and $result -notmatch 'Recent=OK') -or ($Pickers -and $result -notmatch 'Pickers=OK') -or ($Directions -and $result -notmatch 'Directions=OK') -or ($Exercise -and $result -notmatch 'Exercise=OK') -or $result -notmatch 'Probe=OK' -or ($CheckGeometry -and $result -notmatch 'Geometry=OK') -or
         $result -notmatch 'TextPattern2=OK' -or $result -match 'Pattern=ERR' -or
         !$result.Contains("Value=$expected ReadOnly=BOOL(0)") -or
@@ -1395,7 +1408,28 @@ function Test-Sidebar {
             if (![KernUi]::PostMessageW($target[0],0x100,[IntPtr]$target[1],[IntPtr]::Zero)) { throw 'Outline key failed' }
         }
         Start-Sleep -Milliseconds 180
-        Assert-AccessibleDocument 'uia-heading' $doc '' $beta
+        Assert-AccessibleDocument 'uia-heading' $doc '' $beta -Heading 'Beta'
+        if ($UiaProbe) {
+            # Escape must cancel keyboard browsing. The virtual list moved
+            # down, but the caret must still be on Beta.
+            foreach ($target in @(@($editor,117),@($list,40),@($list,27))) {
+                if (![KernUi]::PostMessageW($target[0],0x100,[IntPtr]$target[1],[IntPtr]::Zero)) { throw 'Outline cancel failed' }
+            }
+            Start-Sleep -Milliseconds 100
+            Assert-AccessibleDocument 'uia-heading-cancel' $doc '' $beta -Heading 'Beta'
+
+            Assert-AccessibleDocument 'uia-heading-choose' $doc '' ($doc.IndexOf('Gamma')) -Heading 'Gamma' -ChooseHeading 'Gamma'
+            Assert-AccessibleDocument 'uia-heading-return' $doc '' $beta -Heading 'Beta' -ChooseHeading 'Beta'
+            $added = "# Added`n`n$doc"
+            Assert-AccessibleDocument 'uia-heading-shift' $added '' $added.Length -Heading 'Beta' -PrependHeading
+            Invoke-MenuItem 201
+            Assert-AccessibleDocument 'uia-heading-undo' $doc '' $beta -Heading 'Beta'
+            Invoke-MenuItem 108
+            Invoke-MenuItem 109
+            Assert-AccessibleDocument 'uia-heading-tab' $doc '' $beta -Heading 'Beta'
+            # Switching from an empty tab recreates the native control.
+            $list = [KernUi]::GetDlgItem($window,701)
+        }
         Enter-Text 'X'
         Invoke-MenuItem 103
         Assert-Document ($doc.Insert($beta,'X'))

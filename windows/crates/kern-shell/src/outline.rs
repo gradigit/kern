@@ -52,6 +52,7 @@
 use kern_core::{BlockIndex, BlockKind, DisplayKind, DisplayMap, Reveal};
 
 use crate::overlay::ListItem;
+use unicode_normalization::UnicodeNormalization;
 
 /// The text a heading with no visible content is listed under.
 pub const EMPTY_HEADING: &str = "(empty heading)";
@@ -108,6 +109,19 @@ pub(crate) fn heading_at(
     position: usize,
     definitions: Option<&kern_core::DefinitionMap>,
 ) -> Option<OutlineItem> {
+    let mut item = rendered_heading(cache, index, position, definitions)?;
+    if item.text.is_empty() {
+        item.text.push_str(EMPTY_HEADING);
+    }
+    Some(item)
+}
+
+fn rendered_heading(
+    cache: &mut kern_core::InlineCache,
+    index: &BlockIndex,
+    position: usize,
+    definitions: Option<&kern_core::DefinitionMap>,
+) -> Option<OutlineItem> {
     let block = index.blocks().get(position)?;
     if !block.starts_block() {
         return None;
@@ -146,7 +160,7 @@ pub(crate) fn heading_at(
     }
     Some(OutlineItem {
         level: level.clamp(1, 6),
-        text: heading_text(&text),
+        text: text.split_ascii_whitespace().collect::<Vec<_>>().join(" "),
         source: source.unwrap_or_else(|| {
             map.lines()
                 .first()
@@ -158,46 +172,31 @@ pub(crate) fn heading_at(
 #[cfg(any(windows, test))]
 pub(crate) mod sidebar;
 
-/// Find a same-document Markdown heading. Use the rendered heading, including
-/// text inside emphasis and links. A task checkbox is not part of the label.
-pub(crate) fn fragment_target(index: &BlockIndex, fragment: &str) -> Option<usize> {
-    if fragment.is_empty() {
-        return Some(0);
-    }
-    let decoded = crate::image::percent_decode(fragment);
-    let wanted = decoded.to_lowercase().replace(' ', "-");
-    let mut ids = std::collections::HashMap::<String, usize>::new();
-    for heading in headings(index, None) {
-        let base: String = heading
-            .text
-            .to_lowercase()
-            .chars()
-            .filter(|ch| ch.is_alphanumeric() || ch.is_whitespace() || matches!(ch, '-' | '_'))
-            .map(|ch| if ch.is_whitespace() { '-' } else { ch })
-            .collect();
-        if base.is_empty() {
-            continue;
-        }
-        let id = if let Some(&last) = ids.get(&base) {
-            let mut next = last;
-            loop {
-                next += 1;
-                let candidate = format!("{base}-{next}");
-                if !ids.contains_key(&candidate) {
-                    ids.insert(base, next);
-                    break candidate;
-                }
+/// Match the outline identity in HeadingAnchors.swift. Keep the separator
+/// pending until there's a letter, mark or number to put after it.
+fn heading_slug(lower: &str) -> String {
+    let mut key = String::with_capacity(lower.len());
+    let mut separator = false;
+    for ch in lower.chars() {
+        if ch.is_alphanumeric() || unicode_normalization::char::is_combining_mark(ch) {
+            if separator {
+                key.push('-');
+                separator = false;
             }
-        } else {
-            base
-        };
-        if id == wanted {
-            return Some(heading.source);
+            key.push(ch);
+        } else if ch == '-' || ch.is_whitespace() {
+            separator = !key.is_empty();
         }
-        ids.insert(id, 0);
     }
-    None
+    if key.is_ascii() {
+        key
+    } else {
+        key.nfc().collect()
+    }
 }
+
+mod anchors;
+pub(crate) use anchors::Anchors;
 
 /// The outline as rows of the shared list overlay (see [`outline_items`]).
 pub fn outline_rows(index: &BlockIndex) -> Vec<ListItem> {
@@ -216,21 +215,6 @@ pub(crate) fn rows_with_definitions(
             ListItem::new(id, item.label())
         })
         .collect()
-}
-
-/// The one-line display text of a heading block.
-///
-/// Only ASCII whitespace is folded: it is the line structure (`\n`, `\r`,
-/// `\t`) plus ordinary spaces, while U+00A0 and other Unicode whitespace are
-/// Markdown content and must survive so a query pasted from the heading still
-/// matches it.
-fn heading_text(text: &str) -> String {
-    let text = text.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
-    if text.is_empty() {
-        EMPTY_HEADING.to_string()
-    } else {
-        text
-    }
 }
 
 /// The first source byte a heading shows: its first visible text, widget or

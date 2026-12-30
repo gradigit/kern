@@ -818,6 +818,7 @@ enum BlockAction {
 pub struct App<M: TextMetrics = PlatformMetrics> {
     desktop: bool,
     search: search::Queue,
+    anchors: crate::outline::Anchors,
     state: EditorState<M>,
     path: Option<PathBuf>,
     dirty: bool,
@@ -1175,6 +1176,7 @@ impl<M: TextMetrics + Clone> App<M> {
             after_save: None,
             desktop: false,
             search: search::Queue::default(),
+            anchors: crate::outline::Anchors::default(),
             generation: 0,
             prompt_generation: None,
             focused: true,
@@ -3295,7 +3297,11 @@ impl<M: TextMetrics + Clone> App<M> {
         if let Some(fragment) = url.strip_prefix('#') {
             // Internal destinations never reach ShellExecute. Leave the
             // selection and scroll untouched when a heading no longer exists.
-            if let Some(target) = crate::outline::fragment_target(self.state.index(), fragment) {
+            if let Some(target) = self.anchors.target(
+                self.state.index(),
+                self.state.markdown_definitions(),
+                fragment,
+            ) {
                 self.jump_to_heading(target);
             } else {
                 self.status_message = Some("Heading not found in this document".into());
@@ -4695,6 +4701,7 @@ impl<M: TextMetrics + Clone> App<M> {
         self.table_drag = None;
         self.disk.reset();
         self.generation = self.generation.wrapping_add(1);
+        self.anchors = crate::outline::Anchors::default();
         self.prompt_generation = None;
     }
 

@@ -1,5 +1,5 @@
 //! Index heading positions, not text. Native list rows are read on demand.
-use super::{heading_at, OutlineItem};
+use super::{heading_at, heading_slug, OutlineItem};
 use kern_core::{BlockIndex, BlockKind, InlineCache};
 use kern_view::{EditorState, TextMetrics};
 
@@ -11,6 +11,23 @@ pub(crate) struct HeadingIndex {
     options: kern_core::DocumentOptions,
     blocks: usize,
     changed: Option<std::ops::Range<usize>>,
+    selected: Option<Selected>,
+}
+
+struct Selected {
+    row: usize,
+    block: u64,
+    key: String,
+}
+
+fn selection_key(text: &str) -> String {
+    let slug = heading_slug(&text.to_lowercase());
+    // The Windows outline also lists symbol-only headings.
+    if slug.is_empty() {
+        text.to_owned()
+    } else {
+        slug
+    }
 }
 
 fn headings(index: &BlockIndex, span: std::ops::Range<usize>) -> impl Iterator<Item = usize> + '_ {
@@ -31,6 +48,84 @@ impl HeadingIndex {
 
     pub fn changed_rows(&self) -> Option<std::ops::Range<usize>> {
         self.changed.clone()
+    }
+
+    pub fn selected_row(&self) -> Option<usize> {
+        self.selected.as_ref().map(|s| s.row)
+    }
+
+    pub fn deselect(&mut self) {
+        self.selected = None;
+    }
+
+    pub fn choose<M: TextMetrics + Clone>(
+        &mut self,
+        state: &EditorState<M>,
+        row: usize,
+    ) -> Option<OutlineItem> {
+        let item = self.item(state, row)?;
+        self.selected = Some(Selected {
+            row,
+            block: self.index(state)?.blocks()[self.positions[row]].id,
+            key: selection_key(&item.text),
+        });
+        Some(item)
+    }
+
+    // Only a heading in the reparsed region can have changed identity.
+    // A surviving suffix just shifts, even for a very large document.
+    fn restore<M: TextMetrics + Clone>(
+        &mut self,
+        state: &EditorState<M>,
+        old: std::ops::Range<usize>,
+        added_end: usize,
+        labels_changed: bool,
+    ) {
+        let Some(mut selection) = self.selected.take() else {
+            return;
+        };
+        if !old.contains(&selection.row) {
+            if selection.row >= old.end {
+                selection.row = added_end + (selection.row - old.end);
+            }
+            if !labels_changed {
+                self.selected = Some(selection);
+                return;
+            }
+        }
+        let Some(index) = self.index(state) else {
+            return;
+        };
+        let rows = if labels_changed {
+            0..self.len()
+        } else {
+            old.start..added_end
+        };
+        let block = |row: usize| index.blocks()[self.positions[row]].id;
+        // A surviving block disambiguates repeated labels. If it was
+        // replaced (e.g. a whole-value edit), use the nearest matching key.
+        let mut cache = InlineCache::with_capacity(1);
+        let matches = |&row: &usize| {
+            heading_at(
+                &mut cache,
+                index,
+                self.positions[row],
+                state.markdown_definitions(),
+            )
+            .is_some_and(|heading| selection_key(&heading.text) == selection.key)
+        };
+        let same = rows.clone().find(|&row| block(row) == selection.block);
+        let row = if let Some(same) = same {
+            Some(same).filter(matches)
+        } else {
+            rows.filter(matches)
+                .min_by_key(|&row| row.abs_diff(selection.row))
+        };
+        if let Some(row) = row {
+            selection.row = row;
+            selection.block = block(row);
+            self.selected = Some(selection);
+        }
     }
 
     fn index<'a, M: TextMetrics + Clone>(
@@ -92,8 +187,12 @@ impl HeadingIndex {
         let options_changed = self.options != index.options();
         self.options = index.options();
         let revision = index.revision();
-        if same && self.revision == revision && self.blocks == index.blocks().len() {
-            return options_changed;
+        if same
+            && !options_changed
+            && self.revision == revision
+            && self.blocks == index.blocks().len()
+        {
+            return false;
         }
         let incremental =
             same && !options_changed && self.revision.checked_add(1) == Some(revision);
@@ -119,14 +218,24 @@ impl HeadingIndex {
             if replace {
                 let previous = self.positions.len();
                 self.positions.splice(start..end, added);
+                let new_end = self.len() - (previous - end);
+                self.restore(state, start..end, new_end, definitions_changed);
                 if !definitions_changed && previous == self.positions.len() {
                     self.changed = Some(start..end);
                 }
+            } else if definitions_changed {
+                self.restore(state, 0..0, 0, true);
             }
             replace || definitions_changed
         } else {
+            let previous = self.len();
             self.positions.clear();
             self.positions.extend(headings(index, 0..count));
+            if same {
+                self.restore(state, 0..previous, self.len(), true);
+            } else {
+                self.deselect();
+            }
             true
         }
     }
@@ -183,6 +292,77 @@ mod tests {
         assert!(index.item(&replacement, 0).is_none());
         assert!(!index.sync(&mut replacement, 2, false));
         check(&mut index, &mut replacement, 2);
+    }
+
+    #[test]
+    fn selected_heading_tracks_edits_undo_and_source_without_moving_the_caret() {
+        let doc = format!(
+            "# Alpha\n\n{}## **Beta**\n\n> # Gamma\n",
+            "body\n\n".repeat(1200)
+        );
+        for source in [false, true] {
+            let mut state = EditorState::from_text(&doc, 400., 300.);
+            state.set_source_mode(source);
+            let mut index = HeadingIndex::default();
+            index.sync(&mut state, 1, true);
+            assert_eq!(index.choose(&state, 1).unwrap().text, "Beta");
+            let prefix = "# 앞\n\n## Added\n\n";
+            state.apply(Command::ReplaceRange {
+                range: 0..0,
+                text: prefix.into(),
+            });
+            assert!(index.sync(&mut state, 1, true));
+            assert_eq!(state.caret().offset, prefix.len());
+            assert_eq!(index.selected_row(), Some(3));
+            assert_eq!(
+                index.item(&state, 3).unwrap().source,
+                prefix.len() + doc.find("Beta").unwrap()
+            );
+            state.apply(Command::Undo);
+            assert!(index.sync(&mut state, 1, true));
+            assert_eq!(index.selected_row(), Some(1));
+            let at = doc.find("Beta").unwrap();
+            state.apply(Command::ReplaceRange {
+                range: at..at + 4,
+                text: "B_eTA!".into(),
+            });
+            index.sync(&mut state, 1, true);
+            assert_eq!(index.selected_row(), Some(1));
+            state.apply(Command::ReplaceRange {
+                range: at..at + 6,
+                text: "New".into(),
+            });
+            index.sync(&mut state, 1, true);
+            assert_eq!(index.selected_row(), None);
+            assert!(index.choose(&state, 2).is_some());
+            assert!(index.sync(&mut state, 2, true));
+            assert_eq!(index.selected_row(), None);
+        }
+    }
+
+    #[test]
+    fn repeated_headings_keep_their_selection_when_rows_move() {
+        let doc = "# Repeat\n\n## Repeat\n\n## Last";
+        let mut state = EditorState::from_text(doc, 400., 300.);
+        let mut index = HeadingIndex::default();
+        index.sync(&mut state, 1, true);
+        assert_eq!(
+            index.choose(&state, 1).unwrap().source,
+            doc.rfind("Repeat").unwrap()
+        );
+        state.apply(Command::ReplaceRange {
+            range: 0..0,
+            text: "# Added\n\n".into(),
+        });
+        index.sync(&mut state, 1, true);
+        assert_eq!(index.selected_row(), Some(2));
+        state.apply(Command::Undo);
+        index.sync(&mut state, 1, true);
+        assert_eq!(index.selected_row(), Some(1));
+        index.deselect();
+        state.apply(Command::Redo);
+        index.sync(&mut state, 1, true);
+        assert_eq!(index.selected_row(), None);
     }
 
     #[test]

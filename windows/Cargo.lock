@@ -164,6 +164,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "str_indices",
+ "unicode-normalization",
  "windows",
  "windows-core",
  "windows-sys",

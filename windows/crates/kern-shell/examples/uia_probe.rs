@@ -18,6 +18,9 @@ mod picker;
 #[cfg(windows)]
 #[path = "uia_probe/ranges.rs"]
 mod ranges;
+#[cfg(windows)]
+#[path = "uia_probe/sidebar.rs"]
+mod sidebar;
 
 #[cfg(windows)]
 fn main() -> windows::core::Result<()> {
@@ -53,6 +56,21 @@ fn main() -> windows::core::Result<()> {
         let _apartment = Apartment;
         let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
         let element: IUIAutomationElement = uia.ElementFromHandle(HWND(hwnd as *mut _))?;
+        if let Some(i) = std::env::args().position(|arg| arg == "--sidebar") {
+            let mut args = std::env::args().skip(i + 1);
+            let list = args.next().unwrap().parse::<isize>().unwrap();
+            let select = args.next().unwrap();
+            let side = uia.ElementFromHandle(HWND(list as *mut _))?;
+            assert_eq!(side.CurrentProcessId()?, element.CurrentProcessId()?);
+            if std::env::args().any(|a| a == "--prepend-heading") {
+                let value: IUIAutomationValuePattern =
+                    element.GetCurrentPatternAs(UIA_ValuePatternId)?;
+                let old = value.CurrentValue()?.to_string();
+                assert_eq!(old, "# Alpha\n\nFirst\n\n### **Beta**\n\n> ## Gamma\n");
+                value.SetValue(&windows::core::BSTR::from(format!("# Added\n\n{old}")))?;
+            }
+            sidebar::exercise(&uia, &side, &select)?;
+        }
         if std::env::args().any(|arg| arg == "--measure-ranges") {
             let text: IUIAutomationTextPattern = element.GetCurrentPatternAs(UIA_TextPatternId)?;
             return measure_ranges(&text, &element);

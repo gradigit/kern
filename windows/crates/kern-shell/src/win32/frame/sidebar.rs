@@ -18,6 +18,7 @@ pub(super) struct Sidebar {
     font: GdiFont,
     palette: Palette,
     divider: RECT,
+    restoring: bool,
 }
 
 unsafe fn controls(window: HWND) -> Option<(HWND, HWND)> {
@@ -45,6 +46,13 @@ unsafe fn create_controls(window: HWND, font: GdiFont, palette: Palette) -> Opti
             ptr::null(),
         )
     };
+    // A list view's native accessibility provider uses its preceding
+    // static label. Keep the caption immediately before it in tab order.
+    // SS_CENTERIMAGE vertically centers the single-line caption.
+    let header = create(WC_STATICW, "   Headings", 0x200, HEADER);
+    if header.is_null() {
+        return None;
+    }
     let list = create(
         WC_LISTVIEWW,
         "Headings",
@@ -57,12 +65,7 @@ unsafe fn create_controls(window: HWND, font: GdiFont, palette: Palette) -> Opti
         LIST,
     );
     if list.is_null() {
-        return None;
-    }
-    // SS_CENTERIMAGE vertically centers the single-line caption.
-    let header = create(WC_STATICW, "   Headings", 0x200, HEADER);
-    if header.is_null() {
-        DestroyWindow(list);
+        DestroyWindow(header);
         return None;
     }
     let flags = LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_LABELTIP;
@@ -90,6 +93,7 @@ unsafe fn create_controls(window: HWND, font: GdiFont, palette: Palette) -> Opti
         font,
         palette,
         divider: RECT::default(),
+        restoring: false,
     })
 }
 
@@ -103,12 +107,15 @@ pub(in crate::win32) unsafe fn changed(editor: HWND) {
 // Called on tab changes and after editor dispatch. Only transitions between
 // hidden and visible (or a new DPI) can affect the editor's wrapping width.
 pub(super) unsafe fn sync(window: HWND, editor: HWND, force: bool) -> bool {
-    let Some((dirty, changed, rows, palette, dpi)) = with_host(editor, |h| {
+    let Some((dirty, changed, rows, before, selected, palette, dpi)) = with_host(editor, |h| {
+        let before = h.headings.selected_row();
         let dirty = h.app.sync_headings(&mut h.headings);
         (
             dirty,
             h.headings.changed_rows(),
             h.headings.len(),
+            before,
+            h.headings.selected_row(),
             h.palette,
             h.app.dpi(),
         )
@@ -137,8 +144,11 @@ pub(super) unsafe fn sync(window: HWND, editor: HWND, force: bool) -> bool {
     }
     if !force && !dpi_changed && !theme_changed {
         if let Some(rows) = changed {
-            if !rows.is_empty() {
-                if let Some((list, _)) = controls(window) {
+            if let Some((list, _)) = controls(window) {
+                if before != selected {
+                    restoring(window, || set_selected(list, selected));
+                }
+                if !rows.is_empty() {
                     SendMessageW(list, LVM_REDRAWITEMS, rows.start, (rows.end - 1) as isize);
                 }
             }
@@ -184,22 +194,15 @@ pub(super) unsafe fn sync(window: HWND, editor: HWND, force: bool) -> bool {
         }
     }
     if dirty || force {
-        if force {
-            let clear = LVITEMW {
-                stateMask: LVIS_SELECTED | LVIS_FOCUSED,
-                ..Default::default()
-            };
-            SendMessageW(
-                list,
-                LVM_SETITEMSTATE,
-                usize::MAX,
-                &clear as *const _ as isize,
-            );
-        }
-        SendMessageW(list, LVM_SETITEMCOUNT, rows, LVSICF_NOSCROLL as isize);
-        if force {
-            SendMessageW(list, LVM_ENSUREVISIBLE, 0, 0);
-        }
+        restoring(window, || {
+            SendMessageW(list, LVM_SETITEMCOUNT, rows, LVSICF_NOSCROLL as isize);
+            if force || before != selected {
+                set_selected(list, selected);
+            }
+            if force {
+                SendMessageW(list, LVM_ENSUREVISIBLE, selected.unwrap_or(0), 0);
+            }
+        });
         // Scrollbar visibility can change with the number of rows.
         if !dpi_changed {
             fit_column(list);
@@ -299,27 +302,70 @@ pub(super) unsafe fn mouse(window: HWND, msg: u32, x: i32, y: i32) -> bool {
     true
 }
 
+/// Sending list messages can synchronously enter the frame procedure.
+/// Keep the distinction between restoring state and choosing a heading
+/// without holding a mutable frame reference over the native call.
+unsafe fn restoring(window: HWND, update: impl FnOnce()) {
+    let was = with_frame(window, |f| {
+        f.sidebar
+            .as_mut()
+            .map(|s| std::mem::replace(&mut s.restoring, true))
+    })
+    .flatten();
+    if let Some(was) = was {
+        update();
+        with_frame(window, |f| {
+            if let Some(s) = &mut f.sidebar {
+                s.restoring = was;
+            }
+        });
+    }
+}
+
+unsafe fn set_selected(list: HWND, row: Option<usize>) {
+    let state = LVITEMW {
+        state: if row.is_some() {
+            LVIS_SELECTED | LVIS_FOCUSED
+        } else {
+            0
+        },
+        stateMask: LVIS_SELECTED | LVIS_FOCUSED,
+        ..Default::default()
+    };
+    SendMessageW(
+        list,
+        LVM_SETITEMSTATE,
+        row.unwrap_or(usize::MAX),
+        &state as *const _ as isize,
+    );
+}
+
+/// Keyboard browsing previews a row until Enter. Let the native list handle
+/// its own navigation, including page size, without jumping the editor.
+pub(super) unsafe fn browse(window: HWND, message: &MSG) -> bool {
+    if !is_list(window, message.hwnd) {
+        return false;
+    }
+    restoring(window, || {
+        TranslateMessage(message);
+        DispatchMessageW(message);
+    });
+    true
+}
+
 pub(super) unsafe fn cycle(window: HWND, editor: HWND) {
     if with_host(editor, |h| h.app.modal_open()) != Some(false) {
         return;
     }
     if let Some((list, _)) = controls(window) {
         if GetFocus() != list {
-            SetFocus(list);
-            if SendMessageW(list, LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize) == -1 {
-                let state = LVITEMW {
-                    state: LVIS_SELECTED | LVIS_FOCUSED,
-                    stateMask: LVIS_SELECTED | LVIS_FOCUSED,
-                    ..Default::default()
-                };
-                let row = SendMessageW(list, LVM_GETTOPINDEX, 0, 0);
-                SendMessageW(
-                    list,
-                    LVM_SETITEMSTATE,
-                    row as usize,
-                    &state as *const _ as isize,
-                );
-            }
+            restoring(window, || {
+                SetFocus(list);
+                if SendMessageW(list, LVM_GETNEXTITEM, usize::MAX, LVNI_FOCUSED as isize) == -1 {
+                    let row = SendMessageW(list, LVM_GETTOPINDEX, 0, 0);
+                    set_selected(list, Some(row as usize));
+                }
+            });
             return;
         }
     }
@@ -329,6 +375,16 @@ pub(super) unsafe fn cycle(window: HWND, editor: HWND) {
 unsafe fn item(editor: HWND, row: i32) -> Option<crate::outline::OutlineItem> {
     let row = usize::try_from(row).ok()?;
     with_host(editor, |h| h.headings.item(h.app.state(), row)).flatten()
+}
+
+unsafe fn choose(editor: HWND, row: i32) -> Option<usize> {
+    let row = usize::try_from(row).ok()?;
+    with_host(editor, |h| {
+        h.headings
+            .choose(h.app.state(), row)
+            .map(|item| item.source)
+    })
+    .flatten()
 }
 
 pub(super) unsafe fn notify(window: HWND, editor: HWND, hdr: NMHDR, lp: LPARAM) -> LRESULT {
@@ -353,6 +409,29 @@ pub(super) unsafe fn notify(window: HWND, editor: HWND, hdr: NMHDR, lp: LPARAM) 
                 out[used] = 0;
             }
         }
+        LVN_ITEMCHANGED | LVN_ODSTATECHANGED => {
+            let (row, before, after) = if hdr.code == LVN_ITEMCHANGED {
+                let change = &*(lp as *const NMLISTVIEW);
+                if change.uChanged & LVIF_STATE == 0 {
+                    return 0;
+                }
+                (change.iItem, change.uOldState, change.uNewState)
+            } else {
+                // The virtual list is single-select.
+                let change = &*(lp as *const NMLVODSTATECHANGE);
+                (change.iFrom, change.uOldState, change.uNewState)
+            };
+            if (before ^ after) & LVIS_SELECTED != 0
+                && with_frame(window, |f| f.sidebar.as_ref().is_some_and(|s| !s.restoring))
+                    == Some(true)
+            {
+                if after & LVIS_SELECTED == 0 {
+                    with_host(editor, |h| h.headings.deselect());
+                } else if let Some(source) = choose(editor, row) {
+                    dispatch(editor, Event::GoToHeading(source));
+                }
+            }
+        }
         NM_CLICK | NM_RETURN => {
             let row = if hdr.code == NM_CLICK {
                 (*(lp as *const NMITEMACTIVATE)).iItem
@@ -364,9 +443,24 @@ pub(super) unsafe fn notify(window: HWND, editor: HWND, hdr: NMHDR, lp: LPARAM) 
                     LVNI_FOCUSED as isize,
                 ) as i32
             };
-            if let Some(heading) = item(editor, row) {
+            if let Some(source) = choose(editor, row) {
                 SetFocus(editor);
-                dispatch(editor, Event::GoToHeading(heading.source));
+                dispatch(editor, Event::GoToHeading(source));
+            }
+        }
+        NM_KILLFOCUS => {
+            // Discard keyboard previews on Escape, F6 and click-away. A
+            // leftover selection could make a later UIA Select a no-op.
+            if let Some(selected) = with_host(editor, |h| h.headings.selected_row()) {
+                let current = SendMessageW(
+                    hdr.hwndFrom,
+                    LVM_GETNEXTITEM,
+                    usize::MAX,
+                    LVNI_SELECTED as isize,
+                );
+                if usize::try_from(current).ok() != selected {
+                    restoring(window, || set_selected(hdr.hwndFrom, selected));
+                }
             }
         }
         LVN_KEYDOWN => {

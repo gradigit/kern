@@ -281,9 +281,12 @@ can edit it immediately. Press `F3` to continue from that selection.
 The left sidebar appears when your document has headings. Drag its edge
 to resize it. Click a heading, or press `F6`, choose a row with the arrow
 keys and press `Enter`. Kern moves the caret to the heading text. Press
-`Esc` to return to the document without jumping. The sidebar works in
-rendered, caret-reveal and source views. **View → Heading Sidebar**
-remembers your choice across launches.
+`Esc` to return to the document without jumping. A screen reader can also
+select a row in **Headings** to jump directly to it. If you insert a
+heading above the selected one, the highlight follows the heading and
+the caret stays at your edit. The sidebar works in rendered, caret-reveal
+and source views. **View → Heading Sidebar** remembers your choice across
+launches.
 
 ## Pickers: quick open, outline, command palette
 
@@ -406,9 +409,12 @@ editor and prevent further requests. The original links stay in the
 Markdown.
 
 `Ctrl+click` a table-of-contents link such as `[Plans](#travel-plans)` to jump
-to the **Travel plans** heading. Duplicate headings use suffixes such as
-`-1` and `-2`. A link to `#` jumps to the top. A missing heading leaves the
-caret in place and shows a message.
+to the **Travel plans** heading. As on Mac, **Team_Notes — Plan** becomes
+`#teamnotes-plan`. Duplicate headings use suffixes such as `-1` and `-2`.
+If no Mac spelling matches, Kern tries the spelling used by older Windows
+builds, including underscores and repeated hyphens. This keeps old links
+working without rewriting them. A link to `#` jumps to the top. A missing
+heading leaves the caret in place and shows a message.
 
 External links open only for `http`, `https` and `mailto`. Kern refuses
 `file:`, `javascript:` and relative file links. A plain click places the caret.
