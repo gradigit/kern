@@ -14,6 +14,12 @@ edition = "2021"
 rust-version = "1.71.1"
 license = "Apache-2.0"
 
+# Cross-crate inlining in the shipping editor. The Windows application
+# benchmark compares this with ThinLTO and the default release profile.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
 [workspace.dependencies]
 # `default-features = false` disables ropey's `unicode_lines`/`cr_lines`
 # features so its line tree is `\n`-only, matching Markdown line semantics.

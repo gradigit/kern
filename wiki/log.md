@@ -1,6 +1,7 @@
 # Event log
 
 ## 2026-12-30
+* **Windows**: Selected full link-time optimization for release builds after [alternating native runs](windows-benchmark-harness.md#timing-the-application) on the same fixture.
 * **Windows**: Verified [large-document UI Automation content](raw/windows-2026-12-30-range-contents.txt) across process boundaries and recorded the single-call failures.
 * **Windows**: Added [IME input to all three Windows filters](raw/windows-2026-12-30-filter-ime.txt) and prevented late compositions from editing a new input target.
 * **Windows**: Restored whole labels in [narrow Windows flowcharts](raw/windows-2026-12-30-flowcharts.txt) and kept graphemes together through wrapping and shortening.
