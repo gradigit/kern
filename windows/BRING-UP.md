@@ -117,6 +117,12 @@ reopens and undoes a link with over 32,000 UTF-16 units in each field.
 The probe compares the full text, including a surrogate pair across
 the former readback boundary.
 
+The external UI Automation client also enumerates three rendered task
+checkboxes and their Markdown marker ranges. Look in `uia-tasks.txt` for
+the names, states and notifications. The test toggles the middle box,
+saves, undoes, saves again and checks the original compact spelling.
+It then uses a mouse click on the heading checkbox.
+
 To repeat the picker tests, combine `-CheckPickers` with `-PickerRounds 20`.
 Each pass uses fresh UI Automation clients for the command and heading
 sequence and the recent file sequence. The output includes both elapsed

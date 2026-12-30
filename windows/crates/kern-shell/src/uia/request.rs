@@ -2,11 +2,12 @@
 //! may touch the editor. Keep requests with their originating provider and
 //! send a number through the window queue. No pointer crosses that boundary.
 use super::{
+    buttons::Target,
     lock,
     picker::{self, Key, Part},
     A11yHost, AccessibleText, App, Shared, TextMetrics,
 };
-use crate::{AccessibleAction, CodeTarget, Event};
+use crate::{AccessibleAction, Event};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -24,7 +25,7 @@ enum Command {
     Document(AccessibleAction, bool),
     Focus,
     Picker(Key, picker::Action),
-    CopyCode(CodeTarget),
+    Button(Target),
 }
 
 pub(super) struct Request {
@@ -85,8 +86,14 @@ impl A11yHost {
                 })
             }
             Command::Focus if !app.modal_open() => Event::Focus(true),
-            Command::CopyCode(target) if !app.modal_open() && state.button(target).is_some() => {
-                Event::CopyCode(target)
+            Command::Button(target) if !app.modal_open() && state.button(target).is_some() => {
+                match target {
+                    Target::Copy(t) => Event::CopyCode(t),
+                    Target::Task { offset, .. } if app.state().composition().is_none() => {
+                        Event::Accessible(AccessibleAction::ToggleTask(offset))
+                    }
+                    _ => return None,
+                }
             }
             Command::Picker(key, action) if app.picker_open() && !app.settings_open() => {
                 let view = state.picker.as_ref()?;
@@ -131,8 +138,8 @@ pub(super) fn submit(
     send(shared, |text| Command::Document(make(text), menu))
 }
 
-pub(super) fn copy_code(shared: &Shared, target: CodeTarget) -> Result<()> {
-    send(shared, |_| Command::CopyCode(target))
+pub(super) fn button(shared: &Shared, target: Target) -> Result<()> {
+    send(shared, |_| Command::Button(target))
 }
 
 pub(super) fn focus(shared: &Shared) -> Result<()> {
@@ -159,12 +166,12 @@ fn send(shared: &Shared, make: impl FnOnce(&AccessibleText) -> Command) -> Resul
                 .and_then(|v| v.resolve(*key))
                 .ok_or_else(picker::unavailable)?;
         }
-        if let Command::CopyCode(target) = command {
+        if let Command::Button(target) = command {
             state.button(target).ok_or_else(picker::unavailable)?;
         }
         let post = matches!(
             command,
-            Command::Picker(_, picker::Action::Invoke) | Command::CopyCode(_)
+            Command::Picker(_, picker::Action::Invoke) | Command::Button(Target::Copy(_))
         );
         state.pending.push(Request { id, text, command });
         (state.window, post)

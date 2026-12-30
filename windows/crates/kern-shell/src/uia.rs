@@ -13,6 +13,8 @@
 //!   `ITextProvider`/`ITextProvider2` (document range, selection, visible
 //!   ranges, caret). UIA ties a pattern to its element by COM identity, so
 //!   they are the same object.
+//! - Visible task checkboxes expose Toggle. Copy code buttons expose Invoke.
+//!   Both are children of the corresponding Markdown text ranges.
 //! - As a fragment root the document exposes the current [picker] through
 //!   two children, an editable filter and a selectable list. Each result
 //!   is a child of the list. The document stays readable but becomes
@@ -51,7 +53,8 @@ use windows::Win32::System::Ole::{
     SafeArrayGetVartype,
 };
 use windows::Win32::System::Variant::{
-    VariantClear, VARIANT, VARIANT_0, VARIANT_0_0, VT_BOOL, VT_BSTR, VT_I4, VT_R8, VT_UNKNOWN,
+    VariantClear, VARIANT, VARIANT_0, VARIANT_0_0, VT_ARRAY, VT_BOOL, VT_BSTR, VT_I4, VT_R8,
+    VT_UNKNOWN,
 };
 use windows::Win32::UI::Accessibility::{
     IRawElementProviderAdviseEvents, IRawElementProviderAdviseEvents_Impl,
@@ -68,14 +71,15 @@ use windows::Win32::UI::Accessibility::{
     SupportedTextSelection_Single, TextPatternRangeEndpoint, TextPatternRangeEndpoint_End,
     TextUnit, TextUnit_Character, TextUnit_Document, TextUnit_Format, TextUnit_Line, TextUnit_Page,
     TextUnit_Paragraph, TextUnit_Word, UIA_AutomationFocusChangedEventId,
-    UIA_AutomationIdPropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
-    UIA_FrameworkIdPropertyId, UIA_HasKeyboardFocusPropertyId, UIA_IsContentElementPropertyId,
-    UIA_IsControlElementPropertyId, UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId,
-    UIA_IsOffscreenPropertyId, UIA_IsReadOnlyAttributeId, UIA_NamePropertyId, UIA_TextPattern2Id,
-    UIA_TextPatternId, UIA_Text_TextChangedEventId, UIA_Text_TextSelectionChangedEventId,
-    UIA_ValuePatternId, UIA_ValueValuePropertyId, UiaGetReservedNotSupportedValue, UiaPoint,
-    UiaRaiseAutomationEvent, UiaRaiseAutomationPropertyChangedEvent, UiaReturnRawElementProvider,
-    UiaRootObjectId, UIA_E_INVALIDOPERATION, UIA_PATTERN_ID, UIA_PROPERTY_ID,
+    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId,
+    UIA_ControlTypePropertyId, UIA_FrameworkIdPropertyId, UIA_HasKeyboardFocusPropertyId,
+    UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId, UIA_IsEnabledPropertyId,
+    UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId, UIA_IsReadOnlyAttributeId,
+    UIA_NamePropertyId, UIA_TextPattern2Id, UIA_TextPatternId, UIA_Text_TextChangedEventId,
+    UIA_Text_TextSelectionChangedEventId, UIA_ValuePatternId, UIA_ValueValuePropertyId,
+    UiaGetReservedNotSupportedValue, UiaPoint, UiaRaiseAutomationEvent,
+    UiaRaiseAutomationPropertyChangedEvent, UiaReturnRawElementProvider, UiaRootObjectId,
+    UIA_E_INVALIDOPERATION, UIA_PATTERN_ID, UIA_PROPERTY_ID,
 };
 use windows_core::IUnknownImpl;
 
@@ -84,7 +88,7 @@ use crate::a11y::{
 };
 use crate::app::{AccessibleAction, App};
 mod bstr;
-mod code;
+mod buttons;
 mod delivery;
 mod fragment;
 mod picker;
@@ -106,11 +110,12 @@ struct Published {
     focused: bool,
     viewport: VisibleText,
     client: (f32, f32),
-    buttons: Vec<code::Button>,
+    buttons: Vec<buttons::Button>,
     picker: Option<picker::View>,
     picker_focus: Option<(u64, picker::Part)>,
     origin: (i32, i32),
     value_listeners: usize,
+    bounds_listeners: usize,
 }
 
 impl Published {
@@ -195,7 +200,7 @@ impl A11yHost {
     pub(crate) fn set_origin(&mut self, x: i32, y: i32) {
         self.origin = (x, y);
         if let Some(bridge) = &self.bridge {
-            lock(&bridge.shared).origin = self.origin;
+            bridge.update_origin(self.origin);
         }
     }
 
@@ -217,12 +222,13 @@ impl A11yHost {
                 active: state.selection().head.offset,
                 focused: app.is_focused() && !app.modal_open(),
                 client: (state.width(), app.client_height()),
-                buttons: code::capture(app),
+                buttons: buttons::capture(app),
                 picker: picker::View::capture(app, None, None),
                 picker_focus: None,
                 viewport: VisibleText::capture(state),
                 origin: self.origin,
                 value_listeners: 0,
+                bounds_listeners: 0,
             };
             let mut tracker = A11yTracker::default();
             tracker.update(false, snapshot.anchor, snapshot.active, snapshot.focused);
@@ -269,15 +275,21 @@ impl A11yHost {
         // Scrolling and reflow can change visible ranges even if the
         // document, selection and focus did not change.
         let viewport = VisibleText::capture(app.state());
-        let buttons = code::capture(app);
-        let (picker, code);
+        let buttons = buttons::capture(app);
+        let (picker, controls);
         let value = {
             let mut snapshot = lock(&bridge.shared);
             snapshot.viewport = viewport;
             snapshot.client = (app.state().width(), app.client_height());
             picker = picker::publish(&bridge.shared, &mut snapshot, app);
-            code = code::publish(&bridge.shared, &mut snapshot, buttons, None);
-            if changes.is_empty() && picker.is_none() && code.is_none() {
+            controls = buttons::publish(
+                &bridge.shared,
+                &mut snapshot,
+                buttons,
+                text_changed.then(|| app.state().index().text_buffer()),
+                None,
+            );
+            if changes.is_empty() && picker.is_none() && controls.is_none() {
                 return None;
             }
             snapshot.anchor = selection.anchor.offset;
@@ -298,7 +310,7 @@ impl A11yHost {
             changes,
             focused,
             picker,
-            code,
+            controls,
             value,
         })
     }
@@ -315,7 +327,7 @@ pub struct A11yNotification {
     /// The new keyboard-focus state when it changed.
     focused: bool,
     picker: Option<Box<picker::Changes>>,
-    code: Option<Box<code::Changes>>,
+    controls: Option<Box<buttons::Changes>>,
     /// The Value property's text before and after when the document changed.
     value: Option<(Arc<AccessibleText>, Arc<AccessibleText>)>,
 }
@@ -332,7 +344,7 @@ impl A11yNotification {
             if !UiaClientsAreListening().as_bool() {
                 return;
             }
-            if let Some(update) = self.code {
+            if let Some(update) = self.controls {
                 update.raise(&self.element);
             }
             if let Some(update) = self.picker {
@@ -423,8 +435,8 @@ fn range(
 }
 
 // UIA supplies a vector of property IDs or an unfiltered request.
-// On an unfamiliar filter conservatively retain Value notifications.
-fn wants_value(event: UIA_EVENT_ID, ids: *const SAFEARRAY) -> bool {
+// An unfamiliar filter can include any property.
+fn wants_property(event: UIA_EVENT_ID, ids: *const SAFEARRAY, property: UIA_PROPERTY_ID) -> bool {
     if event != UIA_AutomationPropertyChangedEventId {
         return false;
     }
@@ -445,25 +457,30 @@ fn wants_value(event: UIA_EVENT_ID, ids: *const SAFEARRAY) -> bool {
         }
         (first..=last).any(|i| {
             let mut id = 0i32;
-            SafeArrayGetElement(ids, &i, (&mut id as *mut i32).cast()).is_err()
-                || id == UIA_ValueValuePropertyId.0
+            SafeArrayGetElement(ids, &i, (&mut id as *mut i32).cast()).is_err() || id == property.0
         })
     }
 }
 
 impl IRawElementProviderAdviseEvents_Impl for DocumentProvider_Impl {
     fn AdviseEventAdded(&self, event: UIA_EVENT_ID, ids: *const SAFEARRAY) -> Result<()> {
-        if wants_value(event, ids) {
+        let value = wants_property(event, ids, UIA_ValueValuePropertyId);
+        let bounds = wants_property(event, ids, UIA_BoundingRectanglePropertyId);
+        if value || bounds {
             let mut data = lock(&self.get_impl().shared);
-            data.value_listeners = data.value_listeners.saturating_add(1);
+            data.value_listeners = data.value_listeners.saturating_add(value as usize);
+            data.bounds_listeners = data.bounds_listeners.saturating_add(bounds as usize);
         }
         Ok(())
     }
 
     fn AdviseEventRemoved(&self, event: UIA_EVENT_ID, ids: *const SAFEARRAY) -> Result<()> {
-        if wants_value(event, ids) {
+        let value = wants_property(event, ids, UIA_ValueValuePropertyId);
+        let bounds = wants_property(event, ids, UIA_BoundingRectanglePropertyId);
+        if value || bounds {
             let mut data = lock(&self.get_impl().shared);
-            data.value_listeners = data.value_listeners.saturating_sub(1);
+            data.value_listeners = data.value_listeners.saturating_sub(value as usize);
+            data.bounds_listeners = data.bounds_listeners.saturating_sub(bounds as usize);
         }
         Ok(())
     }
@@ -563,7 +580,7 @@ impl ITextProvider_Impl for DocumentProvider_Impl {
         childelement: Ref<'_, IRawElementProviderSimple>,
     ) -> Result<ITextRangeProvider> {
         let shared = &self.get_impl().shared;
-        let span = code::child_span(shared, childelement.ok()?)?;
+        let span = buttons::child_span(shared, childelement.ok()?)?;
         Ok(range(shared, self.to_interface(), span))
     }
 
@@ -789,30 +806,7 @@ impl ITextRangeProvider_Impl for TextRange_Impl {
             let bytes = snapshot.text.bytes(range.span());
             (snapshot.viewport.rectangles(bytes), snapshot.origin)
         };
-        // SAFETY: each VT_R8 element is initialized from a live f64 and the
-        // newly allocated array is destroyed on every failed insertion.
-        unsafe {
-            let array = SafeArrayCreateVector(VT_R8, 0, (rectangles.len() * 4) as u32);
-            if array.is_null() {
-                return Err(Error::from_hresult(E_OUTOFMEMORY));
-            }
-            for (i, r) in rectangles.iter().enumerate() {
-                let values = [
-                    f64::from(r.x) + f64::from(x),
-                    f64::from(r.y) + f64::from(y),
-                    f64::from(r.width),
-                    f64::from(r.height),
-                ];
-                for (j, value) in values.iter().enumerate() {
-                    let pos = (4 * i + j) as i32;
-                    if let Err(e) = SafeArrayPutElement(array, &pos, (value as *const f64).cast()) {
-                        let _ = SafeArrayDestroy(array);
-                        return Err(e);
-                    }
-                }
-            }
-            Ok(array)
-        }
+        rectangles_array(&rectangles, (x, y))
     }
 
     fn GetEnclosingElement(&self) -> Result<IRawElementProviderSimple> {
@@ -892,7 +886,7 @@ impl ITextRangeProvider_Impl for TextRange_Impl {
     }
 
     fn GetChildren(&self) -> Result<*mut SAFEARRAY> {
-        code::children(self.get_impl())
+        buttons::children(self.get_impl())
     }
 }
 
@@ -976,6 +970,49 @@ fn range_array<T: Interface>(ranges: Vec<T>) -> Result<*mut SAFEARRAY> {
             }
         }
         Ok(array)
+    }
+}
+
+fn rectangles_array(rectangles: &[kern_view::Rect], (x, y): (i32, i32)) -> Result<*mut SAFEARRAY> {
+    // SAFETY: each VT_R8 element is initialized from a live f64 and the
+    // newly allocated array is destroyed on every failed insertion.
+    unsafe {
+        let array = SafeArrayCreateVector(VT_R8, 0, (rectangles.len() * 4) as u32);
+        if array.is_null() {
+            return Err(Error::from_hresult(E_OUTOFMEMORY));
+        }
+        for (i, r) in rectangles.iter().enumerate() {
+            let values = [
+                f64::from(r.x) + f64::from(x),
+                f64::from(r.y) + f64::from(y),
+                f64::from(r.width),
+                f64::from(r.height),
+            ];
+            for (j, value) in values.iter().enumerate() {
+                let pos = (4 * i + j) as i32;
+                if let Err(e) = SafeArrayPutElement(array, &pos, (value as *const f64).cast()) {
+                    let _ = SafeArrayDestroy(array);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(array)
+    }
+}
+
+fn variant_bounds(rect: kern_view::Rect, origin: (i32, i32)) -> VARIANT {
+    let Ok(array) = rectangles_array(&[rect], origin) else {
+        return VARIANT::default();
+    };
+    let mut inner = VARIANT_0_0 {
+        vt: VT_R8 | VT_ARRAY,
+        ..VARIANT_0_0::default()
+    };
+    inner.Anonymous.parray = array;
+    VARIANT {
+        Anonymous: VARIANT_0 {
+            Anonymous: ManuallyDrop::new(inner),
+        },
     }
 }
 

@@ -1,12 +1,9 @@
 //! Exercise only the throwaway sample and its already open palette.
 //! All changes go through the actual out-of-process UI Automation client.
-use super::phase;
+use super::{listeners, phase};
 use std::time::{Duration, Instant};
 use windows::core::{Interface, Result, BSTR};
 use windows::Win32::UI::Accessibility::*;
-
-#[path = "picker/listeners.rs"]
-mod listeners;
 
 fn picker(
     w: &IUIAutomationTreeWalker,

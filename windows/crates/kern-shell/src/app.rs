@@ -195,6 +195,8 @@ pub enum AccessibleAction {
         /// Align the start at the top, or the end at the bottom.
         top: bool,
     },
+    /// Toggle a rendered task at its source byte offset.
+    ToggleTask(usize),
     /// Replace the underlying Markdown in a single undo step.
     SetValue(String),
 }
@@ -2951,6 +2953,10 @@ impl<M: TextMetrics + Clone> App<M> {
                 self.state.scroll_range_into_view(range, top);
                 effects.push(Effect::Repaint);
             }
+            AccessibleAction::ToggleTask(offset) => {
+                let outcome = self.apply_edit(Command::ToggleTask(offset), "task");
+                self.note_outcome(outcome, effects);
+            }
             AccessibleAction::SetValue(value) => {
                 let text = normalize_input(value);
                 let range = 0..self.state.index().text_buffer().len_bytes();
@@ -5387,6 +5393,18 @@ impl<M: TextMetrics + Clone> App<M> {
         plan
     }
 
+    /// The margin glyph belongs to this visual line. UI Automation,
+    /// painting and pointer input all use these client coordinates.
+    pub(crate) fn task_rect(&self, line: &kern_layout::LineBox, y: f32) -> kern_view::Rect {
+        let metrics = self.state.metrics();
+        let em = metrics.line_height();
+        let block = &self.state.index().blocks()[line.block];
+        let scale = metrics.block_style(block.layout_leaf()).scale();
+        let size = (em * 0.76 * scale).round().min((line.x - 2.0).max(1.0));
+        let left = (line.x - size - em * 0.33).max(0.0);
+        kern_view::Rect::new(left, y + line.baseline - size, size, size)
+    }
+
     /// Read only entries intersecting this visual line. BlockMap entries have
     /// local offsets, including after a lazy suffix shift in the layout engine.
     fn block_markers(&self, line: &kern_layout::LineBox, y: f32) -> Vec<BlockPaint> {
@@ -5512,14 +5530,8 @@ impl<M: TextMetrics + Clone> App<M> {
                     )));
                 }
                 Some(BlockMarkerRole::TaskBox { checked }) => {
-                    let scale = self
-                        .state
-                        .metrics()
-                        .block_style(block.layout_leaf())
-                        .scale();
-                    let size = (em * 0.76 * scale).round().min((line.x - 2.0).max(1.0));
-                    let left = (line.x - size - em * 0.33).max(0.0);
-                    let rect = kern_view::Rect::new(left, y + line.baseline - size, size, size);
+                    let rect = self.task_rect(line, y);
+                    let left = rect.x;
                     if let Some(BlockPaint::List { label, .. }) = list.take() {
                         if label != "•" || self.config.task_rendering == crate::TaskRendering::Kern
                         {

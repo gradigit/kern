@@ -1,0 +1,30 @@
+2026-12-30 KST on Windows 11 x64 22631, 96 DPI, MSVC x64.
+Mac source
+KernApp/Sources/Editor/NativeMarkdownTextView.swift draws task markers and handles checkbox clicks.
+KernApp/Sources/Editor/NativeEditorViewController.swift nativeTextViewToggleCheckbox and applyTaskCheckedStyle change the state and text appearance.
+
+Microsoft documentation read 2026-12-30 KST
+https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-supportcheckboxcontroltype
+https://learn.microsoft.com/en-us/windows/win32/api/uiautomationcore/nn-uiautomationcore-itoggleprovider
+https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-automation-element-propids
+https://learn.microsoft.com/en-us/windows/win32/api/uiautomationcoreapi/nf-uiautomationcoreapi-uiaraiseautomationpropertychangedevent
+Use the adjacent displayed text for the Name. Expose Toggle and the two checkbox states for binary tasks. Position changes carry an array of doubles.
+
+First failing native test counted only the solitary code control on a page with four boxes. The test checks mixed reading order, source ranges, hit testing against the painted rectangle, selection, toggle state after undo, compact task expansion and stale controls. The first implementation incorrectly reused a task when only its hidden link destination changed. That extra test failed before comparing the surrounding Markdown. With that comparison, cargo test -p kern-shell --lib -- win32::tests::task_controls win32::tests::code_headers uia::tests --test-threads=1 passed all 13.
+Linux unit, document_layout and link_editing run passed 318. The task form matrix checks the same click and accessibility action on 15 prefixes times 4 marker spellings.
+
+External test client investigation
+https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationpropertychangedeventhandler-handlepropertychangedevent
+https://learn.microsoft.com/en-us/windows/win32/com/memory-management-rules
+HandlePropertyChangedEvent receives a caller-owned input. In the locked windows 0.61.3 dependency, src/Windows/Win32/UI/Accessibility/mod.rs IUIAutomationPropertyChangedEventHandler_Vtbl::new accepts a by-value VARIANT, borrows it for the implementation and then drops it. src/extensions/Win32/System/Variant.rs implements Drop with VariantClear. With the generated callback adapter the independent Rust client exited -1073740940 (0xc0000374) just after its first position notification on both renderers. Application log identified uia_probe.exe. An older editor without custom position notifications also reproduced it when its native window moved. The editor remained responsive. Defining the input as ManuallyDrop<VARIANT> at the COM callback boundary kept ownership with UI Automation. The interface ID is checked at compile time.
+The same MSVC release editor 9763B47FA74FC1106323F132FB9BF2F2DAAC47EF7DCCE7EA1506FAF23FDA0EF8 passed after changing the client. The first listener also counted native HWND movement. The final test subscribes only to immediate children for these events.
+
+scripts/test-ui-windows.ps1 with uia_probe, -CheckProduct -CheckPickers -CheckGeometry on DirectWrite (3 picker rounds) and GDI (1 picker round, also -CheckCaret) both UI TEST OK
+For both renderers, moving the test window 12 pixels and restoring it returned
+Task=KernTask4 Label=Finished Marker=[x] State=1
+Task=KernTask18 Label=one Marker=[] State=0
+Task=KernTask25 Label=two Marker=[] State=0
+Tasks.Moved=6
+Tasks.Toggled=1
+Controls=tasks
+Save and Undo restored the original compact marker. Automated UI Automation client only. No manual screen reader session.

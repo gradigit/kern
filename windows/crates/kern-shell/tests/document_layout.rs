@@ -530,6 +530,21 @@ fn task_forms_render_and_toggle_at_the_same_source_locations() {
             shortcut(&mut app, 'z');
             assert_eq!(app.text(), source);
             assert_eq!(tasks(&app), boxes);
+
+            // The automation path receives the source offset of the painted
+            // box even for compact, quoted and ordered forms. It must keep
+            // the same caret and use the same edit history as a click.
+            let selection = app.state().selection();
+            app.handle(Event::Accessible(kern_shell::AccessibleAction::ToggleTask(
+                pos,
+            )));
+            assert_eq!(app.text(), source.replacen(marker, new, 1));
+            assert_eq!(tasks(&app)[0].2, !checked);
+            assert_eq!(app.state().selection(), selection);
+            check_layout(&app);
+            shortcut(&mut app, 'z');
+            assert_eq!(app.text(), source);
+            assert_eq!(tasks(&app), boxes);
         }
     }
 }

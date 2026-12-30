@@ -63,7 +63,7 @@ pub(in crate::uia) fn changed(
     mut new: VARIANT,
 ) {
     // SAFETY: all variants are created by our property helpers. UIA
-    // copies them before returning, then we release each owned BSTR.
+    // copies them before returning. Clear both owned strings and arrays.
     unsafe {
         let _ = UiaRaiseAutomationPropertyChangedEvent(el, id, &old, &new);
         let _ = VariantClear(&mut old);
@@ -73,7 +73,7 @@ pub(in crate::uia) fn changed(
 
 enum Child {
     Picker(Key),
-    Copy(crate::CodeTarget),
+    Button(buttons::Target),
 }
 
 impl DocumentProvider_Impl {
@@ -82,7 +82,7 @@ impl DocumentProvider_Impl {
         let shared = &self.get_impl().shared;
         match key {
             Child::Picker(key) => picker::node(&owner, shared, key).cast(),
-            Child::Copy(target) => code::node(&owner, shared, target).cast(),
+            Child::Button(target) => buttons::node(&owner, shared, target).cast(),
         }
     }
 }
@@ -104,7 +104,7 @@ impl IRawElementProviderFragment_Impl for DocumentProvider_Impl {
                 } else {
                     s.buttons.last()
                 };
-                button.map(|b| Child::Copy(b.target))
+                button.map(|b| Child::Button(b.target))
             }
         };
         self.child(key.ok_or_else(Error::empty)?)
@@ -146,7 +146,7 @@ impl IRawElementProviderFragmentRoot_Impl for DocumentProvider_Impl {
                 s.buttons
                     .iter()
                     .find(|b| b.hit(x, y))
-                    .map(|b| Child::Copy(b.target))
+                    .map(|b| Child::Button(b.target))
             }
         };
         match key {

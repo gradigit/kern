@@ -16,6 +16,9 @@
 #[path = "uia_probe/controls.rs"]
 mod controls;
 #[cfg(windows)]
+#[path = "uia_probe/listeners.rs"]
+mod listeners;
+#[cfg(windows)]
 #[path = "uia_probe/picker.rs"]
 mod picker;
 #[cfg(windows)]
@@ -24,6 +27,9 @@ mod ranges;
 #[cfg(windows)]
 #[path = "uia_probe/sidebar.rs"]
 mod sidebar;
+#[cfg(windows)]
+#[path = "uia_probe/tasks.rs"]
+mod tasks;
 
 /// Separate process startup and COM teardown from actual provider calls.
 /// A partial report still identifies the last successful client operation.
@@ -82,6 +88,9 @@ fn main() -> windows::core::Result<()> {
         phase("Window");
         if let Some(index) = std::env::args().position(|arg| arg == "--controls") {
             let group = std::env::args().nth(index + 1).expect("control group");
+            if group == "tasks" {
+                return tasks::check(&uia, &element);
+            }
             return controls::check(&uia, &element, &group);
         }
         if std::env::args().any(|arg| arg == "--code-headers") {

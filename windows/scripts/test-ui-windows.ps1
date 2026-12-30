@@ -359,7 +359,7 @@ function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$se
     }
     if ($Controls) {
         if ($exit -or !$result.Contains("Controls=$Controls`n")) {
-            throw "UI Automation could not identify the $Controls controls. $result"
+            throw "UI Automation could not identify the $Controls controls (client exit $exit). $result"
         }
         return
     }
@@ -1399,6 +1399,14 @@ try {
     [KernUi]::Send($window,0x100,13)
     Enter-Text 'two'
     Save-Frame 'tasks'
+    if ($UiaProbe) {
+        Assert-AccessibleDocument 'uia-tasks' '' -Controls tasks -ControlParent ([KernUi]::ActiveEditor($window))
+        Invoke-MenuItem 103
+        Assert-Document ("## [x] Finished" + $nl + $nl + "[x] one" + $nl + "[] two")
+        Invoke-MenuItem 201
+        Invoke-MenuItem 103
+        Assert-Document ("## [x] Finished" + $nl + $nl + "[] one" + $nl + "[] two")
+    }
     Invoke-CheckedTask 'tasks'
     Invoke-MenuItem 103
     Assert-Document ("## [ ] Finished" + $nl + $nl + "[] one" + $nl + "[] two")

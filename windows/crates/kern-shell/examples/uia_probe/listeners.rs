@@ -1,15 +1,37 @@
 //! Listen only below the disposable editor. Count notifications without
 //! querying the provider from a callback or storing document contents.
-use super::*;
 use std::sync::{
     atomic::{AtomicUsize, Ordering::Relaxed},
     Arc,
 };
+use std::time::{Duration, Instant};
+use std::{ffi::c_void, mem::ManuallyDrop};
+use windows::core::{Interface, Result};
+use windows::Win32::UI::Accessibility::*;
 use windows::{
     core::{implement, Ref},
     Win32::System::{Com::SAFEARRAY, Variant::VARIANT},
 };
-use windows_core::IUnknownImpl;
+use windows_core::{interface, IUnknown, IUnknownImpl, IUnknown_Vtbl, HRESULT};
+
+// COM owns the [in] value. windows 0.61.3's generated implementation
+// adapter takes VARIANT by value, then drops the caller's copy after the
+// handler returns. That releases BSTRs and SAFEARRAYs still owned by UIA.
+// Use the same COM layout with a borrowed payload at the callback boundary.
+#[interface("40cd37d4-c756-4b0c-8c6f-bddfeeb13b50")]
+unsafe trait IBorrowedPropertyHandler: IUnknown {
+    fn handle_property_changed_event(
+        &self,
+        sender: *mut c_void,
+        property: UIA_PROPERTY_ID,
+        value: ManuallyDrop<VARIANT>,
+    ) -> HRESULT;
+}
+
+const _: () = assert!(
+    IBorrowedPropertyHandler::IID.to_u128()
+        == IUIAutomationPropertyChangedEventHandler::IID.to_u128()
+);
 
 #[derive(Default)]
 struct Counts {
@@ -17,12 +39,14 @@ struct Counts {
     invoked: AtomicUsize,
     values: AtomicUsize,
     lists: AtomicUsize,
+    toggles: AtomicUsize,
+    moves: AtomicUsize,
 }
 
 #[implement(
     IUIAutomationEventHandler,
     IUIAutomationStructureChangedEventHandler,
-    IUIAutomationPropertyChangedEventHandler
+    IBorrowedPropertyHandler
 )]
 struct Listener(Arc<Counts>);
 
@@ -53,17 +77,21 @@ impl IUIAutomationStructureChangedEventHandler_Impl for Listener_Impl {
         Ok(())
     }
 }
-impl IUIAutomationPropertyChangedEventHandler_Impl for Listener_Impl {
-    fn HandlePropertyChangedEvent(
+impl IBorrowedPropertyHandler_Impl for Listener_Impl {
+    unsafe fn handle_property_changed_event(
         &self,
-        _sender: Ref<'_, IUIAutomationElement>,
+        _sender: *mut c_void,
         id: UIA_PROPERTY_ID,
-        _value: &VARIANT,
-    ) -> Result<()> {
+        _value: ManuallyDrop<VARIANT>,
+    ) -> HRESULT {
         if id == UIA_ValueValuePropertyId {
             self.get_impl().0.values.fetch_add(1, Relaxed);
+        } else if id == UIA_ToggleToggleStatePropertyId {
+            self.get_impl().0.toggles.fetch_add(1, Relaxed);
+        } else if id == UIA_BoundingRectanglePropertyId {
+            self.get_impl().0.moves.fetch_add(1, Relaxed);
         }
-        Ok(())
+        HRESULT(0)
     }
 }
 
@@ -84,6 +112,29 @@ impl Drop for Subscription {
 
 impl Subscription {
     pub(super) fn new(uia: &IUIAutomation, el: &IUIAutomationElement) -> Result<Self> {
+        Self::subscribe(uia, el, TreeScope_Subtree, &[UIA_ValueValuePropertyId])
+    }
+
+    pub(super) fn tasks(uia: &IUIAutomation, el: &IUIAutomationElement) -> Result<Self> {
+        Self::subscribe(
+            uia,
+            el,
+            // The native editor HWND moves too. Only a child notification
+            // proves that the rendered controls published their new bounds.
+            TreeScope_Children,
+            &[
+                UIA_ToggleToggleStatePropertyId,
+                UIA_BoundingRectanglePropertyId,
+            ],
+        )
+    }
+
+    fn subscribe(
+        uia: &IUIAutomation,
+        el: &IUIAutomationElement,
+        scope: TreeScope,
+        properties: &[UIA_PROPERTY_ID],
+    ) -> Result<Self> {
         let sub = Self {
             uia: uia.clone(),
             counts: Arc::default(),
@@ -107,27 +158,34 @@ impl Subscription {
                 None,
                 &selection,
             )?;
-            uia.AddPropertyChangedEventHandlerNativeArray(
-                el,
-                TreeScope_Subtree,
-                None,
-                &prop,
-                &[UIA_ValueValuePropertyId],
-            )?;
+            uia.AddPropertyChangedEventHandlerNativeArray(el, scope, None, &prop, properties)?;
             uia.AddStructureChangedEventHandler(el, TreeScope_Subtree, None, &structure)?;
         }
         Ok(sub)
     }
 
-    pub(super) fn invoked(&self) {
-        let count = || self.counts.invoked.load(Relaxed);
+    fn wait(&self, name: &str, counter: &AtomicUsize, expected: usize) {
         let start = Instant::now();
-        while count() < 2 && start.elapsed() < Duration::from_secs(2) {
+        while counter.load(Relaxed) < expected && start.elapsed() < Duration::from_secs(2) {
             std::thread::sleep(Duration::from_millis(10));
         }
-        println!("Picker.Invoked={}", count());
-        assert!(count() >= 2, "missing command or heading activation event");
+        let count = counter.load(Relaxed);
+        println!("{name}={count}");
+        assert!(count >= expected, "missing {name} notification");
     }
+
+    pub(super) fn toggled(&self) {
+        self.wait("Tasks.Toggled", &self.counts.toggles, 1);
+    }
+
+    pub(super) fn moved(&self) {
+        self.wait("Tasks.Moved", &self.counts.moves, 1);
+    }
+
+    pub(super) fn invoked(&self) {
+        self.wait("Picker.Invoked", &self.counts.invoked, 2);
+    }
+
     pub(super) fn verify(&self) {
         let events = || {
             [

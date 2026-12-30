@@ -1,6 +1,7 @@
 # Event log
 
 ## 2026-12-30
+* **Windows**: Exposed rendered tasks as [undoable checkboxes](raw/windows-2026-12-30-uia-tasks.txt) with state and position notifications. Verified them with an independent Windows client after correcting its handling of borrowed event data.
 * **Windows**: Removed the 32,000-unit [link and image field limit](raw/windows-2026-12-30-link-fields.txt) and verified a full saved link on both renderers.
 * **Windows**: Verified native field names and values from a separate Windows client, including the [previously unnamed Find and Replace fields](raw/windows-2026-12-30-control-names.txt).
 * **Windows**: Kept [Find, status and picker labels](raw/windows-2026-12-30-control-font.txt) readable at all document zoom levels and showed the end of long filter text.

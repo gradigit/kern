@@ -570,6 +570,12 @@ A screen reader or other client can query the caret and visible text,
 select a range and scroll it into view. Selecting an empty range moves the
 caret. Scrolling preserves the selection.
 
+In rendered view, each visible task checkbox exposes its label, checked
+state and the source range of its marker. A client can use **Toggle** to
+check or uncheck it. The selection stays on the same text. Use **Ctrl+Z**
+to undo. Scroll a task into view before requesting its checkbox. Source
+mode exposes the literal Markdown.
+
 When a code block's **Copy** button is visible, a client can read its
 language, locate the block's source range and invoke the button. The
 button reports **Copied** after a successful copy.
