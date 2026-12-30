@@ -424,8 +424,21 @@ builds, including underscores and repeated hyphens. This keeps old links
 working without rewriting them. A link to `#` jumps to the top. A missing
 heading leaves the caret in place and shows a message.
 
-External links open only for `http`, `https` and `mailto`. Kern refuses
-`file:`, `javascript:` and relative file links. A plain click places the caret.
+In a saved document, `Ctrl+click` a relative Markdown or text link like
+[Display limits](LIMITATIONS.md#markdown-display) to open it in a tab.
+Kern uses the current
+contents of a tab that’s already open, including unsaved edits. The file
+must be inside the document’s folder or a subfolder. Supported endings
+are `.md`, `.markdown`, `.mdown`, `.mkd`, `.txt` and `.text`.
+
+`notes.md` is a local name. Kern opens `example.com` and
+`example.com/guide.md` over HTTPS. Use `./example.com/guide.md` to name a
+local folder with dots. If a bare name already exists beside the document,
+use an explicit web address like `https://example.com` to visit the site.
+
+Only `http`, `https` and `mailto` go to an external app. Kern leaves other
+local files, absolute paths, `file:` and `javascript:` links unopened. A
+plain click places the caret.
 
 ## Equations
 

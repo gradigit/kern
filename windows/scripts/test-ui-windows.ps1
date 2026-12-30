@@ -1387,6 +1387,79 @@ function Test-Tabs {
 }
 if ($CheckTabs) { Test-Tabs }
 
+# Use the same on-screen range reported to accessibility clients. The
+# messages target the editor directly without injecting desktop input.
+function Test-DocumentLinks {
+    if (!$UiaProbe) { return }
+    $CheckGeometry = $true
+    $folder = Join-Path $artifacts 'example.com'
+    [void][IO.Directory]::CreateDirectory($folder)
+    $path = Join-Path $artifacts 'index.md'
+    $target = Join-Path $folder 'Team Notes.md'
+    $doc = '[Open the guide](./example.com/Team%20Notes.md#teamnotes-plan)'
+    $text = "Intro`n`n## Team_Notes - Plan`n`nOriginal"
+    [IO.File]::WriteAllText($path,$doc)
+    [IO.File]::WriteAllText($target,$text)
+    $info.Arguments = 'index.md'
+    $app = [Diagnostics.Process]::Start($info)
+    try {
+        for ($i=0; $i -lt 150; ++$i) {
+            $app.Refresh()
+            if ($app.HasExited) { throw 'Window exited during link load' }
+            $window = $app.MainWindowHandle
+            if ($window -ne [IntPtr]::Zero -and $app.MainWindowTitle -eq 'index.md - Kern') { break }
+            Start-Sleep -Milliseconds 100
+        }
+        if ($i -eq 150) { throw 'Link source did not load' }
+        $source = [KernUi]::ActiveEditor($window)
+        function Follow-Document([string]$name) {
+            Assert-WindowTitle 'index.md'
+            if ([KernUi]::ActiveEditor($window) -ne $source) { throw 'Lost source tab' }
+            Assert-AccessibleDocument $name $doc
+            $output = [IO.File]::ReadAllText((Join-Path $artifacts "$name.txt"))
+            if ($output -notmatch 'Geometry=OK [^\n]* First=\[([^\]]+)\]') { throw 'Missing geometry for link' }
+            $rect = @($Matches[1].Split(',') | ForEach-Object { [double]::Parse($_,[Globalization.CultureInfo]::InvariantCulture) })
+            $p = New-Object KernUi+Point
+            $p.x = $rect[0] + $rect[2] * 0.5
+            $p.y = $rect[1] + $rect[3] * 0.5
+            if (![KernUi]::ScreenToClient($source,[ref]$p)) { throw 'Cannot locate rendered link' }
+            $xy = ($p.y -shl 16) -bor $p.x
+            [KernUi]::SendAt($source,0x201,9,$xy)
+            [KernUi]::SendAt($source,0x202,8,$xy)
+        }
+        Follow-Document 'uia-link-source'
+        Assert-WindowTitle 'Team Notes.md'
+        $opened = [KernUi]::ActiveEditor($window)
+        if ($opened -eq $source) { throw 'Document link replaced its source' }
+        $tabs = [KernUi]::GetDlgItem($window,700)
+        if ([KernUi]::Request($tabs,0x1304,0,0) -ne 2) { throw 'Missing linked tab' }
+        Assert-AccessibleDocument 'uia-link-heading' $text '' ($text.IndexOf('Team'))
+        # Move to the beginning and shift the target with one unsaved edit.
+        Invoke-MenuItem 207
+        [KernUi]::Send($opened,0x100,0x25)
+        Enter-Text 'X'
+        Assert-WindowTitle '*Team Notes.md'
+        Invoke-MenuItem 611
+        Follow-Document 'uia-link-return'
+        Assert-WindowTitle '*Team Notes.md'
+        if ([KernUi]::ActiveEditor($window) -ne $opened -or
+            [KernUi]::Request($tabs,0x1304,0,0) -ne 2) { throw 'Duplicated the linked document' }
+        Assert-AccessibleDocument 'uia-link-live' ('X'+$text) '' (1+$text.IndexOf('Team'))
+        if ([IO.File]::ReadAllText($target) -cne $text) { throw 'Navigation saved an edited target' }
+        Invoke-MenuItem 201
+        Assert-WindowTitle 'Team Notes.md'
+        Invoke-MenuItem 109
+        Assert-WindowTitle 'index.md'
+        Assert-AccessibleDocument 'uia-link-original' $doc
+        if (!$app.CloseMainWindow() -or !$app.WaitForExit(8000) -or $app.ExitCode -ne 0) { throw 'Link test exit failed' }
+        Write-Host 'Local document navigation and unsaved heading verified'
+    } finally {
+        if (!$app.HasExited) { $app.Kill(); [void]$app.WaitForExit(5000) }
+        $app.Dispose()
+    }
+}
+if ($CheckLinks) { Test-DocumentLinks }
+
 function Test-Sidebar {
     $path = Join-Path $artifacts 'outline.md'
     $doc = "# Alpha`n`nFirst`n`n### **Beta**`n`n> ## Gamma`n`n`t## Code, absent from the outline`n"

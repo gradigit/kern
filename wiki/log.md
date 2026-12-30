@@ -1,6 +1,7 @@
 # Event log
 
 ## 2026-12-30
+* **Windows**: Open [relative documents and heading links](raw/windows-2026-12-30-document-links.txt) in Windows tabs and send bare domains to HTTPS.
 * **Windows**: Apply [four-column Markdown tab stops](raw/windows-2026-12-30-tab-stops.txt) to the Windows editor, heading sidebar and export.
 * **Windows**: Separated UI Automation test client startup, picker operations and COM shutdown in [native timings](windows-bring-up.md).
 * **Windows**: Preserved Markdown for rendered Copy and Cut, including attachments and selected inline formatting. [Windows command checks and timings](raw/windows-2026-12-30-clipboard-private.txt).

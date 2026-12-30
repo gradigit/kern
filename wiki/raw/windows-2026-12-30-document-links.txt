@@ -1,0 +1,116 @@
+Windows Markdown link navigation, 2026-12-30 KST
+Paseo conversation "Kern editor: Windows rewrite stack research".
+
+Question
+Mac opens relative links inside the document folder through the system. Windows currently refuses all of them. Its system opener can also run programs. Your porting instructions ask me to check differences. Should Ctrl+click open relative Markdown and text links in Kern tabs, including heading jumps, and leave other local files unlaunched?
+The maintainer's reply
+"Yes, open Markdown and text in Kern tabs"
+
+Question
+Mac treats bare domains like example.com as HTTPS links, which can also send filenames such as notes.md to a browser. Should Windows treat Markdown and text filenames as local paths first, and open other bare domains over HTTPS?
+The maintainer's reply
+"Yes, prefer local document names and use HTTPS for bare domains"
+
+Mac sources
+KernApp/Sources/Editor/NativeMarkdownCodec.swift (resolvedLinkURL, looksLikeBareWebDestination)
+KernApp/Sources/Editor/NativeEditorViewController.swift (externalURL, isAllowedFileNavigationURL, openExternalURL)
+KernTests/NativeMarkdownCodecTests.swift (relative link and symlink tests)
+Windows shell documentation opened 2026-12-30
+https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shellexecutew
+https://learn.microsoft.com/en-us/windows/win32/shell/launch
+
+
+Additional question
+One link spelling is ambiguous. Mac treats `example.com/guide.md` as a web address, which also covers folders with dots in their names. Should Windows do the same and use `./example.com/guide.md` to force a local folder? Either way, `notes.md` and `docs/guide.md` stay local.
+The maintainer's reply
+"Match Mac for domain paths and use ./ to force local"
+
+KernApp/Info.plist declares md, markdown, mdown and mkd. Windows also accepts txt and text. A bare name already present beside the document stays local. Explicit http, https and mailto links use the normal OS route.
+The mouse handler reads Ctrl and Shift from the button message and Alt via GetKeyState.
+https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-lbuttondown
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getkeystate
+https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew
+
+Checks
+Linux cargo test --locked --offline -p kern-shell --test document_links --test links --test link_editing --test images --test docs --test file_lifecycle --test repro
+99 passed. GNU Windows and native Linux Clippy for all kern-shell targets passed. GNU had no windres for the resources. The native MSVC build includes resources.
+Windows MSVC --test document_links --test links --test link_editing --test images
+56 passed. Local NTFS junction and Unix symlink tests retargeted a fixture directory between dispatch and read. Source selection preserved on refusal. No OS handler or browser launched by tests. External links checked by inspecting App effects.
+The Mac typing and spec test launchers stopped with 127 (no xcodegen on WSL).
+
+MSVC x64 release SHA256 EC8039CEB26E79B4D59E84D3ABCD392CC540997B82DCCF46E1B94E477C275D5A
+test-ui-windows.ps1 -CheckLinks -CheckTabs -CheckSidebar -CheckGeometry -CheckFiles -CheckImages
+DirectWrite UI TEST OK
+uia-link-source.txt
+Value=[Open the guide](./example.com/Team%20Notes.md#teamnotes-plan) ReadOnly=BOOL(0)
+TextPattern2=OK Caret.Active=BOOL(1) Caret.Text= Caret.Offset=0
+Geometry=OK Rectangles=1 First=[366.0, 363.0, 110.0, 33.0]
+DocumentText.len=62 "[Open the guide](./example.com/Team%20No"
+Selection.Offset=0
+Probe=OK
+uia-link-heading.txt
+Value=Intro
+TextPattern2=OK Caret.Active=BOOL(1) Caret.Text= Caret.Offset=10
+Geometry=OK Rectangles=3 First=[606.0, 397.0, 33.0, 33.0]
+DocumentText.len=37 "Intro\n\n## Team_Notes - Plan\n\nOriginal"
+Selection.Offset=10
+Probe=OK
+uia-link-return.txt
+Value=[Open the guide](./example.com/Team%20Notes.md#teamnotes-plan) ReadOnly=BOOL(0)
+TextPattern2=OK Caret.Active=BOOL(1) Caret.Text= Caret.Offset=0
+Geometry=OK Rectangles=1 First=[366.0, 397.0, 110.0, 33.0]
+DocumentText.len=62 "[Open the guide](./example.com/Team%20No"
+Selection.Offset=0
+Probe=OK
+uia-link-live.txt
+Value=XIntro
+TextPattern2=OK Caret.Active=BOOL(1) Caret.Text= Caret.Offset=11
+Geometry=OK Rectangles=3 First=[606.0, 397.0, 43.0, 33.0]
+DocumentText.len=38 "XIntro\n\n## Team_Notes - Plan\n\nOriginal"
+Selection.Offset=11
+Probe=OK
+uia-link-original.txt
+Value=[Open the guide](./example.com/Team%20Notes.md#teamnotes-plan) ReadOnly=BOOL(0)
+TextPattern2=OK Caret.Active=BOOL(1) Caret.Text= Caret.Offset=0
+Geometry=OK Rectangles=1 First=[366.0, 363.0, 110.0, 33.0]
+DocumentText.len=62 "[Open the guide](./example.com/Team%20No"
+Selection.Offset=0
+Probe=OK
+
+test-ui-windows.ps1 -CheckLinks -CheckGeometry
+GDI UI TEST OK
+uia-link-source.txt
+Value=[Open the guide](./example.com/Team%20Notes.md#teamnotes-plan) ReadOnly=BOOL(0)
+TextPattern2=OK Caret.Active=BOOL(1) Caret.Text= Caret.Offset=0
+Geometry=OK Rectangles=1 First=[153.0, 155.0, 126.0, 30.0]
+DocumentText.len=62 "[Open the guide](./example.com/Team%20No"
+Selection.Offset=0
+Probe=OK
+uia-link-heading.txt
+Value=Intro
+TextPattern2=OK Caret.Active=BOOL(1) Caret.Text= Caret.Offset=10
+Geometry=OK Rectangles=3 First=[393.0, 189.0, 45.0, 30.0]
+DocumentText.len=37 "Intro\n\n## Team_Notes - Plan\n\nOriginal"
+Selection.Offset=10
+Probe=OK
+uia-link-return.txt
+Value=[Open the guide](./example.com/Team%20Notes.md#teamnotes-plan) ReadOnly=BOOL(0)
+TextPattern2=OK Caret.Active=BOOL(1) Caret.Text= Caret.Offset=0
+Geometry=OK Rectangles=1 First=[153.0, 189.0, 126.0, 30.0]
+DocumentText.len=62 "[Open the guide](./example.com/Team%20No"
+Selection.Offset=0
+Probe=OK
+uia-link-live.txt
+Value=XIntro
+TextPattern2=OK Caret.Active=BOOL(1) Caret.Text= Caret.Offset=11
+Geometry=OK Rectangles=3 First=[393.0, 189.0, 54.0, 30.0]
+DocumentText.len=38 "XIntro\n\n## Team_Notes - Plan\n\nOriginal"
+Selection.Offset=11
+Probe=OK
+uia-link-original.txt
+Value=[Open the guide](./example.com/Team%20Notes.md#teamnotes-plan) ReadOnly=BOOL(0)
+TextPattern2=OK Caret.Active=BOOL(1) Caret.Text= Caret.Offset=0
+Geometry=OK Rectangles=1 First=[153.0, 155.0, 126.0, 30.0]
+DocumentText.len=62 "[Open the guide](./example.com/Team%20No"
+Selection.Offset=0
+Probe=OK

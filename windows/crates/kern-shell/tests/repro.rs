@@ -97,6 +97,7 @@ impl ReplayHost {
                 | Effect::Preferences
                 | Effect::ChooseFont
                 | Effect::ExportDialog
+                | Effect::FollowDocument(_)
                 | Effect::OpenUrl(_) => {}
             }
         }

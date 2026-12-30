@@ -574,11 +574,6 @@ impl LocalImage {
     fn resolve(dir: Option<&Path>, destination: &str) -> Result<Self, ImageError> {
         let path = resolve_image_path(dir, destination)?;
         let dir = dir.ok_or(ImageError::NoDocumentDirectory)?;
-        let dir = if dir.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            dir
-        };
         Ok(Self {
             dir: dir.to_owned(),
             path,
@@ -586,32 +581,11 @@ impl LocalImage {
     }
 
     fn open(&self) -> Result<(CacheKey, RasterFile), ImageError> {
-        let root = canonical(&self.dir)?;
-        let path = canonical(&self.path)?;
-        if !path.starts_with(&root) {
-            return Err(ImageError::OutsideDocument);
-        }
-        let opened = RasterFile::open(&path)?;
-        // A link or junction can change between resolution and open. Check
-        // the same object that will supply the cache identity and pixels.
-        #[cfg(windows)]
-        if !final_path(&opened.file)?.starts_with(&root) {
-            return Err(ImageError::OutsideDocument);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let resolved = canonical(&path)?;
-            if !resolved.starts_with(&root) {
-                return Err(ImageError::OutsideDocument);
-            }
-            let current = std::fs::metadata(&resolved).map_err(|e| unreadable(&resolved, e))?;
-            if (current.dev(), current.ino()) != (opened.metadata.dev(), opened.metadata.ino()) {
-                return Err(ImageError::OutsideDocument);
-            }
-        }
+        let target = DocumentFile::resolve(&self.dir, &self.path)?;
+        let opened = RasterFile::open(&target.path)?;
+        target.verify(&opened.file, &opened.metadata)?;
         let key = CacheKey::File {
-            path,
+            path: target.path,
             modified: opened.metadata.modified().ok(),
             len: opened.metadata.len(),
             identity: file_identity(&opened.file, &opened.metadata),
@@ -620,33 +594,20 @@ impl LocalImage {
     }
 }
 
-fn canonical(path: &Path) -> Result<PathBuf, ImageError> {
-    std::fs::canonicalize(path).map_err(|e| unreadable(path, e))
-}
+pub use crate::document_path::percent_decode;
+use crate::document_path::{relative_path, DocumentFile, PathError};
 
-#[cfg(windows)]
-fn final_path(file: &std::fs::File) -> Result<PathBuf, ImageError> {
-    use std::ffi::OsString;
-    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
-    use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
-
-    // Flags 0 request the same normalized DOS path as fs::canonicalize.
-    let mut buf = vec![0u16; 512];
-    loop {
-        // SAFETY: the file handle is live, and the buffer length is in UTF-16 units.
-        let n = unsafe {
-            GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
-        } as usize;
-        if n == 0 {
-            return Err(ImageError::Unreadable(
-                std::io::Error::last_os_error().to_string(),
-            ));
+impl From<PathError> for ImageError {
+    fn from(error: PathError) -> Self {
+        match error {
+            PathError::Nul => Self::Unreadable("NUL in the path".into()),
+            PathError::RemoteScheme(scheme) => Self::RemoteScheme(scheme),
+            PathError::NetworkPath => Self::NetworkPath,
+            PathError::DriveRelative => Self::DriveRelative,
+            PathError::OutsideDocument => Self::OutsideDocument,
+            PathError::NoDocumentDirectory => Self::NoDocumentDirectory,
+            PathError::Io(path, error) => unreadable(&path, error),
         }
-        if n < buf.len() {
-            return Ok(OsString::from_wide(&buf[..n]).into());
-        }
-        // An insufficient buffer returns the required length including NUL.
-        buf.resize(n + 1, 0);
     }
 }
 
@@ -704,36 +665,6 @@ fn file_identity(_file: &std::fs::File, metadata: &std::fs::Metadata) -> (u64, u
     }
 }
 
-/// Percent-decode `text` as a URI reference (`%20` is a space).
-///
-/// Invalid escapes are kept literally, and the decoded bytes are read as UTF-8
-/// (invalid sequences become replacement chars).
-pub fn percent_decode(text: &str) -> String {
-    fn hex(byte: u8) -> Option<u8> {
-        match byte {
-            b'0'..=b'9' => Some(byte - b'0'),
-            b'a'..=b'f' => Some(byte - b'a' + 10),
-            b'A'..=b'F' => Some(byte - b'A' + 10),
-            _ => None,
-        }
-    }
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
-                out.push(high << 4 | low);
-                index += 3;
-                continue;
-            }
-        }
-        out.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// Validate a Markdown image path without touching the filesystem. Only
 /// relative paths with a document folder are eligible. Resolve dot segments
 /// here, then check both real paths on the image worker before reading.
@@ -746,43 +677,7 @@ pub fn resolve_image_path(
         return Err(ImageError::EmptyDestination);
     }
     let destination = percent_decode(destination);
-    if destination.contains('\0') {
-        return Err(ImageError::Unreadable("NUL in the path".into()));
-    }
-    if matches!(destination.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..]) {
-        return Err(ImageError::NetworkPath);
-    }
-    if destination.starts_with(['/', '\\', '~']) {
-        return Err(ImageError::OutsideDocument);
-    }
-    // A colon cannot be part of a Windows filename. Reject URL schemes,
-    // streams, and drive prefixes even in later components before push()
-    // can replace the base directory.
-    if let Some((prefix, _)) = destination.split_once(':') {
-        if prefix.len() == 1 && prefix.as_bytes()[0].is_ascii_alphabetic() {
-            return Err(ImageError::DriveRelative);
-        }
-        return Err(ImageError::RemoteScheme(prefix.to_ascii_lowercase()));
-    }
-    let mut path = document_dir
-        .ok_or(ImageError::NoDocumentDirectory)?
-        .to_owned();
-    let mut depth = 0;
-    for part in destination.split(['/', '\\']) {
-        match part {
-            "" | "." => {}
-            ".." if depth == 0 => return Err(ImageError::OutsideDocument),
-            ".." => {
-                path.pop();
-                depth -= 1;
-            }
-            name => {
-                path.push(name);
-                depth += 1;
-            }
-        }
-    }
-    Ok(path)
+    relative_path(document_dir, &destination).map_err(Into::into)
 }
 
 /// The text drawn in place of an image that cannot be shown.

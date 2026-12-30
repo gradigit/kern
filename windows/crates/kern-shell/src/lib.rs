@@ -21,6 +21,7 @@ mod clipboard;
 pub mod commands;
 pub mod config;
 pub mod desktop;
+mod document_path;
 pub mod dwrite;
 pub mod encoding;
 pub mod file;
@@ -58,9 +59,10 @@ pub use a11y::{
 };
 pub use app::{
     link_click_opens, link_policy, link_scheme, link_scheme_allowed, open_url_for, shell_shortcut,
-    AccessibleAction, App, CompositionEvent, ConfirmChoice, CutTarget, Discard, Effect, Event,
-    ExportStyle, FindBar, FindField, LinkChange, LinkDraft, LinkPolicy, MarkdownExport, MouseEvent,
-    MouseKind, PickerPage, ScrollBarEvent, ScrollMetrics, ShellAction, ALLOWED_LINK_SCHEMES,
+    AccessibleAction, App, CompositionEvent, ConfirmChoice, CutTarget, Discard, DocumentLink,
+    Effect, Event, ExportStyle, FindBar, FindField, LinkChange, LinkDraft, LinkPolicy,
+    MarkdownExport, MouseEvent, MouseKind, PickerPage, ScrollBarEvent, ScrollMetrics, ShellAction,
+    ALLOWED_LINK_SCHEMES,
 };
 pub use commands::{available, command_for, Action, Command, CommandContext, COMMANDS};
 pub use config::{

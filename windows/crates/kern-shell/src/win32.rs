@@ -676,7 +676,7 @@ unsafe extern "system" fn wndproc(
                     kind,
                     x,
                     y,
-                    modifiers: modifiers(),
+                    modifiers: mouse_modifiers(wparam),
                 }),
             );
             0
@@ -695,7 +695,7 @@ unsafe extern "system" fn wndproc(
                     kind: MouseKind::Up,
                     x,
                     y,
-                    modifiers: modifiers(),
+                    modifiers: mouse_modifiers(wparam),
                 }),
             );
             0
@@ -1385,6 +1385,7 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
                     );
                 }
             }
+            Effect::FollowDocument(link) => frame::follow_document(hwnd, link),
             Effect::OpenUrl(url) => {
                 // The app already checked the scheme allowlist; this is only
                 // the OS hand-off. A result <= 32 is a ShellExecuteW failure
@@ -1807,6 +1808,19 @@ fn dialog_result() -> Result<Option<PathBuf>, String> {
         Ok(None)
     } else {
         Err(format!("The file dialog failed (error {code:#x})."))
+    }
+}
+
+/// The mouse message carries the state at the press, even if setting
+/// focus or capturing the mouse pumped another message in the meantime.
+fn mouse_modifiers(wparam: WPARAM) -> Modifiers {
+    const MK_SHIFT: usize = 4;
+    const MK_CONTROL: usize = 8;
+    Modifiers {
+        ctrl: wparam & MK_CONTROL != 0,
+        shift: wparam & MK_SHIFT != 0,
+        // SAFETY: Windows supplies Alt separately for mouse input.
+        alt: unsafe { GetKeyState(VK_MENU as i32) < 0 },
     }
 }
 

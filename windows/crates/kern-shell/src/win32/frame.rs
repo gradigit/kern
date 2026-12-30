@@ -317,7 +317,18 @@ fn normalized(path: &Path) -> PathBuf {
 }
 
 unsafe fn open(window: HWND, path: PathBuf) {
-    let path = normalized(&path);
+    open_target(window, normalized(&path), None);
+}
+
+pub(super) unsafe fn follow_document(editor: HWND, link: Box<crate::DocumentLink>) {
+    if managed(editor) {
+        open_target(owner(editor), normalized(link.path()), Some(link));
+    } else {
+        dispatch(editor, Event::FollowDocument(link));
+    }
+}
+
+unsafe fn open_target(window: HWND, path: PathBuf, link: Option<Box<crate::DocumentLink>>) {
     let key = crate::config::recent_key(&path.to_string_lossy());
     for frame in windows() {
         for (i, editor) in documents(frame).into_iter().enumerate() {
@@ -332,6 +343,9 @@ unsafe fn open(window: HWND, path: PathBuf) {
                     ShowWindow(frame, SW_RESTORE);
                 }
                 SetForegroundWindow(frame);
+                if let Some(link) = link {
+                    dispatch(editor, Event::FollowDocument(link));
+                }
                 return;
             }
         }
@@ -339,14 +353,7 @@ unsafe fn open(window: HWND, path: PathBuf) {
     let Some(old) = active(window) else {
         return;
     };
-    let reuse = with_host(old, |h| {
-        let state = h.app.state();
-        h.app.path().is_none()
-            && !h.app.is_dirty()
-            && state.index().text_buffer().len_bytes() == 0
-            && !state.can_undo()
-            && !state.can_redo()
-    }) == Some(true);
+    let reuse = with_host(old, |h| h.app.can_reuse_tab()) == Some(true);
     let editor = if reuse {
         old
     } else if let Some(new) = new_tab(window) {
@@ -355,7 +362,10 @@ unsafe fn open(window: HWND, path: PathBuf) {
         warning_box(window, "Kern could not create a new tab.");
         return;
     };
-    dispatch(editor, Event::OpenPath(Some(path)));
+    match link {
+        Some(link) => dispatch(editor, Event::FollowDocument(link)),
+        None => dispatch(editor, Event::OpenPath(Some(path))),
+    }
     if !reuse && with_host(editor, |h| h.app.path().is_none() && !h.app.is_dirty()) == Some(true) {
         close_tab(editor);
         if let Some(at) = documents(window).iter().position(|&other| other == old) {

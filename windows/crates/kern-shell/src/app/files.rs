@@ -19,7 +19,10 @@ pub(super) struct Stamp {
 
 impl Stamp {
     pub(super) fn read(path: &Path) -> io::Result<Self> {
-        let info = path.metadata()?;
+        Self::from_metadata(&path.metadata()?)
+    }
+
+    pub(super) fn from_metadata(info: &std::fs::Metadata) -> io::Result<Self> {
         if !info.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

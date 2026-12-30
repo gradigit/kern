@@ -110,11 +110,10 @@
 //! every frame, and the editor viewport is the client height minus it (and
 //! the find strip when that is open).
 //!
-//! Ctrl+click on a link, image or autolink ([`Event::LinkClick`], or a
-//! [`Event::Mouse`] press with Ctrl) opens it with [`Effect::OpenUrl`] when
-//! its scheme is on the [`ALLOWED_LINK_SCHEMES`] allowlist; a plain click
-//! keeps placing the caret. Any other scheme (`file:`, `javascript:`, a
-//! relative path) is refused with a status message instead.
+//! Ctrl+click follows headings in the live document. The desktop also
+//! routes local Markdown and text links to tabs ([`Effect::FollowDocument`]).
+//! Only web and mail destinations on the [`ALLOWED_LINK_SCHEMES`] allowlist
+//! may reach the operating system through [`Effect::OpenUrl`].
 
 use kern_view::SearchDocument;
 use std::cell::Cell;
@@ -141,6 +140,8 @@ pub use export::{ExportStyle, MarkdownExport};
 mod files;
 mod links;
 mod mouse;
+mod navigation;
+pub use navigation::DocumentLink;
 mod picker_input;
 mod save_point;
 mod search;
@@ -309,6 +310,8 @@ pub enum Event {
     OpenRequested,
     /// The open dialog returned: a path, or `None` when cancelled.
     OpenPath(Option<PathBuf>),
+    /// Apply an internal document link to the selected or newly created tab.
+    FollowDocument(Box<DocumentLink>),
     /// Open a file directly, asking first when the document is dirty.
     Open(PathBuf),
     /// Open a file, discarding unsaved edits (the confirmed answer).
@@ -420,6 +423,7 @@ impl Event {
             Event::SaveCancelled => "save_cancelled",
             Event::OpenRequested => "open_requested",
             Event::OpenPath(_) => "open_path",
+            Event::FollowDocument(_) => "follow_document",
             Event::Open(_) => "open",
             Event::OpenDiscarding(_) => "open_discarding",
             Event::SaveAsRequested => "save_as_requested",
@@ -781,6 +785,8 @@ pub enum Effect {
     /// Open `url` with the operating system's default handler (the host owns
     /// the shell call). Only emitted after the scheme allowlist accepted it.
     OpenUrl(String),
+    /// Select the target's tab or create one, then send it [`Event::FollowDocument`].
+    FollowDocument(Box<DocumentLink>),
     /// Read the clipboard; the host answers with [`Event::Clipboard`].
     RequestClipboard,
     /// Read only the plain Unicode format, bypassing rich conversion.
@@ -1278,10 +1284,14 @@ impl<M: TextMetrics + Clone> App<M> {
         let path = path.as_ref();
         let stamp = files::Stamp::read(path).ok();
         let bytes = std::fs::read(path)?;
-        let (decoded, original) = decode_file_owned(bytes);
-        self.open_decoded(path.to_path_buf(), decoded, original);
-        self.disk.observed = stamp;
+        self.open_bytes(path.to_path_buf(), bytes, stamp);
         Ok(())
+    }
+
+    fn open_bytes(&mut self, path: PathBuf, bytes: Vec<u8>, stamp: Option<files::Stamp>) {
+        let (decoded, original) = decode_file_owned(bytes);
+        self.open_decoded(path, decoded, original);
+        self.disk.observed = stamp;
     }
 
     /// Replace the document with already-decoded `text`, remembering `path`
@@ -2345,6 +2355,7 @@ impl<M: TextMetrics + Clone> App<M> {
                     self.open_or_confirm(path, &mut effects);
                 }
             }
+            Event::FollowDocument(link) => self.follow_document(*link, &mut effects),
             Event::Open(path) => self.open_or_confirm(path, &mut effects),
             Event::OpenDiscarding(path) => self.load_path(&path, &mut effects),
             Event::SaveAsRequested => effects.push(Effect::SaveAsDialog),
@@ -2651,12 +2662,14 @@ impl<M: TextMetrics + Clone> App<M> {
                 // The open recorded the file as recent: persist it now.
                 self.persist_recents(recents_before, effects);
             }
-            Err(error) => {
-                let message = format!("Could not open {}: {error}", path.display());
-                self.error = Some(message.clone());
-                effects.push(Effect::ShowError(message));
-            }
+            Err(error) => self.open_failed(path, error, effects),
         }
+    }
+
+    fn open_failed(&mut self, path: &Path, error: std::io::Error, effects: &mut Vec<Effect>) {
+        let message = format!("Could not open {}: {error}", path.display());
+        self.error = Some(message.clone());
+        effects.push(Effect::ShowError(message));
     }
 
     /// Run one shell shortcut action.
@@ -3317,20 +3330,28 @@ impl<M: TextMetrics + Clone> App<M> {
     fn open_link(&mut self, link: &LinkInfo, effects: &mut Vec<Effect>) {
         let url = open_url_for(link);
         if let Some(fragment) = url.strip_prefix('#') {
-            // Internal destinations never reach ShellExecute. Leave the
-            // selection and scroll untouched when a heading no longer exists.
-            if let Some(target) = self.anchors.target(
-                self.state.index(),
-                self.state.markdown_definitions(),
-                fragment,
-            ) {
-                self.jump_to_heading(target);
-            } else {
-                self.status_message = Some("Heading not found in this document".into());
-            }
-            effects.push(Effect::Repaint);
+            self.follow_heading(fragment, effects);
             return;
         }
+        let url = if self.desktop {
+            match navigation::destination(self.path(), url) {
+                Ok(navigation::Target::Document(link)) => {
+                    if self.status_message.take().is_some() {
+                        effects.push(Effect::Repaint);
+                    }
+                    effects.push(Effect::FollowDocument(link));
+                    return;
+                }
+                Ok(navigation::Target::External(address)) => address,
+                Err(message) => {
+                    self.status_message = Some(message);
+                    effects.push(Effect::Repaint);
+                    return;
+                }
+            }
+        } else {
+            url
+        };
         let policy = link_policy(&url);
         if let Some(message) = refusal_message(&url, policy) {
             self.status_message = Some(message);
@@ -6165,9 +6186,8 @@ pub fn shell_shortcut(key: KeyEvent) -> Option<ShellAction> {
 
 /// Schemes a link may open with: the allowlist of [`Effect::OpenUrl`].
 ///
-/// Everything else is refused with a status message: `file:` could launch
-/// local executables or documents, `javascript:` and friends are never a
-/// link target, and a relative path has no base to resolve against yet.
+/// Local files never reach the OS opener. Relative document links use a
+/// separate internal route with a document folder and a checked file.
 pub const ALLOWED_LINK_SCHEMES: [&str; 3] = ["http", "https", "mailto"];
 
 /// The scheme of `url` and the text after its colon.
