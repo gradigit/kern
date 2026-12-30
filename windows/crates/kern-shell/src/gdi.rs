@@ -932,22 +932,7 @@ impl Painter for GdiPainter<'_> {
             // Everything stays inside the plan's extent (the editor viewport
             // plus the find strip): during a coalesced resize the plan still
             // describes the old size and must not draw over the frame.
-            let width = if plan.width.is_finite() {
-                plan.width.max(0.0).ceil() as i32
-            } else {
-                0
-            };
-            let height = plan.height.max(0.0)
-                + plan.find.as_ref().map_or(0.0, |find| find.height.max(0.0))
-                + plan
-                    .status
-                    .as_ref()
-                    .map_or(0.0, |status| status.rect.height.max(0.0));
-            let height = if height.is_finite() {
-                height.ceil() as i32
-            } else {
-                0
-            };
+            let (width, height) = plan.pixel_size();
             let saved = SaveDC(self.dc);
             let mut damage = None;
             if saved != 0 {
@@ -2114,8 +2099,16 @@ fn paint_code_header(
 /// Stock brushes and pens keep rounded controls allocation-free. Restore
 /// both objects and DC colors before giving control back to the text sink.
 fn rounded(dc: HDC, rect: RECT, diameter: i32, fill: Color, stroke: Color) {
+    use windows_sys::Win32::Graphics::Gdi::{GetGraphicsMode, GM_ADVANCED};
+    if rect.left >= rect.right || rect.top >= rect.bottom {
+        return;
+    }
     // SAFETY: the caller supplies the live paint DC. Stock objects are borrowed.
     unsafe {
+        // The DirectWrite memory DC may use GM_ADVANCED, which includes
+        // the bottom and right edges. Keep the same half-open bounds as
+        // FillRect and the damage bands on either graphics mode.
+        let edge = i32::from(GetGraphicsMode(dc) == GM_ADVANCED);
         let old_brush = SelectObject(dc, GetStockObject(DC_BRUSH));
         let old_pen = SelectObject(dc, GetStockObject(DC_PEN));
         let old_fill = SetDCBrushColor(dc, colorref(fill));
@@ -2124,8 +2117,8 @@ fn rounded(dc: HDC, rect: RECT, diameter: i32, fill: Color, stroke: Color) {
             dc,
             rect.left,
             rect.top,
-            rect.right,
-            rect.bottom,
+            rect.right - edge,
+            rect.bottom - edge,
             diameter,
             diameter,
         );

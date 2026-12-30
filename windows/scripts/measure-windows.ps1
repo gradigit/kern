@@ -12,6 +12,8 @@ param(
     [string]$Fixture,
     [switch]$ReferenceEdits,
     [switch]$HistoryEdits,
+    [switch]$Wheel,
+    [switch]$PaintTiming,
     [switch]$FindEdits,
     [switch]$FindRefresh,
     [switch]$SourceFind,
@@ -84,6 +86,8 @@ try {
         repeat = $Repeat
         referenceEdits = [bool]$ReferenceEdits
         historyEdits = [bool]$HistoryEdits
+        paintTiming = [bool]$PaintTiming
+        scrollInput = if ($Wheel) { 'wheel' } else { 'page' }
         findEdits = [bool]$FindEdits
         findRefresh = [bool]$FindRefresh
         sourceFind = [bool]$SourceFind
@@ -102,7 +106,11 @@ try {
         $order = @($inputs.Keys)
         if ($round % 2 -eq 0) { [array]::Reverse($order) }
         foreach ($key in $order) {
-            $row = [KernHostBench]::Measure($scratch, $key, $Backend, $Steps, $round, [bool]$ReferenceEdits, [bool]$FindEdits, [bool]$EditDuringFind, [bool]$FindRefresh, [bool]$SourceFind, [bool]$HistoryEdits,[bool]$VerifyRanges)
+            $row = [KernHostBench]::Measure($scratch, $key, $Backend, $Steps, $round, [bool]$ReferenceEdits, [bool]$FindEdits, [bool]$EditDuringFind, [bool]$FindRefresh, [bool]$SourceFind, [bool]$HistoryEdits,[bool]$VerifyRanges,[bool]$Wheel,[bool]$PaintTiming)
+            if ($PaintTiming) {
+                $log = Join-Path $scratch "$key-$round\paint.csv"
+                Copy-Item -LiteralPath $log -Destination (Join-Path $output "$key-$round.csv")
+            }
             if ($RangeProbe -and $row.RangeLength -ne $utf16Length) {
                 throw "UI Automation read $($row.RangeLength) UTF-16 units, expected $utf16Length"
             }

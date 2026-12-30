@@ -128,7 +128,7 @@ public static class KernHostBench {
             }
         }
     }
-    public static Sample Measure(string path, string build, string backend, int n, int round, bool referenceEdits, bool findEdits, bool editDuringFind, bool findRefresh, bool sourceFind, bool historyEdits, bool verifyRanges) {
+    public static Sample Measure(string path, string build, string backend, int n, int round, bool referenceEdits, bool findEdits, bool editDuringFind, bool findRefresh, bool sourceFind, bool historyEdits, bool verifyRanges, bool wheel, bool paintTiming) {
         Sample sample = new Sample { Build=build, Round=round };
         string profile = Path.Combine(path,build+"-"+round);
         Directory.CreateDirectory(profile);
@@ -141,7 +141,8 @@ public static class KernHostBench {
         info.EnvironmentVariables["KERN_TEXT_BACKEND"]=backend;
         string renderer = Path.Combine(profile,"backend.log");
         info.EnvironmentVariables["KERN_RENDER_LOG"]=renderer;
-        info.EnvironmentVariables.Remove("KERN_LATENCY_LOG");
+        if (paintTiming) info.EnvironmentVariables["KERN_LATENCY_LOG"]=Path.Combine(profile,"paint.csv");
+        else info.EnvironmentVariables.Remove("KERN_LATENCY_LOG");
         string clean = "fixture.md - Kern";
         Stopwatch watch = Stopwatch.StartNew();
         using (Process app = Process.Start(info)) {
@@ -207,7 +208,10 @@ public static class KernHostBench {
                         if(app.MainWindowTitle!=clean) throw new Exception("Cannot undo "+c);
                     }
                 }
-                for (int i=0;i<n;++i) scroll[i]=Frame(h,0x115,3); // Page down
+                // Keep the default page-down series comparable to earlier runs.
+                // A wheel notch reuses most of the previous viewport.
+                for (int i=0;i<n;++i)
+                    scroll[i]=wheel ? Frame(h,0x20A,-120 << 16) : Frame(h,0x115,3);
                 sample.BottomMs=Frame(h,0x115,7);
                 Frame(h,0x115,6); // Top
                 sample.SourceMs=Frame(h,0x111,501);

@@ -1,6 +1,7 @@
 # Event log
 
 ## 2026-12-30
+* **Windows**: Limited [Windows presentation](raw/windows-2026-12-30-paint.txt) to damaged rows and changes in scrollbar pixels, fixed quote overdraw and measured both wheel and Page Down.
 * **Windows**: Added [code block controls and native syntax colors](raw/windows-2026-12-30-code-controls.txt), verified linked UI Automation ranges and timed a 38 MB listing.
 * **Windows**: Added opt-out spelling with explicit corrections, desktop menu coverage and [worker timing](raw/windows-2026-12-30-spelling.txt).
 * **Windows**: Matched [rendered Shift+Enter](raw/windows-2026-12-30-line-breaks.txt), including list continuations and independent table cell breaks, and compared large-document timings.

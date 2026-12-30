@@ -1,0 +1,44 @@
+Kern for Windows, 2026-12-30 KST. Native presentation review.
+
+Microsoft reference material checked on 2026-12-30
+https://learn.microsoft.com/en-us/windows/win32/gdi/wm-paint
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-redrawwindow
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-invalidaterect
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getupdaterect
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-beginpaint
+https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-bitblt
+An internal paint can coincide with Windows damage. The host computes its own affected rows and adds them before BeginPaint. Windows retains its existing dirty region, and the DC clips the copy. The application never calls ValidateRect on an editor. A test uses it to isolate app damage in a private window.
+
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setscrollinfo
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-scrollinfo
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getscrollbarinfo
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-scrollbarinfo
+Kern updates the entire 32-bit range, page and position immediately. The native thumb position and size, bounds and states determine whether to queue a frame repaint. Keep SIF_DISABLENOSCROLL so that moving between short and long documents preserves the gutter.
+
+https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-setgraphicsmode
+https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-roundrect
+https://learn.microsoft.com/en-us/windows/win32/api/dwrite/nf-dwrite-idwritebitmaprendertarget-getmemorydc
+RoundRect can include the right and bottom edges in advanced graphics mode. The editor uses half-open bounds. The DirectWrite interop DC belongs to its render target.
+
+Reproduction and verification
+From windows/, build kern-shell and uia_probe in release mode with the default features on x64 MSVC.
+cargo test --locked -p kern-shell --lib -- internal_paints retained_frame code_headers changing_the_scroll --test-threads=1
+Repeat with KERN_TEXT_BACKEND=gdi. Tests use private windows and clip a retained DIB with GetUpdateRgn. Compare all RGB pixels with a fresh full render. A separate test sends each character to a tab parent, flushes with RDW_UPDATENOW | RDW_ALLCHILDREN and WM_NULL as in scripts/measure-windows.cs, and reads the rendered text on the child. It also checks both host timing phases and absence of input in the log. The scrollbar test checks GetScrollInfo before every paint, native thumb geometry and WM_NCPAINT counts at ten offsets between 5,000,001 and 5,000,010 in a 10,000,000-pixel range.
+The first extended test with "one\n\n> quoted **label**\n> text\n\nthree" and insertion of U+05D0 before "label" failed with DirectWrite. The dirty band was [34,59). On scan line 59, x=167 onward, twelve pixels were 1e1e1e on the clipped update and 272727 on a full redraw. GDI passed. Matching the RoundRect endpoints to the DC graphics mode fixed the divergence. Both renderers then passed the extended matrix including word selection and undo. See crates/kern-shell/src/win32/tests/presentation.rs.
+
+Timings
+Use scripts/measure-windows.ps1 -Executable <candidate> -Control <control> -Rounds N -Steps M -Repeat R -HistoryEdits. Use -Wheel where scrollInput is wheel. Also supply -ReferenceEdits -FindRefresh -EditDuringFind -SourceFind for the wheel-find series. The code file is the same synthetic fixture as in windows-2026-12-30-code-controls.txt. See the JSON and CSV pairs for environment, exact hashes, sample sequences, timing switches and inputs. The Windows UI driver ran via the GPU queue on fresh copies and checked the file hash after all trials. The figures below are medians of each build's per-process percentiles in milliseconds. Comparisons alternate order and include app message delivery, layout, drawing and a synchronous flush. They exclude the desktop compositor and monitor. No optional tracing during scored pairs.
+Control 81590f3. Candidate 0A1226B0 includes frame invalidation and native scrollbar changes, before the RoundRect fix.
+- paint-page, DirectWrite, 37,890,179 bytes, 17 pairs of 100. Typing P50 1.256 to 1.160, P95 1.626 to 1.502. Page Down P50 1.853 to 1.573, P95 2.471 to 1.731. All 17 pairs faster on both scroll measures.
+- paint-code, DirectWrite, 38,420,509 bytes, 13 pairs of 60. Typing P50 0.629 to 0.511, P95 3.566 to 0.629. Page Down P50 2.126 to 1.840, P95 2.971 to 2.689. All 13 pairs faster on typing P95.
+- paint-wheel, DirectWrite, 13 pairs of 100. Wheel P50 1.533 to 1.290, P95 1.847 to 2.072. The paired change in P95 was positive in 7 of the 13 pairs.
+- paint-wheel-find, DirectWrite, 17 pairs of 120. Wheel P50 1.584 to 1.321, P95 1.975 to 2.662. Typing P95 3.667 to 1.290. Typing P95 during Find 1.850 to 1.734.
+- paint-gdi, GDI, one copy of the mixed file, 11 pairs of 85. Typing P50 0.885 to 0.782, P95 1.369 to 1.081. Page Down P50 1.556 to 1.276, P95 3.083 to 2.889. A single jump to the end varied more, median 2.026 to 3.505.
+These are local observations. The slow wheel samples remain important. Faster medians do not imply faster tails for every action.
+
+Unscored diagnostic
+Before changing scrollbar drawing, four instrumented runs with -PaintTiming, 165 steps, 10 copies, DirectWrite. Among 668 scrollbar messages including the jumps, the median paint_plan section took 77 microseconds, raster 988, present 132. The maximum raster took 1,554 and maximum present 5,643. There were delays in the interval between the event return and the paint plan too. This is diagnostic data including log overhead. It does not identify a particular driver as the cause.
+
+After the edge correction, MSVC x64 F57888119953C9BBFF20B990120C27B068DD57C6BE55FFFECFC4472240EE09C0
+scripts/test-ui-windows.ps1 -CheckProduct -CheckGeometry -CheckImages -CheckRich -CheckSpelling -CheckPickers passed in DirectWrite including five image formats. The GDI run passed -CheckGeometry -CheckProduct -CheckRich -CheckPickers. The preceding 0A1226B0 build also passed -CheckTabs -CheckSidebar -CheckLarge on DirectWrite.
+Windows GNU and Linux Clippy with warnings denied, both builds without the uia feature, both headless latency suites, 1322 strict Markdown samples and 8521 display maps passed.

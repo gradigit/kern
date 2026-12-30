@@ -1,15 +1,11 @@
 //! Pointer tracking and short-lived clipboard feedback for code blocks.
 //! A timer is armed only for a pending leave or successful copy.
 pub(super) mod tips;
-use super::{with_host, Host};
+use super::{present, with_host, Host};
 use crate::CodeTarget;
-use std::{
-    ptr,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::{
     Foundation::HWND,
-    Graphics::Gdi::InvalidateRect,
     UI::{
         Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT},
         WindowsAndMessaging::{KillTimer, SetTimer},
@@ -90,7 +86,7 @@ pub(super) unsafe fn pointer(hwnd: HWND, point: Option<(f32, f32)>) {
         }
     }) == Some(true)
     {
-        InvalidateRect(hwnd, ptr::null(), 0);
+        present::request(hwnd);
     }
 }
 
@@ -137,6 +133,6 @@ pub(super) unsafe fn tick(hwnd: HWND, id: usize) {
         true
     }) == Some(true)
     {
-        InvalidateRect(hwnd, ptr::null(), 0);
+        present::request(hwnd);
     }
 }

@@ -101,19 +101,25 @@ pub enum Phase {
     Find,
     /// Building the paint plan (decoration pieces and text runs).
     Decoration,
+    /// The native host draws or reuses the retained bitmap.
+    Raster,
+    /// Copying the bitmap through EndPaint. Excludes desktop composition.
+    Present,
     /// Preparing a save (encode and the pending write).
     Save,
 }
 
 impl Phase {
     /// Every phase, in the order a session usually produces them.
-    pub const ALL: [Phase; 7] = [
+    pub const ALL: [Phase; 9] = [
         Phase::Event,
         Phase::Open,
         Phase::Edit,
         Phase::Layout,
         Phase::Find,
         Phase::Decoration,
+        Phase::Raster,
+        Phase::Present,
         Phase::Save,
     ];
 
@@ -126,6 +132,8 @@ impl Phase {
             Phase::Layout => "layout",
             Phase::Find => "find",
             Phase::Decoration => "decoration",
+            Phase::Raster => "raster",
+            Phase::Present => "present",
             Phase::Save => "save",
         }
     }

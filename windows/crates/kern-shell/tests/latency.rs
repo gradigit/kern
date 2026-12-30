@@ -152,7 +152,11 @@ fn the_log_does_not_change_what_the_app_does() {
         "at least one section measured a non-zero duration:\n{text}"
     );
     assert!(last_timestamp > 0, "the timeline advanced:\n{text}");
-    for phase in Phase::ALL {
+    // These two phases occur only on WM_PAINT in the native host.
+    for phase in Phase::ALL
+        .into_iter()
+        .filter(|p| !matches!(p, Phase::Raster | Phase::Present))
+    {
         assert!(
             rows.iter().any(|row| row[2] == phase.name()),
             "phase {} has a row:\n{text}",

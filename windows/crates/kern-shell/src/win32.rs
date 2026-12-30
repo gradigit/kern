@@ -91,6 +91,7 @@ mod find;
 mod frame;
 mod links;
 mod preferences;
+mod present;
 mod quick_open;
 mod rtf;
 mod spelling;
@@ -324,7 +325,7 @@ unsafe extern "system" fn wndproc(
             0
         }
         spelling::READY | windows_sys::Win32::UI::WindowsAndMessaging::WM_INPUTLANGCHANGE => {
-            InvalidateRect(hwnd, ptr::null(), 0);
+            present::request(hwnd);
             if message == spelling::READY {
                 0
             } else {
@@ -855,11 +856,27 @@ unsafe extern "system" fn wndproc(
             }
         }
         WM_PAINT => {
+            // BeginPaint can re-enter the host. Release the borrow
+            // before Windows computes the update region and asks for erase.
+            let frame = with_host(hwnd, |host| present::Frame::prepare(hwnd, host));
+            if let Some(frame) = &frame {
+                frame.invalidate(hwnd);
+            }
             let mut paint: PAINTSTRUCT = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut paint);
             if !dc.is_null() {
-                with_host(hwnd, |host| paint_frame(hwnd, dc, host));
+                let copy = frame.and_then(|frame| {
+                    with_host(hwnd, |host| render_frame(dc, host, frame)).flatten()
+                });
                 EndPaint(hwnd, &paint);
+                if let Some(start) = copy {
+                    let elapsed = start.elapsed();
+                    with_host(hwnd, |host| {
+                        if let Some(log) = host.app.latency_log() {
+                            log.record("paint", crate::Phase::Present, elapsed);
+                        }
+                    });
+                }
                 code::tips::sync(hwnd);
             }
             0
@@ -1033,6 +1050,12 @@ impl Drop for BackBuffer {
     }
 }
 
+#[cfg(test)]
+unsafe fn paint_frame(hwnd: HWND, dc: HDC, host: &mut Host) {
+    let frame = present::Frame::prepare(hwnd, host);
+    render_frame(dc, host, frame);
+}
+
 /// Draw one frame into the paint DC through the retained double buffer.
 ///
 /// The buffer is the whole client area, not the paint plan: during a coalesced
@@ -1041,17 +1064,45 @@ impl Drop for BackBuffer {
 ///
 /// # Safety
 ///
-/// `hwnd` must be a live window and `dc` a live paint device context.
-unsafe fn paint_frame(hwnd: HWND, dc: HDC, host: &mut Host) {
-    code::refresh(hwnd, host);
-    host.spelling.refresh(hwnd, &host.app);
-    let mut plan = host.app.paint_plan_with_spelling(host.spelling.issues());
-    let mut client = RECT::default();
-    // SAFETY: `hwnd` is live and `client` is a valid out pointer.
-    unsafe { GetClientRect(hwnd, &mut client) };
+/// `dc` must be the live paint DC or a test canvas for this window.
+unsafe fn render_frame(
+    dc: HDC,
+    host: &mut Host,
+    frame: present::Frame,
+) -> Option<std::time::Instant> {
+    use std::time::Instant;
+    let timing = host.app.latency_log().map(|_| Instant::now());
+    let width = (frame.client.right - frame.client.left).max(1);
+    let height = (frame.client.bottom - frame.client.top).max(1);
+    let memory = draw_buffer(dc, host, frame)?;
+    let copy = timing.and_then(|start| {
+        host.app
+            .latency_log()?
+            .record("paint", crate::Phase::Raster, start.elapsed());
+        Some(Instant::now())
+    });
+    // BeginPaint clips this copy to both external and application damage.
+    BitBlt(dc, 0, 0, width, height, memory, 0, 0, SRCCOPY);
+    if host.buffer.frame.is_none() {
+        // GDI recovered a failed DirectWrite frame on the target's own
+        // DC. Drop the target only after copying its pixels.
+        host.text_target = None;
+    }
+    copy
+}
+
+/// The returned DC is owned by the host and valid only until the next
+/// target change. Present immediately, under the same host borrow.
+unsafe fn draw_buffer(dc: HDC, host: &mut Host, frame: present::Frame) -> Option<HDC> {
+    let present::Frame {
+        mut plan,
+        redraw,
+        client,
+    } = frame;
     let width = (client.right - client.left).max(1);
     let height = (client.bottom - client.top).max(1);
-    // Background first: the plan may cover less than the client during a drag.
+    // GdiPainter clears its entire plan. A separate client clear is
+    // needed only while growing the window ahead of the next layout.
     let full = RECT {
         left: 0,
         top: 0,
@@ -1092,7 +1143,7 @@ unsafe fn paint_frame(hwnd: HWND, dc: HDC, host: &mut Host) {
             memory
         } else {
             if !host.buffer.ensure(dc, width, height) {
-                return;
+                return None;
             }
             host.buffer.memory
         };
@@ -1102,17 +1153,19 @@ unsafe fn paint_frame(hwnd: HWND, dc: HDC, host: &mut Host) {
             .frame
             .as_ref()
             .filter(|(old, _)| *old == key)
-            .map_or(Redraw::Full, |(_, old)| plan.redraw_from(old))
+            .map_or(Redraw::Full, |_| redraw)
         {
             Redraw::Full => {
-                FillRect(memory, &full, host.brushes.background());
+                let (w, h) = plan.pixel_size();
+                if w < width || h < height {
+                    FillRect(memory, &full, host.brushes.background());
+                }
                 None
             }
             Redraw::Band(top, bottom) => Some((top, bottom)),
             Redraw::Reuse => {
                 // A newly exposed window still needs a copy to its paint DC.
-                BitBlt(dc, 0, 0, width, height, memory, 0, 0, SRCCOPY);
-                return;
+                return Some(memory);
             }
         };
         match dwrite.as_ref().filter(|_| shared.is_some()) {
@@ -1142,10 +1195,8 @@ unsafe fn paint_frame(hwnd: HWND, dc: HDC, host: &mut Host) {
                             host.find_fields.as_ref().map(|fields| fields.status_right),
                         )
                         .paint(&plan);
-                    BitBlt(dc, 0, 0, width, height, memory, 0, 0, SRCCOPY);
                     host.buffer.frame = None;
-                    host.text_target = None;
-                    return;
+                    return Some(memory);
                 }
             }
             None => {
@@ -1159,7 +1210,7 @@ unsafe fn paint_frame(hwnd: HWND, dc: HDC, host: &mut Host) {
             }
         }
         host.buffer.frame = Some((key, plan));
-        BitBlt(dc, 0, 0, width, height, memory, 0, 0, SRCCOPY);
+        Some(memory)
     }
 }
 
@@ -1406,12 +1457,12 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
         }
         match effect {
             Effect::Repaint => {
-                InvalidateRect(hwnd, ptr::null(), 0);
+                present::request(hwnd);
             }
             Effect::SetFindStrip(_) => {
                 // The strip is part of the paint plan; the app already holds
                 // the open/closed state this effect reports.
-                InvalidateRect(hwnd, ptr::null(), 0);
+                present::request(hwnd);
             }
             Effect::SetCodeClipboard { text, target } => {
                 if !code::copy(hwnd, target, &text) {
@@ -2154,7 +2205,7 @@ unsafe fn apply_scroll_info(hwnd: HWND, metrics: ScrollMetrics) {
         nTrackPos: 0,
     };
     // SAFETY: `info` is a valid SCROLLINFO for the call and the window is live.
-    unsafe { SetScrollInfo(hwnd, SB_VERT, &info, 1) };
+    unsafe { present::scroll(hwnd, &info) };
 }
 
 #[cfg(test)]

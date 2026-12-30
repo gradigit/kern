@@ -4,6 +4,7 @@ mod clipboard_roundtrip;
 mod clipboard_timing;
 mod code_headers;
 mod line_breaks;
+mod presentation;
 mod spelling;
 use super::*;
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
@@ -46,6 +47,20 @@ struct Window(HWND, Vec<u16>);
 
 impl Window {
     fn new(name: &str) -> Self {
+        Self::create(
+            name,
+            ptr::null_mut(),
+            WS_OVERLAPPEDWINDOW | WS_VSCROLL,
+            Some(test_proc),
+        )
+    }
+
+    fn create(
+        name: &str,
+        parent: HWND,
+        style: u32,
+        proc: windows_sys::Win32::UI::WindowsAndMessaging::WNDPROC,
+    ) -> Self {
         // SAFETY: registering and owning a private class on this thread. Its
         // null-terminated name outlives the window, which Drop destroys.
         unsafe {
@@ -53,7 +68,7 @@ impl Window {
             let instance = GetModuleHandleW(ptr::null());
             let descriptor = WNDCLASSW {
                 hInstance: instance,
-                lpfnWndProc: Some(test_proc),
+                lpfnWndProc: proc,
                 lpszClassName: class.as_ptr(),
                 ..Default::default()
             };
@@ -62,18 +77,38 @@ impl Window {
                 0,
                 class.as_ptr(),
                 class.as_ptr(),
-                WS_OVERLAPPEDWINDOW | WS_VSCROLL,
+                style,
                 10,
                 10,
                 840,
                 680,
-                ptr::null_mut(),
+                parent,
                 ptr::null_mut(),
                 instance,
                 ptr::null(),
             );
             assert!(!hwnd.is_null(), "create native test editor");
             Self(hwnd, class)
+        }
+    }
+
+    /// Exercise Windows' real invalid region, outside the visible desktop.
+    fn show_offscreen(&self) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::SWP_SHOWWINDOW;
+        // SAFETY: this thread owns the window. Never activate it.
+        unsafe {
+            assert_ne!(
+                SetWindowPos(
+                    self.0,
+                    ptr::null_mut(),
+                    -29000,
+                    -29000,
+                    840,
+                    680,
+                    SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOZORDER
+                ),
+                0
+            );
         }
     }
 }
@@ -724,134 +759,5 @@ fn drop_preserves_long_unicode_paths_and_multi_file_order() {
             expected.push(PathBuf::from("C:\\second.md"));
         }
         assert_eq!(result, expected);
-    }
-}
-
-/// Exercise the same private DC the native paint loop uses. Compare a
-/// partial update with a forced full repaint, including anti-aliased edges.
-#[test]
-fn retained_frame_equals_fresh_pixels_after_typing_and_undo() {
-    use windows_sys::Win32::Graphics::Gdi::{
-        CreateDIBSection, GdiFlush, GetDC, ReleaseDC, BITMAPINFO, BI_RGB, DIB_RGB_COLORS,
-    };
-    let window = Window::new("KernRetainedFrame");
-    let hwnd = window.0;
-    // SAFETY: the test owns the window, DC and bitmap on the same thread.
-    // Read each bitmap only after flushing GDI and before deselection.
-    unsafe {
-        let screen = GetDC(hwnd);
-        let mut r = RECT::default();
-        assert_ne!(GetClientRect(hwnd, &mut r), 0);
-        let mut spec = BITMAPINFO::default();
-        spec.bmiHeader.biSize = std::mem::size_of_val(&spec.bmiHeader) as u32;
-        spec.bmiHeader.biWidth = r.right;
-        spec.bmiHeader.biHeight = -r.bottom;
-        spec.bmiHeader.biPlanes = 1;
-        spec.bmiHeader.biBitCount = 32;
-        spec.bmiHeader.biCompression = BI_RGB;
-        let mut pixels = ptr::null_mut();
-        let bitmap = CreateDIBSection(
-            screen,
-            &spec,
-            DIB_RGB_COLORS,
-            &mut pixels,
-            ptr::null_mut(),
-            0,
-        );
-        assert!(!bitmap.is_null());
-        let out = CreateCompatibleDC(screen);
-        let stock = SelectObject(out, bitmap);
-        ReleaseDC(hwnd, screen);
-        let capture = |host: &mut Host| {
-            paint_frame(hwnd, out, host);
-            GdiFlush();
-            std::slice::from_raw_parts(pixels as *const u32, (r.right * r.bottom) as usize)
-                .iter()
-                .map(|p| p & 0xffffff)
-                .collect::<Vec<_>>()
-        };
-        let compare = |a: &[u32], b: &[u32], operation: &str| {
-            let mut changes = Vec::new();
-            for (row, (x, y)) in a
-                .chunks_exact(r.right as usize)
-                .zip(b.chunks_exact(r.right as usize))
-                .enumerate()
-            {
-                let count = x.iter().zip(y).filter(|(p, q)| p != q).count();
-                if count != 0 {
-                    changes.push((row, count));
-                }
-            }
-            assert!(
-                changes.is_empty(),
-                "{operation}, pixel differences by scan line: {changes:?}"
-            );
-        };
-        with_host(hwnd, |host| {
-            host.app.handle(Event::Text("# Notes\n\nKern **bold** and `inline`.\n\n- [x] Read\n- [ ] Edit\n\n> Callout\n\n```rust\nlet x = true;\n```".into()));
-            host.app.state_mut().set_caret(kern_view::Caret::before(11));
-            let original=capture(host);
-            assert!(original.windows(2).any(|pair| pair[0]!=pair[1]));
-            host.app.handle(Event::Text("한".into()));
-            let partial=capture(host);
-            assert_ne!(original.iter().zip(&partial).filter(|(a,b)|a!=b).count(), 0);
-            host.buffer.frame=None;
-            let full=capture(host);
-            compare(&partial,&full,"partial frame diverged");
-            host.app.state_mut().apply(kern_view::Command::Undo);
-            let restored=capture(host);
-            compare(&restored,&original,"undo left stale pixels");
-        }).unwrap();
-        // A new query can leave every editor line untouched (two
-        // consecutive misses) or change only highlights and the caret.
-        for event in [
-            Event::FindOpen,
-            Event::FindQueryChanged("Kern".into()),
-            Event::FindQueryChanged("xxxx".into()),
-            Event::FindQueryChanged("xxxy".into()),
-            Event::FindQueryChanged("a".into()),
-            Event::FindNext,
-            Event::FindToggleReplace,
-            Event::FindReplaceChanged("edit".into()),
-            Event::FindReplaceOne,
-            Event::FindClose,
-        ] {
-            dispatch(hwnd, event);
-            with_host(hwnd, |host| {
-                let retained = capture(host);
-                host.buffer.frame = None;
-                compare(&retained, &capture(host), "stale Find pixels");
-            })
-            .unwrap();
-        }
-        dispatch(hwnd, Event::OutlineRequested);
-        dispatch(hwnd, Event::OverlayQueryChanged("K".into()));
-        let before = with_host(hwnd, capture).unwrap();
-        SendMessageW(hwnd, WM_IME_STARTCOMPOSITION, 0, 0);
-        deliver_composition(hwnd, None, Some("한".into()));
-        with_host(hwnd, |host| {
-            let cell = composition_cell(host).unwrap();
-            let frame = capture(host);
-            let changed = (cell.y as i32..cell.bottom() as i32).any(|y| {
-                let row = y as usize * r.right as usize;
-                (cell.x as usize..cell.right() as usize).all(|x| frame[row + x] != before[row + x])
-            });
-            assert!(changed, "no underline at candidate exclusion {cell:?}");
-            host.buffer.frame = None;
-            compare(&frame, &capture(host), "stale composition pixels");
-        })
-        .unwrap();
-        SendMessageW(hwnd, WM_IME_ENDCOMPOSITION, 0, 0);
-        with_host(hwnd, |host| {
-            compare(
-                &before,
-                &capture(host),
-                "cancelled input left marks in the picker",
-            );
-        })
-        .unwrap();
-        SelectObject(out, stock);
-        DeleteObject(bitmap);
-        DeleteDC(out);
     }
 }

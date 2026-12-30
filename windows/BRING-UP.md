@@ -421,6 +421,14 @@ and the isolated install test's scope.
 
 ## 14. Benchmarks and the latency log
 
+`scripts\measure-windows.ps1` times messages to the running desktop app.
+The default scroll action is Page Down. Add `-Wheel` to send a downward
+wheel notch per sample. Compare measurements with the same fixture,
+input, zoom, DPI and renderer. The output includes the raw sample series.
+`-PaintTiming` also records a latency CSV per launch in the output
+directory. Use it to investigate delays, then repeat without that option
+to measure performance without logging overhead.
+
 To compare UI Automation reads against the actual document on disk, run
 this check from the Windows workspace with the default features.
 
@@ -459,8 +467,12 @@ Get-Item C:\kern-latency.csv | Select-Object Length, LastWriteTime
 
 Format: a `# kern-latency v1` header, a `monotonic_us,event,phase,dur_us`
 column line, a nesting note, then rows for the instrumented phases (`event`,
-`open`, `edit`, `layout`, `find`, `decoration`, `save`). `monotonic_us` is the
-end of a section in microseconds (start = value - `dur_us`), not wall clock, and
+`open`, `edit`, `layout`, `find`, `decoration`, `raster`, `present`, `save`).
+`decoration` measures the paint plan. For a native paint, `raster` covers
+drawing or reusing the retained bitmap. `present` covers the final copy
+through the return of EndPaint. Desktop composition and display scanout
+are outside this measurement. `monotonic_us` marks the end of a section
+in microseconds (start = value - `dur_us`) on a monotonic clock and
 continues from the last timestamp in the file across sequential launches.
 Rows are inclusive: the `event` row contains the phase rows of that event, so
 never sum rows across phases. Fields are static names only (no path, query or

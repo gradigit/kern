@@ -741,6 +741,25 @@ impl LinePaint {
 
 #[cfg(any(windows, test))]
 impl PaintPlan {
+    /// Rounded outer bounds including both bottom strips. A pending resize
+    /// can expose more background than the most recent layout covers.
+    pub(crate) fn pixel_size(&self) -> (i32, i32) {
+        let extent = |value: f32| {
+            if value.is_finite() {
+                value.max(0.0).ceil() as i32
+            } else {
+                0
+            }
+        };
+        let height = self.height.max(0.0)
+            + self.find.as_ref().map_or(0.0, |find| find.height.max(0.0))
+            + self
+                .status
+                .as_ref()
+                .map_or(0.0, |status| status.rect.height.max(0.0));
+        (extent(self.width), extent(height))
+    }
+
     pub(crate) fn redraw_from(&self, old: &Self) -> Redraw {
         if self.width != old.width
             || self.height != old.height
@@ -870,6 +889,7 @@ mod tests {
         );
         app.handle(crate::Event::Focus(true));
         let before = app.paint_plan();
+        assert_eq!(before.pixel_size(), (520, 400));
         assert_eq!(before.redraw_from(&before), Redraw::Reuse);
         let mut next = before.clone();
         next.lines[2].caret = next.lines[0].caret.take();
@@ -884,6 +904,7 @@ mod tests {
         assert_eq!(status.redraw_from(&before), Redraw::Band(0, 0));
         app.handle(crate::Event::FindOpen);
         let open = app.paint_plan();
+        assert_eq!(open.pixel_size(), before.pixel_size());
         assert_eq!(open.redraw_from(&before), Redraw::Full);
         assert_eq!(open.redraw_from(&open), Redraw::Reuse);
         let mut count = open.clone();
@@ -896,6 +917,7 @@ mod tests {
         );
         app.handle(crate::Event::FindToggleReplace);
         assert_eq!(app.paint_plan().redraw_from(&open), Redraw::Full);
+        assert_eq!(app.paint_plan().pixel_size(), before.pixel_size());
     }
 
     #[test]
