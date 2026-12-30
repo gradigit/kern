@@ -1,27 +1,57 @@
 //! Native editing menu. Build and track it outside the host borrow, since
 //! Windows runs a nested message loop for as long as the popup is active.
 use super::{dispatch, mouse_position, wide, with_host, Event, Modifiers, MouseEvent, MouseKind};
-use std::ptr;
+use std::{ptr, sync::Arc, time::Instant};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, POINT},
     Graphics::Gdi::{ClientToScreen, ScreenToClient},
     UI::{
-        Input::KeyboardAndMouse::SetFocus,
+        Input::KeyboardAndMouse::{GetFocus, SetFocus},
         WindowsAndMessaging::{
             AppendMenuW, CheckMenuItem, CreatePopupMenu, DestroyMenu, EnableMenuItem, IsWindow,
-            SendMessageW, TrackPopupMenu, HMENU, MF_BYCOMMAND, MF_CHECKED, MF_ENABLED, MF_GRAYED,
-            MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_COMMAND,
+            KillTimer, SendMessageW, SetTimer, TrackPopupMenu, HMENU, MF_BYCOMMAND, MF_CHECKED,
+            MF_ENABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, TPM_RETURNCMD,
+            TPM_RIGHTBUTTON, WM_COMMAND,
         },
     },
 };
 
+use crate::app::spelling::Issue;
+
+pub(super) const SUGGESTION: usize = 5100;
+
 /// The context menu and main menu use the same IDs, labels and dispatch.
-pub(super) unsafe fn build() -> Option<HMENU> {
+/// A correction is local to this popup and never becomes a global command.
+pub(super) unsafe fn build(issue: Option<&Issue>) -> Option<HMENU> {
     let popup = CreatePopupMenu();
     if popup.is_null() {
         return None;
     }
-    let mut section = 0;
+    if let Some(issue) = issue {
+        if issue.choices.is_empty()
+            && AppendMenuW(
+                popup,
+                MF_STRING | MF_GRAYED,
+                SUGGESTION,
+                wide("No spelling suggestions").as_ptr(),
+            ) == 0
+        {
+            DestroyMenu(popup);
+            return None;
+        }
+        for (i, s) in issue.choices.iter().enumerate() {
+            let label = if s.is_empty() {
+                "Remove word".to_owned()
+            } else {
+                s.replace('&', "&&")
+            };
+            if AppendMenuW(popup, MF_STRING, SUGGESTION + i, wide(&label).as_ptr()) == 0 {
+                DestroyMenu(popup);
+                return None;
+            }
+        }
+    }
+    let mut section = if issue.is_some() { 5 } else { 0 };
     for item in crate::menu::MENUS.iter().flat_map(|(_, items)| *items) {
         let group = match item.id {
             201..=202 => 1,
@@ -139,6 +169,7 @@ pub(super) unsafe fn show(hwnd: HWND, packed: LPARAM) {
     };
 
     let mut point;
+    let mut mouse = None;
     if packed == -1 {
         // Menu key or Shift+F10. Keep the selection and anchor to the caret.
         let (x, y) = caret.unwrap_or((0.0, 0.0));
@@ -162,6 +193,7 @@ pub(super) unsafe fn show(hwnd: HWND, packed: LPARAM) {
         {
             return;
         }
+        mouse = Some((client.x as f32, client.y as f32));
         SetFocus(hwnd);
         dispatch(
             hwnd,
@@ -173,7 +205,137 @@ pub(super) unsafe fn show(hwnd: HWND, packed: LPARAM) {
             }),
         );
     }
-    let Some(menu) = build() else { return };
+    if let Some(menu) = begin(hwnd, mouse, point) {
+        track(hwnd, menu);
+    }
+}
+
+pub(super) const TIMER: usize = 0x5351;
+const WAIT_MS: u32 = 500;
+type Picks = Vec<crate::app::Correction>;
+type Mouse = Option<(f32, f32)>;
+
+pub(super) struct Popup {
+    pub point: POINT,
+    pub issue: Option<Issue>,
+    pub choices: Picks,
+}
+
+impl Popup {
+    // Freeze the word and revision before tracking. The modal loop may
+    // deliver file changes, keyboard input or accessibility requests.
+    fn new(point: POINT, host: &super::Host, issue: Option<Issue>) -> Self {
+        let choices = issue
+            .as_ref()
+            .map(|i| {
+                (0..i.choices.len())
+                    .filter_map(|n| host.app.correction(i, n))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            point,
+            issue,
+            choices,
+        }
+    }
+}
+
+pub(super) struct Pending {
+    answer: Arc<super::spelling::MenuReply>,
+    key: crate::app::spelling::Key,
+    selection: kern_view::Selection,
+    point: POINT,
+    mouse: Mouse,
+    issue: Issue,
+    started: Instant,
+}
+
+pub(super) unsafe fn cancel(hwnd: HWND) {
+    if with_host(hwnd, |host| host.pending_menu.take())
+        .flatten()
+        .is_some()
+    {
+        KillTimer(hwnd, TIMER);
+    }
+}
+
+pub(super) unsafe fn begin(hwnd: HWND, mouse: Mouse, point: POINT) -> Option<Popup> {
+    cancel(hwnd);
+    with_host(hwnd, |host| {
+        let hit = host.spelling.at(&host.app, mouse);
+        if let Some(issue) = hit {
+            if let Some(answer) = host.spelling.suggest(hwnd, issue) {
+                // Never make the normal edit commands wait indefinitely
+                // for a third-party dictionary. A timer gives them a fallback.
+                if SetTimer(hwnd, TIMER, WAIT_MS, None) != 0 {
+                    host.pending_menu = Some(Pending {
+                        answer,
+                        key: host.app.spelling_key()?,
+                        selection: host.app.state().selection(),
+                        point,
+                        mouse,
+                        issue: issue.clone(),
+                        started: Instant::now(),
+                    });
+                    return None;
+                }
+            }
+        }
+        Some(Popup::new(point, host, hit.cloned()))
+    })
+    .flatten()
+}
+
+pub(super) unsafe fn finish(hwnd: HWND, timer: bool) -> Option<Popup> {
+    with_host(hwnd, |host| {
+        let pending = host.pending_menu.as_ref()?;
+        let result = pending.answer.get().cloned();
+        if result.is_none()
+            && (!timer || pending.started.elapsed().as_millis() < u128::from(WAIT_MS))
+        {
+            return None;
+        }
+        KillTimer(hwnd, TIMER);
+        let pending = host.pending_menu.take()?;
+        if host.app.modal_open()
+            || host.app.find_focused()
+            || host.app.state().selection() != pending.selection
+            || host.app.spelling_key().as_ref() != Some(&pending.key)
+            || host.spelling.at(&host.app, pending.mouse) != Some(&pending.issue)
+        {
+            return None;
+        }
+        let issue = result.map(|choices| {
+            let mut issue = pending.issue;
+            issue.choices = choices;
+            issue.dictionary = None;
+            issue
+        });
+        Some(Popup::new(pending.point, host, issue))
+    })
+    .flatten()
+}
+
+pub(super) unsafe fn resume(hwnd: HWND, timer: bool) {
+    if let Some(menu) = finish(hwnd, timer) {
+        if GetFocus() == hwnd {
+            track(hwnd, menu);
+        }
+    }
+}
+
+unsafe fn track(
+    hwnd: HWND,
+    Popup {
+        point,
+        issue,
+        choices,
+    }: Popup,
+) {
+    let Some(menu) = build(issue.as_ref()) else {
+        return;
+    };
     let id = TrackPopupMenu(
         menu,
         TPM_RETURNCMD | TPM_RIGHTBUTTON,
@@ -184,7 +346,17 @@ pub(super) unsafe fn show(hwnd: HWND, packed: LPARAM) {
         ptr::null(),
     );
     DestroyMenu(menu);
+    activate(hwnd, id, choices);
+}
+
+pub(super) unsafe fn activate(hwnd: HWND, id: i32, choices: Picks) {
     if id > 0 && IsWindow(hwnd) != 0 {
-        SendMessageW(hwnd, WM_COMMAND, id as usize, 0);
+        if let Some(index) = (id as usize).checked_sub(SUGGESTION) {
+            if let Some(pick) = choices.into_iter().nth(index) {
+                dispatch(hwnd, Event::CorrectSpelling(pick));
+            }
+        } else {
+            SendMessageW(hwnd, WM_COMMAND, id as usize, 0);
+        }
     }
 }

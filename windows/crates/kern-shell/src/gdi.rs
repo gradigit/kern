@@ -26,7 +26,7 @@ use windows_sys::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject,
     ExcludeClipRect, ExtTextOutW, FillRect, GetDC, GetStockObject, GetTextExtentExPointW,
-    GetTextExtentPoint32W, GetTextMetricsW, IntersectClipRect, LineTo, MoveToEx, Polygon,
+    GetTextExtentPoint32W, GetTextMetricsW, IntersectClipRect, LineTo, MoveToEx, Polygon, Polyline,
     Rectangle, ReleaseDC, RestoreDC, RoundRect, SaveDC, SelectObject, SetBkMode, SetBrushOrgEx,
     SetDCBrushColor, SetDCPenColor, SetStretchBltMode, SetTextColor, StretchDIBits, TextOutW,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY, DC_BRUSH, DC_PEN, DEFAULT_CHARSET,
@@ -700,6 +700,7 @@ pub struct GdiBrushes {
     diagram_edge: HPEN,
     diagram_edge_dotted: HPEN,
     diagram_edge_thick: HPEN,
+    spelling: COLORREF,
     /// The palette the objects were created from: the painter checks it
     /// against the plan's palette.
     palette: Palette,
@@ -804,6 +805,7 @@ impl GdiBrushes {
                 diagram_edge: pens[1],
                 diagram_edge_dotted: pens[2],
                 diagram_edge_thick: pens[3],
+                spelling: colorref(palette.spelling_color()),
                 palette: *palette,
             })
         }
@@ -1433,6 +1435,9 @@ impl Painter for GdiPainter<'_> {
                 for image in &line.images {
                     draw_image(self.dc, image, brushes);
                 }
+                if !line.spelling.is_empty() {
+                    spelling_waves(self.dc, line, width, self.font.dpi(), brushes.spelling);
+                }
                 if let Some(run) = &line.composition {
                     // Underline just below the baseline: the composition is
                     // an overlay, so it is drawn, not inserted. Both text
@@ -1991,6 +1996,50 @@ fn pixel_rect(rect: kern_view::Rect) -> RECT {
         top: rect.y.round() as i32,
         right: rect.right().round() as i32,
         bottom: rect.bottom().round() as i32,
+    }
+}
+
+/// The table viewport is already clipped and the glyphs from either text
+/// backend are in the same DC. Batch the wave into short connected paths.
+fn spelling_waves(dc: HDC, line: &LinePaint, width: i32, dpi: u32, color: COLORREF) {
+    let px = scale_for_dpi(1, dpi).clamp(1, 4);
+    let amplitude = 2 * px;
+    let y = ((line.y + line.baseline).round() as i32 + px)
+        .min((line.y + line.height).round() as i32 - amplitude - px);
+    let mut points = [POINT { x: 0, y: 0 }; 65];
+    // SAFETY: select the stock pen only for the live DC. Each Polyline
+    // consumes a fully initialized prefix before the array is reused.
+    unsafe {
+        let pen = SelectObject(dc, GetStockObject(DC_PEN));
+        let old = SetDCPenColor(dc, color);
+        for mark in &line.spelling {
+            let mut x = (mark.x.round() as i32).max(0);
+            let end = ((mark.x + mark.width).round() as i32).min(width);
+            while x < end {
+                let mut n = 0;
+                loop {
+                    points[n] = POINT {
+                        x,
+                        y: y + if n % 2 == 0 { 0 } else { amplitude },
+                    };
+                    n += 1;
+                    if n == points.len() || x == end {
+                        break;
+                    }
+                    x = (x + amplitude).min(end);
+                }
+                for _ in 0..px {
+                    Polyline(dc, points.as_ptr(), n as i32);
+                    if px > 1 {
+                        for p in &mut points[..n] {
+                            p.y += 1;
+                        }
+                    }
+                }
+            }
+        }
+        SetDCPenColor(dc, old);
+        SelectObject(dc, pen);
     }
 }
 

@@ -145,6 +145,8 @@ pub use navigation::DocumentLink;
 mod picker_input;
 mod save_point;
 mod search;
+pub(crate) mod spelling;
+pub use spelling::Correction;
 mod table_scroll;
 use crate::encoding::{
     decode_file_owned, decode_text, encode, encode_buffer, normalize_input, DecodedFile, Encoding,
@@ -205,6 +207,8 @@ pub enum Event {
     Text(String),
     /// A request addressed to the document's UI Automation provider.
     Accessible(AccessibleAction),
+    /// Apply an explicitly chosen Windows spelling suggestion.
+    CorrectSpelling(Correction),
     /// An IME composition transition (the host's `WM_IME_*`).
     Composition(CompositionEvent),
     /// The window moved to a monitor with a different DPI (the host's
@@ -388,6 +392,7 @@ impl Event {
             Event::Key(_) => "key",
             Event::Text(_) => "text",
             Event::Accessible(_) => "accessible",
+            Event::CorrectSpelling(_) => "spelling",
             Event::Composition(_) => "composition",
             Event::DpiChanged(_) => "dpi_changed",
             Event::Resize { .. } => "resize",
@@ -2127,6 +2132,7 @@ impl<M: TextMetrics + Clone> App<M> {
         match event {
             Event::Key(key) => self.handle_key(key, &mut effects),
             Event::Accessible(action) => self.accessible(action, &mut effects),
+            Event::CorrectSpelling(pick) => self.correct_spelling(pick, &mut effects),
             Event::Text(text) => {
                 if self.find_focused() {
                     self.append_find_text(&text, &mut effects);
@@ -5361,8 +5367,12 @@ impl<M: TextMetrics + Clone> App<M> {
     /// empty document still paints one caret line - an editor always shows
     /// where typing will go.
     pub fn paint_plan(&self) -> PaintPlan {
+        self.paint_plan_with_spelling(&[])
+    }
+
+    pub(crate) fn paint_plan_with_spelling(&self, issues: &[spelling::Issue]) -> PaintPlan {
         let start = self.latency_start();
-        let plan = self.build_paint_plan();
+        let plan = self.build_paint_plan(issues);
         self.latency_record("paint_plan", Phase::Decoration, start);
         plan
     }
@@ -5562,7 +5572,7 @@ impl<M: TextMetrics + Clone> App<M> {
     }
 
     /// [`paint_plan`](Self::paint_plan) without the latency wrapper.
-    fn build_paint_plan(&self) -> PaintPlan {
+    fn build_paint_plan(&self, issues: &[spelling::Issue]) -> PaintPlan {
         let layout = self.state.layout();
         let viewport = self.state.viewport();
         let top = viewport.top;
@@ -5655,6 +5665,7 @@ impl<M: TextMetrics + Clone> App<M> {
                     images,
                     diagrams,
                     hits: self.hit_spans(line, stops),
+                    spelling: self.spelling_spans(line, stops, issues),
                     selection,
                     composition: piece.filter(|_| composing).map(|p| TextRun {
                         x: row.x + p.x,
@@ -5685,6 +5696,7 @@ impl<M: TextMetrics + Clone> App<M> {
                         images: Vec::new(),
                         diagrams: Vec::new(),
                         hits: Vec::new(),
+                        spelling: Vec::new(),
                         selection: Vec::new(),
                         composition: None,
                         caret_visible: false,
@@ -5750,6 +5762,7 @@ impl<M: TextMetrics + Clone> App<M> {
                         images: Vec::new(),
                         diagrams: Vec::new(),
                         hits: Vec::new(),
+                        spelling: Vec::new(),
                         selection: Vec::new(),
                         // The view synthesizes the composition piece for the empty
                         // document (line 0, at the content inset), exactly like the
@@ -6401,6 +6414,7 @@ fn modal_captures(event: &Event) -> bool {
         Event::Key(_)
             | Event::Text(_)
             | Event::Accessible(_)
+            | Event::CorrectSpelling(_)
             | Event::Composition(_)
             | Event::Clipboard(_)
             | Event::ClipboardMarkdown(..)

@@ -211,6 +211,24 @@ pub struct Palette {
 }
 
 impl Palette {
+    /// Distinct spelling waves on light and dark backgrounds. Preserve
+    /// the user's foreground in high contrast or unusual custom themes.
+    pub fn spelling_color(&self) -> Color {
+        if *self == Self::HIGH_CONTRAST {
+            return self.text;
+        }
+        let red = if self.background.relative_luminance() > 0.20 {
+            Color::rgb(194, 32, 52)
+        } else {
+            Color::rgb(255, 133, 139)
+        };
+        if self.background.contrast_ratio(red) >= 3. {
+            red
+        } else {
+            self.text
+        }
+    }
+
     /// The light palette uses a warm paper background.
     pub const LIGHT: Self = Self {
         document: None,

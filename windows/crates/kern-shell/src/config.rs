@@ -293,6 +293,8 @@ pub struct Config {
     pub heading_checkboxes: bool,
     /// Keep wide table columns at natural width and scroll the table horizontally.
     pub horizontal_tables: bool,
+    /// Underline spelling issues and offer corrections in rendered prose.
+    pub spellcheck: bool,
     /// Recently opened or saved files, most recent first (quick open's list).
     ///
     /// Stored as display strings (a path that is not valid Unicode is stored
@@ -371,6 +373,7 @@ impl Default for Config {
             ordered_tasks: true,
             heading_checkboxes: true,
             horizontal_tables: false,
+            spellcheck: true,
             recent_files: Vec::new(),
         }
     }
@@ -640,6 +643,7 @@ impl Config {
         field!("ordered_tasks", config.ordered_tasks);
         field!("heading_checkboxes", config.heading_checkboxes);
         field!("horizontal_tables", config.horizontal_tables);
+        field!("spellcheck", config.spellcheck);
         field!("recent_files", config.recent_files);
         config
     }
@@ -1063,6 +1067,20 @@ mod tests {
                 .0
                 .keep_running
         );
+    }
+
+    #[test]
+    fn spelling_is_on_for_existing_configs_and_preserves_an_explicit_opt_out() {
+        let (old, warnings) = parse(r#"{"version":1}"#);
+        assert!(old.spellcheck);
+        assert!(warnings.is_empty());
+        let (disabled, warnings) = parse(r#"{"spellcheck":false}"#);
+        assert!(warnings.is_empty());
+        assert!(!disabled.spellcheck);
+        assert!(!parse(&disabled.to_json()).0.spellcheck);
+        let (invalid, warnings) = parse(r#"{"spellcheck":"no","horizontal_tables":true}"#);
+        assert!(invalid.spellcheck && invalid.horizontal_tables);
+        assert_eq!(warnings.len(), 1);
     }
 
     #[test]

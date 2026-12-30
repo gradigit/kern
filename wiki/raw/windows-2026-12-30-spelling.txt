@@ -1,0 +1,51 @@
+Windows spelling, 2026-12-30 KST
+Paseo conversation "Kern editor: Windows rewrite stack research".
+
+Question
+Mac Kern enables spellchecking and automatic corrections in prose, then suspends them in code blocks. Windows can underline words and offer corrections through its native spelling service. Your porting instructions ask me to check before changing typing behavior. Should Kern ever apply a correction automatically?
+The maintainer's reply
+"Underline and offer suggestions only, with a setting to turn spelling off"
+
+Question
+Mac can check several languages automatically. On this PC Windows reports English spelling support and no Korean dictionary. The English checker flags correct Korean words. Your porting instructions ask me to confirm differences. How should Kern handle mixed-language notes?
+The maintainer's reply
+"Use the matching installed dictionaries and leave unsupported writing systems unmarked"
+
+Original and implementation
+KernApp/Sources/Editor/NativeEditorViewController.swift configures the text view and applies updateSpellcheckBehaviorForSelection. KernTests/NativeEditorTypingReliabilityTests.swift testCodeBlockSelectionSuppressesSpellcheckAndRestoresForParagraphs.
+Apple describes multilingual automatic spelling. https://support.apple.com/en-nz/guide/mac-help/mchlp2299/mac
+The Windows choice is stored as spellcheck, true by default. Suggestions require an explicit choice. The editor checks a viewport of rendered prose, omitting code, hidden destinations, formulas and objects even with syntax visible. It suppresses checking in Source, during composition and when a selection starts in a code block. It joins adjacent visible text across inline styling and excludes corrections that would span multiple source runs. A changed selection, language or revision invalidates an outstanding popup. Each reply has a weak owner and a pointer-free wake-up. A single worker serves tabs and windows on one UI thread. A slow suggestion query can fall back to the regular menu after 500 ms.
+Windows language policy selects one dialect per language and script list. Prefer the keyboard, then the user's locale, then supported tags. Accept a word if any matching dictionary recognizes it. Discard a diagnostic unless its word's scripts all belong to the reporting dictionary. A script shared by several languages cannot by itself identify the language.
+
+Primary API references read 2026-12-30 KST
+The Windows spelling provider supplies language tags, checks a terminated input string, reports word positions and distinguishes deletion, replacement and suggestions.
+https://learn.microsoft.com/en-us/windows/win32/intl/about-the-spell-checker-api
+https://learn.microsoft.com/en-us/windows/win32/api/spellcheck/nf-spellcheck-ispellcheckerfactory-get_supportedlanguages
+https://learn.microsoft.com/en-us/windows/win32/api/spellcheck/nf-spellcheck-ispellcheckerfactory-createspellchecker
+https://learn.microsoft.com/en-us/windows/win32/api/spellcheck/nf-spellcheck-ispellchecker-check
+https://learn.microsoft.com/en-us/windows/win32/api/spellcheck/nf-spellcheck-ienumspellingerror-next
+https://learn.microsoft.com/en-us/windows/win32/api/spellcheck/nf-spellcheck-ispellingerror-get_startindex
+https://learn.microsoft.com/en-us/windows/win32/api/spellcheck/nf-spellcheck-ispellingerror-get_length
+https://learn.microsoft.com/en-us/windows/win32/api/spellcheck/ne-spellcheck-corrective_action
+https://learn.microsoft.com/en-us/windows/win32/api/spellcheck/nf-spellcheck-ispellingerror-get_replacement
+https://learn.microsoft.com/en-us/windows/win32/api/spellcheck/nf-spellcheck-ispellchecker-suggest
+Returned strings are caller-owned. Release the task-allocated strings, including a partially filled batch.
+https://learn.microsoft.com/en-us/windows/win32/api/objidl/nf-objidl-ienumstring-next
+The active layout's low word identifies the input language. GetStringScripts omits common and inherited characters at flags zero. Compare the script codes against each locale's LOCALE_SSCRIPTS.
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getkeyboardlayout
+https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-lcidtolocalename
+https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-getuserdefaultlocalename
+https://learn.microsoft.com/en-us/windows/win32/api/winnls/nf-winnls-getstringscripts
+https://learn.microsoft.com/en-us/windows/win32/intl/locale-sscripts
+Windows sends WM_CONTEXTMENU for Shift+F10. The standard popup class exposes menu items to accessibility clients.
+https://learn.microsoft.com/en-us/windows/win32/menurc/wm-contextmenu
+https://learn.microsoft.com/en-us/windows/win32/winauto/menu-item
+
+Regression and verification
+On the test PC Windows reported English support and no Korean checker. An initial native test reproduced the English checker's false positive for 한글. Filtering by writing system fixed it. Tests for locale script metadata passed for en-US, ko-KR, ja-JP, zh-CN, ar-SA, he-IL, th-TH and uk-UA. Only English suggestions were exercised with an installed provider. The private window checked actual pixels, popup suggestions, targeted mouse and keyboard access, cancellation, correction, undo, stale menu choices and code suppression. The DirectWrite focused run passed 18 tests, including a private thread key table test of Shift+F10. GDI ran 15 at the earlier stage. The keyboard test leaves the physical keyboard state untouched.
+The managed Windows PowerShell AutomationElement client saw no children for the native popup although its pixels showed "spelling". The native IUIAutomation client found 19 elements through the Windows MSAA proxy and invoked "spelling". scripts/test-ui-windows.ps1 -CheckSpelling verifies the saved result and its undo. The release x64 SHA256 49DF1AD563DF2117D08ADE0D944647749A7407C01C870BAEA3F692A8A8B52F85 passed -CheckSpelling -CheckProduct -CheckRich -CheckGeometry -CheckSidebar on both DirectWrite and GDI at 96 DPI, plus -CheckPreferences on DirectWrite. Screenshots reviewed locally include the Editing setting, the live popup, and the underline on speling next to unmarked 한글 and a supplementary emoji.
+WSL workspace tests initially passed 1848 with four ignored golden regenerations and one failing shortcut doc check. The check lacked the Windows Shift+F10 system binding. Its nine-test target passed after adding the system entry. Host and Windows GNU workspace Clippy with warnings denied and both strict conformance tests passed (1322 examples, 8521 maps). GNU lacks windres here. MSVC compiled the app resources. Mac typing PR and spec scripts exited 127 in WSL at missing xcodegen.
+
+Performance
+The Windows release test viewport_check_timing uses MockMetrics for a fixed viewport and the actual Windows checker. windows-2026-12-30-spelling-timing.csv contains both runs including round zero. Each row averages 1000 key calls and 100 request builds, then measures one dictionary pass. The two strategies ran separately. Eager requested suggested words during the scan, deduplicated within a page. On demand defers that work to the menu. Excluding round zero, the same 320 distinct issues took a median 7601.209 and 8.229 ms respectively. The repeated case returned 48 in 7.200 and 3.189 ms. The first viewport of a 37,890,179 byte document supplied 866 bytes, returned no issues and took 1.308 and 1.269 ms. The latter request build took 3.213 microseconds. These exclude the 260 ms idle timer, painting and user selection. In the final DirectWrite private window check the first result arrived in 274.484 ms including the timer and two separate menu requests took 6.250 and 2.837 ms. Each time is a single observation.
+scripts/measure-windows.ps1 -Repeat 10 -Rounds 11 -HistoryEdits -ReferenceEdits -FindRefresh -EditDuringFind compared d5cfcaf (control) with spelling on by default (current). Both use MSVC x64 release. See the spell and spell-long CSVs and environment reports for 36 and 60 steps. Pairing by round, the median differences (current minus control) in median typing were +0.006 / -0.008 ms. Corresponding median scroll differences were -0.003 / +0.027 ms. Scroll P95 differences were +0.611 / -0.105 ms. Median paired CPU differences were +15.625 ms for both. Throughput varied between and within runs. The tail difference reversed, so this experiment establishes no consistent scroll tail change. The event sequence can postpone checking until idle. Use the separate dictionary test to evaluate the service cost.

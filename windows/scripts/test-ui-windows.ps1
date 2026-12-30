@@ -1,7 +1,7 @@
 # GUI regression gate. Targets only the window this script creates.
 # No foreground keystrokes, user settings, or system clipboard are needed.
 [CmdletBinding()]
-param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct, [switch]$CheckPickers, [ValidateRange(1,100)][int]$PickerRounds=1, [switch]$CheckRich, [switch]$CheckDiagrams, [switch]$CheckMath, [switch]$CheckImages, [switch]$CheckFiles, [switch]$CheckExport, [switch]$CheckLarge, [switch]$CheckPreferences, [switch]$CheckLinks, [switch]$CheckTabs, [switch]$CheckSidebar, [switch]$CheckStartup)
+param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct, [switch]$CheckSpelling, [switch]$CheckPickers, [ValidateRange(1,100)][int]$PickerRounds=1, [switch]$CheckRich, [switch]$CheckDiagrams, [switch]$CheckMath, [switch]$CheckImages, [switch]$CheckFiles, [switch]$CheckExport, [switch]$CheckLarge, [switch]$CheckPreferences, [switch]$CheckLinks, [switch]$CheckTabs, [switch]$CheckSidebar, [switch]$CheckStartup)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (!$Executable) { $Executable = Join-Path $root 'target\release\kern-shell.exe' }
@@ -29,6 +29,15 @@ public static class KernUi {
             uint pid;
             GetWindowThreadProcessId(hwnd,out pid);
             if(pid==processId) return hwnd;
+        }
+        return IntPtr.Zero;
+    }
+    public static IntPtr ContextMenu(int processId) {
+        var menu = IntPtr.Zero;
+        while((menu=FindWindowExW(IntPtr.Zero,menu,"#32768",null))!=IntPtr.Zero) {
+            uint pid;
+            GetWindowThreadProcessId(menu,out pid);
+            if(pid==processId && IsWindowVisible(menu)) return menu;
         }
         return IntPtr.Zero;
     }
@@ -244,7 +253,7 @@ function Invoke-CheckedTask([string]$frame = 'document') {
         throw 'Checked task missing in the captured frame'
     } finally { $image.Dispose() }
 }
-function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$selection = '', [int]$start = 0, [switch]$Exercise, [switch]$Directions, [switch]$Pickers, [switch]$Recent, [string]$Heading, [string]$ChooseHeading, [switch]$PrependHeading) {
+function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$selection = '', [int]$start = 0, [switch]$Exercise, [switch]$Directions, [switch]$Pickers, [switch]$Recent, [string]$Heading, [string]$ChooseHeading, [switch]$PrependHeading, [IntPtr]$SpellingMenu = [IntPtr]::Zero) {
     if (!$UiaProbe) { return }
     # Rust writes UTF-8 to redirected stdout. Windows PowerShell 5.1
     # otherwise decodes native output through the current console code page.
@@ -252,6 +261,9 @@ function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$se
     $probeInfo = New-Object Diagnostics.ProcessStartInfo
     $probeInfo.FileName = (Resolve-Path -LiteralPath $UiaProbe).ProviderPath
     $probeInfo.Arguments = [string]$window.ToInt64()
+    if ($SpellingMenu -ne [IntPtr]::Zero) {
+        $probeInfo.Arguments = "$($SpellingMenu.ToInt64()) --spelling-menu $($app.Id)"
+    }
     if ($Pickers) {
         $probeInfo.Arguments = [string]([KernUi]::ActiveEditor($window)).ToInt64() + ' --pickers'
     }
@@ -291,6 +303,10 @@ function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$se
     } finally { $probe.Dispose() }
     [IO.File]::WriteAllText((Join-Path $artifacts "$name.txt"),$result)
     $expected = $expected.Replace("`r","")
+    if ($SpellingMenu -ne [IntPtr]::Zero) {
+        if ($exit -or $result -notmatch 'Spelling=invoked') { throw "Native menu invocation failed. $result" }
+        return
+    }
     $end = $start + $selection.Length
     if ($Heading -and !$result.Contains("SidebarSelected=$Heading`n")) {
         throw "Unexpected heading selection $result"
@@ -467,6 +483,14 @@ function Test-EditorPreferences([IntPtr]$dialog) {
     [KernUi]::Choose($dialog,2407,1)
     [KernUi]::Send([KernUi]::GetDlgItem($dialog,2408),0xf5,0)
     [KernUi]::Send([KernUi]::GetDlgItem($dialog,2409),0xf5,0)
+    $spelling = [KernUi]::GetDlgItem($dialog,2412)
+    if ($spelling -eq [IntPtr]::Zero -or ![KernUi]::IsWindowVisible($spelling) -or !(Read-TestPreferences).spellcheck) {
+        throw 'Spelling must be visible and on by default'
+    }
+    [KernUi]::Send($spelling,0xf5,0)
+    if ((Read-TestPreferences).spellcheck) { throw 'Spelling opt-out was not saved' }
+    [KernUi]::Send($spelling,0xf5,0)
+    if (!(Read-TestPreferences).spellcheck) { throw 'Spelling opt-in was not saved' }
     Save-Frame 'settings-editing' $dialog
     $prefs=Read-TestPreferences
     if ($prefs.ordered_tasks -or $prefs.heading_checkboxes -or $prefs.task_rendering -ne 'kern' -or
@@ -556,6 +580,40 @@ function Test-Theme {
 }
 function Enter-Text([string]$value) {
     foreach ($c in $value.ToCharArray()) { [KernUi]::Send($window,0x102,[int]$c) }
+}
+function Test-SpellingPopup {
+    # Optional because a matching English dictionary must be installed.
+    if (!$UiaProbe) { throw 'CheckSpelling requires -UiaProbe and an English dictionary' }
+    $editor = [KernUi]::ActiveEditor($window)
+    if ($editor -eq [IntPtr]::Zero) { throw 'Missing editor for spelling' }
+    Invoke-MenuItem 207
+    Enter-Text 'A speling'
+    Start-Sleep -Milliseconds 850
+    if (![KernUi]::PostMessageW($editor,0x7b,$editor,[IntPtr](-1))) { throw 'Keyboard popup failed' }
+    try {
+        for ($i=0; $i -lt 100; $i++) {
+            $popup = [KernUi]::ContextMenu($app.Id)
+            if ($popup -ne [IntPtr]::Zero) { break }
+            Start-Sleep -Milliseconds 40
+        }
+        if ($popup -eq [IntPtr]::Zero) { throw 'Native spelling menu did not open' }
+        Save-Frame 'spelling-menu' $popup
+        Assert-AccessibleDocument 'uia-spelling' '' -SpellingMenu $popup
+        for ($i=0; $i -lt 50 -and [KernUi]::ContextMenu($app.Id) -ne [IntPtr]::Zero; $i++) {
+            Start-Sleep -Milliseconds 40
+        }
+        if ([KernUi]::ContextMenu($app.Id) -ne [IntPtr]::Zero) { throw 'Spelling popup did not dismiss' }
+    } finally {
+        if ([KernUi]::ContextMenu($app.Id) -ne [IntPtr]::Zero) {
+            [void][KernUi]::PostMessageW($editor,0x1f,[IntPtr]::Zero,[IntPtr]::Zero)
+        }
+    }
+    Invoke-MenuItem 103
+    Assert-Document 'A spelling'
+    Invoke-MenuItem 201
+    Invoke-MenuItem 103
+    Assert-Document 'A speling'
+    Invoke-MenuItem 207
 }
 function Wait-Autosave([string]$expected) {
     for ($attempt=0; $attempt -lt 100; $attempt++) {
@@ -972,8 +1030,17 @@ try {
     Save-Frame 'outline'
     [KernUi]::Send($window,0x100,27)
     Invoke-MenuItem 207
+    if ($CheckSpelling) { Test-SpellingPopup }
     $text = [string][char]0xD55C + [char]0xAE00 + [char]::ConvertFromUtf32(0x1F642)
     if ($CheckProduct) {
+        # Give Windows enough idle time to mark the spelling mistake.
+        # Underlining must never change what the editor saves.
+        $withTypo = 'Please check this speling. ' + $text
+        Enter-Text $withTypo
+        Save-Frame 'spelling' $window 750
+        Invoke-MenuItem 103
+        Assert-Document $withTypo
+        Invoke-MenuItem 207
         # True inline editing, deleting a combined glyph, and one undo.
         Enter-Text 'a'
         Enter-Text ([char]::ConvertFromUtf32(0x1F469) + [char]0x200D + [char]::ConvertFromUtf32(0x1F4BB))

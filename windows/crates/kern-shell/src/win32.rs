@@ -92,6 +92,7 @@ mod links;
 mod preferences;
 mod quick_open;
 mod rtf;
+mod spelling;
 mod typography;
 
 /// Everything the window procedure owns.
@@ -101,6 +102,8 @@ struct Host {
     /// the painter draws with is the one inside these metrics - one family
     /// for measuring and painting, replaced only by `set_metrics`.
     app: App<PlatformMetrics>,
+    spelling: spelling::Session,
+    pending_menu: Option<context::Pending>,
     headings: crate::outline::sidebar::HeadingIndex,
     find_fields: Option<find::Fields>,
     updating_find: bool,
@@ -254,6 +257,28 @@ unsafe extern "system" fn wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     const CHECK_FILE_TIMER: usize = 0x4649;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        WM_CANCELMODE, WM_MBUTTONDOWN, WM_RBUTTONDOWN,
+    };
+    if matches!(
+        message,
+        WM_KILLFOCUS
+            | WM_CANCELMODE
+            | WM_KEYDOWN
+            | WM_SYSKEYDOWN
+            | WM_COMMAND
+            | WM_LBUTTONDOWN
+            | WM_RBUTTONDOWN
+            | WM_MBUTTONDOWN
+            | WM_MOUSEWHEEL
+            | WM_MOUSEHWHEEL
+            | WM_VSCROLL
+            | WM_IME_STARTCOMPOSITION
+            | WM_SIZE
+            | WM_CLOSE
+    ) {
+        context::cancel(hwnd);
+    }
     match message {
         export::READY => {
             export::collect(hwnd, false);
@@ -293,6 +318,26 @@ unsafe extern "system" fn wndproc(
         }
         IMAGES_READY => {
             dispatch(hwnd, Event::ImagesReady);
+            0
+        }
+        spelling::READY | windows_sys::Win32::UI::WindowsAndMessaging::WM_INPUTLANGCHANGE => {
+            InvalidateRect(hwnd, ptr::null(), 0);
+            if message == spelling::READY {
+                0
+            } else {
+                DefWindowProcW(hwnd, message, wparam, lparam)
+            }
+        }
+        spelling::MENU_READY => {
+            context::resume(hwnd, false);
+            0
+        }
+        WM_TIMER if wparam == context::TIMER => {
+            context::resume(hwnd, true);
+            0
+        }
+        WM_TIMER if wparam == spelling::TIMER => {
+            with_host(hwnd, |host| host.spelling.submit(hwnd, &host.app));
             0
         }
         WM_TIMER if wparam == drag::TIMER => {
@@ -984,7 +1029,8 @@ impl Drop for BackBuffer {
 ///
 /// `hwnd` must be a live window and `dc` a live paint device context.
 unsafe fn paint_frame(hwnd: HWND, dc: HDC, host: &mut Host) {
-    let mut plan = host.app.paint_plan();
+    host.spelling.refresh(hwnd, &host.app);
+    let mut plan = host.app.paint_plan_with_spelling(host.spelling.issues());
     let mut client = RECT::default();
     // SAFETY: `hwnd` is live and `client` is a valid out pointer.
     unsafe { GetClientRect(hwnd, &mut client) };
@@ -1189,6 +1235,8 @@ unsafe fn attach_host(hwnd: HWND, loaded: crate::config::LoadedConfig) -> bool {
     let host = Box::new(Host {
         app,
         headings: Default::default(),
+        spelling: Default::default(),
+        pending_menu: None,
         find_fields: None,
         updating_find: false,
         images,

@@ -225,6 +225,18 @@ Right move the caret visually. Selection, copying, Backspace and Delete
 follow the order of the text in the document. Table columns keep their
 Markdown alignment.
 
+Windows checks visible prose after you pause typing. Right-click an
+underlined word, or put the caret in the word and press `Shift+F10`.
+Choose a suggestion to apply it. `Ctrl+Z` undoes the change. Kern never
+applies spelling corrections automatically. To turn off the underlines,
+clear **Check spelling in prose (suggestions only)** under
+**Settings → Editing**.
+
+Kern uses installed Windows dictionaries and skips writing systems
+without a matching dictionary. Checking pauses in Markdown Source,
+during IME composition and when the selection starts in a code block.
+Inline code, formulas, images and hidden link addresses are excluded.
+
 In the rendered view, copying the entire document exports Markdown using
 your export settings. For smaller selections, Copy and Cut offer visible
 text and formatted HTML to other apps. Pasting into Kern keeps the
@@ -379,8 +391,8 @@ Choose **Centered** under Editor width to limit the text column.
 The slider adjusts its maximum width from 560 to 1,400 logical pixels.
 Kern remembers your preferred width when you switch to full width.
 
-**Editing** includes the Markdown view, tab stops, task controls, table overflow
-and autosave. The view setting applies to open documents and future sessions.
+**Editing** includes the Markdown view, tab stops, task controls, table overflow,
+spelling and autosave. The view setting applies to open documents and future sessions.
 Changes apply immediately. Click **Done** or press Escape to close.
 **Restore defaults** resets preferences and keeps the recent file list.
 

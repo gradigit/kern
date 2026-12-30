@@ -97,16 +97,17 @@ BEGIN
 
     LTEXT           "Markdown &view", 2400, 118, 14, 81, 11
     COMBOBOX        2401, 204, 11, 181, 80, 0x00210003
-    LTEXT           "&Tab width", 2402, 118, 38, 81, 11
-    COMBOBOX        2403, 204, 35, 181, 112, 0x00210003
-    LTEXT           "Task &lists", 2404, 118, 62, 81, 11
-    COMBOBOX        2405, 204, 59, 181, 85, 0x00210003
-    LTEXT           "&Checkbox click", 2406, 118, 86, 81, 11
-    COMBOBOX        2407, 204, 83, 181, 85, 0x00210003
-    AUTOCHECKBOX    "Show checkboxes in &numbered lists", 2408, 118, 108, 264, 13
-    AUTOCHECKBOX    "Show checkboxes in &headings", 2409, 118, 130, 264, 13
-    AUTOCHECKBOX    "&Autosave named documents", 2410, 118, 152, 264, 13
-    AUTOCHECKBOX    "Scroll wide tables hori&zontally", 2411, 118, 174, 264, 13
+    LTEXT           "&Tab width", 2402, 118, 35, 81, 11
+    COMBOBOX        2403, 204, 32, 181, 112, 0x00210003
+    LTEXT           "Task &lists", 2404, 118, 56, 81, 11
+    COMBOBOX        2405, 204, 53, 181, 85, 0x00210003
+    LTEXT           "&Checkbox click", 2406, 118, 77, 81, 11
+    COMBOBOX        2407, 204, 74, 181, 85, 0x00210003
+    AUTOCHECKBOX    "Show checkboxes in &numbered lists", 2408, 118, 95, 264, 13
+    AUTOCHECKBOX    "Show checkboxes in &headings", 2409, 118, 112, 264, 13
+    AUTOCHECKBOX    "&Autosave named documents", 2410, 118, 129, 264, 13
+    AUTOCHECKBOX    "Scroll wide tables hori&zontally", 2411, 118, 146, 264, 13
+    AUTOCHECKBOX    "Check &spelling in prose (suggestions only)", 2412, 118, 163, 264, 13
 
     AUTOCHECKBOX    "Load images from the &web (HTTPS only)", 2500, 118, 12, 264, 13
     LTEXT           "Websites see your IP address when images load. Local previews require a relative path inside the document folder.", 2501, 130, 29, 244, 28

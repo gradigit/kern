@@ -77,6 +77,32 @@ fn main() -> windows::core::Result<()> {
         phase("Client");
         let element: IUIAutomationElement = uia.ElementFromHandle(HWND(hwnd as *mut _))?;
         phase("Window");
+        if let Some(i) = std::env::args().position(|arg| arg == "--spelling-menu") {
+            use windows::Win32::UI::Accessibility::{
+                IUIAutomationInvokePattern, TreeScope_Descendants, UIA_InvokePatternId,
+                UIA_MenuItemControlTypeId,
+            };
+            // Target only the native menu of the disposable test process.
+            let process = std::env::args().nth(i + 1).unwrap().parse::<i32>().unwrap();
+            assert_eq!(element.CurrentProcessId()?, process);
+            assert_eq!(element.CurrentClassName()?.to_string(), "#32768");
+            let items = element.FindAll(TreeScope_Descendants, &uia.CreateTrueCondition()?)?;
+            println!("Popup elements={}", items.Length()?);
+            for n in 0..items.Length()? {
+                let row = items.GetElement(n)?;
+                if row.CurrentControlType()? == UIA_MenuItemControlTypeId
+                    && row.CurrentName()? == "spelling"
+                {
+                    assert_eq!(row.CurrentProcessId()?, process);
+                    let action: IUIAutomationInvokePattern =
+                        row.GetCurrentPatternAs(UIA_InvokePatternId)?;
+                    action.Invoke()?;
+                    println!("Spelling=invoked");
+                    return Ok(());
+                }
+            }
+            panic!("Windows spelling suggestion missing from popup");
+        }
         if let Some(i) = std::env::args().position(|arg| arg == "--sidebar") {
             let mut args = std::env::args().skip(i + 1);
             let list = args.next().unwrap().parse::<isize>().unwrap();

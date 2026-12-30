@@ -101,6 +101,12 @@ source, including syntax hidden in the rendered view. See the
   HTML uses tags and inline styles. External stylesheets,
   embedded objects and page layout do not transfer. For unusual formatting
   or literal punctuation, use **Paste as Plain Text**.
+- **Spelling.** Installed Windows dictionaries determine the available
+  suggestions. Kern prefers the keyboard locale, then the user's locale,
+  when Windows offers multiple dialects of a language. A word accepted by
+  any checked language with the same writing system stays unmarked.
+  Kern skips corrections spanning hidden Markdown delimiters. It checks
+  the visible page and can skip partial words at its edges.
 - **Input and DPI.** A Windows test composed and committed Korean text
   using a private input context. The native font and selection tests send
   DPI changes at 100%, 150% and 200%. The two physical displays tested

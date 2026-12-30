@@ -169,13 +169,15 @@ fn documented_chords(markdown: &str) -> BTreeSet<String> {
 /// Assert every chord-looking span in `markdown` is a real binding.
 ///
 /// A misspelled or invented chord must fail, not be skipped: only the named
-/// Windows system shortcut, mouse gestures and modal chords are exempt from the global
+/// Windows system shortcuts, mouse gestures and modal chords are exempt from the global
 /// keymap lookup.
 fn check_chords(markdown: &str, name: &str) {
     for span in backticked(markdown) {
         // Windows delivers Alt+F4 via DefWindowProc and WM_SYSCOMMAND.
         // The native Test-Tabs gate verifies that it closes just one frame.
-        if span == "Alt+F4" {
+        // DefWindowProc also generates WM_CONTEXTMENU for Shift+F10.
+        // The private Win32 spelling test checks the keyboard message.
+        if matches!(span, "Alt+F4" | "Shift+F10") {
             continue;
         }
         let (mods, key) = split_chord(span).unwrap_or((Modifiers::NONE, span));

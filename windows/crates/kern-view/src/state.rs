@@ -1747,7 +1747,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// Falls back to the index's own (rebuilt) map when the retained one is
     /// stale, so a keystroke never pays a full definition parse on the common
     /// path.
-    fn block_map(&self, block: usize, reveal: Reveal) -> Option<DisplayMap> {
+    pub fn block_map(&self, block: usize, reveal: Reveal) -> Option<DisplayMap> {
         self.index.blocks().get(block)?;
         Some(DisplayMap::build_with_definitions(
             &mut InlineCache::with_capacity(1),

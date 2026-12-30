@@ -404,6 +404,8 @@ pub struct LinePaint {
     /// no span here: it is still counted and selectable, and the selection's
     /// caret reveal makes it visible on the next frame.
     pub hits: Vec<HitSpan>,
+    /// Spelling underlines clipped to this visual line or table cell.
+    pub spelling: Vec<SelectionSpan>,
     /// Selection highlight spans in window pixels, drawn under the text.
     pub selection: Vec<SelectionSpan>,
     /// The provisional IME composition run on this line, if any: drawn over

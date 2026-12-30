@@ -3,6 +3,7 @@
 mod clipboard_roundtrip;
 mod clipboard_timing;
 mod line_breaks;
+mod spelling;
 use super::*;
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, UnregisterClassW};
@@ -443,7 +444,7 @@ fn context_menu_follows_selection_and_the_third_windows_press_selects_the_line()
     let hwnd = window.0;
     // SAFETY: the menu and the private editor belong to this test thread.
     unsafe {
-        let popup = context::build().unwrap();
+        let popup = context::build(None).unwrap();
         let enabled = |id| {
             let flags = GetMenuState(popup, id, MF_BYCOMMAND);
             assert_ne!(flags, u32::MAX, "missing menu id {id}");

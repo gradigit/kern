@@ -298,6 +298,30 @@ In a scratch document:
       ending as you move and edit; the dirty `*` tracks the save point.
 - [ ] Long paths are elided in the middle, not clipped at the right edge.
 
+### Spelling
+
+With an English dictionary installed, run the private editor test.
+The desktop test below opens a real menu and invokes its “spelling”
+item through the native UI Automation probe. The separate timing test
+exercises visible text in a large file, repeated misspellings and a page
+of distinct words.
+
+```powershell
+cargo test --locked -p kern-shell --lib win32::tests::spelling -- --ignored --nocapture
+.\scripts\test-ui-windows.ps1 -UiaProbe $probe -CheckSpelling -CheckProduct
+cargo test --release --locked -p kern-shell --lib viewport_check_timing -- --ignored --nocapture
+```
+
+- [ ] Enter `**speling** 한글` in prose and the same words in a code fence.
+      Pause in prose. Expect no automatic changes. With English alone,
+      only the English word in prose should have a spelling underline.
+- [ ] Try the mouse and Shift+F10. Choose “spelling” and undo once.
+      Check that **bold** and the Markdown delimiters survive.
+- [ ] Toggle **Check spelling in prose**. Confirm the change in an
+      existing second window and after restarting.
+- [ ] With more dictionaries installed, mix languages. Check text
+      recognized by one dictionary and words in an unsupported script.
+
 ## 10. IME (CJK keyboard)
 
 With the Korean IME active, exercise an isolated native window. This uses
