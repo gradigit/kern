@@ -1,7 +1,7 @@
 # GUI regression gate. Targets only the window this script creates.
 # No foreground keystrokes, user settings, or system clipboard are needed.
 [CmdletBinding()]
-param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct, [switch]$CheckPickers, [switch]$CheckRich, [switch]$CheckDiagrams, [switch]$CheckMath, [switch]$CheckImages, [switch]$CheckFiles, [switch]$CheckExport, [switch]$CheckLarge, [switch]$CheckPreferences, [switch]$CheckLinks, [switch]$CheckTabs, [switch]$CheckSidebar, [switch]$CheckStartup)
+param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct, [switch]$CheckPickers, [ValidateRange(1,100)][int]$PickerRounds=1, [switch]$CheckRich, [switch]$CheckDiagrams, [switch]$CheckMath, [switch]$CheckImages, [switch]$CheckFiles, [switch]$CheckExport, [switch]$CheckLarge, [switch]$CheckPreferences, [switch]$CheckLinks, [switch]$CheckTabs, [switch]$CheckSidebar, [switch]$CheckStartup)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (!$Executable) { $Executable = Join-Path $root 'target\release\kern-shell.exe' }
@@ -269,6 +269,9 @@ function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$se
         $read = $probe.StandardOutput.ReadToEndAsync()
         if (!$probe.WaitForExit(15000)) {
             $probe.Kill()
+            if ($probe.WaitForExit(5000)) {
+                [IO.File]::WriteAllText((Join-Path $artifacts "$name-partial.txt"),$read.GetAwaiter().GetResult())
+            }
             throw "UI Automation probe timed out at $name"
         }
         $result = $read.GetAwaiter().GetResult().Replace("`r","")
@@ -771,12 +774,18 @@ try {
     Assert-AccessibleDocument 'uia-open' $sample
     if ($CheckPickers) {
         if (!$UiaProbe) { throw 'CheckPickers needs the native UIA client (-UiaProbe)' }
-        Invoke-MenuItem 403
-        Save-Frame 'commands'
-        Assert-AccessibleDocument 'uia-pickers' $sample -Pickers
-        Invoke-MenuItem 403
-        Assert-AccessibleDocument 'uia-recent' $sample -Recent
-        Write-Host 'UI Automation commands, recent files and headings verified'
+        for ($round=1; $round -le $PickerRounds; ++$round) {
+            $suffix = if ($round -eq 1) { '' } else { "-$round" }
+            Invoke-MenuItem 403
+            if ($round -eq 1) { Save-Frame 'commands' }
+            $elapsed=[Diagnostics.Stopwatch]::StartNew()
+            Assert-AccessibleDocument "uia-pickers$suffix" $sample -Pickers
+            $headings=$elapsed.ElapsedMilliseconds
+            Invoke-MenuItem 403
+            $elapsed.Restart()
+            Assert-AccessibleDocument "uia-recent$suffix" $sample -Recent
+            Write-Host "UI Automation commands, recent files and headings verified ($round, $headings ms, $($elapsed.ElapsedMilliseconds) ms)"
+        }
     }
     if ($CheckProduct -and $UiaProbe) {
         $mixed = [IO.File]::ReadAllText((Join-Path $root 'crates\kern-shell\tests\common\directions.md'))

@@ -1,6 +1,7 @@
 # Event log
 
 ## 2026-12-30
+* **Windows**: Recorded [120 repeated picker checks](raw/windows-2026-12-30-picker-rounds.csv) after an intermittent external UI Automation timeout.
 * **Windows**: Matched [whole-word and line selection](raw/windows-2026-12-30-selection.txt), continued drag scrolling and Unicode word movement on Windows.
 * **Windows**: Limited [image previews](raw/windows-2026-12-30-preview-paths.txt) to relative paths under the document folder and opt-in HTTPS. Tested a retargeted NTFS junction and a private TLS listener.
 * **Windows**: Selected full link-time optimization for release builds after [alternating native runs](windows-benchmark-harness.md#timing-the-application) on the same fixture.
