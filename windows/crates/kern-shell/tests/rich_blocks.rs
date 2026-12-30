@@ -525,3 +525,185 @@ fn fenced_syntax_survives_wide_unicode_pages_and_multiline_comments() {
     assert!(painted_token(&app, "let", Role::Link));
     assert_eq!(app.text(), source);
 }
+
+fn callout_rows(app: &Editor) -> Vec<(String, kern_core::CalloutKind, bool, bool)> {
+    app.paint_plan()
+        .lines
+        .iter()
+        .filter_map(|line| {
+            line.markers.iter().find_map(|marker| {
+                let BlockPaint::Card {
+                    first,
+                    last,
+                    callout: Some(kind),
+                    ..
+                } = marker
+                else {
+                    return None;
+                };
+                Some((
+                    line.runs.iter().map(|run| run.text.as_str()).collect(),
+                    *kind,
+                    *first,
+                    *last,
+                ))
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn quoted_gaps_continue_a_callout_but_unquoted_gaps_and_new_titles_end_it() {
+    use kern_core::CalloutKind::{Caution, Note};
+    for eol in ["\n", "\r\n"] {
+        let source = "> [!NOTE] Start\n> first\n>\n> middle\n> \n>\n> last\n>\n> [!danger]+ Stop\n>\n> end\n\n> ordinary".replace('\n',eol);
+        let mut app = editor(&source);
+        let expected = vec![
+            ("Start".into(), Note, true, false),
+            ("first".into(), Note, false, false),
+            ("middle".into(), Note, false, false),
+            ("last".into(), Note, false, true),
+            ("Stop".into(), Caution, true, false),
+            ("end".into(), Caution, false, true),
+        ];
+        assert_eq!(callout_rows(&app), expected, "{source:?}");
+        assert!(!visible(&app).contains("[!"));
+        assert!(visible(&app).contains("ordinary"));
+        place(&mut app, source.find("Start").unwrap());
+        app.state_mut().set_reveal_syntax(true);
+        assert!(visible(&app).contains("[!NOTE]"));
+        assert_eq!(callout_rows(&app), expected[4..]);
+        place(&mut app, source.find("ordinary").unwrap());
+        assert_eq!(callout_rows(&app), expected);
+        assert_eq!(app.text(), source);
+    }
+}
+
+#[test]
+fn nested_callouts_keep_depth_and_do_not_claim_separate_quotes_or_links() {
+    use kern_core::CalloutKind::Tip;
+    for prefix in ["> >", ">>", "  >   > ", "> > > > >"] {
+        let source=format!("> outside\n{prefix} [!hint]- Tip title\n{prefix}\n{prefix} **strong**\n>\n> outer\n\n{prefix} [!TIP](url)\n{prefix}\n{prefix} ordinary");
+        let app = editor(&source);
+        let indent = if prefix == "  >   > " { "     " } else { "" };
+        assert_eq!(
+            callout_rows(&app),
+            vec![
+                (format!("{indent}Tip title"), Tip, true, false),
+                (format!("{indent}strong"), Tip, false, true)
+            ],
+            "{source}"
+        );
+        assert!(!visible(&app).contains("[!hint]"));
+        assert!(visible(&app).contains("!TIP"));
+        assert_eq!(app.text(), source);
+    }
+}
+
+#[test]
+fn a_callout_tracks_edits_to_the_gap_and_title_without_stale_colors() {
+    use kern_core::CalloutKind::{Note, Tip};
+    let source = "> [!NOTE] Title\n>\n> second";
+    let mut app = editor(source);
+    let before = callout_rows(&app);
+    assert_eq!(before.len(), 2);
+    app.state_mut().set_reveal_syntax(true);
+    place(&mut app, 4);
+    app.state_mut()
+        .set_selection_ends(Caret::before(4), Caret::before(8));
+    app.state_mut().apply(Command::Insert("TIP".to_owned()));
+    app.state_mut().set_reveal_syntax(false);
+    assert_eq!(callout_rows(&app)[1].1, Tip);
+    app.state_mut().apply(Command::Undo);
+    assert_eq!(callout_rows(&app)[0].1, Note);
+    assert_eq!(callout_rows(&app), before);
+    app.state_mut().set_source_mode(true);
+    assert!(callout_rows(&app).is_empty());
+    let split = source.find("\n>\n").unwrap() + 1;
+    app.state_mut()
+        .set_selection_ends(Caret::before(split), Caret::before(split + 1));
+    app.state_mut().apply(Command::DeleteSelection);
+    assert_eq!(app.text(), "> [!NOTE] Title\n\n> second");
+    app.state_mut().set_source_mode(false);
+    assert_eq!(callout_rows(&app), vec![("Title".into(), Note, true, true)]);
+    app.state_mut().apply(Command::Undo);
+    assert_eq!(callout_rows(&app), before);
+}
+
+#[test]
+fn callout_titles_outside_the_layout_window_still_distinguish_resolved_links() {
+    use kern_core::CalloutKind::Warning;
+    let body = "> first\n>\n> **next**\n>\n".repeat(900);
+    for (title, tail, card) in [
+        ("[!WARN] Title", "", true),
+        ("[!WARN] Title", "\n\n[!WARN]: https://example.com", false),
+        ("[!WARN](link)", "", false),
+        ("[!some] Title", "", false),
+    ] {
+        let text = format!("> {title}\n>\n{body}> final{tail}");
+        let mut app = editor(&text);
+        // Jump repeatedly before the first paint to evict the initial
+        // title and make the visible range start inside the same quote.
+        for block in (90..1800).step_by(90) {
+            let off = app.state().index().block_byte_range(block).unwrap().end - 1;
+            place(&mut app, off);
+        }
+        place(&mut app, text.find("final").unwrap());
+        assert!(app.state().layout().block_display_map(0).is_none());
+        let rows = callout_rows(&app);
+        if card {
+            assert_eq!(
+                rows.last(),
+                Some(&("final".to_string(), Warning, false, true))
+            );
+            assert!(rows.iter().all(|(_, k, first, _)| *k == Warning && !first));
+            assert!(rows.len() > 1);
+        } else {
+            assert!(rows.is_empty(), "{title}");
+        }
+        assert_eq!(app.text(), text);
+    }
+}
+
+#[test]
+fn callout_across_display_pages_is_one_card_even_on_direct_jump() {
+    use kern_core::CalloutKind::Success;
+    let text = format!(
+        "> [!done] Title\n{}> final\n\nOutside",
+        "> cell 한글 **text**\n".repeat(6000)
+    );
+    let mut app = editor(&text);
+    let top = callout_rows(&app);
+    assert_eq!(top[0], ("Title".into(), Success, true, false));
+    assert!(top.iter().all(|(_, _, _, last)| !*last));
+    place(&mut app, text.find("final").unwrap());
+    let end = callout_rows(&app);
+    assert_eq!(
+        end.last(),
+        Some(&("final".to_owned(), Success, false, true))
+    );
+    assert!(end
+        .iter()
+        .all(|(_, kind, first, _)| *kind == Success && !first));
+    assert_eq!(app.text(), text);
+}
+
+#[test]
+fn callouts_share_the_quote_depth_used_for_markdown_continuations() {
+    use kern_core::CalloutKind::Note;
+    // As with other quotes, a missing '>' in the middle of the same
+    // paragraph is a lazy continuation. A shallower next block ends it.
+    for prefix in ["", "> ", "> > "] {
+        let source = format!("> > [!NOTE] Header\n{prefix}body\n> # Outer");
+        let app = editor(&source);
+        assert_eq!(
+            callout_rows(&app),
+            vec![
+                ("Header".into(), Note, true, false),
+                ("body".into(), Note, false, true)
+            ],
+            "{source}"
+        );
+        assert_eq!(app.text(), source);
+    }
+}

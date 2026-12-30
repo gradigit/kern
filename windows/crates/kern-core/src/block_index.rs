@@ -155,6 +155,10 @@ pub struct Block {
     /// Cached alongside the content hash so consumers can inspect the
     /// block without collecting its rope slice.
     definition_relevant: bool,
+    /// Presentation hints only. A tag may still resolve to a link.
+    callout_candidate: bool,
+    /// A blank line without the expected '>' markers separates quotes.
+    quote_interrupted: bool,
     physical_lines: u32,
     page: Option<Page>,
 }
@@ -166,6 +170,20 @@ impl Block {
     /// inside a blockquote.
     pub fn container_path(&self) -> &[Container] {
         self.containers.as_deref().unwrap_or_default()
+    }
+
+    /// Number of outer block quotes, excluding any inner list.
+    pub fn quote_depth(&self) -> usize {
+        self.container_path()
+            .iter()
+            .take_while(|c| c.kind == ContainerKind::BlockQuote)
+            .count()
+    }
+
+    /// Only a quoted paragraph whose first line has a bracket can
+    /// introduce a callout. Its inline decoration decides eligibility.
+    pub fn may_start_callout(&self) -> bool {
+        self.callout_candidate
     }
 
     /// Whether the block's source contains `]:` (see the field docs).
@@ -432,6 +450,19 @@ impl BlockIndex {
     /// The indexed blocks, in document order.
     pub fn blocks(&self) -> &[Block] {
         &self.blocks
+    }
+
+    /// A quote continues across blank lines only when each line carries
+    /// the same quote depth, including the first line of a new scan.
+    pub fn continues_quote(&self, at: usize, depth: usize) -> bool {
+        let Some(current) = self.blocks.get(at) else {
+            return false;
+        };
+        at != 0
+            && depth != 0
+            && !current.quote_interrupted
+            && current.quote_depth() == depth
+            && self.blocks[at - 1].quote_depth() == depth
     }
 
     /// Container stack recorded at the start of block `block_index`.
@@ -898,6 +929,12 @@ impl BlockIndex {
                 block.range.start = (block.range.start as isize + delta) as usize;
                 block.range.end = (block.range.end as isize + delta) as usize;
             }
+        }
+        // A scanner starts at its first block. Reconnect its leading gap
+        // and the untouched suffix, whose first gap may have changed.
+        summary::refresh_boundary(&self.buffer, &mut self.blocks, from_idx);
+        if from_idx != suffix_new_start {
+            summary::refresh_boundary(&self.buffer, &mut self.blocks, suffix_new_start);
         }
         self.definition_context_changed = candidates_changed
             || (self.has_definition_candidates()
@@ -1433,6 +1470,8 @@ impl<'a> Scanner<'a> {
             page,
             has_definition_marker: false,
             definition_relevant: false,
+            callout_candidate: false,
+            quote_interrupted: false,
             physical_lines: 0,
         });
         self.convergeable.push(current.convergeable);

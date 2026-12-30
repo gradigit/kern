@@ -247,7 +247,7 @@ pub(super) unsafe fn quit() {
     let frames = windows();
     let mut accepted = Vec::new();
     let ready = frames.iter().copied().all(|frame| {
-        if active(frame).is_none() || !close_group(frame, Closing::Shutdown) {
+        if active(frame).is_none() || !close_group(frame, Closing::Quit) {
             return false;
         }
         accepted.push((

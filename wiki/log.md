@@ -1,6 +1,7 @@
 # Event log
 
 ## 2026-12-30
+* **Windows**: [Checkpointed the Windows port](raw/windows-2026-12-30-checkpoint.txt) on local main with multi-paragraph callouts, session handling and an opt-in clipboard test. Recorded the UI Automation timeout and station permission failure.
 * **Windows**: Matched Mac grouping in [fractions and roots](raw/windows-2026-12-30-math-operands.txt) and kept nested commands intact when replacing rendered operands.
 * **Windows**: Honored Windows wheel settings and reduced scrolling work through [pixel-verified reuse of DirectWrite glyphs](raw/windows-2026-12-30-glyphs.txt).
 * **Windows**: Kept status, Find and Settings labels intact at grapheme boundaries. [Measured both cached and changing text](raw/windows-2026-12-30-status.txt) in a private Windows bitmap and the running editor.

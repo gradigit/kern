@@ -12,6 +12,8 @@ status: stable
 
 ## Timing the application
 
+The [initial Windows comparison](raw/windows-2026-12-30-callout-traversal-runs.csv) against the previous single-paragraph presentation exposed a slow jump to the last paragraph of a callout. The [five-pair setup](raw/windows-2026-12-30-callout-traversal-environment.json) used UTF-8 text built as `"Top\n\n> [!NOTE] Windows\n>\n" + "> **Kern** body\n>\n" * 80000 + "> the last quoted paragraph"`. In the separate [Linux layout probe](raw/windows-2026-12-30-callout-layout.txt) with mock measurements, the median first paint plan over 11 sequential trials fell from [65.28 ms](raw/windows-2026-12-30-callout-before.csv) to [0.68 ms](raw/windows-2026-12-30-callout-after.csv) after indexing candidate titles and quote gaps. Both variants of this probe require a visible card at the end. The [checkpoint](raw/windows-2026-12-30-checkpoint.txt) lacks a completed Windows comparison of the optimized version.
+
 The [DirectWrite scroll measurements](raw/windows-2026-12-30-glyphs.txt) compare successive changes. Read `wheelLines` in the latest environment files. `ScrollPrivateBytes` is the sample just after scrolling. On the 37.9 MB fixture the final cache saved 0.863 ms per median wheel step by paired median and used 2.38 MiB more private memory at that point. Check the separate typing, switching and startup results before drawing broader conclusions.
 
 | Workload | Samples | Conditions |

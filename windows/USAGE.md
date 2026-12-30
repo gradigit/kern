@@ -80,6 +80,10 @@ Use **Window → Move Tab to New Window** to detach the active document.
 Press `F11` to toggle full screen. Closing a window asks about each
 unsaved document. Choose Save, Discard or Cancel in the prompt.
 
+When you sign out, shut down or restart Windows, Kern asks Windows to
+wait if any tab has unsaved changes. Cancel the shutdown to review and
+save your work. Forcing Windows to continue can discard those changes.
+
 Kern watches the file while it is open. If another app saves a new version
 and you have no unsaved edits, Kern reloads it and restores your position.
 Use **File → Reload from Disk** to reload manually, including when the
@@ -268,9 +272,20 @@ checkboxes in headings and numbered lists independently. Their Markdown
 will stay visible.
 
 Start a quote with `> [!NOTE] Title` for a callout. Tip, Success, Warning,
-Caution and Important work too. Follow it with another quoted line for the
-body. Source view preserves the original tag, any `+` or `-` suffix and the
-title, including custom capitalization.
+Caution and Important work too. Continue the body with quoted lines.
+Use a line containing just `>` between paragraphs in the same callout.
+A blank line without the quote marker ends it. For a nested callout, keep
+the same number of quote markers on the title, body and separator lines.
+
+```markdown
+> [!TIP] Before you start
+> Save a copy.
+>
+> Keep it with your notes.
+```
+
+Kern preserves the original tag, capitalization and any `+` or `-` suffix in
+your Markdown. It shows the entire body for either suffix.
 
 Kern wraps long cells independently and aligns columns using the Markdown
 delimiter row. In a rendered top-level table, Tab and Shift+Tab select the

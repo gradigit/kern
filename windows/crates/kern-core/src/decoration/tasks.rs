@@ -56,13 +56,17 @@ pub enum CalloutKind {
 }
 
 fn callout(line: &str, block: &Block) -> Option<(Range<usize>, CalloutKind)> {
-    if block.semantic_leaf() != BlockKind::Paragraph
-        || !matches!(block.container_path(), [c] if c.kind==crate::ContainerKind::BlockQuote)
-    {
+    if block.semantic_leaf() != BlockKind::Paragraph || block.container_path().is_empty() {
         return None;
     }
-    let quote = line.trim_start_matches(' ').strip_prefix('>')?;
-    let body = quote.trim_start_matches([' ', '\t']);
+    let mut pos = super::Prefix::default();
+    for level in block.container_path() {
+        if level.kind != crate::ContainerKind::BlockQuote {
+            return None;
+        }
+        pos = pos.quote(line.as_bytes())?.1;
+    }
+    let body = line[pos.byte..].trim_start_matches([' ', '\t']);
     let label = body.strip_prefix("[!")?;
     let end = label.find(']')?;
     let name = label[..end].trim();

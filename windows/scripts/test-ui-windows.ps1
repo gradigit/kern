@@ -1463,6 +1463,17 @@ try {
 
 
 
+function Test-SessionQuery([IntPtr]$frame, [bool]$ready) {
+    # Send only to the test frame. No system shutdown or sign-out is requested.
+    $before = [KernUi]::ActiveEditor($frame)
+    foreach ($flag in 0,1,[int]::MinValue) {
+        $allowed = [KernUi]::Request($frame,0x11,0,$flag) # WM_QUERYENDSESSION
+        if ([bool]$allowed -ne $ready) { throw "Unexpected end session decision ($flag)" }
+        if ($allowed) { [KernUi]::SendAt($frame,0x16,0,$flag) } # WM_ENDSESSION, canceled
+        if ($before -ne [KernUi]::ActiveEditor($frame)) { throw 'Shutdown query switched tabs' }
+    }
+}
+
 function Assert-WindowTitle([string]$expected) {
     for ($n=0; $n -lt 80; ++$n) {
         $title = [KernUi]::Read($window)
@@ -1572,6 +1583,7 @@ function Test-Tabs {
         if (![KernUi]::PathCommands($window,$true)) { throw 'Saved document missing File commands' }
         $firstEditor = [KernUi]::ActiveEditor($window)
         if ($firstEditor -eq [IntPtr]::Zero) { throw 'Missing first editor' }
+        Test-SessionQuery $window $true
         # Only bare filenames are supplied. Switching tabs must override
         # both the process working directory and the last dialog location.
         Invoke-MenuItem 612
@@ -1621,11 +1633,13 @@ function Test-Tabs {
         Assert-WindowTitle 'second.md'
         $secondEditor = [KernUi]::ActiveEditor($window)
         if ($secondEditor -eq [IntPtr]::Zero -or $secondEditor -eq $firstEditor) { throw 'Tab did not switch' }
+        Test-SessionQuery $window $false # the unsaved first tab is hidden
         Invoke-MenuItem 207
         Enter-Text 'Edited two'
         Invoke-MenuItem 207
         Assert-WindowTitle '*second.md'
         Save-Frame 'tabs'
+        Test-SessionQuery $window $false
         Assert-AccessibleDocument 'uia-tab' 'Edited two' 'Edited two'
         if (![KernUi]::PostMessageW($window,0x10,[IntPtr]::Zero,[IntPtr]::Zero)) { throw 'Close failed' }
         Confirm-Unsaved 7
@@ -1654,6 +1668,8 @@ function Test-Tabs {
         $other = Wait-OtherWindow
         Assert-WindowTitle 'first.md'
         if ([KernUi]::ActiveEditor($other) -ne $secondEditor) { throw 'Move recreated the editor' }
+        Test-SessionQuery $window $true
+        Test-SessionQuery $other $false
         # File > Exit must preflight all windows and leave the first one
         # open if a later document cancels.
         if (![KernUi]::PostMessageW($window,0x111,[IntPtr]199,[IntPtr]::Zero)) { throw 'Exit failed' }
@@ -1665,6 +1681,8 @@ function Test-Tabs {
         Assert-WindowTitle 'first.md'
         [KernUi]::Send($other,0x111,103)
         if ([IO.File]::ReadAllText($second) -cne 'Edited two') { throw 'Detached tab lost edits' }
+        Test-SessionQuery $other $true
+        Write-Host 'Session queries preserved selection, detached tabs and unsaved edits'
         Test-ProviderClose $secondEditor { Close-OtherWindow $other }
         Invoke-MenuItem 101
         $other = Wait-OtherWindow
@@ -2164,6 +2182,35 @@ if ($IncludeFixtures -or $CheckImages -or $CheckLarge -or $CheckRich -or $CheckD
     )
     if (!$IncludeFixtures) { $cases = @() }
     if ($CheckImages) { New-RasterFixture; Test-WebImages; $cases = @('raster.md') + $cases }
+    if ($CheckRich) {
+        $quoted = @'
+# Field notes
+
+> [!NOTE] A change of route
+> Keep the map open.
+>
+> The river path is clear.
+>
+> - First stop
+> - Second stop
+>
+> [!WARN]+ Weather
+>
+> Check the forecast before setting out.
+
+> A separate quotation.
+
+> > [!hint]- Pack light
+> >
+> > Carry the **spare jacket**.
+> >
+> > Save the rest for later.
+
+> [!TIP](guide.md)
+'@
+        [IO.File]::WriteAllText((Join-Path $artifacts 'callouts.md'),$quoted)
+        $cases = @('callouts.md') + $cases
+    }
     if ($CheckRich -or $CheckMath) {
         $equations = @'
 # Equations
@@ -2233,7 +2280,7 @@ End of sample.
         # Exercise only the copied file. Navigation uses scrollbar requests
         # so no global keyboard state or physical mouse movement is needed.
         $file = Join-Path $artifacts $name
-        if ($name -notin @('math.md','diagrams.md','raster.md','giant-line.md','giant-fence.md','giant-rich.md')) { Copy-Item -LiteralPath (Join-Path $fixtures $name) -Destination $file }
+        if ($name -notin @('callouts.md','math.md','diagrams.md','raster.md','giant-line.md','giant-fence.md','giant-rich.md')) { Copy-Item -LiteralPath (Join-Path $fixtures $name) -Destination $file }
         $hash = (Get-FileHash -LiteralPath $file).Hash
         $log = Join-Path $artifacts "$name-latency.csv"
         $info.Arguments = $name
@@ -2283,6 +2330,9 @@ End of sample.
             if ((Get-FileHash -LiteralPath $file).Hash -ne $hash) { throw "Source undo failed in $name" }
             if ($name -eq 'giant-rich.md') {
                 Test-ReplaceAndUndo 'emphasized' 'updated' ($original.Replace('*emphasized*','*updated*'))
+            }
+            if ($name -eq 'callouts.md') {
+                Test-ReplaceAndUndo 'spare jacket' 'blue scarf' ($original.Replace('spare jacket','blue scarf'))
             }
             if ($name -eq 'math.md') {
                 # Search the visible Greek symbol. Saving must preserve both

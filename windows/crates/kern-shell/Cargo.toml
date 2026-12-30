@@ -50,6 +50,10 @@ kern-layout = { workspace = true, features = ["testkit"] }
 miniz_oxide = "0.9"
 roxmltree = "0.20"
 
+[target.'cfg(windows)'.dev-dependencies]
+# Interprocess clipboard tests create their own noninteractive window station.
+windows-sys = { version = "0.101", features = ["Win32_System_StationsAndDesktops"] }
+
 [target.'cfg(windows)'.dependencies]
 # DirectWrite shaping and painting. `windows-core` is the runtime the
 # `#[implement(IDWriteTextRenderer)]` macro expands to (the `windows` crate
@@ -77,6 +81,7 @@ windows-sys = { version = "0.101", features = [
     "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_System_JobObjects",
+    "Win32_System_Shutdown",
     "Win32_System_Threading",
     "Win32_UI_Accessibility",
     "Win32_Foundation",

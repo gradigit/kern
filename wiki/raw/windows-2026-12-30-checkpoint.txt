@@ -1,0 +1,92 @@
+Windows checkpoint, 2026-12-30 KST
+Paseo thread "Kern editor: Windows rewrite stack research". The maintainer requested
+"checkpoint here and merge for now". This is an interim checkpoint on
+local main following windows-checkpoint-2026-12-29. No publication.
+
+Build and deployment
+MSVC x64 cargo build --locked --offline --release -p kern-shell --bin kern-shell --example uia_probe
+Installed with scripts/install-windows.ps1 -NoShortcut -NoPath on the existing
+receipt-managed copy. No running Kern. All seven installed hashes verified.
+Installed SHA-256 20F5061F1A47FC21E128C6AB72B78A171392A875B789FDAAF9F852809A76E7FE
+No new ZIP or Setup. The previous packages do not contain this checkpoint.
+
+Latest verification
+cargo fmt --all -- --check passed
+cargo clippy --locked --offline --target x86_64-pc-windows-gnu --workspace --all-targets -- -D warnings passed
+GNU cross builds lack windres here. The actual Windows executable uses MSVC.
+kern-shell rich_blocks 17 passed
+kern-core export 15 passed
+kern-core block_index:: 46 passed
+kern-core spec_conformance 2 passed, 1 ignored, 1322 examples, 8521 maps
+MSVC native win32::frame::session::reason_on_window_thread 1 passed
+Linux view and edit regression subset before the final lazy-quote case
+183 passed, 3 ignored. The MSVC build and tests are a separate lane.
+Mac typing and spec scripts returned 127 without xcodegen. Recording and
+verifying exhaustive snapshots returned 127 without /usr/bin/defaults.
+
+Partial Windows desktop check
+scripts/test-ui-windows.ps1 -CheckTabs -CheckStartup, DirectWrite at 96 DPI.
+A probe saw the updated state after Toggle but received no event within
+its 2-second wait. The editor responded after the probe's 15-second process
+timeout. This stopped the run before tabs and startup. The latency log
+shows a long presentation interval. It includes the bitmap copy, EndPaint
+and any caret synchronization. The cause remains unverified.
+4011089,paint,raster,3
+4011673,paint,present,277
+6549135,task,edit,78
+6551435,accessible,event,2380
+6585710,paint_plan,decoration,29
+6664733,paint,raster,235
+6665828,paint,present,371
+6705998,paint_plan,decoration,29
+6706600,paint,raster,4
+23311983,paint,present,16583427
+24178467,file_tick,event,11
+24185194,paint_plan,decoration,32
+24187263,paint,raster,5
+24191830,paint,present,646
+Task=KernTask4 Label=Finished Marker=[x] State=1
+Task=KernTask18 Label=one Marker=[] State=0
+Task=KernTask25 Label=two Marker=[] State=0
+Tasks.Moved=6
+Tasks.Toggled=0
+No real session end or shutdown was attempted. Repeat the tab scenario,
+including the inactive and detached dirty tabs, and rerun -CheckRich on
+both backends for grouped quotes. Earlier separate UI checks of this change
+and Windows A/B comparisons were interrupted in the shared GPU queue.
+
+Optional MSVC integration test
+cargo test --offline --locked -p kern-shell --test windows_clipboard -- --ignored --test-threads=1
+CreateWindowStationW returned ERROR_ACCESS_DENIED (5) on this machine.
+The test halted before accessing any clipboard or launching editors.
+The existing in-process tests substitute the ownership calls. They are
+not evidence of a successful cross-process transfer.
+
+Pending visual review
+The macOS measuredMarkerAdvance and listParagraphStyle in
+KernApp/Sources/Editor/NativeMarkdownCodec.swift measure long markers.
+Windows uses block_indent in windows/crates/kern-layout/src/metrics.rs
+and draws numbers to the left of the box in kern-shell/src/app.rs.
+Reproduce possible clipping of nine-digit ordered tasks before changing
+layout, then check wrap, hit tests and both text paths.
+
+Microsoft Learn, consulted 2026-12-30 KST
+Each station owns a clipboard. A second desktop on the interactive
+station alone would not isolate it. The test requires a new station
+and checks its name, visibility and the desktop before opening.
+https://learn.microsoft.com/en-us/windows/win32/winstation/window-stations
+https://learn.microsoft.com/en-us/windows/win32/winstation/process-connection-to-a-window-station
+https://learn.microsoft.com/en-us/windows/win32/winstation/thread-connection-to-a-desktop
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-createwindowstationw
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setprocesswindowstation
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-createdesktopw
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setthreaddesktop
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getuserobjectinformationw
+https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/ns-processthreadsapi-startupinfow
+Windows recommends an immediate answer to WM_QUERYENDSESSION and a
+brief registered reason if shutdown would interrupt important work.
+https://learn.microsoft.com/en-us/windows/win32/shutdown/wm-queryendsession
+https://learn.microsoft.com/en-us/windows/win32/shutdown/wm-endsession
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-shutdownblockreasoncreate
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-shutdownblockreasondestroy
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-shutdownblockreasonquery

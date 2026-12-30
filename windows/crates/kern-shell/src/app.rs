@@ -134,6 +134,7 @@ use crate::commands::{self, Action, CommandContext};
 use crate::config::{
     recent_key, Config, ConfigWarning, LoadedConfig, CONFIG_VERSION, MAX_RECENT_FILES,
 };
+mod callouts;
 mod clipboard;
 mod code;
 mod controls;
@@ -853,6 +854,7 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
     search: search::Queue,
     code: code::Controls,
     syntax: Cell<crate::syntax::Highlight>,
+    callouts: std::cell::RefCell<callouts::Cache>,
     anchors: crate::outline::Anchors,
     /// Where the last private clipboard cut left this document.
     cut_location: Option<(CutTarget, u32)>,
@@ -1219,6 +1221,7 @@ impl<M: TextMetrics + Clone> App<M> {
             search: search::Queue::default(),
             code: code::Controls::default(),
             syntax: Cell::default(),
+            callouts: Default::default(),
             anchors: crate::outline::Anchors::default(),
             cut_location: None,
             generation: 0,
@@ -5453,8 +5456,26 @@ impl<M: TextMetrics + Clone> App<M> {
         let callout = if block.container_path().is_empty() {
             None
         } else {
-            map.callout_kind()
+            self.callout_card(line.block)
         };
+        let first = line.line == 0 && block.starts_block();
+        let last = block.ends_block() && line.source.end >= map.block().end;
+        let pad = (em * 0.5).min(self.state.inset());
+        if let Some(card) = &callout {
+            let left = self.state.inset();
+            let gap = if first && card.first { em * 0.35 } else { 0. };
+            markers.push(BlockPaint::Card {
+                rect: kern_view::Rect::new(
+                    left - pad,
+                    y + gap,
+                    (right - left).max(0.) + 2. * pad,
+                    (line.height - gap).max(0.),
+                ),
+                first: first && card.first,
+                last: last && card.last,
+                callout: Some(card.kind),
+            });
+        }
         // A quote's structural indentation belongs to every visual line.
         // Anchoring bars to the hidden '>' alone loses wrapped continuations.
         let path = block.container_path();
@@ -5500,29 +5521,22 @@ impl<M: TextMetrics + Clone> App<M> {
                 divider: line.line == 1 && block.starts_block(),
             });
         }
-        let first = line.line == 0 && block.starts_block();
-        let gap = if first && (block.container_path().is_empty() || callout.is_some()) {
+        let gap = if first && block.container_path().is_empty() {
             em * 0.35
         } else {
-            0.0
+            0.
         };
-        if code || callout.is_some() {
-            let pad = (em * 0.5).min(self.state.inset());
-            let left = if callout.is_some() {
-                self.state.inset()
-            } else {
-                line.x
-            };
+        if code {
             markers.push(BlockPaint::Card {
                 rect: kern_view::Rect::new(
-                    left - pad,
+                    line.x - pad,
                     y + gap,
-                    (right - left).max(0.0) + pad * 2.0,
-                    (line.height - gap).max(0.0),
+                    width + 2. * pad,
+                    (line.height - gap).max(0.),
                 ),
                 first,
-                last: block.ends_block() && line.source.end >= map.block().end,
-                callout,
+                last,
+                callout: None,
             });
         } else if let Some(width) = table.filter(|_| !grid && first) {
             markers.push(BlockPaint::Panel(kern_view::Rect::new(

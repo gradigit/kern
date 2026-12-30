@@ -805,30 +805,10 @@ unsafe extern "system" fn wndproc(
             dispatch(hwnd, Event::Paste);
             0
         }
+        // The top-level frame checks all tabs. A direct query to this
+        // editor must likewise return without entering a modal loop.
         WM_QUERYENDSESSION => {
-            typography::flush_zoom(hwnd);
-            // Windows is shutting down or logging off: protect unsaved work
-            // with the same prompt as WM_CLOSE. 1 allows the session to end,
-            // 0 vetoes it.
-            let dirty = with_host(hwnd, |host| host.app.is_dirty()).unwrap_or(false);
-            if !dirty {
-                1
-            } else {
-                match confirm_close(hwnd) {
-                    ConfirmChoice::Save => {
-                        // The host writes synchronously; a failed or cancelled
-                        // save leaves the document dirty and vetoes shutdown.
-                        dispatch(hwnd, Event::Save);
-                        if with_host(hwnd, |host| host.app.is_dirty()).unwrap_or(false) {
-                            0
-                        } else {
-                            1
-                        }
-                    }
-                    ConfirmChoice::Discard => 1,
-                    ConfirmChoice::Cancel => 0,
-                }
-            }
+            isize::from(with_host(hwnd, |host| !host.app.is_dirty()) == Some(true))
         }
         WM_PAINT => {
             // BeginPaint can re-enter the host. Release the borrow

@@ -1,0 +1,23 @@
+use kern_shell::{App,TabbedMetrics,BlockPaint};
+use kern_view::{MockMetrics,Caret};
+use std::{time::Instant,hint::black_box};
+fn main() {
+ println!("blocks,round,open_ms,place_ms,first_ms,repeat_ms");
+ for n in [4000,80000] {
+  let text=std::fs::read_to_string(format!("target/resume/quotes-{n}.md")).unwrap();
+  for i in 0..11 {
+   let now=Instant::now();
+   let mut app=App::from_text(TabbedMetrics::new(MockMetrics::monospace(),4).with_document_layout(),&text,720.,800.);
+   let open=now.elapsed().as_secs_f64()*1e3;
+   let now=Instant::now();
+   let at=text.find("the last").unwrap();
+   app.state_mut().set_selection_ends(Caret::before(at),Caret::before(at));
+   let place=now.elapsed().as_secs_f64()*1e3;
+   let now=Instant::now();let plan=black_box(app.paint_plan());let first=now.elapsed().as_secs_f64()*1e3;
+   assert!(plan.lines.iter().flat_map(|l|&l.markers).any(|m|matches!(m, BlockPaint::Card {callout:Some(_),..})));
+   let now=Instant::now();for _ in 0..20 {black_box(app.paint_plan());}
+   let rep=now.elapsed().as_secs_f64()*50.;
+   println!("{n},{i},{open:.6},{place:.6},{first:.6},{rep:.6}");
+  }
+ }
+}

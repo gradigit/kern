@@ -22,6 +22,7 @@ use windows_sys::Win32::UI::{
 };
 
 pub(super) mod background;
+mod session;
 pub(super) mod sidebar;
 pub(super) mod strip;
 
@@ -53,6 +54,7 @@ struct Frame {
     sidebar: Option<sidebar::Sidebar>,
     sidebar_width: Option<i32>,
     closing: bool,
+    shutdown_reason: bool,
     approved: Option<HWND>,
     normal: Option<(isize, WINDOWPLACEMENT)>,
 }
@@ -411,6 +413,7 @@ unsafe fn activate(window: HWND, previous: Option<HWND>, changed: bool) {
         });
     }
     if changed {
+        session::refresh(window);
         strip::sync(window);
     }
     strip::select(window);
@@ -443,6 +446,7 @@ pub(super) unsafe fn title_changed(editor: HWND, title: &str) {
         SetWindowTextW(window, wide(title).as_ptr());
     }
     strip::retitle(window, editor, title);
+    session::refresh(window);
 }
 
 unsafe fn layout(window: HWND) {
@@ -496,7 +500,7 @@ pub(super) unsafe fn close_tab(editor: HWND) {
 enum Closing {
     Window,
     Others,
-    Shutdown,
+    Quit,
 }
 
 /// Resolve unsaved documents before destroying any control. A cancel, a
@@ -800,10 +804,13 @@ unsafe extern "system" fn frame_proc(
         WINDOWS.with(|w| w.borrow_mut().push(window));
         return 0;
     }
-    #[cfg(feature = "uia")]
     if message == WM_DESTROY {
-        with_frame(window, |f| f.destroyed = true);
-        crate::uia::destroyed(window.cast());
+        session::clear(window);
+        #[cfg(feature = "uia")]
+        {
+            with_frame(window, |f| f.destroyed = true);
+            crate::uia::destroyed(window.cast());
+        }
     }
     if message == WM_NCDESTROY {
         let p = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Frame;
@@ -935,7 +942,13 @@ unsafe extern "system" fn frame_proc(
             SetFocus(editor);
             0
         }
-        WM_QUERYENDSESSION => close_group(window, Closing::Shutdown) as isize,
+        WM_QUERYENDSESSION => isize::from(!session::refresh(window)),
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_ENDSESSION => {
+            if wp != 0 {
+                session::finish(window);
+            }
+            0
+        }
         WM_CLOSE => {
             if with_frame(window, |f| f.closing) == Some(true) {
                 return 0;

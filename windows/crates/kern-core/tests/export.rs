@@ -358,3 +358,12 @@ fn copying_from_interactive_pages_matches_the_unpaged_export() {
         }
     }
 }
+
+#[test]
+fn nested_callout_aliases_keep_every_quote_marker_and_quoted_gap() {
+    let text = "> > [!danger]+ Stop\n> >\n> > Body\n";
+    for style in [Portable, Lint] {
+        assert_eq!(render(text, style), "> > Stop\n> >\n> > Body\n");
+    }
+    assert_eq!(render(text, Gfm), "> > [!CAUTION]+ Stop\n> >\n> > Body\n");
+}

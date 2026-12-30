@@ -227,6 +227,12 @@ In a scratch document:
 
 ## 5. Clipboard
 
+The optional interprocess test runs `cargo test --locked -p kern-shell --test windows_clipboard -- --ignored`.
+It requires permission to create a separate, noninteractive Windows
+window station. It stops before opening a clipboard if isolation fails.
+The in-process test `private_clipboard_and_editor_roundtrip` uses private
+storage and exercises the native format conversions.
+
 - [ ] Ctrl+C/Ctrl+X put plain text on the clipboard (paste into Notepad to
       verify); Ctrl+V inserts, with CRLF and CR normalized to LF.
 - [ ] Copy a partial link label, image, equation and Mermaid flowchart.
@@ -409,7 +415,10 @@ CRLF, CR, mixed endings, and a malformed/binary file.
 - [ ] Close with unsaved edits: Save / Discard / Cancel all behave (Save closes
       only after the write succeeds; a failed write keeps the window open with
       an error).
-- [ ] `WM_QUERYENDSESSION` (logoff/shutdown) shows the same prompt.
+- [ ] Sign-out or shutdown reports unsaved changes if any tab is dirty.
+      Cancel and verify the active tab and selection. After saving every tab,
+      the query should succeed. `-CheckTabs` tests the window messages
+      directly without initiating a real shutdown.
 - [ ] Open another file while dirty: the discard prompt appears.
 - [ ] Save As while a save is in flight: the path moves only after the second
       write succeeds.

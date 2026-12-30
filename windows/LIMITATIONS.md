@@ -17,9 +17,10 @@ source, including syntax hidden in the rendered view. See the
   colors use a lightweight lexer. Multiline comments and strings can
   continue across pages. A delimiter or identifier split within a very
   long line, or language-specific syntax, may receive the wrong color.
-  Callouts style one quoted paragraph and preserve fold markers
-  without collapsing text. Standalone and heading checkboxes can appear
-  literally in other editors. For single constructs longer than 32,768
+  Callouts can span quoted paragraphs and keep their fold markers
+  without collapsing text. As with other block quotes, a line without a
+  quote marker can continue the same paragraph. Standalone and heading
+  checkboxes can appear literally in other editors. For single constructs longer than 32,768
   Unicode scalar values, layout works in pages that share Markdown syntax.
   A long physical line may wrap earlier at a page boundary. The saved
   Markdown and hard-line navigation keep their original line boundaries.

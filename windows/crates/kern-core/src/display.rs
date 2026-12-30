@@ -581,12 +581,18 @@ impl DisplayMap {
         }
     }
 
-    /// Alert style of this block. The prefix can contain indentation,
-    /// one quote marker and optional spacing before the tag.
+    /// A callout title can follow any number of hidden quote markers.
+    /// Keep indentation between markers, stopping at the first word.
     pub fn callout_kind(&self) -> Option<crate::CalloutKind> {
         self.entries
             .iter()
-            .take(4)
+            .take_while(|entry| {
+                entry.display.is_empty()
+                    || self.source
+                        [entry.source.start - self.block.start..entry.source.end - self.block.start]
+                        .bytes()
+                        .all(|b| matches!(b, b' ' | b'\t'))
+            })
             .find_map(|entry| match entry.kind.block_marker() {
                 Some(crate::BlockMarkerRole::Callout(kind)) => Some(kind),
                 _ => None,
