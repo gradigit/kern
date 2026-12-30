@@ -358,6 +358,21 @@ and the isolated install test's scope.
 
 ## 14. Benchmarks and the latency log
 
+To compare UI Automation reads against the actual document on disk, run
+this check from the Windows workspace with the default features.
+
+```powershell
+cargo build --locked --release -p kern-shell --bin kern-shell --example uia_probe
+.\scripts\measure-windows.ps1 -RangeProbe .\target\release\examples\uia_probe.exe -VerifyRanges -Repeat 10 -Rounds 1 -Steps 5
+```
+
+The probe compares the complete normalized text in chunks. Any mismatch
+fails the run. `RangeVerification` in `runs.csv` also reports success or an
+HRESULT for each prefix size in UTF-16 units, a whole-range read and the
+Value property. See [Accessibility](LIMITATIONS.md#files-and-desktop-integration)
+for an observed Windows transport error. Omit `-VerifyRanges` for timing
+comparisons because verification performs additional reads.
+
 Headless rows (same numbers as on Linux, but record this machine):
 
 ```powershell

@@ -88,9 +88,11 @@ source, including syntax hidden in the rendered view. See the
   views. A client can move the caret, select one range, scroll, query
   visible bounds, hit test or replace the full value in one undo step.
   The app-drawn pickers expose their filter and list through UI Automation.
-  Settings uses native Windows controls. On Windows 11 build 22631, a client
-  reading a 38 MB document in a single `GetText(-1)` call received
-  `0x80040205`. Reading smaller ranges returned the complete document.
+  Settings uses native Windows controls. On Windows 11 build 22631 a
+  separate client received `0x80040205` for both `GetText(-1)` and Value
+  on a 38 MB document. The same client retrieved all 37,811,939 UTF-16
+  units correctly by reading successive ranges of up to 1,048,576
+  characters. For large files, clients should use bounded Text ranges.
   A client subscribed to Value changes requests full before and after
   values on each edit. Narrator and NVDA sessions still need testing.
 - **Clipboard.** Rich paste recognizes common inline attributes in RTF

@@ -5,6 +5,7 @@ param(
     [string]$Executable,
     [string]$Control,
     [string]$RangeProbe,
+    [switch]$VerifyRanges,
     [ValidateRange(1,1000)][int]$Rounds = 3,
     [ValidateRange(1,1000)][int]$Steps = 32,
     [ValidateRange(1,20)][int]$Repeat = 1,
@@ -19,6 +20,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if ($FindRefresh -or $SourceFind) { $FindEdits = $true }
+if ($VerifyRanges -and !$RangeProbe) { throw '-VerifyRanges needs -RangeProbe with a built uia_probe.exe' }
 $root = Split-Path -Parent $PSScriptRoot
 if (!$Executable) { $Executable = Join-Path $root 'target\release\kern-shell.exe' }
 if (!$Fixture) { $Fixture = Join-Path (Split-Path -Parent $root) 'test-fixtures\native-editor-benchmark.md' }
@@ -87,6 +89,7 @@ try {
         sourceFind = [bool]$SourceFind
         editDuringFind = [bool]$EditDuringFind
         measureRanges = [bool]$RangeProbe
+        verifyRanges = [bool]$VerifyRanges
         bytes = (Get-Item -LiteralPath $doc).Length
         sha256 = $before
         binaries = $hashes
@@ -99,7 +102,7 @@ try {
         $order = @($inputs.Keys)
         if ($round % 2 -eq 0) { [array]::Reverse($order) }
         foreach ($key in $order) {
-            $row = [KernHostBench]::Measure($scratch, $key, $Backend, $Steps, $round, [bool]$ReferenceEdits, [bool]$FindEdits, [bool]$EditDuringFind, [bool]$FindRefresh, [bool]$SourceFind, [bool]$HistoryEdits)
+            $row = [KernHostBench]::Measure($scratch, $key, $Backend, $Steps, $round, [bool]$ReferenceEdits, [bool]$FindEdits, [bool]$EditDuringFind, [bool]$FindRefresh, [bool]$SourceFind, [bool]$HistoryEdits,[bool]$VerifyRanges)
             if ($RangeProbe -and $row.RangeLength -ne $utf16Length) {
                 throw "UI Automation read $($row.RangeLength) UTF-16 units, expected $utf16Length"
             }

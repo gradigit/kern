@@ -35,6 +35,7 @@ public static class KernHostBench {
         public string RangeReadStatus { get; set; }
         public int? RangeLength { get; set; }
         public double? RangeChunkMs { get; set; }
+        public string RangeVerification { get; set; }
         public long? RangePrivateBytes { get; set; }
         public long PeakWorkingSet { get; set; }
         public double FirstCharMs { get; set; }
@@ -96,8 +97,10 @@ public static class KernHostBench {
     static string Series(double[] samples) {
         return String.Join(" ", Array.ConvertAll(samples, x => x.ToString("F5", System.Globalization.CultureInfo.InvariantCulture)));
     }
-    static void MeasureRanges(string probe, IntPtr window, Sample sample) {
-        var info = new ProcessStartInfo(probe, window.ToInt64() + " --measure-ranges") {
+    static void MeasureRanges(string probe, IntPtr window, Sample sample, bool verify) {
+        var args = window.ToInt64() + " --measure-ranges" + (verify ? " fixture.md" : "");
+        var info = new ProcessStartInfo(probe, args) {
+            WorkingDirectory=Path.GetDirectoryName(probe),
             UseShellExecute=false, RedirectStandardOutput=true, CreateNoWindow=true
         };
         using (var client=Process.Start(info)) {
@@ -118,9 +121,14 @@ public static class KernHostBench {
             sample.RangeReadStatus=fields[5];
             sample.RangeLength=Int32.Parse(fields[6],culture);
             if(fields[5]!="0x0") sample.RangeChunkMs=Double.Parse(fields[7],culture);
+            if(verify) {
+                if(fields.Length!=9 || !fields[8].StartsWith("chunks="+fields[6]+" ",StringComparison.Ordinal))
+                    throw new Exception("UI Automation range contents were not verified");
+                sample.RangeVerification=fields[8];
+            }
         }
     }
-    public static Sample Measure(string path, string build, string backend, int n, int round, bool referenceEdits, bool findEdits, bool editDuringFind, bool findRefresh, bool sourceFind, bool historyEdits) {
+    public static Sample Measure(string path, string build, string backend, int n, int round, bool referenceEdits, bool findEdits, bool editDuringFind, bool findRefresh, bool sourceFind, bool historyEdits, bool verifyRanges) {
         Sample sample = new Sample { Build=build, Round=round };
         string profile = Path.Combine(path,build+"-"+round);
         Directory.CreateDirectory(profile);
@@ -153,7 +161,7 @@ public static class KernHostBench {
                 sample.OpenPrivateBytes=app.PrivateMemorySize64;
                 string probe=Path.Combine(path,"uia_probe.exe");
                 if(File.Exists(probe)) {
-                    MeasureRanges(probe,h,sample);
+                    MeasureRanges(probe,h,sample,verifyRanges);
                     app.Refresh();
                     sample.RangePrivateBytes=app.PrivateMemorySize64;
                 }

@@ -15,6 +15,9 @@
 #[cfg(windows)]
 #[path = "uia_probe/picker.rs"]
 mod picker;
+#[cfg(windows)]
+#[path = "uia_probe/ranges.rs"]
+mod ranges;
 
 #[cfg(windows)]
 fn main() -> windows::core::Result<()> {
@@ -52,7 +55,7 @@ fn main() -> windows::core::Result<()> {
         let element: IUIAutomationElement = uia.ElementFromHandle(HWND(hwnd as *mut _))?;
         if std::env::args().any(|arg| arg == "--measure-ranges") {
             let text: IUIAutomationTextPattern = element.GetCurrentPatternAs(UIA_TextPatternId)?;
-            return measure_ranges(&text);
+            return measure_ranges(&text, &element);
         }
         if std::env::args().any(|arg| arg == "--watch-close") {
             use std::io::Write;
@@ -380,8 +383,10 @@ fn end_offset_of(
 #[cfg(windows)]
 fn measure_ranges(
     text: &windows::Win32::UI::Accessibility::IUIAutomationTextPattern,
+    element: &windows::Win32::UI::Accessibility::IUIAutomationElement,
 ) -> windows::core::Result<()> {
     use std::time::Instant;
+    use windows::Win32::UI::Accessibility::{IUIAutomationValuePattern, UIA_ValuePatternId};
     use windows::Win32::UI::Accessibility::{
         TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start, TextUnit_Character,
         TextUnit_Line, TextUnit_Word,
@@ -438,38 +443,22 @@ fn measure_ranges(
                 status = error.code().0;
                 eprintln!("GetText(-1) failed for the whole document: {error:?}");
                 let started = Instant::now();
-                let part = doc.Clone()?;
-                part.MoveEndpointByRange(
-                    TextPatternRangeEndpoint_End,
-                    &doc,
-                    TextPatternRangeEndpoint_Start,
-                )?;
-                let mut len = 0;
-                loop {
-                    let n = part.MoveEndpointByUnit(
-                        TextPatternRangeEndpoint_End,
-                        TextUnit_Character,
-                        1 << 20,
-                    )?;
-                    if n == 0 {
-                        break;
-                    }
-                    let slice = part.GetText(-1)?;
-                    assert!(slice.len() >= n as usize);
-                    len += slice.len();
-                    part.MoveEndpointByRange(
-                        TextPatternRangeEndpoint_Start,
-                        &part,
-                        TextPatternRangeEndpoint_End,
-                    )?;
-                }
+                let len = ranges::chunks(&doc, |_| {})?;
                 chunk_ms = started.elapsed().as_secs_f64() * 1000.0;
                 len
             }
         };
         assert!(len > 0);
+        let verification = if let Some(path) = std::env::args_os().nth(3) {
+            let value: IUIAutomationValuePattern =
+                element.GetCurrentPatternAs(UIA_ValuePatternId)?;
+            let verified = ranges::verify(&doc, &value, std::path::Path::new(&path))?;
+            format!(",{verified}")
+        } else {
+            String::new()
+        };
         println!(
-            "{},{status:#x},{len},{chunk_ms:.6}",
+            "{},{status:#x},{len},{chunk_ms:.6}{verification}",
             results
                 .iter()
                 .map(|n| format!("{n:.6}"))

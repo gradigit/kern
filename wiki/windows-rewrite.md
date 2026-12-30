@@ -100,6 +100,8 @@ When [opening for layout](../windows/crates/kern-shell/src/app.rs), [the block i
 
 ## Review notes for the Windows editor
 
+[External range verification](../windows/crates/kern-shell/examples/uia_probe/ranges.rs) compares every UTF-16 unit delivered by UI Automation. On Windows 11 build 22631 the same client and document returned correct prefixes through 15,728,640 units and error 0x80040205 at 16,777,216. Text and Value both failed as single calls at 37,811,939 units. All characters were present in successive range reads. The [in-process provider test](../windows/crates/kern-shell/src/uia.rs) returns 38,500,000 units. These are [observations on this host](raw/windows-2026-12-30-range-contents.txt), so keep the provider uncapped.
+
 [Input method text for pickers](../windows/crates/kern-shell/src/app/picker_input.rs) stays provisional until commit. The native UI font determines the underline and candidate exclusion rectangle. A switch of target drops the rest of the old composition until the next Start or End, including a combined result and update. The [private-context test](../windows/crates/kern-shell/src/win32/tests.rs) covers all three filters on the installed Korean IME. [Decision, Windows documentation and results](raw/windows-2026-12-30-filter-ime.txt).
 
 [Flowchart sizing](../windows/crates/kern-layout/src/mermaid/fit.rs) fits horizontal columns and vertical sibling rows before applying the final diagram bounds. Keep the 460-pixel sample window in [Windows geometry checks](../windows/scripts/test-ui-windows.ps1). At that width a uniform scale previously left three boxes too short for any text. Both the outline of a node and the ink inside it matter. [DirectWrite and GDI verification](raw/windows-2026-12-30-flowcharts.txt).

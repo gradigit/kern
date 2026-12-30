@@ -1,0 +1,17 @@
+Kern Windows UI Automation range content, 2026-12-30 KST
+Microsoft original provider and client documentation consulted on 2026-12-30
+https://learn.microsoft.com/en-us/windows/win32/api/uiautomationcore/nf-uiautomationcore-itextrangeprovider-gettext
+https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationtextrange-gettext
+https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationvaluepattern-get_currentvalue
+Both GetText interfaces define -1 for an unlimited request. The pages give no universal byte ceiling. The HRESULT alone does not establish the cause.
+
+MSVC test uia::tests::full_reads_work_inside_the_provider_beyond_64_mib_of_utf16 passed. It exercises in-process COM interfaces over 5,500,000 repetitions of 한🙂end plus LF, 38,500,000 UTF-16 units, using Text and Value plus a one-character-shorter range.
+Probe tests compare_supports_empty_and_embedded_null_and_completes_pairs and compare_rejects_equal_length_corruption passed.
+Script measure-windows.ps1 with -RangeProbe <probe> -VerifyRanges -Repeat <count> -Rounds 1 -Steps 5. Each Windows 11 client used the same application. The full input was compared in ranges of 1,048,576 Unicode scalars against the normalized fixture. Prefix sizes are UTF-16 units. text is GetText(-1), value is CurrentValue. No document content is recorded. Additional verification reads make these runs inappropriate for timing comparisons.
+a560867c-bea5-43b6-aa1d-752393fd880b 2026-12-30T06:36:37.7818583Z 10.0.22631 native-editor-benchmark.md 2 7578035 56CB0BA0988DB08FF8317631A9BF94E03796539F2A28C02BB076B2A19467F8C9
+chunks=7562387 1048576=ok 2097152=ok 4194304=ok 5242880=ok 6291456=ok 7340032=ok text=ok value=ok
+3d0e6e91-180b-403e-aa80-01fe58a1e23f 2026-12-30T06:36:39.7992150Z 10.0.22631 native-editor-benchmark.md 3 11367053 AE9C0CC0E87505004B9BFB1377BE547ED89C8E5B20AFE4F86E0DCA220EE58B70
+chunks=11343581 1048576=ok 2097152=ok 4194304=ok 5242880=ok 6291456=ok 7340032=ok 8388608=ok 10485760=ok text=ok value=ok
+009ee097-c16f-49b4-84b2-905a731c4059 2026-12-30T06:36:34.6501790Z 10.0.22631 native-editor-benchmark.md 10 37890179 108790AEA89FDCA85F1D7291809333F690E53366FB3FDE0E59B73784E0A9FC3E
+chunks=37811939 1048576=ok 2097152=ok 4194304=ok 5242880=ok 6291456=ok 7340032=ok 8388608=ok 10485760=ok 12582912=ok 15728640=ok 16777216=0x80040205 25165824=0x80040205 33554432=0x80040205 text=0x80040205 value=0x80040205
+{'current': '48295F84E39CB1257C2FE5026D128A895A22144C10D83A1D9F93DAF70CD13262', 'rangeProbe': '2FB0211011C8FD137DC07D49302BDCBFC25926249DB7A639DFE3D8AD2862F619'}

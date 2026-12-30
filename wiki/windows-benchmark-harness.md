@@ -12,6 +12,8 @@ status: stable
 
 ## Timing the application
 
+For [UI Automation range verification](../windows/BRING-UP.md#14-benchmarks-and-the-latency-log) add `-VerifyRanges` to a `-RangeProbe` run. The separate client compares all chunks against the fixture and reports each requested prefix, Text and Value. Keep these checks separate from speed measurements. [Windows 11 results](raw/windows-2026-12-30-range-contents.txt).
+
 For grouped history use `-Repeat 10 -Steps 72 -HistoryEdits -ReferenceEdits`. The [driver](../windows/scripts/measure-windows.cs) inserts the initial character and 72 subsequent ones, checks that a single Undo returns the title to clean, then repeats Redo and Undo before the usual edit and scroll sequence. Each timed command includes a frame flush. Every pair uses a fresh process and disposable profile. The fixture includes a document-scoped reference.
 
 On 2026-12-30 the [first eight pairs](raw/windows-2026-12-30-grouped-undo-runs.csv) with [grouped history alone](raw/windows-2026-12-30-grouped-undo-environment.json) measured median Undo of 77.12 and 5.63 ms and Redo of 71.73 and 2.88 ms. After the exact saved-byte comparison was narrowed to the edited span, [nine pairs](raw/windows-2026-12-30-save-point-runs.csv) against the [same starting binary](raw/windows-2026-12-30-save-point-environment.json) measured 80.69 and 3.04 ms for Undo, 79.40 and 3.16 ms for Redo and 82.66 and 2.78 ms for the second Undo. Median per-run typing p95 was 2.94 and 2.57 ms. Median peak working set was 171,991,040 and 136,478,720 bytes. [Verification details](raw/windows-2026-12-30-history.txt) distinguish the test of the history trace from the window timings.
