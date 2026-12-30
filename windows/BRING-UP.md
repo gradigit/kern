@@ -153,6 +153,15 @@ In a scratch document:
 - [ ] Edit a heading line: the markers (`#`, `**`, `` ` ``) appear on the caret
       line and hide again when it moves.
 - [ ] Task list, table, quote and fenced code render as their block forms.
+- [ ] Place the caret in one code block and hover over another. Verify
+  that Copy is visible on each and that a selection in prose survives
+  copying code. Check the one-second Copied feedback. In a narrow window
+  check the language tooltip and the keyboard menu with Shift+F10.
+  `-CheckProduct` checks the narrow layout and native tooltip registration.
+  Add `-UiaProbe` to check the complete language in the menu and button,
+  the button's bounds, linked Markdown range and Invoke pattern.
+  The script leaves the desktop clipboard alone. The native
+  `code_headers` test checks clipboard bytes on a private test window.
 - [ ] Apply bold, italic, strike and code with the Format menu. Include
       a selection across a heading, a task, a link and a table. Toggle each
       off, undo and redo. Verify the saved Markdown and selection direction.

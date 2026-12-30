@@ -281,3 +281,12 @@ fn each_bidi_word_has_a_hit_over_its_own_painted_span() {
         assert_eq!(line.spelling.len(), 1);
     }
 }
+
+#[test]
+fn prose_checking_resumes_on_the_empty_paragraph_after_code() {
+    let raw = "~~~\ncode\n~~~\n\nspeling";
+    let mut app = editor(raw);
+    app.state_mut()
+        .set_caret(Caret::before(raw.find("\n\n").unwrap() + 1));
+    assert_eq!(problem(&app, "speling").word, "speling");
+}

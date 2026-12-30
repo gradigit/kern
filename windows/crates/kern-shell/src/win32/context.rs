@@ -19,13 +19,25 @@ use windows_sys::Win32::{
 use crate::app::spelling::Issue;
 
 pub(super) const SUGGESTION: usize = 5100;
+pub(super) const COPY_CODE: usize = 5099;
 
 /// The context menu and main menu use the same IDs, labels and dispatch.
 /// A correction is local to this popup and never becomes a global command.
-pub(super) unsafe fn build(issue: Option<&Issue>) -> Option<HMENU> {
+pub(super) unsafe fn build(issue: Option<&Issue>, language: Option<&str>) -> Option<HMENU> {
     let popup = CreatePopupMenu();
     if popup.is_null() {
         return None;
+    }
+    if let Some(language) = language {
+        let mut label = "Copy code".to_owned();
+        if !language.is_empty() {
+            label.push_str(" — ");
+            label.push_str(&language.replace('&', "&&"));
+        }
+        if AppendMenuW(popup, MF_STRING, COPY_CODE, wide(&label).as_ptr()) == 0 {
+            DestroyMenu(popup);
+            return None;
+        }
     }
     if let Some(issue) = issue {
         if issue.choices.is_empty()
@@ -51,7 +63,11 @@ pub(super) unsafe fn build(issue: Option<&Issue>) -> Option<HMENU> {
             }
         }
     }
-    let mut section = if issue.is_some() { 5 } else { 0 };
+    let mut section = if issue.is_some() || language.is_some() {
+        5
+    } else {
+        0
+    };
     for item in crate::menu::MENUS.iter().flat_map(|(_, items)| *items) {
         let group = match item.id {
             201..=202 => 1,
@@ -219,12 +235,18 @@ pub(super) struct Popup {
     pub point: POINT,
     pub issue: Option<Issue>,
     pub choices: Picks,
+    pub code: Option<(crate::CodeTarget, String)>,
 }
 
 impl Popup {
     // Freeze the word and revision before tracking. The modal loop may
     // deliver file changes, keyboard input or accessibility requests.
-    fn new(point: POINT, host: &super::Host, issue: Option<Issue>) -> Self {
+    fn new(point: POINT, host: &super::Host, issue: Option<Issue>, mouse: Mouse) -> Self {
+        let code = match mouse {
+            Some((x, y)) => host.app.code_at_point(x, y),
+            None => host.app.caret_code(),
+        }
+        .map(|target| (target, host.app.code_language(target).unwrap_or_default()));
         let choices = issue
             .as_ref()
             .map(|i| {
@@ -237,6 +259,7 @@ impl Popup {
             point,
             issue,
             choices,
+            code,
         }
     }
 }
@@ -282,7 +305,7 @@ pub(super) unsafe fn begin(hwnd: HWND, mouse: Mouse, point: POINT) -> Option<Pop
                 }
             }
         }
-        Some(Popup::new(point, host, hit.cloned()))
+        Some(Popup::new(point, host, hit.cloned(), mouse))
     })
     .flatten()
 }
@@ -312,7 +335,7 @@ pub(super) unsafe fn finish(hwnd: HWND, timer: bool) -> Option<Popup> {
             issue.dictionary = None;
             issue
         });
-        Some(Popup::new(pending.point, host, issue))
+        Some(Popup::new(pending.point, host, issue, pending.mouse))
     })
     .flatten()
 }
@@ -331,9 +354,13 @@ unsafe fn track(
         point,
         issue,
         choices,
+        code,
     }: Popup,
 ) {
-    let Some(menu) = build(issue.as_ref()) else {
+    let Some(menu) = build(
+        issue.as_ref(),
+        code.as_ref().map(|(_, label)| label.as_str()),
+    ) else {
         return;
     };
     let id = TrackPopupMenu(
@@ -346,7 +373,13 @@ unsafe fn track(
         ptr::null(),
     );
     DestroyMenu(menu);
-    activate(hwnd, id, choices);
+    if id as usize == COPY_CODE {
+        if let Some((target, _)) = code {
+            dispatch(hwnd, Event::CopyCode(target));
+        }
+    } else {
+        activate(hwnd, id, choices);
+    }
 }
 
 pub(super) unsafe fn activate(hwnd: HWND, id: i32, choices: Picks) {

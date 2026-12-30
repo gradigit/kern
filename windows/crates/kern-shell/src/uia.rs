@@ -84,7 +84,9 @@ use crate::a11y::{
 };
 use crate::app::{AccessibleAction, App};
 mod bstr;
+mod code;
 mod delivery;
+mod fragment;
 mod picker;
 mod request;
 pub(crate) use delivery::{deliver, destroyed, shutdown};
@@ -104,6 +106,7 @@ struct Published {
     focused: bool,
     viewport: VisibleText,
     client: (f32, f32),
+    buttons: Vec<code::Button>,
     picker: Option<picker::View>,
     picker_focus: Option<(u64, picker::Part)>,
     origin: (i32, i32),
@@ -214,6 +217,7 @@ impl A11yHost {
                 active: state.selection().head.offset,
                 focused: app.is_focused() && !app.modal_open(),
                 client: (state.width(), app.client_height()),
+                buttons: code::capture(app),
                 picker: picker::View::capture(app, None, None),
                 picker_focus: None,
                 viewport: VisibleText::capture(state),
@@ -265,13 +269,15 @@ impl A11yHost {
         // Scrolling and reflow can change visible ranges even if the
         // document, selection and focus did not change.
         let viewport = VisibleText::capture(app.state());
-        let picker;
+        let buttons = code::capture(app);
+        let (picker, code);
         let value = {
             let mut snapshot = lock(&bridge.shared);
             snapshot.viewport = viewport;
             snapshot.client = (app.state().width(), app.client_height());
             picker = picker::publish(&bridge.shared, &mut snapshot, app);
-            if changes.is_empty() && picker.is_none() {
+            code = code::publish(&bridge.shared, &mut snapshot, buttons, None);
+            if changes.is_empty() && picker.is_none() && code.is_none() {
                 return None;
             }
             snapshot.anchor = selection.anchor.offset;
@@ -292,6 +298,7 @@ impl A11yHost {
             changes,
             focused,
             picker,
+            code,
             value,
         })
     }
@@ -308,6 +315,7 @@ pub struct A11yNotification {
     /// The new keyboard-focus state when it changed.
     focused: bool,
     picker: Option<Box<picker::Changes>>,
+    code: Option<Box<code::Changes>>,
     /// The Value property's text before and after when the document changed.
     value: Option<(Arc<AccessibleText>, Arc<AccessibleText>)>,
 }
@@ -323,6 +331,9 @@ impl A11yNotification {
         unsafe {
             if !UiaClientsAreListening().as_bool() {
                 return;
+            }
+            if let Some(update) = self.code {
+                update.raise(&self.element);
             }
             if let Some(update) = self.picker {
                 update.raise(&self.element);
@@ -549,10 +560,11 @@ impl ITextProvider_Impl for DocumentProvider_Impl {
 
     fn RangeFromChild(
         &self,
-        _childelement: Ref<'_, IRawElementProviderSimple>,
+        childelement: Ref<'_, IRawElementProviderSimple>,
     ) -> Result<ITextRangeProvider> {
-        // No child elements: null with S_OK.
-        Err(Error::empty())
+        let shared = &self.get_impl().shared;
+        let span = code::child_span(shared, childelement.ok()?)?;
+        Ok(range(shared, self.to_interface(), span))
     }
 
     fn RangeFromPoint(&self, point: &UiaPoint) -> Result<ITextRangeProvider> {
@@ -880,8 +892,7 @@ impl ITextRangeProvider_Impl for TextRange_Impl {
     }
 
     fn GetChildren(&self) -> Result<*mut SAFEARRAY> {
-        // No child elements: a valid empty array.
-        empty_array(VT_UNKNOWN)
+        code::children(self.get_impl())
     }
 }
 

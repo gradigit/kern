@@ -267,6 +267,31 @@ pub trait TextMetrics {
         (line + extra + em * 0.18, baseline)
     }
 
+    /// Indented code has no opening fence line to hold its controls.
+    /// Reserve the same band above the first row whether or not a
+    /// control is visible. Continued pages never reserve a second one.
+    fn block_line_geometry(
+        &self,
+        height: f32,
+        kind: BlockKind,
+        style: ShapeStyle,
+        first: bool,
+        depth: usize,
+    ) -> (f32, f32) {
+        let (height, baseline) = self.line_geometry(height, style, first, depth);
+        if first && self.document_layout() && kind == BlockKind::IndentedCode {
+            let band = self.indented_code_header_height();
+            (height + band, baseline + band)
+        } else {
+            (height, baseline)
+        }
+    }
+
+    /// Height of one regular document line including its leading.
+    fn indented_code_header_height(&self) -> f32 {
+        self.line_height() * 1.18
+    }
+
     /// Advance in pixels of one char of text.
     fn advance(&self, ch: char) -> f32;
 

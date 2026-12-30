@@ -285,10 +285,23 @@ or hold Shift while scrolling vertically. You can also drag the bar under
 the table. Each table scrolls independently. Moving the caret to another
 cell brings it into view. Turn the setting off to wrap cells again.
 
-Add a language name to a fenced block for syntax colors. Supported tags
-include Rust, Swift, Python, JavaScript, TypeScript, C++, SQL, JSON, YAML,
-HTML and PowerShell. Use **Copy** in a top-level block's header to copy only its body.
-To edit the fence itself, reveal the Markdown or switch to source view.
+### Code blocks
+
+Add a language after the opening fence for syntax colors. Kern recognizes
+common tags such as Rust, Swift, Python, JavaScript, TypeScript, C++, SQL,
+SCSS, HTML and PowerShell. An unfamiliar tag gets basic colors for comments,
+strings and numbers. Leave the tag blank for plain code.
+
+Point at the block or place the caret inside it to show **Copy**. This
+copies the whole code block as text, including lines outside the window.
+Kern omits the fences, quote and list markers, and Markdown indentation.
+It keeps indentation within the code. **Copied** appears for a second
+after success. The selection stays where it was.
+
+In a narrow window, hover over the shortened label or use `Shift+F10`
+inside the code to read the full language name. Choose **Copy code** from
+that menu to copy using the keyboard. To edit the fence itself, reveal
+the Markdown or switch to Source view.
 
 ## Find and replace
 
@@ -547,6 +560,10 @@ Windows UI Automation reads the Markdown source, including hidden syntax.
 A screen reader or other client can query the caret and visible text,
 select a range and scroll it into view. Selecting an empty range moves the
 caret. Scrolling preserves the selection.
+
+When a code block's **Copy** button is visible, a client can read its
+language, locate the block's source range and invoke the button. The
+button reports **Copied** after a successful copy.
 
 A client can also replace the entire document through the Value pattern.
 Kern handles this as one edit. Use **Ctrl+Z** to undo or **Ctrl+Y** to redo.

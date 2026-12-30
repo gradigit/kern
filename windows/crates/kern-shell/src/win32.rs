@@ -83,6 +83,7 @@ use clipboard::set_clipboard;
 mod about;
 mod appearance;
 mod clipboard;
+mod code;
 mod context;
 mod drag;
 mod export;
@@ -103,6 +104,8 @@ struct Host {
     /// for measuring and painting, replaced only by `set_metrics`.
     app: App<PlatformMetrics>,
     spelling: spelling::Session,
+    code: code::Hover,
+    tips: Option<code::tips::Window>,
     pending_menu: Option<context::Pending>,
     headings: crate::outline::sidebar::HeadingIndex,
     find_fields: Option<find::Fields>,
@@ -334,6 +337,10 @@ unsafe extern "system" fn wndproc(
         }
         WM_TIMER if wparam == context::TIMER => {
             context::resume(hwnd, true);
+            0
+        }
+        WM_TIMER if matches!(wparam, code::LEAVE | code::FEEDBACK) => {
+            code::tick(hwnd, wparam);
             0
         }
         WM_TIMER if wparam == spelling::TIMER => {
@@ -686,6 +693,7 @@ unsafe extern "system" fn wndproc(
             drag::stop(hwnd);
             let (x, y) = mouse_position(lparam);
             SetFocus(hwnd);
+            code::pointer(hwnd, Some((x, y)));
             SetCapture(hwnd);
             // CS_DBLCLKS replaces the second button-down with DBLCLK. The
             // third press is a normal DOWN, so remember the double click's
@@ -745,9 +753,14 @@ unsafe extern "system" fn wndproc(
             );
             0
         }
+        windows_sys::Win32::UI::Controls::WM_MOUSELEAVE => {
+            code::pointer(hwnd, None);
+            0
+        }
         WM_MOUSEMOVE => {
             // Drag only while this window holds the capture a press took.
             if GetCapture() != hwnd {
+                code::pointer(hwnd, Some(mouse_position(lparam)));
                 return DefWindowProcW(hwnd, message, wparam, lparam);
             }
             let (x, y) = mouse_position(lparam);
@@ -847,6 +860,7 @@ unsafe extern "system" fn wndproc(
             if !dc.is_null() {
                 with_host(hwnd, |host| paint_frame(hwnd, dc, host));
                 EndPaint(hwnd, &paint);
+                code::tips::sync(hwnd);
             }
             0
         }
@@ -1029,6 +1043,7 @@ impl Drop for BackBuffer {
 ///
 /// `hwnd` must be a live window and `dc` a live paint device context.
 unsafe fn paint_frame(hwnd: HWND, dc: HDC, host: &mut Host) {
+    code::refresh(hwnd, host);
     host.spelling.refresh(hwnd, &host.app);
     let mut plan = host.app.paint_plan_with_spelling(host.spelling.issues());
     let mut client = RECT::default();
@@ -1236,6 +1251,8 @@ unsafe fn attach_host(hwnd: HWND, loaded: crate::config::LoadedConfig) -> bool {
         app,
         headings: Default::default(),
         spelling: Default::default(),
+        code: Default::default(),
+        tips: None,
         pending_menu: None,
         find_fields: None,
         updating_find: false,
@@ -1395,6 +1412,11 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
                 // The strip is part of the paint plan; the app already holds
                 // the open/closed state this effect reports.
                 InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            Effect::SetCodeClipboard { text, target } => {
+                if !code::copy(hwnd, target, &text) {
+                    warning_box(hwnd, "Kern couldn't copy this code to the clipboard.");
+                }
             }
             Effect::SetClipboard(text) => {
                 if !set_clipboard(hwnd, &text) {

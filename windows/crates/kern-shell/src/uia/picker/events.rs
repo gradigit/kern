@@ -39,33 +39,6 @@ pub(in crate::uia) fn publish<M: TextMetrics + Clone>(
     }))
 }
 
-fn invalidate(el: &IRawElementProviderSimple) {
-    // SAFETY: ChildrenInvalidated has no child runtime ID.
-    unsafe {
-        let _ = UiaRaiseStructureChangedEvent(
-            el,
-            StructureChangeType_ChildrenInvalidated,
-            std::ptr::null_mut(),
-            0,
-        );
-    }
-}
-
-fn changed(
-    el: &IRawElementProviderSimple,
-    id: UIA_PROPERTY_ID,
-    mut old: VARIANT,
-    mut new: VARIANT,
-) {
-    // SAFETY: all variants are created by our property helpers. UIA
-    // copies them before returning, then we release each owned BSTR.
-    unsafe {
-        let _ = UiaRaiseAutomationPropertyChangedEvent(el, id, &old, &new);
-        let _ = VariantClear(&mut old);
-        let _ = VariantClear(&mut new);
-    }
-}
-
 impl Changes {
     pub(in crate::uia) fn raise(&self, owner: &IRawElementProviderSimple) {
         if let Some((before, position)) = self.before.as_ref().zip(self.invoked) {

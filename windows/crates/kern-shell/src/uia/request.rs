@@ -6,7 +6,7 @@ use super::{
     picker::{self, Key, Part},
     A11yHost, AccessibleText, App, Shared, TextMetrics,
 };
-use crate::{AccessibleAction, Event};
+use crate::{AccessibleAction, CodeTarget, Event};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc,
@@ -24,6 +24,7 @@ enum Command {
     Document(AccessibleAction, bool),
     Focus,
     Picker(Key, picker::Action),
+    CopyCode(CodeTarget),
 }
 
 pub(super) struct Request {
@@ -84,6 +85,9 @@ impl A11yHost {
                 })
             }
             Command::Focus if !app.modal_open() => Event::Focus(true),
+            Command::CopyCode(target) if !app.modal_open() && state.button(target).is_some() => {
+                Event::CopyCode(target)
+            }
             Command::Picker(key, action) if app.picker_open() && !app.settings_open() => {
                 let view = state.picker.as_ref()?;
                 let part = view.resolve(key)?;
@@ -127,6 +131,10 @@ pub(super) fn submit(
     send(shared, |text| Command::Document(make(text), menu))
 }
 
+pub(super) fn copy_code(shared: &Shared, target: CodeTarget) -> Result<()> {
+    send(shared, |_| Command::CopyCode(target))
+}
+
 pub(super) fn focus(shared: &Shared) -> Result<()> {
     send(shared, |_| Command::Focus)
 }
@@ -151,7 +159,13 @@ fn send(shared: &Shared, make: impl FnOnce(&AccessibleText) -> Command) -> Resul
                 .and_then(|v| v.resolve(*key))
                 .ok_or_else(picker::unavailable)?;
         }
-        let post = matches!(command, Command::Picker(_, picker::Action::Invoke));
+        if let Command::CopyCode(target) = command {
+            state.button(target).ok_or_else(picker::unavailable)?;
+        }
+        let post = matches!(
+            command,
+            Command::Picker(_, picker::Action::Invoke) | Command::CopyCode(_)
+        );
         state.pending.push(Request { id, text, command });
         (state.window, post)
     };

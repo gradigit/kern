@@ -40,7 +40,7 @@ fn fenced_tokens_color_visible_bytes_without_changing_metrics_or_source() {
         ("rust", true),
         ("rs", true),
         ("Rust linenos", true),
-        ("unknown", false),
+        ("unknown", true),
         ("", false),
     ] {
         let source = format!("before\n\n```{tag}\n{code}\n```\n");
@@ -67,7 +67,7 @@ fn fenced_tokens_color_visible_bytes_without_changing_metrics_or_source() {
                 line.runs
                     .iter()
                     .any(|r| r.text == token && r.style == Style::Syntax(role)),
-                rich,
+                rich && (tag != "unknown" || token != "let"),
                 "{tag}: {token:?} {line:?}"
             );
         }
@@ -394,4 +394,134 @@ fn large_grid_reuses_columns_and_navigates_both_ways_across_layout_pages() {
     app.state_mut().apply(Command::Undo);
     assert_eq!(app.text(), text);
     assert!(app.state().resident_blocks() < 12);
+}
+
+// Keep the samples in sync with KernTests/NativeMarkdownCodecSyntaxHighlightingMatrixTests.swift.
+#[test]
+fn fenced_language_matrix_matches_the_mac_examples() {
+    for (tag, example) in [
+        ("javascript", "// comment\nconst x = \"hi\"\nconsole.log(2)"),
+        (
+            "typescript",
+            "interface User { id: string }\nconst x: number = 2",
+        ),
+        ("python", "# comment\ndef f(x: int):\n    return x + 1"),
+        ("rust", "// comment\nlet x: i32 = 2;\nprintln!(\"{x}\");"),
+        ("go", "// comment\nvar x int = 2\nfmt.Println(x)"),
+        ("c", "/* comment */\nint x = 2;\nprintf(\"%d\", x);"),
+        ("cpp", "// comment\nstd::string s = \"hi\";\nint x = 2;"),
+        ("java", "// comment\nclass A { int x = 2; }"),
+        ("kotlin", "// comment\nval x: Int = 2"),
+        ("swift", "// comment\nlet x: Int = 2"),
+        ("ruby", "# comment\nx = \"hi\"\nputs x"),
+        ("php", "<?php\n// comment\n$z = 2;\necho \"hi\";"),
+        ("sql", "-- comment\nSELECT 1 AS n;"),
+        ("html", "<!-- comment -->\n<div id=\"a\">hi</div>"),
+        ("css", "/* comment */\nbody { color: red; }"),
+        ("scss", "// comment\n$x: 2;\nbody { color: $x; }"),
+        ("yaml", "# comment\nname: kern\nenabled: true"),
+        ("json", "{ \"name\": \"kern\", \"count\": 2 }"),
+        ("toml", "# comment\n[app]\nname = \"kern\""),
+        ("xml", "<?xml version=\"1.0\"?>\n<root id=\"a\">v</root>"),
+        ("bash", "# comment\nx=\"hi\"\necho \"$x\""),
+        ("powershell", "# comment\n$x = \"hi\"\nWrite-Host $x"),
+        ("lua", "-- comment\nlocal x = 2"),
+        ("haskell", "-- comment\nmodule M where\nx = 2"),
+        ("elixir", "# comment\ndefmodule M do\n  def f, do: 2\nend"),
+        ("clojure", "; comment\n(def x 2)"),
+        ("scala", "// comment\nval x: Int = 2"),
+        ("r", "# comment\nx <- 2\nprint(x)"),
+        ("perl", "# comment\nmy $x = 2;\nprint $x;"),
+        ("dart", "// comment\nfinal int x = 2;"),
+        ("zig", "// comment\nconst x: i32 = 2;"),
+        ("ocaml", "(* comment *)\nlet x = 2"),
+        ("graphql", "# comment\ntype User { id: ID! }"),
+        ("protobuf", "// comment\nsyntax = \"proto3\";\nmessage A {}"),
+        ("dockerfile", "# comment\nFROM alpine\nRUN echo \"hi\""),
+        ("makefile", "# comment\nCC := clang\nall:\n\t@echo \"ok\""),
+        ("terraform", "# comment\nresource \"x\" \"y\" { count = 1 }"),
+    ] {
+        let source = format!("~~~{tag}\n{example}\n~~~\n");
+        let app = editor(&source);
+        let plan = app.paint_plan();
+        let mut roles = Vec::new();
+        for r in plan.lines.iter().flat_map(|l| &l.runs) {
+            if let Style::Syntax(role) = r.style {
+                if !roles.contains(&role) {
+                    roles.push(role);
+                }
+            }
+            assert!(r.shape.monospace, "{tag}: {r:?}");
+        }
+        assert!(roles.len() >= 2, "{tag}: {roles:?}");
+        assert_eq!(visible(&app), example.replace('\n', ""), "{tag}");
+        assert_eq!(source, app.text());
+    }
+}
+
+fn painted_token(app: &Editor, text: &str, role: Role) -> bool {
+    app.paint_plan()
+        .lines
+        .iter()
+        .flat_map(|l| &l.runs)
+        .any(|r| r.style == Style::Syntax(role) && r.text.contains(text))
+}
+
+#[test]
+fn fenced_syntax_follows_nested_and_edited_languages_even_on_later_pages() {
+    for (prefix, continuation) in [("", ""), ("> ", "> "), ("12. ", "    "), ("> - ", ">   ")] {
+        let lines = format!("{continuation}let answer = 42; // 한글\n").repeat(1420);
+        let source = format!("{prefix}~~~Rust args\n{lines}{continuation}~~~\n");
+        let mut app = editor(&source);
+        let last = source.rfind("answer").unwrap();
+        for (at, rust) in [(0, true), (last, true), (last, false), (last, true)] {
+            if !rust {
+                app.state_mut().set_source_mode(true);
+                let tag = source.find("Rust").unwrap();
+                app.state_mut()
+                    .set_selection_ends(Caret::before(tag), Caret::before(tag + 4));
+                app.state_mut().apply(Command::Insert("bash".to_owned()));
+                assert!(app.text().starts_with(&format!("{prefix}~~~bash ")));
+                app.state_mut().set_source_mode(false);
+            }
+            place(&mut app, at);
+            app.state_mut().scroll_range_into_view(at..at, false);
+            assert_eq!(
+                painted_token(&app, "// 한글", Role::Marker),
+                rust,
+                "{prefix:?} at {at}"
+            );
+            assert!(painted_token(&app, "42", Role::Math));
+            if !rust {
+                app.state_mut().apply(Command::Undo);
+            }
+        }
+        assert_eq!(source, app.text());
+    }
+}
+
+#[test]
+fn fenced_syntax_survives_wide_unicode_pages_and_multiline_comments() {
+    let unicode = format!(
+        "~~~rust\n// {}\nlet answer = 42;\n~~~\n",
+        "한글".repeat(11800)
+    );
+    let mut app = editor(&unicode);
+    let offset = unicode.find("let").unwrap();
+    place(&mut app, offset);
+    app.state_mut()
+        .scroll_range_into_view(offset..offset + 3, true);
+    assert!(painted_token(&app, "let", Role::Link));
+    let source = format!(
+        "~~~rust\n/* read me\n{}inside_abc\n*/ let answer = 42;\n~~~\n",
+        "let hidden = 123;\n".repeat(5000)
+    );
+    let mut app = editor(&source);
+    let inside = source.find("inside_abc").unwrap();
+    place(&mut app, inside);
+    app.state_mut()
+        .scroll_range_into_view(inside..inside + 8, true);
+    assert!(painted_token(&app, "inside_abc", Role::Marker));
+    assert!(painted_token(&app, "let", Role::Link));
+    assert_eq!(app.text(), source);
 }

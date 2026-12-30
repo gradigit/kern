@@ -85,6 +85,7 @@ impl ReplayHost {
                 | Effect::ShowError(_)
                 | Effect::ShowWarning(_)
                 | Effect::SetClipboard(_)
+                | Effect::SetCodeClipboard { .. }
                 | Effect::RequestClipboard
                 | Effect::RequestPlainClipboard
                 | Effect::SetMarkdownClipboard(_)

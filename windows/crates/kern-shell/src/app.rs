@@ -135,6 +135,8 @@ use crate::config::{
     recent_key, Config, ConfigWarning, LoadedConfig, CONFIG_VERSION, MAX_RECENT_FILES,
 };
 mod clipboard;
+mod code;
+pub use code::CodeTarget;
 mod export;
 pub use export::{ExportStyle, MarkdownExport};
 mod files;
@@ -209,6 +211,8 @@ pub enum Event {
     Accessible(AccessibleAction),
     /// Apply an explicitly chosen Windows spelling suggestion.
     CorrectSpelling(Correction),
+    /// Copy only the body of a code block selected in the context menu.
+    CopyCode(CodeTarget),
     /// An IME composition transition (the host's `WM_IME_*`).
     Composition(CompositionEvent),
     /// The window moved to a monitor with a different DPI (the host's
@@ -393,6 +397,7 @@ impl Event {
             Event::Text(_) => "text",
             Event::Accessible(_) => "accessible",
             Event::CorrectSpelling(_) => "spelling",
+            Event::CopyCode(_) => "copy_code",
             Event::Composition(_) => "composition",
             Event::DpiChanged(_) => "dpi_changed",
             Event::Resize { .. } => "resize",
@@ -767,6 +772,13 @@ pub enum Effect {
     /// Put `text` on the clipboard as plain Unicode text (the host owns the
     /// OS clipboard).
     SetClipboard(String),
+    /// Report successful publication with [App::code_copied].
+    SetCodeClipboard {
+        /// The code without its Markdown containers.
+        text: String,
+        /// Which button receives feedback.
+        target: CodeTarget,
+    },
     /// Publish the Markdown and a Unicode fallback as one operation.
     SetMarkdownClipboard(String),
     /// Publish a formatted selection and a Unicode fallback.
@@ -824,7 +836,7 @@ pub enum Effect {
 
 enum BlockAction {
     ToggleTask(usize),
-    CopyCode(usize),
+    CopyCode(CodeTarget),
 }
 
 /// The editor application: document, caret, scroll, file and window size.
@@ -835,6 +847,8 @@ enum BlockAction {
 pub struct App<M: TextMetrics = PlatformMetrics> {
     desktop: bool,
     search: search::Queue,
+    code: code::Controls,
+    syntax: Cell<crate::syntax::Highlight>,
     anchors: crate::outline::Anchors,
     /// Where the last private clipboard cut left this document.
     cut_location: Option<(CutTarget, u32)>,
@@ -1196,6 +1210,8 @@ impl<M: TextMetrics + Clone> App<M> {
             after_save: None,
             desktop: false,
             search: search::Queue::default(),
+            code: code::Controls::default(),
+            syntax: Cell::default(),
             anchors: crate::outline::Anchors::default(),
             cut_location: None,
             generation: 0,
@@ -2133,6 +2149,7 @@ impl<M: TextMetrics + Clone> App<M> {
             Event::Key(key) => self.handle_key(key, &mut effects),
             Event::Accessible(action) => self.accessible(action, &mut effects),
             Event::CorrectSpelling(pick) => self.correct_spelling(pick, &mut effects),
+            Event::CopyCode(target) => self.copy_code(target, &mut effects),
             Event::Text(text) => {
                 if self.find_focused() {
                     self.append_find_text(&text, &mut effects);
@@ -3094,19 +3111,7 @@ impl<M: TextMetrics + Clone> App<M> {
                                 let outcome = self.apply_edit(Command::ToggleTask(offset), "task");
                                 self.note_outcome(outcome, effects);
                             }
-                            BlockAction::CopyCode(block) => {
-                                let index = self.state.index();
-                                let pages = index.logical_blocks(block);
-                                let range = index.blocks()[pages.start].range.start
-                                    ..index.blocks()[pages.end - 1].range.end;
-                                let source = index.text_buffer().slice(range);
-                                if let Some(body) =
-                                    kern_core::block_index::fenced_code_body(&source)
-                                        .filter(|s| !s.is_empty())
-                                {
-                                    effects.push(Effect::SetClipboard(body.to_owned()));
-                                }
-                            }
+                            BlockAction::CopyCode(target) => self.copy_code(target, effects),
                         }
                         return;
                     }
@@ -3218,7 +3223,10 @@ impl<M: TextMetrics + Clone> App<M> {
         // A checkbox sits in the margin. Only a code header can be
         // clickable to the right of a line's text origin.
         if x >= line.x
-            && self.state.index().blocks()[line.block].semantic_leaf() != BlockKind::FencedCode
+            && !matches!(
+                self.state.index().blocks()[line.block].semantic_leaf(),
+                BlockKind::FencedCode | BlockKind::IndentedCode
+            )
         {
             return None;
         }
@@ -3241,7 +3249,7 @@ impl<M: TextMetrics + Clone> App<M> {
                     Some(BlockAction::ToggleTask(offset))
                 }
                 BlockPaint::CodeHeader { copy, .. } if inside(copy) => {
-                    Some(BlockAction::CopyCode(line.block))
+                    self.code_target(line.block).map(BlockAction::CopyCode)
                 }
                 _ => None,
             })
@@ -4755,6 +4763,7 @@ impl<M: TextMetrics + Clone> App<M> {
         self.table_drag = None;
         self.disk.reset();
         self.generation = self.generation.wrapping_add(1);
+        self.code = code::Controls::default();
         self.anchors = crate::outline::Anchors::default();
         self.prompt_generation = None;
     }
@@ -5482,36 +5491,17 @@ impl<M: TextMetrics + Clone> App<M> {
                 (line.height - gap).max(0.0),
             )));
         }
+        if code && first {
+            if let Some(header) = self.code_header(line, y) {
+                markers.push(header);
+            }
+        }
         let mut list = None;
         for entry in &entries[start..] {
             if base + entry.source.start >= line.source.end {
                 break;
             }
             match entry.kind.block_marker() {
-                Some(BlockMarkerRole::CodeFence)
-                    if first && width > em * 5.0 && block.container_path().is_empty() =>
-                {
-                    let max_chars = ((width / em - 4.0).max(0.0) as usize).min(24);
-                    let language = if entry.source.len() < 4096 {
-                        map.source_text()[entry.source.clone()]
-                            .trim_start_matches(['`', '~'])
-                            .split_whitespace()
-                            .next()
-                            .unwrap_or_default()
-                            .chars()
-                            .take(max_chars)
-                            .collect()
-                    } else {
-                        String::new()
-                    };
-                    let copy = kern_view::Rect::new(
-                        right - em * 3.0,
-                        y + line.baseline - self.state.metrics().ascent(),
-                        em * 3.0,
-                        em,
-                    );
-                    markers.push(BlockPaint::CodeHeader { language, copy });
-                }
                 Some(BlockMarkerRole::TableDelimiter) if !grid => {
                     markers.push(BlockPaint::Rule(kern_view::Rect::new(
                         line.x,
@@ -5587,7 +5577,8 @@ impl<M: TextMetrics + Clone> App<M> {
         let selections = self.state.selection_lines(viewport.lines.clone());
         let composition = self.state.composition_paint();
         let mut next_selection = 0;
-        let mut syntax = crate::syntax::Highlight::default();
+        let mut syntax = self.syntax.take();
+        syntax.begin(self.generation, self.state.index());
         let mut lines = Vec::new();
         for index in viewport.lines.clone() {
             let Some(row) = layout.line(index) else {
@@ -5736,6 +5727,7 @@ impl<M: TextMetrics + Clone> App<M> {
                 draw(&row, stops.as_ref(), markers, caret, true, false);
             }
         }
+        self.syntax.set(syntax);
         let blank = self.state.blank_caret();
         if viewport.height > 0.0 && (blank.is_some() || layout.line_count() == 0) {
             let height = self.state.metrics().line_height();
@@ -6415,6 +6407,7 @@ fn modal_captures(event: &Event) -> bool {
             | Event::Text(_)
             | Event::Accessible(_)
             | Event::CorrectSpelling(_)
+            | Event::CopyCode(_)
             | Event::Composition(_)
             | Event::Clipboard(_)
             | Event::ClipboardMarkdown(..)
@@ -6535,7 +6528,7 @@ fn line_runs<M: TextMetrics + Clone>(
     let code = state.metrics().document_layout()
         && state.index().blocks()[line.block].semantic_leaf() == BlockKind::FencedCode;
     if code {
-        syntax.for_fragment(state.index(), line.block, source);
+        syntax.for_fragment(state.index(), line.block, block_start, source);
     }
     let mut runs: Vec<TextRun> = Vec::new();
     let mut painted: Vec<ImagePaint> = Vec::new();
@@ -6574,27 +6567,29 @@ fn line_runs<M: TextMetrics + Clone>(
                     });
                     continue;
                 }
+                let fallback = Style::from_set(*styles);
+                let (style, limit) = if code && !styles.contains(kern_core::StyleSet::MARKER) {
+                    syntax.span(local, entry.source.end, fallback)
+                } else {
+                    (fallback, entry.source.end)
+                };
                 let run = start_text(
                     &mut runs,
                     start_x + segment.x,
                     segment.advance,
-                    if code && !styles.contains(kern_core::StyleSet::MARKER) {
-                        syntax.style(segment.source.start - block_start, Style::from_set(*styles))
-                    } else {
-                        Style::from_set(*styles)
-                    },
+                    style,
                     ShapeStyle {
                         rtl: segment.rtl,
                         ..base.union(ShapeStyle::from_set(*styles))
                     },
                 );
-                // One contiguous entry uses one style. Preserve the order
+                // One contiguous color span uses one style. Preserve the order
                 // of floating-point additions and the same join tolerance,
                 // but find the entry once and append its text in one copy.
                 let mut end = segment.source.end;
-                if !code && !marker {
-                    let limit = block_start + entry.source.end;
-                    // All stops within this entry share a style. Walk
+                if !marker {
+                    let limit = block_start + limit;
+                    // All stops within this span share a style. Walk
                     // adjacent pen positions directly. A duplicate display
                     // offset is hidden Markdown or a direction boundary.
                     while let [a, b, ..] = remaining {

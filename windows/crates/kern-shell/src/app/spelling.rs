@@ -3,9 +3,9 @@
 //! can reset the revision while a menu or a provider call is in flight.
 use super::{App, Effect};
 use crate::paint::SelectionSpan;
-use kern_core::{Affinity, BlockKind};
+use kern_core::Affinity;
 #[cfg(any(windows, test))]
-use kern_core::{DisplayKind, StyleSet};
+use kern_core::{BlockKind, DisplayKind, StyleSet};
 use kern_view::{Command, LineStops, TextMetrics};
 use std::ops::Range;
 use std::sync::Arc;
@@ -57,14 +57,9 @@ impl<M: TextMetrics + Clone> App<M> {
         {
             return None;
         }
-        if state
-            .block_at_source(state.selection().range().start)
-            .is_some_and(|i| {
-                matches!(
-                    index.blocks()[i].semantic_leaf(),
-                    BlockKind::FencedCode | BlockKind::IndentedCode
-                )
-            })
+        if self
+            .code_containing(state.selection().range().start)
+            .is_some()
         {
             return None;
         }

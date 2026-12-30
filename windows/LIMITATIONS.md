@@ -13,9 +13,11 @@ source, including syntax hidden in the rendered view. See the
   widths can expand as more rows or images load. Irregular rows can fall
   back to editable Markdown. In wrap mode this can also happen for more
   than 64 separators or insufficient space for an indivisible character.
-  Top-level grids support keyboard navigation and row insertion. Code colors use a lexical
-  pass on recognized fences. A token crossing a page boundary or
-  using language-specific syntax may lose its color. Callouts style one quoted paragraph and preserve fold markers
+  Top-level grids support keyboard navigation and row insertion. Code
+  colors use a lightweight lexer. Multiline comments and strings can
+  continue across pages. A delimiter or identifier split within a very
+  long line, or language-specific syntax, may receive the wrong color.
+  Callouts style one quoted paragraph and preserve fold markers
   without collapsing text. Standalone and heading checkboxes can appear
   literally in other editors. For single constructs longer than 32,768
   Unicode scalar values, layout works in pages that share Markdown syntax.

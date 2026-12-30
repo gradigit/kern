@@ -10,6 +10,20 @@ pub(super) struct Page {
 }
 
 impl Page {
+    // Summary flags. Preserve the scanner's low bits across local edits.
+    const LINE_LOCAL: u8 = 1 << 4;
+    const NO_COMMENT_END: u8 = 1 << 5;
+
+    pub(super) fn set_code_summary(&mut self, line_local: bool, no_comment_end: bool) {
+        self.flags &= !(Self::LINE_LOCAL | Self::NO_COMMENT_END);
+        if line_local {
+            self.flags |= Self::LINE_LOCAL;
+        }
+        if no_comment_end {
+            self.flags |= Self::NO_COMMENT_END;
+        }
+    }
+
     fn first(self) -> bool {
         self.flags & 1 != 0
     }
@@ -22,6 +36,18 @@ impl Page {
 }
 
 impl Block {
+    /// A paged code fragment ending in LF without any possible multiline
+    /// syntax opener. Only meaningful when entering in a neutral state.
+    pub fn code_lines_are_local(&self) -> bool {
+        self.page.is_some_and(|p| p.flags & Page::LINE_LOCAL != 0)
+    }
+
+    /// A paged code fragment with no possible block comment terminator.
+    pub fn code_comment_continues(&self) -> bool {
+        self.page
+            .is_some_and(|p| p.flags & Page::NO_COMMENT_END != 0)
+    }
+
     /// Original Markdown leaf, independent of the shaping page budget.
     pub fn semantic_leaf(&self) -> BlockKind {
         self.page.map_or(self.leaf, |p| p.leaf)

@@ -16,6 +16,8 @@ status: stable
 
 ## Native observations
 
+- [Code headers](../windows/crates/kern-shell/src/win32/tests/code_headers.rs) support pointer and keyboard copy. An [external Windows client](../windows/crates/kern-shell/examples/uia_probe.rs) read the full button name, bounds and source range in a narrow window. [Private clipboard tests](raw/windows-2026-12-30-code-controls.txt) exercised Invoke on both text backends.
+
 - [Native tabs](../windows/crates/kern-shell/src/win32/frame.rs) supersede the original single-document window scope. The [window tests](../windows/scripts/test-ui-windows.ps1) select tabs, cancel closing two dirty files, undo and redo in the first, then move and save the second in a new window.
 - [Source view](../windows/USAGE.md) uses the same document as the rendered view. The [window test](../windows/scripts/test-ui-windows.ps1) inserts a literal line break, saves, switches back, undoes and compares the original text. [Generated edits](../windows/crates/kern-core/tests/block_differential.rs) compare the literal line index with independently split strings.
 - The [Windows record](windows-bring-up.md) covers creation, paint, editing, dialogs, navigation, settings, save prompts and shutdown. The [repeatable window test](../windows/scripts/test-ui-windows.ps1) drives menus, a checkbox by its painted position, task continuation, Unicode text, bold formatting, undo, redo, external-save refusal and a native UI Automation probe. DirectWrite is the default and GDI the fallback.

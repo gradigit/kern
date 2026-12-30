@@ -205,13 +205,21 @@ fn code_header_copies_only_the_body_and_leaves_the_document_and_caret_alone() {
         let text = format!("intro\n\n{fence}");
         let mut app = editor(&text);
         let selection = app.state().selection();
+        let y = app
+            .state()
+            .layout()
+            .line_at_source(text.find("~~~").unwrap())
+            .unwrap();
+        let y = app.state().layout().line(y).unwrap().bottom() - 1.;
+        let hover = app.code_at_point(160., y).unwrap();
+        app.set_code_hover(Some(hover));
         let plan = app.paint_plan();
         let copy = plan
             .lines
             .iter()
             .flat_map(|l| &l.markers)
             .find_map(|m| match m {
-                BlockPaint::CodeHeader { language, copy } => {
+                BlockPaint::CodeHeader { language, copy, .. } => {
                     assert_eq!(language, "rust");
                     Some(*copy)
                 }
@@ -226,7 +234,7 @@ fn code_header_copies_only_the_body_and_leaves_the_document_and_caret_alone() {
             modifiers: Modifiers::NONE,
         }));
         let copied = effects.iter().find_map(|e| match e {
-            kern_shell::Effect::SetClipboard(body) => Some(body.as_str()),
+            kern_shell::Effect::SetCodeClipboard { text: body, .. } => Some(body.as_str()),
             _ => None,
         });
         assert_eq!(
@@ -1031,7 +1039,7 @@ fn copy_code_and_enter_on_a_later_page_use_the_entire_fenced_construct() {
         .iter()
         .flat_map(|l| &l.markers)
         .filter_map(|mark| match mark {
-            BlockPaint::CodeHeader { language, copy } => {
+            BlockPaint::CodeHeader { language, copy, .. } => {
                 assert_eq!(language, "rust");
                 Some(*copy)
             }
@@ -1048,7 +1056,7 @@ fn copy_code_and_enter_on_a_later_page_use_the_entire_fenced_construct() {
     }));
     assert!(effects
         .iter()
-        .any(|effect| matches!(effect,kern_shell::Effect::SetClipboard(value) if value==&body)));
+        .any(|effect| matches!(effect,kern_shell::Effect::SetCodeClipboard{text:value,..} if value==&body)));
     let at = doc.match_indices("println").nth(2000).unwrap().0;
     app.state_mut().set_caret(Caret::after(at));
     app.handle(Event::Key(KeyEvent::new(Key::Enter)));
@@ -1549,4 +1557,129 @@ fn standalone_equations_center_each_row_and_reveal_the_complete_source() {
         .iter()
         .all(|l| l.runs.iter().all(|r| !r.shape.math_panel)));
     assert_eq!(app.text(), source);
+}
+
+fn code_headers(app: &Editor) -> Vec<(String, Rect, bool)> {
+    app.paint_plan()
+        .lines
+        .into_iter()
+        .flat_map(|l| l.markers)
+        .filter_map(|m| match m {
+            BlockPaint::CodeHeader {
+                language,
+                copy,
+                copied,
+            } => Some((language, copy, copied)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn code_controls_follow_the_caret_and_hover_independently_without_reflow() {
+    use kern_view::Caret;
+    use std::time::{Duration, Instant};
+    let raw = "# Example\n\nA paragraph.\n\n~~~TypeScript extra\nconst first=1;\n\n~~~\n\n> ~~~rust\n> fn second() {}\n> ~~~\n\nLast";
+    let mut app = editor(raw);
+    let initial: Vec<_> = app.state().layout().lines().collect();
+    assert!(code_headers(&app).is_empty());
+    for at in [
+        raw.find("const").unwrap(),
+        raw.find("\n\n~~~\n").unwrap() + 1,
+    ] {
+        app.state_mut().set_caret(Caret::before(at));
+        assert_eq!(code_headers(&app)[0].0, "TypeScript");
+    }
+    let first = app.caret_code().unwrap();
+    let second = raw.find("second").unwrap();
+    let second_line = app.state().layout().caret_rect(second).unwrap();
+    let point = (
+        second_line.x,
+        app.state().line_y(second_line.y) + second_line.height * 0.5,
+    );
+    let hovered = app.code_at_point(point.0, point.1).unwrap();
+    assert_ne!(hovered, first);
+    assert!(app.set_code_hover(Some(hovered)));
+    assert!(!app.set_code_hover(Some(hovered)));
+    let controls = code_headers(&app);
+    assert_eq!(controls.len(), 2);
+    assert_eq!(controls[1].0, "rust");
+    let copy = controls[1].1;
+    assert!(copy.bottom() <= point.1);
+    assert_eq!(app.code_at_point(copy.x + 1., copy.y + 1.), Some(hovered));
+    let sel = app.state().selection();
+    let now = Instant::now();
+    for (target, expected) in [(hovered, "fn second() {}\n"), (first, "const first=1;\n\n")] {
+        let effect = app.handle(Event::CopyCode(target));
+        assert!(effect.contains(&kern_shell::Effect::SetCodeClipboard {
+            text: expected.into(),
+            target
+        }));
+        assert!(app.code_copied(target, now));
+    }
+    assert!(code_headers(&app).iter().all(|(_, _, copied)| *copied));
+    assert_eq!(
+        app.expire_code_feedback(now + Duration::from_millis(990)),
+        Some(Duration::from_millis(10))
+    );
+    assert_eq!(app.expire_code_feedback(now + Duration::from_secs(1)), None);
+    assert!(code_headers(&app).iter().all(|(_, _, copied)| !*copied));
+    app.set_code_hover(Some(first));
+    assert_eq!(code_headers(&app).len(), 1);
+    app.set_code_hover(None);
+    assert_eq!(app.state().selection(), sel);
+    assert_eq!(app.text(), raw);
+    assert!(!app.state().can_undo());
+    assert_eq!(app.state().layout().lines().collect::<Vec<_>>(), initial);
+    app.state_mut()
+        .set_selection_ends(Caret::before(second), Caret::after(second + 2));
+    assert!(code_headers(&app).is_empty());
+    app.handle(Event::Text("new".into()));
+    assert!(!app.code_copied(hovered, now));
+    assert!(!app
+        .handle(Event::CopyCode(hovered))
+        .iter()
+        .any(|e| matches!(e, kern_shell::Effect::SetCodeClipboard { .. })));
+}
+
+#[test]
+fn code_controls_reserve_space_and_keep_the_authored_language_at_narrow_widths() {
+    use kern_view::Caret;
+    let tag = "Language-Longer-Than-Twenty-Four-Characters";
+    let raw =
+        format!("Heading\n\n  ~~~{tag} info\n  first\n  ~~~\n\n    second\n    third\n\nAfter");
+    for width in [150., 340., 520., 1400.] {
+        let mut app = editor(&raw);
+        app.handle(Event::Resize {
+            width,
+            height: 1000.,
+        });
+        for (needle, language, body) in
+            [("first", tag, "first\n"), ("second", "", "second\nthird\n")]
+        {
+            let at = raw.find(needle).unwrap();
+            app.state_mut().set_caret(Caret::before(at));
+            let caret = app.state().caret_rect().unwrap();
+            let controls = code_headers(&app);
+            assert_eq!(controls.len(), 1);
+            let (label, button, _) = &controls[0];
+            assert_eq!(label, language);
+            assert!(button.bottom() <= caret.y, "{label} {button:?} {caret:?}");
+            assert!(button.x >= 0. && button.right() <= width);
+            assert!(app.has_action_at_point(button.x + 1., button.y + 1.));
+            let target = app.caret_code().unwrap();
+            assert!(app.handle(Event::CopyCode(target)).contains(
+                &kern_shell::Effect::SetCodeClipboard {
+                    text: body.into(),
+                    target
+                }
+            ));
+            check_layout(&app);
+        }
+        app.state_mut()
+            .set_caret(Caret::before(raw.find("\n\nAfter").unwrap() + 1));
+        assert!(app.caret_code().is_none(), "blank paragraph after code");
+        app.state_mut().set_source_mode(true);
+        assert!(code_headers(&app).is_empty());
+    }
 }

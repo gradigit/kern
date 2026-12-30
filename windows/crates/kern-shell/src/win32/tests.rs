@@ -2,6 +2,7 @@
 //! keystrokes, display setting changes, desktop clipboard access or user files.
 mod clipboard_roundtrip;
 mod clipboard_timing;
+mod code_headers;
 mod line_breaks;
 mod spelling;
 use super::*;
@@ -17,6 +18,27 @@ unsafe extern "system" fn test_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
     } else {
         wndproc(hwnd, msg, wp, lp)
+    }
+}
+
+fn draw(hwnd: HWND, read: impl FnOnce(HDC, &Host)) {
+    use windows_sys::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
+    // SAFETY: this thread owns the hidden editor and compatible bitmap.
+    unsafe {
+        let screen = GetDC(hwnd);
+        let dc = CreateCompatibleDC(screen);
+        let bitmap = CreateCompatibleBitmap(screen, 900, 700);
+        ReleaseDC(hwnd, screen);
+        assert!(!dc.is_null() && !bitmap.is_null());
+        let saved = SelectObject(dc, bitmap);
+        with_host(hwnd, |host| {
+            paint_frame(hwnd, dc, host);
+            read(dc, host);
+        })
+        .unwrap();
+        SelectObject(dc, saved);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
     }
 }
 
@@ -444,7 +466,7 @@ fn context_menu_follows_selection_and_the_third_windows_press_selects_the_line()
     let hwnd = window.0;
     // SAFETY: the menu and the private editor belong to this test thread.
     unsafe {
-        let popup = context::build(None).unwrap();
+        let popup = context::build(None, None).unwrap();
         let enabled = |id| {
             let flags = GetMenuState(popup, id, MF_BYCOMMAND);
             assert_ne!(flags, u32::MAX, "missing menu id {id}");

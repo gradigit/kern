@@ -1200,18 +1200,28 @@ impl Painter for GdiPainter<'_> {
                         BlockPaint::Panel(rect) => {
                             FillRect(self.dc, &pixel_rect(*rect), brushes.surface);
                         }
-                        BlockPaint::CodeHeader { language, copy } => {
-                            let font = ui_font;
+                        BlockPaint::CodeHeader {
+                            language,
+                            copy,
+                            copied,
+                        } => {
+                            let font = if ui_metrics.tmHeight as f32 <= copy.height.round() {
+                                ui_font
+                            } else {
+                                self.font.handle()
+                            };
                             if selected != font {
                                 SelectObject(self.dc, font);
                                 selected = font;
                             }
-                            let top = (line.y + line.baseline - ui_metrics.tmAscent as f32).round()
-                                as i32;
-                            SetTextColor(self.dc, colorref(plan.palette.marker));
-                            draw_text(self.dc, line.x.round() as i32, top, language);
-                            SetTextColor(self.dc, colorref(plan.palette.link));
-                            draw_right(self.dc, copy.right().round() as i32, top, "Copy");
+                            paint_code_header(
+                                self.dc,
+                                line.x.round() as i32,
+                                pixel_rect(*copy),
+                                language,
+                                *copied,
+                                plan.palette,
+                            );
                         }
                         BlockPaint::List { label, right } => {
                             let font = self.font.handle();
@@ -2040,6 +2050,64 @@ fn spelling_waves(dc: HDC, line: &LinePaint, width: i32, dpi: u32, color: COLORR
         }
         SetDCPenColor(dc, old);
         SelectObject(dc, pen);
+    }
+}
+
+/// Paint the language in the remaining width, measured with the actual UI
+/// font. Keep Copy's visible bounds identical to its hit area.
+fn paint_code_header(
+    dc: HDC,
+    left: i32,
+    copy: RECT,
+    language: &str,
+    copied: bool,
+    palette: Palette,
+) {
+    use windows_sys::Win32::Graphics::Gdi::{
+        DrawTextW, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
+    };
+    let text = |mut rect: RECT, value: &str, color: Color| {
+        let units: Vec<u16> = value.encode_utf16().collect();
+        // SAFETY: the immutable text lives through DrawText. No flag
+        // permits mutation and DrawText clips to this control's rectangle.
+        unsafe {
+            SetTextColor(dc, colorref(color));
+            DrawTextW(
+                dc,
+                units.as_ptr(),
+                units.len() as i32,
+                &mut rect,
+                DT_CENTER | DT_END_ELLIPSIS | DT_NOPREFIX | DT_SINGLELINE | DT_VCENTER,
+            );
+        }
+    };
+    let height = (copy.bottom - copy.top).max(1);
+    let pad = (height / 3).max(2);
+    let outline = if palette == Palette::HIGH_CONTRAST {
+        palette.text
+    } else {
+        palette.surfaces().code_border
+    };
+    let (fill, ink, border) = if copied {
+        (palette.link, palette.background, palette.link)
+    } else {
+        (palette.background, palette.link, outline)
+    };
+    rounded(dc, copy, (height / 2).max(2), fill, border);
+    text(copy, if copied { "Copied" } else { "Copy" }, ink);
+    let right = copy.left - pad;
+    let budget = right - left - 2 * pad;
+    if !language.is_empty() && budget > pad {
+        let width = text_width(dc, language).clamp(0, budget);
+        let mut label = RECT {
+            left: right - width - 2 * pad,
+            right,
+            ..copy
+        };
+        rounded(dc, label, height, palette.background, outline);
+        label.left += pad;
+        label.right -= pad;
+        text(label, language, palette.text);
     }
 }
 

@@ -335,7 +335,13 @@ impl<M: TextMetrics> Layout<M> {
                 {
                     crate::table::divider_geometry(&metrics)
                 } else {
-                    metrics.line_geometry(line.height, base, paragraph_start, depth)
+                    metrics.block_line_geometry(
+                        line.height,
+                        index.blocks()[block_index].layout_leaf(),
+                        base,
+                        paragraph_start,
+                        depth,
+                    )
                 };
                 if callout {
                     (line.height, line.baseline) = card_spacing(

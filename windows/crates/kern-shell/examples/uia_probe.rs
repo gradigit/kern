@@ -77,7 +77,48 @@ fn main() -> windows::core::Result<()> {
         phase("Client");
         let element: IUIAutomationElement = uia.ElementFromHandle(HWND(hwnd as *mut _))?;
         phase("Window");
-        if let Some(i) = std::env::args().position(|arg| arg == "--spelling-menu") {
+        if std::env::args().any(|arg| arg == "--code-headers") {
+            use windows::Win32::UI::Accessibility::{
+                IUIAutomationInvokePattern, TreeScope_Children, UIA_ButtonControlTypeId,
+                UIA_InvokePatternId,
+            };
+            let text: IUIAutomationTextPattern = element.GetCurrentPatternAs(UIA_TextPatternId)?;
+            let children = text.DocumentRange()?.GetChildren()?;
+            println!("CodeChildren={}", children.Length()?);
+            let controls = element.FindAll(TreeScope_Children, &uia.CreateTrueCondition()?)?;
+            for n in 0..controls.Length()? {
+                let row = controls.GetElement(n)?;
+                if row.CurrentControlType()? != UIA_ButtonControlTypeId
+                    || !row
+                        .CurrentAutomationId()?
+                        .to_string()
+                        .starts_with("KernCopyCode")
+                {
+                    continue;
+                }
+                let _: IUIAutomationInvokePattern = row.GetCurrentPatternAs(UIA_InvokePatternId)?;
+                let rect = row.CurrentBoundingRectangle()?;
+                assert!(
+                    rect.right > rect.left
+                        && rect.bottom > rect.top
+                        && !row.CurrentIsOffscreen()?.as_bool()
+                );
+                let source = text.RangeFromChild(&row)?.GetText(-1)?.to_string();
+                let name = row.CurrentName()?.to_string();
+                println!("CodeButton={name}");
+                let lang = name.strip_prefix("Copy code — ").unwrap();
+                if source.starts_with(&format!("~~~{lang} other\nlast one\n~~~")) {
+                    assert!(children.Length()? > 0);
+                    println!("CodeRange={lang}");
+                    return Ok(());
+                }
+            }
+            panic!("Missing Copy button or its code range");
+        }
+        if let Some((i, menu)) = std::env::args()
+            .enumerate()
+            .find(|(_, arg)| matches!(arg.as_str(), "--spelling-menu" | "--code-menu"))
+        {
             use windows::Win32::UI::Accessibility::{
                 IUIAutomationInvokePattern, TreeScope_Descendants, UIA_InvokePatternId,
                 UIA_MenuItemControlTypeId,
@@ -90,10 +131,20 @@ fn main() -> windows::core::Result<()> {
             println!("Popup elements={}", items.Length()?);
             for n in 0..items.Length()? {
                 let row = items.GetElement(n)?;
-                if row.CurrentControlType()? == UIA_MenuItemControlTypeId
-                    && row.CurrentName()? == "spelling"
-                {
-                    assert_eq!(row.CurrentProcessId()?, process);
+                if row.CurrentControlType()? != UIA_MenuItemControlTypeId {
+                    continue;
+                }
+                assert_eq!(row.CurrentProcessId()?, process);
+                let label = row.CurrentName()?.to_string();
+                if menu == "--code-menu" {
+                    if let Some(language) = label.strip_prefix("Copy code — ") {
+                        // Avoid replacing the interactive user's clipboard.
+                        let _: IUIAutomationInvokePattern =
+                            row.GetCurrentPatternAs(UIA_InvokePatternId)?;
+                        println!("CopyCode={language}");
+                        return Ok(());
+                    }
+                } else if label == "spelling" {
                     let action: IUIAutomationInvokePattern =
                         row.GetCurrentPatternAs(UIA_InvokePatternId)?;
                     action.Invoke()?;
@@ -101,7 +152,7 @@ fn main() -> windows::core::Result<()> {
                     return Ok(());
                 }
             }
-            panic!("Windows spelling suggestion missing from popup");
+            panic!("Expected menu item missing from {menu}");
         }
         if let Some(i) = std::env::args().position(|arg| arg == "--sidebar") {
             let mut args = std::env::args().skip(i + 1);

@@ -1,0 +1,68 @@
+Code block controls, syntax coloring and desktop measurements, 2026-12-30 KST
+Paseo conversation "Kern editor: Windows rewrite stack research".
+
+Question
+Mac keeps the full code language label even when it runs beyond a narrow window. Windows currently cuts it off after 24 characters. Your porting instructions ask me to check differences. What should Windows do when the label and Copy button can’t both fit?
+
+The maintainer's reply
+"stop asking so many question just use your own judgement and research and make your own decisions"
+
+Implementation decision for this Windows port
+Keep Copy usable in the available width. Use the actual UI font to fit the language token and show an ellipsis only where needed. Offer the complete name in a native tooltip, the Shift+F10 menu and UI Automation. Do not put a fixed character cutoff on the language. The answer delegates porting decisions and does not choose a particular treatment or authorize publication.
+
+Reference behavior
+KernApp/Sources/Editor/NativeEditorViewController.swift — hoverChromeClearDelayMs, copyCodeBlock, updateCodeBlockChrome. Show controls for a hovered block and independently for a collapsed caret. Wait 120 ms before clearing on leave. Indicate a successful copy for one second. KernApp/Sources/Editor/CodeBlockChromeView.swift handles layout and Copy. KernApp/Sources/Editor/NativeMarkdownCodec.swift imports nested code, caches the formatted result and applies syntax categories to recognized languages. Named unknown languages use generic comments, strings and numbers. No name means no coloring. shouldEnableSyntaxHighlighting stays enabled even for large documents.
+KernTests/NativeEditorCodeBlockChromePlacementTests.swift, NativeEditorCodeBlockHoverBehaviorTests.swift, NativeEditorCodeBlockChromeSpecTests.swift, NativeEditorCodeBlockLanguagePillLayoutTests.swift. KernTests/NativeMarkdownCodecSyntaxHighlightingMatrixTests.swift supplies the 37 reference samples. Windows tests add UTF-8 bounds, geometry, paging, aliases and a scan of the entire body as an independent check on transitions between pages.
+
+Windows references opened 2026-12-30 KST
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-trackmouseevent
+https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-mouseleave
+https://learn.microsoft.com/en-us/windows/win32/controls/tooltip-styles
+https://learn.microsoft.com/en-us/windows/win32/controls/ttm-setmaxtipwidth
+https://learn.microsoft.com/en-us/windows/apps/develop/ui/controls/tooltips
+https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-supportbuttoncontroltype
+https://learn.microsoft.com/en-us/windows/win32/controls/create-a-tooltip-for-a-rectangular-area
+https://learn.microsoft.com/en-us/windows/win32/controls/ttm-addtool
+https://learn.microsoft.com/en-us/windows/win32/controls/ttm-deltool
+https://learn.microsoft.com/en-us/windows/win32/api/commctrl/ns-commctrl-tttoolinfow
+https://learn.microsoft.com/en-us/windows/win32/controls/ttm-relayevent
+https://learn.microsoft.com/en-us/windows/win32/controls/ttm-pop
+https://learn.microsoft.com/en-us/windows/win32/controls/ttm-newtoolrect
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-drawtextw
+https://learn.microsoft.com/en-us/windows/win32/api/uiautomationcore/nf-uiautomationcore-iinvokeprovider-invoke
+https://learn.microsoft.com/en-us/windows/win32/api/uiautomationcore/nf-uiautomationcore-itextrangeprovider-getchildren
+https://learn.microsoft.com/en-us/windows/win32/api/uiautomationcore/nf-uiautomationcore-itextprovider-rangefromchild
+https://learn.microsoft.com/en-us/windows/win32/api/uiautomationcore/nf-uiautomationcore-irawelementproviderfragment-getruntimeid
+https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-implementinginvoke
+Installed Windows SDK 10.0.22621.0, um/CommCtrl.h, TTTOOLINFOW_V2_SIZE includes the field lParam. A test window using classic common controls failed to register tools with the size of the full contemporary struct. The compatible size also passed in the app with the v6 manifest.
+
+Native observations
+Win32 test code_headers_copy_feedback_and_language_tooltip_follow_dpi_and_pointer used a private hidden window and clipboard. Verified Copy ink, tooltip tool count, the complete registered text, context menu contents, body only for a quoted block, failed clipboard publication, simultaneous headers, caret retention, mouse leave and the feedback timer. WM_DPICHANGED simulated 96, 144 and 192 DPI. code_headers_uia_hit_range_invoke_and_reject_old_request verified hit testing, siblings, text ranges after surrogate pairs, an asynchronously posted Invoke, success feedback and a queued request expiring on edit.
+Native MSVC focused tests including spelling, code headers and UI Automation, serial. DirectWrite 33 passed including installed English provider. GDI 32 passed with the optional installed dictionary test and timing measurement skipped. The external application path checked the English menu on both.
+MSVC release with UI Automation 2ACC6DFF685F5E6911B9497D925A7F275167DAA9F7D04B1249BD62C18466E6CF
+scripts/test-ui-windows.ps1 -CheckProduct -CheckGeometry -CheckSpelling -CheckPickers -CheckTabs with uia_probe.exe passed on DirectWrite and GDI. Both physical monitors reported 96 DPI. At 400 window pixels including the sidebar the label was shortened and Copy remained visible. The native tooltip had a registered tool. The live external client inspected the Invoke pattern without replacing the desktop clipboard. Both backends returned the following exact probe output.
+CodeChildren=1
+CodeButton=Copy code — Very-Long-Language-Name-With-More-Than-Twenty-Four-Characters
+CodeRange=Very-Long-Language-Name-With-More-Than-Twenty-Four-Characters
+Popup elements=15
+CopyCode=Very-Long-Language-Name-With-More-Than-Twenty-Four-Characters
+A physical hover showing the tooltip, a real screen reader and mixed-DPI monitor transfers remain unverified.
+
+Timing protocol
+scripts/measure-windows.ps1 -HistoryEdits -Fixture <file> -Repeat 1. Isolated Windows 11 build 22631, x64 MSVC release, DirectWrite, alternating current and control order. Every control already has the new code buttons, before lexical changes. The timing builds precede the additional button UI Automation provider. Environment JSON records exact executable and input digests, backend and hardware. Message to completion of painting, excluding compositor and scanout. Local engineering comparisons only.
+Generate the files using python3 from windows
+from pathlib import Path
+source = "Example listing\n\n~~~rust\n" + "fn sample(id: i64) -> i64 { let count = 1234; count + id } // note\n" * 40960 + "~~~\n"
+Path("target/resume/code-bench.md").write_bytes(source.encode())
+from pathlib import Path
+source = "Example listing\n\n~~~rust\n" + "fn sample(id: i64) -> i64 { let count = 1234; count + id } // note\n" * 573440 + "~~~\n"
+Path("target/resume/code-large.md").write_bytes(source.encode())
+
+Same-day raw CSV and environment JSON names share prefix windows-2026-12-30-.
+code-short 9 pairs × 48 input and paging steps, code-bench.md 2,744,349 bytes, first syntax cache. Control and current medians in ms, typing P50 0.606 and 0.537, P95 3.534 and 3.665, scrolling P50 2.205 and 2.084. Direct jump median paired change +0.509.
+code-lex 7 pairs × 16, code-large.md 38,420,509 bytes. With the cache, the first jump to the bottom consulted prior lexical state. Median time 2.090 to 10.547 ms, slower in all seven pairs.
+code-index 9 pairs × 36 on the large file. Reuse the existing block summary to rule out most state changes. Bottom 2.143 to 2.154 ms. Opening 89.564 to 97.009, median paired change +3.814 ms.
+code-fences 11 pairs × 36 on the large file. Also process runs of ordinary fence lines together. 89.779 to 80.829 ms opening, median paired change -9.046 ms. Type P50 0.649 to 0.567. Scroll P50 2.186 to 2.091. These were lower in 11 of 11 pairs. Bottom 2.103 to 2.141. Type P95 3.526 to 3.661, median paired change +0.110 ms, slower in all 11. Scroll P95 mixed, lower in five pairs. CPU medians 265.625 ms for both.
+Mac typing and Markdown shell gates stopped at missing xcodegen in WSL. Windows portable strict corpus 652 CommonMark and 670 GFM examples, 8,521 display maps. Lua, Haskell, OCaml, template, triple string, HTML, PowerShell and C-style cold jump, return and edit comparisons passed. Delimiters themselves split in the middle of a very long physical line can still be colored inaccurately.
+
+Final portable suite on WSL with one test thread, 1,860 passed, zero failed, four ignored. Formatting and Clippy with warnings denied passed on Linux and the GNU Windows target. The latter lacks windres. MSVC produced the actual Windows resource-bearing executable.

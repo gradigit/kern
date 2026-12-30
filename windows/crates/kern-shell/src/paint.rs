@@ -336,12 +336,14 @@ pub enum BlockPaint {
         /// Round the bottom of the panel.
         last: bool,
     },
-    /// Language label and the hit area for copying a fenced code block.
+    /// Language label and the hit area for copying a code block.
     CodeHeader {
         /// Short language name taken from the opening fence.
         language: String,
         /// Bounds of the Copy action.
         copy: Rect,
+        /// A successful clipboard write gives feedback for one second.
+        copied: bool,
     },
     /// An editable row of a fitted table, including the short delimiter row.
     TableRow {

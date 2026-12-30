@@ -32,6 +32,15 @@ public static class KernUi {
         }
         return IntPtr.Zero;
     }
+    public static bool HasCodeTip(int processId) {
+        IntPtr tip = IntPtr.Zero;
+        while ((tip=FindWindowExW(IntPtr.Zero,tip,"tooltips_class32",null))!=IntPtr.Zero) {
+            uint pid;
+            GetWindowThreadProcessId(tip,out pid);
+            if (pid==processId && Request(tip,0x40d,0,0)>0) return true; // TTM_GETTOOLCOUNT
+        }
+        return false;
+    }
     public static IntPtr ContextMenu(int processId) {
         var menu = IntPtr.Zero;
         while((menu=FindWindowExW(IntPtr.Zero,menu,"#32768",null))!=IntPtr.Zero) {
@@ -253,7 +262,7 @@ function Invoke-CheckedTask([string]$frame = 'document') {
         throw 'Checked task missing in the captured frame'
     } finally { $image.Dispose() }
 }
-function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$selection = '', [int]$start = 0, [switch]$Exercise, [switch]$Directions, [switch]$Pickers, [switch]$Recent, [string]$Heading, [string]$ChooseHeading, [switch]$PrependHeading, [IntPtr]$SpellingMenu = [IntPtr]::Zero) {
+function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$selection = '', [int]$start = 0, [switch]$Exercise, [switch]$Directions, [switch]$Pickers, [switch]$Recent, [string]$Heading, [string]$ChooseHeading, [switch]$PrependHeading, [IntPtr]$Popup = [IntPtr]::Zero, [string]$CodeLanguage = '') {
     if (!$UiaProbe) { return }
     # Rust writes UTF-8 to redirected stdout. Windows PowerShell 5.1
     # otherwise decodes native output through the current console code page.
@@ -261,8 +270,12 @@ function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$se
     $probeInfo = New-Object Diagnostics.ProcessStartInfo
     $probeInfo.FileName = (Resolve-Path -LiteralPath $UiaProbe).ProviderPath
     $probeInfo.Arguments = [string]$window.ToInt64()
-    if ($SpellingMenu -ne [IntPtr]::Zero) {
-        $probeInfo.Arguments = "$($SpellingMenu.ToInt64()) --spelling-menu $($app.Id)"
+    if ($CodeLanguage -and $Popup -eq [IntPtr]::Zero) {
+        $probeInfo.Arguments = [string]([KernUi]::ActiveEditor($window)).ToInt64() + ' --code-headers'
+    }
+    if ($Popup -ne [IntPtr]::Zero) {
+        $menu = if ($CodeLanguage) { '--code-menu' } else { '--spelling-menu' }
+        $probeInfo.Arguments = "$($Popup.ToInt64()) $menu $($app.Id)"
     }
     if ($Pickers) {
         $probeInfo.Arguments = [string]([KernUi]::ActiveEditor($window)).ToInt64() + ' --pickers'
@@ -303,8 +316,20 @@ function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$se
     } finally { $probe.Dispose() }
     [IO.File]::WriteAllText((Join-Path $artifacts "$name.txt"),$result)
     $expected = $expected.Replace("`r","")
-    if ($SpellingMenu -ne [IntPtr]::Zero) {
+    if ($Popup -ne [IntPtr]::Zero) {
+        if ($CodeLanguage) {
+            if ($exit -or !$result.Contains("CopyCode=$CodeLanguage`n")) {
+                throw "Native code menu truncated the language. $result"
+            }
+            return
+        }
         if ($exit -or $result -notmatch 'Spelling=invoked') { throw "Native menu invocation failed. $result" }
+        return
+    }
+    if ($CodeLanguage) {
+        if ($exit -or !$result.Contains("CodeRange=$CodeLanguage`n")) {
+            throw "Code button or linked Markdown range missing. $result"
+        }
         return
     }
     $end = $start + $selection.Length
@@ -581,14 +606,9 @@ function Test-Theme {
 function Enter-Text([string]$value) {
     foreach ($c in $value.ToCharArray()) { [KernUi]::Send($window,0x102,[int]$c) }
 }
-function Test-SpellingPopup {
-    # Optional because a matching English dictionary must be installed.
-    if (!$UiaProbe) { throw 'CheckSpelling requires -UiaProbe and an English dictionary' }
+function Test-EditorPopup([string]$name, [string]$language = '') {
     $editor = [KernUi]::ActiveEditor($window)
-    if ($editor -eq [IntPtr]::Zero) { throw 'Missing editor for spelling' }
-    Invoke-MenuItem 207
-    Enter-Text 'A speling'
-    Start-Sleep -Milliseconds 850
+    if ($editor -eq [IntPtr]::Zero) { throw "Missing editor for $name" }
     if (![KernUi]::PostMessageW($editor,0x7b,$editor,[IntPtr](-1))) { throw 'Keyboard popup failed' }
     try {
         for ($i=0; $i -lt 100; $i++) {
@@ -596,18 +616,67 @@ function Test-SpellingPopup {
             if ($popup -ne [IntPtr]::Zero) { break }
             Start-Sleep -Milliseconds 40
         }
-        if ($popup -eq [IntPtr]::Zero) { throw 'Native spelling menu did not open' }
-        Save-Frame 'spelling-menu' $popup
-        Assert-AccessibleDocument 'uia-spelling' '' -SpellingMenu $popup
+        if ($popup -eq [IntPtr]::Zero) { throw "Native $name menu did not open" }
+        Save-Frame "$name-menu" $popup
+        Assert-AccessibleDocument "uia-$name" '' -Popup $popup -CodeLanguage $language
+        if ($language) {
+            # Only inspect Copy code, leaving the desktop clipboard alone.
+            [void][KernUi]::PostMessageW($editor,0x1f,[IntPtr]::Zero,[IntPtr]::Zero)
+        }
         for ($i=0; $i -lt 50 -and [KernUi]::ContextMenu($app.Id) -ne [IntPtr]::Zero; $i++) {
             Start-Sleep -Milliseconds 40
         }
-        if ([KernUi]::ContextMenu($app.Id) -ne [IntPtr]::Zero) { throw 'Spelling popup did not dismiss' }
+        if ([KernUi]::ContextMenu($app.Id) -ne [IntPtr]::Zero) { throw "$name popup did not dismiss" }
     } finally {
         if ([KernUi]::ContextMenu($app.Id) -ne [IntPtr]::Zero) {
             [void][KernUi]::PostMessageW($editor,0x1f,[IntPtr]::Zero,[IntPtr]::Zero)
         }
     }
+}
+
+function Test-CodeHeaders {
+    Invoke-MenuItem 501
+    Invoke-MenuItem 207
+    $language = 'Very-Long-Language-Name-With-More-Than-Twenty-Four-Characters'
+    $lines = @('# Code', '', '~~~TypeScript extra', 'const x = 42;', '~~~', '',
+               '> ~~~Rust', '> let x = 2;', '> ~~~', '', "~~~$language other", 'last one', '~~~')
+    for ($i=0; $i -lt $lines.Length; ++$i) {
+        if ($i) { [KernUi]::Send($window,0x100,13) }
+        Enter-Text $lines[$i]
+    }
+    [KernUi]::Send($window,0x100,38)
+    Invoke-MenuItem 501
+    Invoke-MenuItem 103
+    Assert-Document ($lines -join $nl)
+    Save-Frame 'code-headers'
+    $editor = [KernUi]::ActiveEditor($window)
+    $scale = [KernUi]::GetDpiForWindow($editor)/96.0
+    [KernUi]::SendAt($editor,0x200,0,(([int](105*$scale) -shl 16) -bor [int](135*$scale)))
+    Save-Frame 'code-hover' $window 45
+    $rect = New-Object KernUi+Rect
+    if (![KernUi]::GetWindowRect($window,[ref]$rect)) { throw 'Window lost' }
+    $height = $rect.bottom - $rect.top
+    $width = $rect.right - $rect.left
+    try {
+        if (![KernUi]::SetWindowPos($window,[IntPtr]::Zero,0,0,400,$height,22)) { throw 'Resize failed' }
+        Save-Frame 'code-narrow'
+        if (![KernUi]::HasCodeTip($app.Id)) { throw 'Missing tooltip for clipped code language' }
+        Assert-AccessibleDocument 'uia-code-button' '' -CodeLanguage $language
+        Test-EditorPopup 'code' $language
+    } finally {
+        if (![KernUi]::SetWindowPos($window,[IntPtr]::Zero,0,0,$width,$height,22)) { throw 'Restore failed' }
+    }
+    Invoke-MenuItem 103
+    Assert-Document ($lines -join $nl)
+}
+
+function Test-SpellingPopup {
+    # Optional because a matching English dictionary must be installed.
+    if (!$UiaProbe) { throw 'CheckSpelling requires -UiaProbe and an English dictionary' }
+    Invoke-MenuItem 207
+    Enter-Text 'A speling'
+    Start-Sleep -Milliseconds 850
+    Test-EditorPopup 'spelling'
     Invoke-MenuItem 103
     Assert-Document 'A spelling'
     Invoke-MenuItem 201
@@ -1058,6 +1127,7 @@ try {
         Enter-Text ' plain'
         Invoke-MenuItem 103
         Assert-Document '**two words** plain'
+        Test-CodeHeaders
         # Apply one style across a heading, task, link and both table cells.
         # Enter the literal Markdown in Source so Enter cannot continue a list.
         Invoke-MenuItem 501

@@ -41,7 +41,9 @@ use std::sync::{Arc, OnceLock};
 use crate::buffer::TextBuffer;
 use crate::definitions::DefinitionMap;
 
+mod code;
 mod indent;
+pub use code::{fence_language, CodeFence};
 mod pages;
 mod section;
 mod summary;
@@ -744,48 +746,49 @@ impl BlockIndex {
         scanner.interactive = self.interactive;
         // Old block containing the current scan offset; the offset only grows.
         let mut cursor = from_idx;
-        let stopped = scanner.scan_until(line_start, self.source_mode, |offset, scanner| {
-            if offset < new_end {
-                return false;
-            }
-            let old_offset = offset as isize - delta;
-            if old_offset < 0 {
-                return false;
-            }
-            let old_offset = old_offset as usize;
-            if blocks.is_empty() {
-                return false;
-            }
-            while cursor + 1 < blocks.len() && blocks[cursor + 1].range.start <= old_offset {
-                cursor += 1;
-            }
-            // The stop is provable only when the checkpoint sits exactly at
-            // the block's first line: the full-state equality at this line is
-            // then also the state at the block start, so the new parse of that
-            // block equals the old one and the old suffix is kept verbatim.
+        let stopped =
+            scanner.scan_until::<true>(line_start, self.source_mode, |offset, scanner| {
+                if offset < new_end {
+                    return false;
+                }
+                let old_offset = offset as isize - delta;
+                if old_offset < 0 {
+                    return false;
+                }
+                let old_offset = old_offset as usize;
+                if blocks.is_empty() {
+                    return false;
+                }
+                while cursor + 1 < blocks.len() && blocks[cursor + 1].range.start <= old_offset {
+                    cursor += 1;
+                }
+                // The stop is provable only when the checkpoint sits exactly at
+                // the block's first line: the full-state equality at this line is
+                // then also the state at the block start, so the new parse of that
+                // block equals the old one and the old suffix is kept verbatim.
 
-            if scanner.current.is_none()
-                && scanner.state.leaf == Leaf::None
-                && blocks[cursor].range.start == old_offset
-                && convergeable[cursor]
-                && scanner.state.containers.as_slice() == blocks[cursor].container_path()
-            {
-                return true;
-            }
-            // A checkpoint proves the suffix from its block on: the old block
-            // must be past the edit, and the checkpoint must sit on this line.
-            if cursor > edit_block && blocks[cursor].range.start >= end {
-                if let Some(checkpoint) = &checkpoints[cursor] {
-                    if checkpoint.line_back == 0
-                        && blocks[cursor].range.start == old_offset
-                        && checkpoint_matches(scanner, checkpoint, offset)
-                    {
-                        return true;
+                if scanner.current.is_none()
+                    && scanner.state.leaf == Leaf::None
+                    && blocks[cursor].range.start == old_offset
+                    && convergeable[cursor]
+                    && scanner.state.containers.as_slice() == blocks[cursor].container_path()
+                {
+                    return true;
+                }
+                // A checkpoint proves the suffix from its block on: the old block
+                // must be past the edit, and the checkpoint must sit on this line.
+                if cursor > edit_block && blocks[cursor].range.start >= end {
+                    if let Some(checkpoint) = &checkpoints[cursor] {
+                        if checkpoint.line_back == 0
+                            && blocks[cursor].range.start == old_offset
+                            && checkpoint_matches(scanner, checkpoint, offset)
+                        {
+                            return true;
+                        }
                     }
                 }
-            }
-            false
-        });
+                false
+            });
         let new_blocks = scanner.blocks;
         let new_convergeable = scanner.convergeable;
         let next_id = scanner.next_id;
@@ -1312,10 +1315,31 @@ impl<'a> Scanner<'a> {
         }
     }
 
+    // Only a closing fence can end top-level literal code. Extend the
+    // block through complete lines if neither side of a rope seam contains
+    // the delimiter. Check the tail first so a huge unfinished physical
+    // line is inspected at most once. Process checkpoint lines normally.
+    fn fence_run(&self, chunk: &str, partial: &str) -> Option<usize> {
+        let Leaf::Fence { ch, .. } = self.state.leaf else {
+            return None;
+        };
+        if !self.state.containers.is_empty() || self.checkpoint_due() {
+            return None;
+        }
+        let end = memchr::memchr(ch, chunk.as_bytes()).unwrap_or(chunk.len());
+        let last = memchr::memrchr(b'\n', &chunk.as_bytes()[..end])?;
+        memchr::memchr(ch, partial.as_bytes())
+            .is_none()
+            .then_some(last + 1)
+    }
+
     /// Scan lines from a known line start. Return true if `stop` accepted
     /// the scanner state and character offset before a subsequent line,
     /// or false when we reached EOF and closed the final block.
-    fn scan_until(
+    /// With `FENCE_RUNS`, the stop condition must not accept the interior
+    /// of an open top-level fence. Both edit convergence tests require
+    /// the start of a block. A full scan has no stop condition.
+    fn scan_until<const FENCE_RUNS: bool>(
         &mut self,
         mut start: usize,
         source_mode: bool,
@@ -1330,6 +1354,15 @@ impl<'a> Scanner<'a> {
             if skip != 0 {
                 chunk = &chunk[ropey::str_utils::char_to_byte_idx(chunk, skip)..];
                 skip = 0;
+            }
+            if FENCE_RUNS {
+                if let Some(through) = self.fence_run(chunk, &partial) {
+                    let (run, tail) = chunk.split_at(through);
+                    start += partial.chars().count() + run.chars().count();
+                    self.append_line(start);
+                    partial.clear();
+                    chunk = tail;
+                }
             }
             for part in chunk.split_inclusive('\n') {
                 if !part.ends_with('\n') {
@@ -1467,14 +1500,18 @@ impl<'a> Scanner<'a> {
         self.process_line(start, end, line_buf, source_mode);
     }
 
+    fn checkpoint_due(&self) -> bool {
+        self.blocks.len() % CHECKPOINT_INTERVAL == 0
+            && self.last_checkpoint_block != Some(self.blocks.len())
+    }
+
     fn process_line(&mut self, start: usize, end: usize, text: &str, source_mode: bool) {
         // Capture the scanner state where a resume checkpoint is due: every
         // CHECKPOINT_INTERVAL blocks, once per interval even while a block
         // stays open. All positions are stored as distances back from this
         // line start, so the checkpoint survives later edits unchanged.
         self.current_line_start = start;
-        let due = self.blocks.len() % CHECKPOINT_INTERVAL == 0
-            && self.last_checkpoint_block != Some(self.blocks.len());
+        let due = self.checkpoint_due();
         self.pending_checkpoint = None;
         if due {
             self.last_checkpoint_block = Some(self.blocks.len());
@@ -1960,7 +1997,7 @@ fn scan_document(
     scanner.blocks.reserve(reserve);
     scanner.convergeable.reserve(reserve);
     scanner.checkpoints.reserve(reserve);
-    scanner.scan_until(0, source_mode, |_, _| false);
+    scanner.scan_until::<true>(0, source_mode, |_, _| false);
     (scanner.blocks, scanner.convergeable, scanner.checkpoints)
 }
 
@@ -3376,6 +3413,37 @@ mod tests {
     }
 
     #[test]
+    fn whole_fence_runs_match_per_line_scanning_including_seams_and_checkpoints() {
+        for n in [
+            0,
+            1,
+            CHECKPOINT_INTERVAL - 1,
+            CHECKPOINT_INTERVAL,
+            CHECKPOINT_INTERVAL + 1,
+        ] {
+            for marker in ["~~~~", "````"] {
+                let intro = "paragraph\n\n".repeat(n);
+                let content = "let name = \"텍스트🙂\";\r\n".repeat(1537);
+                for closer in ["", "   ", "    ", "\t"] {
+                    let source=format!("{intro}   {marker}rust\n{content}{}\n{}\n{closer}{marker}\t\r\n\n# Heading\n", &marker[..3], "x".repeat(4152));
+                    let mut buffer = TextBuffer::from_text(&source);
+                    buffer.insert(intro.len() + 72, "🗒");
+                    for interactive in [false, true] {
+                        let (blocks, convergeable, checkpoints) =
+                            scan_document(&buffer, false, interactive);
+                        let mut each = Scanner::resume(&buffer, Vec::new(), 0);
+                        each.interactive = interactive;
+                        each.scan_until::<false>(0, false, |_, _| false);
+                        assert_eq!(blocks, each.blocks);
+                        assert_eq!(convergeable, each.convergeable);
+                        assert_eq!(checkpoints, each.checkpoints);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_resumed_scan_stops_at_exact_character_offsets_across_chunks() {
         for ending in ["", "\n", "\r", "\r\n"] {
             let doc = format!(
@@ -3394,7 +3462,7 @@ mod tests {
                         let offset = buffer.line_to_char(from).unwrap();
                         let mut actual = Scanner::resume(&buffer, Vec::new(), 0);
                         let mut boundary = from;
-                        let stopped = actual.scan_until(offset, literal, |at, _| {
+                        let stopped = actual.scan_until::<false>(offset, literal, |at, _| {
                             boundary += 1;
                             assert_eq!(buffer.line_to_char(boundary), Some(at));
                             boundary == end

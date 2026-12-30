@@ -5,29 +5,9 @@ use crate::win32::spelling as spelling_host;
 use kern_view::{Caret, Command};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::{
-    Graphics::Gdi::{GetDC, GetPixel, ReleaseDC},
+    Graphics::Gdi::GetPixel,
     UI::WindowsAndMessaging::{DestroyMenu, GetMenuStringW, PeekMessageW, MF_BYCOMMAND, PM_REMOVE},
 };
-
-fn draw(hwnd: HWND, read: impl FnOnce(HDC, &Host)) {
-    // SAFETY: this thread owns the hidden editor and compatible bitmap.
-    unsafe {
-        let screen = GetDC(hwnd);
-        let dc = CreateCompatibleDC(screen);
-        let bitmap = CreateCompatibleBitmap(screen, 900, 700);
-        ReleaseDC(hwnd, screen);
-        assert!(!dc.is_null() && !bitmap.is_null());
-        let saved = SelectObject(dc, bitmap);
-        with_host(hwnd, |host| {
-            paint_frame(hwnd, dc, host);
-            read(dc, host);
-        })
-        .unwrap();
-        SelectObject(dc, saved);
-        DeleteObject(bitmap);
-        DeleteDC(dc);
-    }
-}
 
 unsafe fn resolve(hwnd: HWND, mouse: Option<(f32, f32)>) -> context::Popup {
     let start = Instant::now();
@@ -137,7 +117,7 @@ fn installed_spelling_menu_paints_and_corrects_only_on_explicit_choice() {
         assert_eq!(hit, key);
         let hit = hit.expect("spelling menu hit");
         let choice = hit.choices.iter().position(|s| s == "spelling").unwrap();
-        let menu = context::build(Some(&hit)).unwrap();
+        let menu = context::build(Some(&hit), None).unwrap();
         let id = (context::SUGGESTION + choice) as u32;
         let mut label = [0u16; 128];
         let n = GetMenuStringW(

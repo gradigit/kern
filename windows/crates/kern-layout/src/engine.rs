@@ -2716,8 +2716,9 @@ fn slot_lines<M: TextMetrics>(
             {
                 crate::table::divider_geometry(metrics)
             } else {
-                metrics.line_geometry(
+                metrics.block_line_geometry(
                     wrapped.height,
+                    leaf,
                     base,
                     starts && lines.is_empty() && leaf != BlockKind::SourceLine,
                     depth,
