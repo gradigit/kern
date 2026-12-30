@@ -143,7 +143,8 @@ fn pending_suffix_stays_visible_and_enter_does_not_accept() {
         let header = app.paint_plan().overlay.unwrap();
         let metric = app.state().metrics();
         let cell = header.preedit.unwrap();
-        assert!(header.query.ends_with("…한글"), "{header:?}");
+        assert!(header.query.starts_with('…'), "{header:?}");
+        assert!(header.query.ends_with("fix 한글"), "{header:?}");
         assert_eq!(cell.width, metric.run_advance("한글"));
         assert_eq!(cell.y, header.query_y);
         assert!(cell.right() + metric.run_advance(&header.count) < header.rect.right());

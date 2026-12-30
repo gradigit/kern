@@ -1,6 +1,7 @@
 # Event log
 
 ## 2026-12-30
+* **Windows**: Kept [Find, status and picker labels](raw/windows-2026-12-30-control-font.txt) readable at all document zoom levels and showed the end of long filter text.
 * **Windows**: Verified [native caret](raw/windows-2026-12-30-caret.txt) positioning, focus transfer, clipping and IME composition on both Windows text paths.
 * **Windows**: Limited [Windows presentation](raw/windows-2026-12-30-paint.txt) to damaged rows and changes in scrollbar pixels, fixed quote overdraw and measured both wheel and Page Down.
 * **Windows**: Added [code block controls and native syntax colors](raw/windows-2026-12-30-code-controls.txt), verified linked UI Automation ranges and timed a 38 MB listing.

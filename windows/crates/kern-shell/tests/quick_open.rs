@@ -766,7 +766,8 @@ fn a_long_query_never_overlaps_the_count() {
     let path = file(&dir, "only.md", "");
     let mut app = app_with_recents(&[path]);
     app.handle(Event::QuickOpenRequested);
-    app.handle(Event::OverlayQueryChanged("x".repeat(200)));
+    let long = "x".repeat(200) + "e\u{301}👩🏽‍💻last";
+    app.handle(Event::OverlayQueryChanged(long.clone()));
     let plan = app.paint_plan();
     let overlay = plan.overlay.expect("painted");
     let metrics = app.state().metrics();
@@ -775,7 +776,9 @@ fn a_long_query_never_overlaps_the_count() {
     let gap = metrics.advance(' ').max(0.0);
     let query_width = metrics.run_advance(&overlay.query);
     let count_width = metrics.run_advance(&overlay.count);
-    assert!(overlay.query.ends_with('…'), "{:?}", overlay.query);
+    assert!(overlay.query.starts_with('…'), "{:?}", overlay.query);
+    assert!(overlay.query.ends_with("e\u{301}👩🏽‍💻last"));
+    assert_eq!(app.picker().unwrap().1.query(), long);
     assert!(
         marker + query_width + gap + count_width <= content + 0.01,
         "{marker} + {query_width} + {gap} + {count_width} > {content}"

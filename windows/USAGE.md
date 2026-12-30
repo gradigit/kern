@@ -369,7 +369,9 @@ click outside the list to close, or use the wheel to scroll.
 When you use an input method (IME), the filter underlines text while you
 compose. Results change when you confirm the text. Cancelling composition
 keeps the previous filter. Switching lists or closing the filter discards
-any unfinished input. Backspace removes one visible character.
+any unfinished input. Backspace removes one visible character. In a long
+filter the ellipsis hides the beginning so the latest input stays visible.
+Kern uses the full filter to match the results.
 
 ## Command palette
 
@@ -387,6 +389,9 @@ through the **Edit** and **Format** menus and their shortcuts.
 | `Ctrl+Shift+F` | Choose a document font |
 | `Tab` / `Shift+Tab` | Move through settings controls |
 | `Escape` | Close Settings |
+
+Zoom affects the document. The status bar, Find fields and pickers use
+the Windows interface font at the current display scale.
 
 Hold Ctrl and roll the mouse wheel to zoom. The plus and minus keys on
 the numeric keypad also work with Ctrl. Choose Font uses the Windows font

@@ -41,7 +41,7 @@ use crate::config::{Config, DEFAULT_FONT_SIZE};
 use crate::metrics::ConfigMetrics;
 use crate::paint::{
     baseline_top, guarded_height, scale_for_dpi, BlockPaint, Color, DiagramPaint, DiagramShape,
-    ImagePaint, LinePaint, PaintPlan, Painter, Style, OVERLAY_TEXT_MARGIN,
+    ImagePaint, LinePaint, PaintPlan, Painter, Style,
 };
 use crate::theme::Palette;
 
@@ -881,7 +881,7 @@ pub struct GdiPainter<'a> {
     brushes: &'a GdiBrushes,
     /// An optional shaping backend for the editor text; chrome stays GDI.
     text_sink: Option<&'a mut dyn LineTextSink>,
-    native_find: Option<i32>,
+    native_find: Option<(i32, i32)>,
     damage: Option<(i32, i32)>,
 }
 
@@ -900,7 +900,7 @@ impl<'a> GdiPainter<'a> {
     }
 
     /// Leave field contents to the EDIT child windows if the host has them.
-    pub(crate) fn with_native_find(mut self, native: Option<i32>) -> Self {
+    pub(crate) fn with_native_find(mut self, native: Option<(i32, i32)>) -> Self {
         self.native_find = native;
         self
     }
@@ -1503,7 +1503,9 @@ impl Painter for GdiPainter<'_> {
                     } else {
                         4
                     };
-                let right = self.native_find.unwrap_or(plan.width.ceil() as i32 - 8);
+                let (count_left, right) = self
+                    .native_find
+                    .unwrap_or((0, plan.width.ceil() as i32 - 8));
                 let marker = |field: FindField| {
                     if strip.field == Some(field) {
                         "> "
@@ -1540,7 +1542,8 @@ impl Painter for GdiPainter<'_> {
                         }
                     }
                 });
-                if !status.is_empty() {
+                if !status.is_empty() && (right > count_left) {
+                    let status = elide_to_width(self.dc, &status, right - count_left);
                     draw_right(self.dc, right, top, &status);
                 }
                 if strip.replace_visible {
@@ -1646,10 +1649,12 @@ impl Painter for GdiPainter<'_> {
                 }
                 SelectObject(self.dc, ui_font);
                 SetTextColor(self.dc, colorref(plan.palette.text));
-                let left = panel.left + OVERLAY_TEXT_MARGIN as i32;
-                let right = panel.right - OVERLAY_TEXT_MARGIN as i32;
+                let left = panel.left + overlay.text_margin as i32;
+                let label_left = left + overlay.marker_width.round() as i32;
+                let right = panel.right - overlay.text_margin as i32;
                 let query_y = overlay.query_y.round() as i32;
-                draw_text(self.dc, left, query_y, &format!("> {}", overlay.query));
+                draw_text(self.dc, left, query_y, ">");
+                draw_text(self.dc, label_left, query_y, &overlay.query);
                 if let Some(cell) = overlay.preedit {
                     let y = query_y + ui_metrics.tmAscent + 1;
                     let underline = RECT {
@@ -1675,8 +1680,10 @@ impl Painter for GdiPainter<'_> {
                     let y = row.y.round() as i32;
                     // A reserved marker column keeps labels from jumping when
                     // the selection moves (the sheet does the same).
-                    let marker = if row.selected { "> " } else { "  " };
-                    draw_text(self.dc, left, y, &format!("{marker}{}", row.label));
+                    if row.selected {
+                        draw_text(self.dc, left, y, ">");
+                    }
+                    draw_text(self.dc, label_left, y, &row.label);
                     if let Some(detail) = &row.detail {
                         draw_right(self.dc, right, y, detail);
                     }

@@ -43,8 +43,8 @@ pub(super) struct Fields {
     query: HWND,
     replace: HWND,
     actions: [HWND; ACTIONS.len()],
-    /// Right edge for the painted count, before the action buttons.
-    pub(super) status_right: i32,
+    /// Space for the count between the query and the first button.
+    pub(super) count_bounds: (i32, i32),
     // An EDIT only borrows its HFONT. Retain the old one through a DPI change
     // until both controls have received the new handle.
     font: GdiFont,
@@ -120,7 +120,7 @@ impl Fields {
             query,
             replace,
             actions,
-            status_right: 0,
+            count_bounds: (0, 0),
             font,
             geometry: None,
         })
@@ -130,9 +130,9 @@ impl Fields {
         let controls = [self.query, self.replace];
         let geometry = (snapshot.rect, snapshot.show_replace);
         let focused = GetFocus();
-        if self.geometry.is_none() || self.font.handle() != snapshot.font.handle() {
+        if self.geometry.is_none() || self.font.ui_handle() != snapshot.font.ui_handle() {
             for child in controls.into_iter().chain(self.actions) {
-                SendMessageW(child, WM_SETFONT, snapshot.font.handle() as usize, 1);
+                SendMessageW(child, WM_SETFONT, snapshot.font.ui_handle() as usize, 1);
             }
             self.font = snapshot.font;
         }
@@ -140,7 +140,8 @@ impl Fields {
             let rect = snapshot.rect;
             let rows = if snapshot.show_replace { 2.0 } else { 1.0 };
             let height = ((rect.height - 8.0) / rows).max(1.0);
-            let left = (height * 3.1 + 12.0).min(rect.width * 0.29);
+            let left =
+                (self.font.ui_width("Replace") + 8. + (height * 0.28).ceil()).min(rect.width * 0.4);
             let button_width = (height * 8.2).ceil();
             let actions_visible = rect.width >= left + button_width + height * 9.0;
             let edge = rect.width - 8.0;
@@ -149,8 +150,11 @@ impl Fields {
             } else {
                 edge
             };
-            self.status_right = (right - 4.0).round() as i32;
-            let field_right = right - (height * 5.5).min(rect.width * 0.3);
+            let field_right = right - (height * 5.5).min(rect.width * 0.32);
+            self.count_bounds = (
+                (field_right + 4.).ceil() as i32,
+                (right - 4.).floor() as i32,
+            );
             let place = |child, x: f32, end: f32, row: usize| {
                 if row == 1 && !snapshot.show_replace {
                     ShowWindow(child, SW_HIDE);

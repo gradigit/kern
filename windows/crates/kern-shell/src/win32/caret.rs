@@ -3,7 +3,7 @@
 //! same pass as the text and keep the system position current. Native
 //! Find and dialog controls manage their own carets.
 use super::{present, with_host, Host, PaintPlan, HWND};
-use crate::paint::{Color, OVERLAY_TEXT_MARGIN};
+use crate::paint::Color;
 use kern_view::Rect;
 use std::ptr;
 use std::time::{Duration, Instant};
@@ -167,9 +167,9 @@ pub(super) unsafe fn prepare(
     if let Some(picker) = &plan.overlay {
         let font = host.app.state().metrics().base().base().inner().gdi_font();
         let panel = picker.panel_rect();
-        let left = panel.x + OVERLAY_TEXT_MARGIN;
-        let right = panel.right() - OVERLAY_TEXT_MARGIN - font.ui_width(&picker.count);
-        let x = left + font.ui_width(&format!("> {}", picker.query));
+        let left = panel.x + picker.text_margin;
+        let right = panel.right() - picker.text_margin - font.ui_width(&picker.count);
+        let x = left + picker.marker_width + font.ui_width(&picker.query);
         let height = font.ui_height().min(picker.header_height);
         let clip = Rect::new(left, picker.query_y, right - left, height);
         return placement(

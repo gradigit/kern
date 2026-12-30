@@ -1197,7 +1197,7 @@ unsafe fn draw_buffer(dc: HDC, host: &mut Host, frame: present::Frame) -> Option
                 );
                 GdiPainter::new(memory, &font, &host.brushes)
                     .with_damage(damage)
-                    .with_native_find(host.find_fields.as_ref().map(|fields| fields.status_right))
+                    .with_native_find(host.find_fields.as_ref().map(|fields| fields.count_bounds))
                     .with_text_sink(&mut sink)
                     .paint(&plan);
                 if sink.failed {
@@ -1206,7 +1206,7 @@ unsafe fn draw_buffer(dc: HDC, host: &mut Host, frame: present::Frame) -> Option
                     FillRect(memory, &full, host.brushes.background());
                     GdiPainter::new(memory, &font, &host.brushes)
                         .with_native_find(
-                            host.find_fields.as_ref().map(|fields| fields.status_right),
+                            host.find_fields.as_ref().map(|fields| fields.count_bounds),
                         )
                         .paint(&plan);
                     host.buffer.frame = None;
@@ -1219,7 +1219,7 @@ unsafe fn draw_buffer(dc: HDC, host: &mut Host, frame: present::Frame) -> Option
                 host.text_target = None;
                 GdiPainter::new(memory, &font, &host.brushes)
                     .with_damage(damage)
-                    .with_native_find(host.find_fields.as_ref().map(|fields| fields.status_right))
+                    .with_native_find(host.find_fields.as_ref().map(|fields| fields.count_bounds))
                     .paint(&plan);
             }
         }
@@ -1288,6 +1288,10 @@ unsafe fn attach_host(hwnd: HWND, loaded: crate::config::LoadedConfig) -> bool {
         eprintln!("kern-shell: latency log disabled: {error}");
     }
     let app = App::new(metrics, width.max(1.0), height.max(1.0))
+        .with_control_font(
+            |m| m.base().base().inner().gdi_font().ui_height(),
+            |m, s| m.base().base().inner().gdi_font().ui_width(s),
+        )
         .with_image_store(images.clone())
         .with_loaded_config(loaded)
         .with_latency_log(latency.log);
@@ -2041,12 +2045,18 @@ fn composition_cell(host: &Host) -> Option<kern_view::Rect> {
     if app.picker_open() {
         // A completed or abandoned filter composition has no document
         // caret. Leave the candidate at its last position in that case.
-        let font = state.metrics().base().base().inner().gdi_font();
-        return app.native_picker_input(&font).map(|(_, cell)| cell);
+        return app.native_picker_input();
     }
     if app.find_focused() {
         let replace = app.find_field() == Some(crate::FindField::Replace);
-        let y = state.viewport_height() + 4.0 + if replace { height } else { 0.0 };
+        let strip = app.find_rect()?;
+        let count = if app.find()?.replace_visible() {
+            2.
+        } else {
+            1.
+        };
+        let height = ((strip.height - 8.) / count).max(1.);
+        let y = strip.y + 4.0 + if replace { height } else { 0.0 };
         return Some(kern_view::Rect::new(
             (height * 4.0).min(state.width()),
             y,

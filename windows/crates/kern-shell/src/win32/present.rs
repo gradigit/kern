@@ -31,10 +31,6 @@ impl Frame {
         code::refresh(hwnd, host);
         host.spelling.refresh(hwnd, &host.app);
         let mut plan = host.app.paint_plan_with_spelling(host.spelling.issues());
-        if let Some(picker) = &mut plan.overlay {
-            let font = host.app.state().metrics().base().base().inner().gdi_font();
-            (picker.query, picker.preedit) = host.app.native_picker_header(&font, &picker.count);
-        }
         let caret = caret::prepare(hwnd, host, &mut plan);
         let redraw = host
             .buffer

@@ -136,6 +136,7 @@ use crate::config::{
 };
 mod clipboard;
 mod code;
+mod controls;
 pub use code::CodeTarget;
 mod export;
 pub use export::{ExportStyle, MarkdownExport};
@@ -846,6 +847,7 @@ enum BlockAction {
 /// [`MockMetrics`](kern_view::MockMetrics).
 pub struct App<M: TextMetrics = PlatformMetrics> {
     desktop: bool,
+    control_font: controls::ControlFont<M>,
     search: search::Queue,
     code: code::Controls,
     syntax: Cell<crate::syntax::Highlight>,
@@ -1135,6 +1137,8 @@ impl Picker {
 
 /// The list overlay panel's geometry for one frame.
 struct OverlayLayout {
+    padding: f32,
+    text_margin: f32,
     /// The panel rectangle in window pixels.
     rect: kern_view::Rect,
     /// Height of the query row.
@@ -1209,6 +1213,7 @@ impl<M: TextMetrics + Clone> App<M> {
             saved,
             after_save: None,
             desktop: false,
+            control_font: controls::ControlFont::default(),
             search: search::Queue::default(),
             code: code::Controls::default(),
             syntax: Cell::default(),
@@ -1686,12 +1691,12 @@ impl<M: TextMetrics + Clone> App<M> {
     }
 
     fn find_row_height(&self) -> f32 {
-        let metrics = self.state.metrics();
-        if metrics.document_layout() {
+        let height = self.control_height();
+        if self.state.metrics().document_layout() {
             // Leave room for control borders and space between the two rows.
-            (metrics.line_height() * 1.36).ceil()
+            (height * 1.5).ceil()
         } else {
-            metrics.line_height()
+            height
         }
     }
 
@@ -1717,7 +1722,7 @@ impl<M: TextMetrics + Clone> App<M> {
 
     /// Height of the status line in pixels: one row of text plus padding.
     pub fn status_height(&self) -> f32 {
-        self.state.metrics().line_height().max(0.0) + STATUS_PADDING
+        self.control_height() + STATUS_PADDING
     }
 
     /// The status line's content, computed from the live state.
@@ -5211,16 +5216,17 @@ impl<M: TextMetrics + Clone> App<M> {
     /// The list overlay's panel geometry: centered, sized to the rows that
     /// fit.
     fn overlay_layout(&self) -> OverlayLayout {
-        let metrics = self.state.metrics();
-        let line_height = metrics.line_height().max(0.0);
-        let row_height = line_height + OVERLAY_ROW_GAP;
-        let header_height = line_height + OVERLAY_ROW_GAP;
+        let line_height = self.control_height();
+        let padding = self.control_spacing(OVERLAY_PADDING);
+        let text_margin = self.control_spacing(OVERLAY_TEXT_MARGIN);
+        let margin = self.control_spacing(OVERLAY_MARGIN);
+        let row_height = line_height + self.control_spacing(OVERLAY_ROW_GAP);
+        let header_height = row_height;
         let footer_height = line_height;
         let width = self.state.width();
-        let panel_width = (width - 2.0 * OVERLAY_MARGIN).clamp(0.0, OVERLAY_MAX_WIDTH);
-        let available_height = (self.client_height - 2.0 * OVERLAY_MARGIN).max(0.0);
-        let list_space =
-            (available_height - 2.0 * OVERLAY_PADDING - header_height - footer_height).max(0.0);
+        let panel_width = (width - 2. * margin).clamp(0., self.control_spacing(OVERLAY_MAX_WIDTH));
+        let available_height = (self.client_height - 2. * margin).max(0.);
+        let list_space = (available_height - 2. * padding - header_height - footer_height).max(0.);
         let capacity = if row_height > 0.0 {
             ((list_space / row_height).floor() as usize).min(OVERLAY_MAX_ROWS)
         } else {
@@ -5232,16 +5238,16 @@ impl<M: TextMetrics + Clone> App<M> {
         } else {
             matches.min(capacity)
         };
-        let panel_height = 2.0 * OVERLAY_PADDING
-            + header_height
-            + visible_rows as f32 * row_height
-            + footer_height;
+        let panel_height =
+            2.0 * padding + header_height + visible_rows as f32 * row_height + footer_height;
         let x = ((width - panel_width) / 2.0).max(0.0);
         // Centered when it fits, the top margin otherwise: a short window
         // clips the bottom rows rather than hiding the top ones (the painter
         // clips to the client).
-        let y = ((self.client_height - panel_height) / 2.0).max(OVERLAY_MARGIN);
+        let y = ((self.client_height - panel_height) / 2.0).max(margin);
         OverlayLayout {
+            padding,
+            text_margin,
             rect: kern_view::Rect::new(x, y, panel_width, panel_height),
             header_height,
             row_height,
@@ -5266,7 +5272,7 @@ impl<M: TextMetrics + Clone> App<M> {
         let overlay = &self.picker.overlay;
         let query = Rect::new(
             l.rect.x,
-            l.rect.y + OVERLAY_PADDING,
+            l.rect.y + l.padding,
             l.rect.width,
             l.header_height,
         );
@@ -5292,17 +5298,15 @@ impl<M: TextMetrics + Clone> App<M> {
     /// fills and draws.
     fn overlay_paint(&self) -> OverlayPaint {
         let layout = self.overlay_layout();
-        let metrics = self.state.metrics();
-        let content_width = (layout.rect.width - 2.0 * OVERLAY_TEXT_MARGIN).max(0.0);
+        let measure = |s: &str| self.control_width(s);
+        let content_width = (layout.rect.width - 2.0 * layout.text_margin).max(0.0);
         let overlay = &self.picker.overlay;
         let total = overlay.items().len();
         let filtered = overlay.len();
         let count = format!("{filtered}/{total}");
-        let (query, preedit) = self.picker_header(&layout, &count, metrics.line_height(), |s| {
-            metrics.run_advance(s)
-        });
-        let marker_width = metrics.run_advance("> ");
-        let gap = metrics.advance(' ').max(0.);
+        let (query, preedit) = self.picker_header(&layout, &count);
+        let marker_width = measure("> ");
+        let gap = measure(" ");
         let selected = overlay.selected();
         let start = window_start(selected.unwrap_or(0), filtered, layout.visible_rows);
         let rows = overlay
@@ -5313,21 +5317,18 @@ impl<M: TextMetrics + Clone> App<M> {
             .enumerate()
             .map(|(offset, index)| {
                 let item = &overlay.items()[*index];
-                let detail = item
-                    .detail
-                    .as_deref()
-                    .map(|detail| elide(detail, content_width * OVERLAY_DETAIL_SHARE, metrics))
-                    .filter(|detail| !detail.is_empty());
-                let detail_width = detail
-                    .as_ref()
-                    .map_or(0.0, |detail| metrics.run_advance(detail));
+                let (detail, detail_width) = item.detail.as_deref().map_or((None, 0.), |s| {
+                    let (detail, width) =
+                        elide_measured(s, content_width * OVERLAY_DETAIL_SHARE, measure);
+                    ((!detail.is_empty()).then_some(detail), width)
+                });
                 let label_budget = (content_width - marker_width - gap - detail_width).max(0.0);
                 OverlayRowPaint {
-                    label: overlay_label(self.picker.kind, item, label_budget, metrics),
+                    label: overlay_label(self.picker.kind, item, label_budget, measure),
                     detail,
                     selected: selected == Some(start + offset),
                     y: layout.rect.y
-                        + OVERLAY_PADDING
+                        + layout.padding
                         + layout.header_height
                         + offset as f32 * layout.row_height,
                     height: layout.row_height,
@@ -5350,7 +5351,9 @@ impl<M: TextMetrics + Clone> App<M> {
         };
         OverlayPaint {
             rect: layout.rect,
-            query_y: layout.rect.y + OVERLAY_PADDING,
+            text_margin: layout.text_margin,
+            marker_width,
+            query_y: layout.rect.y + layout.padding,
             header_height: layout.header_height,
             query,
             preedit,
@@ -5360,10 +5363,8 @@ impl<M: TextMetrics + Clone> App<M> {
             window_start: start,
             rows,
             empty_message,
-            footer_y: layout.rect.y + layout.rect.height
-                - OVERLAY_PADDING
-                - metrics.line_height().max(0.0),
-            footer: elide(self.picker.kind.footer(), content_width, metrics),
+            footer_y: layout.rect.y + layout.rect.height - layout.padding - self.control_height(),
+            footer: elide_measured(self.picker.kind.footer(), content_width, measure).0,
         }
     }
 
@@ -6044,41 +6045,26 @@ fn elide_measured(text: &str, budget: f32, measure: impl Fn(&str) -> f32) -> (St
 /// capped at a third of the budget and the heading text gets the rest, so a
 /// deep level in a narrow window shows some of its text instead of only spaces
 /// and `…` (F-AR-003). The result never exceeds `budget`.
-fn overlay_label<M: TextMetrics>(
+fn overlay_label(
     kind: PickerPage,
     item: &ListItem,
     budget: f32,
-    metrics: &M,
+    measure: impl Fn(&str) -> f32 + Copy,
 ) -> String {
     if kind != PickerPage::Outline {
-        return elide(&item.label, budget, metrics);
+        return elide_measured(&item.label, budget, measure).0;
     }
     let indent_len = item.label.len() - item.label.trim_start_matches(' ').len();
     let (indent, text) = item.label.split_at(indent_len);
-    let indent = fit_prefix(indent, budget / 3.0, metrics);
-    let indent_width = metrics.run_advance(&indent);
-    format!(
-        "{indent}{}",
-        elide(text, (budget - indent_width).max(0.0), metrics)
-    )
-}
-
-/// The longest prefix of `text` whose advance fits `budget`, whole chars only.
-fn fit_prefix<M: TextMetrics>(text: &str, budget: f32, metrics: &M) -> String {
-    if !budget.is_finite() || budget <= 0.0 {
-        return String::new();
-    }
-    let mut out = String::new();
-    let mut width = 0.0;
-    for ch in text.chars() {
-        let advance = metrics.advance(ch);
-        if width + advance > budget {
-            break;
-        }
-        out.push(ch);
-        width += advance;
-    }
-    out
+    let space = measure(" ");
+    let count = if space > 0. {
+        (budget / 3. / space).floor() as usize
+    } else {
+        0
+    };
+    let indent = &indent[..count.min(indent_len)];
+    let available = (budget - measure(indent)).max(0.);
+    format!("{}{}", indent, elide_measured(text, available, measure).0)
 }
 
 /// One message for a settings change's warnings, or `None` when there are none.

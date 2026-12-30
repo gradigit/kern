@@ -219,3 +219,99 @@ fn native_caret_burst_and_return_to_blink_match_the_underlying_pixels() {
         sample(false);
     }
 }
+
+#[test]
+fn native_picker_and_find_use_the_control_font_at_every_document_zoom() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::WM_GETFONT;
+    let editor = Window::new("KernControlScale");
+    let hwnd = editor.0;
+    // SAFETY: native fields are children of this private window. Apply
+    // settings directly to the model. No preferences are written.
+    unsafe {
+        SetFocus(hwnd);
+        let mut previous_height = 0.;
+        for dpi in [96, 144, 192] {
+            change_dpi(hwnd, dpi);
+            let mut expected = None;
+            for em in [6., 16., 96.] {
+                with_host(hwnd, |h| {
+                    let mut config = h.app.config().clone();
+                    config.font_size = em;
+                    h.app.handle(Event::SettingsChanged(config));
+                    assert_eq!(h.app.config().font_size, em);
+                })
+                .unwrap();
+                dispatch(hwnd, Event::FindOpen);
+                let query = GetDlgItem(hwnd, find::QUERY);
+                let actual = SendMessageW(query, WM_GETFONT, 0, 0);
+                let (find_height, status_height) = with_host(hwnd, |h| {
+                    let font = h.app.state().metrics().base().base().inner().gdi_font();
+                    assert_eq!(actual, font.ui_handle() as isize);
+                    assert!(h.app.find_strip_height() > font.ui_height());
+                    assert!(h.app.status_height() >= font.ui_height());
+                    (h.app.find_strip_height(), h.app.status_height())
+                })
+                .unwrap();
+                SendMessageW(query, WM_KEYDOWN, VK_ESCAPE.into(), 0);
+                dispatch(hwnd, Event::CommandPaletteRequested);
+                let shape = with_host(hwnd, |h| {
+                    let font = h.app.state().metrics().base().base().inner().gdi_font();
+                    let plan = h.app.paint_plan().overlay.unwrap();
+                    let content = plan.rect.width - 2. * plan.text_margin;
+                    assert!(plan.rows.len() >= 8, "{dpi} {em} {plan:?}");
+                    for row in &plan.rows {
+                        let detail = row.detail.as_ref().map_or(0., |s| font.ui_width(s));
+                        assert!(row.height >= font.ui_height());
+                        assert!(
+                            plan.marker_width + font.ui_width(&row.label) + detail
+                                <= content + 0.01
+                        );
+                    }
+                    assert!(font.ui_width(&plan.footer) <= content + 0.01);
+                    (
+                        find_height,
+                        status_height,
+                        plan.header_height,
+                        plan.rows.len(),
+                        plan.rect,
+                    )
+                })
+                .unwrap();
+                assert_eq!(shape, *expected.get_or_insert(shape), "{dpi} {em}");
+                let long = format!("{}👩🏽‍💻끝", "alpha ".repeat(120));
+                dispatch(hwnd, Event::OverlayQueryChanged(long.clone()));
+                let at = check_window(hwnd);
+                with_host(hwnd, |h| {
+                    let plan = &h.buffer.frame.as_ref().unwrap().1.overlay.as_ref().unwrap();
+                    let font = h.app.state().metrics().base().base().inner().gdi_font();
+                    assert!(plan.query.starts_with('…'));
+                    assert!(plan.query.ends_with("👩🏽‍💻끝"));
+                    assert_eq!(h.app.picker().unwrap().1.query(), long);
+                    let end = plan.panel_rect().x
+                        + plan.text_margin
+                        + plan.marker_width
+                        + font.ui_width(&plan.query);
+                    assert_eq!(at.left, end.round() as i32);
+                    assert!(
+                        end + font.ui_width(&plan.count) + plan.text_margin
+                            <= plan.panel_rect().right()
+                    );
+                })
+                .unwrap();
+                SendMessageW(hwnd, WM_IME_STARTCOMPOSITION, 0, 0);
+                deliver_composition(hwnd, None, Some("한글".into()));
+                let at = check_window(hwnd);
+                let cell = with_host(hwnd, |h| composition_cell(h).unwrap()).unwrap();
+                assert_eq!(
+                    (at.left, at.top),
+                    (cell.right().round() as i32, cell.y as i32)
+                );
+                SendMessageW(hwnd, WM_IME_ENDCOMPOSITION, 0, 0);
+                dispatch(hwnd, Event::OverlayCancel);
+            }
+            let height = expected.unwrap().2;
+            assert!(height > previous_height);
+            previous_height = height;
+        }
+    }
+}

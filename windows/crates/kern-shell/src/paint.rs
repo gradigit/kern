@@ -527,6 +527,10 @@ pub const OVERLAY_TEXT_MARGIN: f32 = 8.0;
 /// [`row_rect`](Self::row_rect)) the painter draws with.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OverlayPaint {
+    /// Space from the painted panel edge to the start of its contents.
+    pub text_margin: f32,
+    /// Width reserved for the prompt and the row selection indicator.
+    pub marker_width: f32,
     /// The panel rectangle in window pixels.
     pub rect: Rect,
     /// The query row's top edge in window pixels.
@@ -1060,6 +1064,8 @@ mod tests {
     fn sample_overlay(ys: &[f32], window_start: usize) -> OverlayPaint {
         OverlayPaint {
             rect: Rect::new(100.0, 50.0, 200.0, 120.0),
+            text_margin: OVERLAY_TEXT_MARGIN,
+            marker_width: 16.,
             query_y: 60.0,
             header_height: 22.0,
             query: "q".into(),
