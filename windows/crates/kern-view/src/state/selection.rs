@@ -221,6 +221,9 @@ fn visit_map(map: &DisplayMap, clipped: Range<usize>, mut emit: impl FnMut(usize
         match &entry.kind {
             DisplayKind::Text { styles } => emit(start, *styles, source()),
             DisplayKind::LineBreak => emit(start, StyleSet::EMPTY, source()),
+            DisplayKind::MarkdownBreak { .. } if start == entry.source.start => {
+                emit(start, StyleSet::EMPTY, "\n")
+            }
             // Downstream affinity at both endpoints skips a partially
             // selected atom unless the selection includes its beginning.
             DisplayKind::Widget { .. } if start == entry.source.start => {

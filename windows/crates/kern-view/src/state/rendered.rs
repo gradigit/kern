@@ -146,6 +146,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                         pos = if forward { span.end } else { span.start };
                     }
                     DisplayKind::Hidden(Some(_))
+                    | DisplayKind::MarkdownBreak { .. }
                     | DisplayKind::Widget { .. }
                     | DisplayKind::Math { .. } => return span,
                     _ => break,
@@ -199,7 +200,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 return;
             }
         }
-        let edit = self.protect_inline(range, text);
+        let edit = self.protect_inline(range, text, text.contains('\n'));
         self.replace_source_parked(edit.range, &edit.text, group, edit.park, outcome);
     }
 
@@ -225,13 +226,25 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         })
     }
 
-    fn protect_inline<'a>(&self, mut range: Range<usize>, text: &'a str) -> Protected<'a> {
+    // A generated table break must also split inline code and reopen it
+    // on the next line. A pasted or typed literal tag inside code stays text.
+    pub(super) fn insert_cell_break(&mut self, range: Range<usize>, outcome: &mut EditOutcome) {
+        let edit = self.protect_inline(range, "<br>", true);
+        self.replace_source_parked(edit.range, &edit.text, GroupKind::None, edit.park, outcome);
+    }
+
+    fn protect_inline<'a>(
+        &self,
+        mut range: Range<usize>,
+        text: &'a str,
+        split: bool,
+    ) -> Protected<'a> {
         let start = self.block_containing(range.start);
         let end = self.block_containing(range.end);
         let buffer = self.index.text_buffer();
         let mut close = Vec::new();
         let mut open = Vec::new();
-        let split = text.contains('\n');
+        let boundary = split || text.starts_with(char::is_whitespace);
         let mut split_emphasis = false;
         let layout = self.layout();
         let mut previous = None;
@@ -309,7 +322,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 if range.end <= inner.start {
                     if range.start < full.start {
                         range.end = full.start;
-                    } else if range.is_empty() && text.starts_with(char::is_whitespace) {
+                    } else if range.is_empty() && boundary {
                         range = full.start..full.start;
                     }
                     continue;
@@ -317,7 +330,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 if range.start >= inner.end {
                     if range.end > full.end {
                         range.start = full.end;
-                    } else if range.is_empty() && text.starts_with(char::is_whitespace) {
+                    } else if range.is_empty() && boundary {
                         range = full.end..full.end;
                     }
                     continue;

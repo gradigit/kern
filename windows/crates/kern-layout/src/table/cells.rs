@@ -183,6 +183,9 @@ fn wrap(
         let mut x = 0.0;
         let mut last = None;
         while let Some(atom) = atoms.get(end) {
+            if atom.kind == AtomKind::CellBreak {
+                break;
+            }
             let advance = atom_advance(atom, x, metrics);
             if x > 0.0 && x + advance > width {
                 if let Some((split, w)) = last {
@@ -198,10 +201,15 @@ fn wrap(
             }
         }
         out.push((start..end, x));
-        start = end;
+        start = end
+            + usize::from(
+                atoms
+                    .get(end)
+                    .is_some_and(|a| a.kind == AtomKind::CellBreak),
+            );
     }
-    if atoms.is_empty() {
-        out.push((0..0, 0.0));
+    if atoms.is_empty() || atoms.last().is_some_and(|a| a.kind == AtomKind::CellBreak) {
+        out.push((start..start, 0.0));
     }
 }
 
@@ -246,6 +254,11 @@ pub(super) fn wrapped(
             let span = cell_range(atoms.len(), boundaries, c + left);
             let mut x = 0.0;
             for atom in &atoms[span] {
+                if atom.kind == AtomKind::CellBreak {
+                    full[c] = full[c].max(x);
+                    x = 0.;
+                    continue;
+                }
                 let w = atom_advance(atom, x, metrics);
                 let min = if atom.kind == AtomKind::Tab {
                     metrics.tab_advance(0.0)
@@ -326,7 +339,12 @@ pub(super) fn wrapped(
                 let mut y = 0.0;
                 for (i, (part, len)) in ranges.iter().enumerate() {
                     let (source, display) = if part.is_empty() {
-                        (anchor.0..anchor.0, anchor.1..anchor.1)
+                        let (s, d) = part
+                            .start
+                            .checked_sub(1)
+                            .and_then(|j| content.get(j))
+                            .map_or(anchor, |a| (a.source.end, a.display.end));
+                        (s..s, d..d)
                     } else {
                         let start = &content[part.start];
                         let end = &content[part.end - 1];

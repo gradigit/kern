@@ -6,6 +6,19 @@ use kern_core::{decoration::container_markers, Block, BlockKind, BlockMarkerRole
 
 use crate::{Caret, Selection};
 
+/// Absolute source offset of the last live checkbox preceding a caret.
+/// Resolving from the map excludes lookalikes inside code or link labels.
+pub(super) fn previous_task(document: &kern_layout::BlockMap<'_>, caret: usize) -> Option<usize> {
+    let base = document.block().start;
+    let entries = document.entries();
+    let end = entries.partition_point(|e| base + e.source.end <= caret);
+    let task = entries[..end]
+        .iter()
+        .rev()
+        .find(|e| matches!(e.kind.block_marker(), Some(BlockMarkerRole::TaskBox { .. })))?;
+    Some(base + task.source.start)
+}
+
 /// A newline inside an explicit quote or list, or removal of an empty marker.
 pub(crate) fn continuation(
     index: &kern_core::BlockIndex,
@@ -24,7 +37,28 @@ pub(crate) fn continuation(
         return None;
     }
     let buffer = index.text_buffer();
-    let line_no = buffer.char_to_line(buffer.byte_to_char(caret));
+    let current = buffer.char_to_line(buffer.byte_to_char(caret));
+    let mut line_no = current;
+    // Shift+Enter keeps the paragraph inside its original list item.
+    // A continuation only carries the container padding. Derive the
+    // next bullet, number and box from the explicit item on its first line.
+    if let Some(map) = document
+        .as_ref()
+        .filter(|_| block.semantic_leaf() == BlockKind::Paragraph)
+    {
+        let first_line = buffer.char_to_line(block.range.start);
+        if current > first_line {
+            if block
+                .container_path()
+                .iter()
+                .any(|c| matches!(c.kind, kern_core::ContainerKind::List { .. }))
+            {
+                line_no = first_line;
+            } else if let Some(task) = previous_task(map, caret) {
+                line_no = buffer.char_to_line(buffer.byte_to_char(task));
+            }
+        }
+    }
     let first = buffer.line_to_char(line_no)?;
     if block.container_path().is_empty()
         && !(first..first + 4).any(|i| buffer.char_at(i) == Some('['))
@@ -63,7 +97,7 @@ pub(crate) fn continuation(
         .rev()
         .find(|(_, role)| matches!(role, ListMarker | QuoteMarker))
         .or_else(|| markers.last())?;
-    if line[end..].trim().is_empty() {
+    if line_no == current && line[end..].trim().is_empty() {
         // Enter on an empty item exits one container. Keep the quote or
         // outer list prefix so another Enter can exit that level too.
         let keep = line[..primary.start].trim_end_matches([' ', '\t']).len();

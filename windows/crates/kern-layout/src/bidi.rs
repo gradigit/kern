@@ -51,6 +51,7 @@ pub(crate) fn resolve(atoms: &mut [Atom], source: &str, base: usize) {
         match atom.kind {
             AtomKind::Hidden => {}
             AtomKind::Math | AtomKind::Widget => text.push('\u{fffc}'),
+            AtomKind::CellBreak => text.push('\t'),
             AtomKind::Text | AtomKind::Tab => {
                 text.push_str(&source[atom.source.start - base..atom.source.end - base]);
             }
@@ -89,6 +90,7 @@ pub(crate) fn resolve(atoms: &mut [Atom], source: &str, base: usize) {
             ),
         };
         i += match atom.kind {
+            AtomKind::CellBreak => 1,
             AtomKind::Math | AtomKind::Widget => '\u{fffc}'.len_utf8(),
             _ => atom.source.len(),
         };

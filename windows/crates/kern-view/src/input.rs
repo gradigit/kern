@@ -147,7 +147,7 @@ pub fn keymap(event: KeyEvent) -> Option<Command> {
         Key::PageDown => motion(Motion::PageDown, extend),
         Key::Backspace => Command::Backspace,
         Key::Delete => Command::Delete,
-        Key::Enter if extend => Command::InsertPaste("\n".into()),
+        Key::Enter if extend => Command::LineBreak,
         Key::Enter => Command::Enter,
         Key::Tab if extend => Command::Outdent,
         Key::Tab => Command::Indent,
@@ -261,6 +261,7 @@ mod tests {
             (key(Key::Backspace), command(Command::Backspace)),
             (key(Key::Delete), command(Command::Delete)),
             (key(Key::Enter), command(Command::Enter)),
+            (shift(Key::Enter), command(Command::LineBreak)),
             (key(Key::Tab), command(Command::Indent)),
             (shift(Key::Tab), command(Command::Outdent)),
             // Character input.

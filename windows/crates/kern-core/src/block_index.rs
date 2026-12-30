@@ -1775,7 +1775,11 @@ impl<'a> Scanner<'a> {
                 self.append_line(end);
                 return;
             }
-            if let Some(html) = html_start(body) {
+            // A bare br is a rendered separator, including the placeholder
+            // above a nested list. Strict mode retains HTML block type 7.
+            if let Some(html) = html_start(body)
+                .filter(|_| !self.interactive || !crate::decoration::standalone_break(body))
+            {
                 // Type 7 cannot interrupt a paragraph; types 1-6 can.
                 if self.state.leaf != Leaf::Paragraph || html.interrupts_paragraph {
                     self.close_current();

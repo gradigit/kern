@@ -140,6 +140,7 @@ fn assert_against_pulldown_mask(
                 source.get(byte..).and_then(|rest| rest.chars().next())
             );
             match piece.kind {
+                PieceKind::MarkdownBreak { .. } => panic!("document break in strict decoration"),
                 PieceKind::Text { .. } => {
                     if in_node[local] {
                         assert!(

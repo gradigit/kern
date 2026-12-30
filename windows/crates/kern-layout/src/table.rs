@@ -79,7 +79,10 @@ pub(crate) fn aligned_rows<M: TextMetrics>(
         let mut pipes = Vec::new();
         let mut cell = 0.0;
         for (idx, atom) in atoms.iter().enumerate() {
-            needs_cells |= matches!(atom.kind, AtomKind::Tab | AtomKind::Widget | AtomKind::Math);
+            needs_cells |= matches!(
+                atom.kind,
+                AtomKind::Tab | AtomKind::Widget | AtomKind::Math | AtomKind::CellBreak
+            );
             cell += crate::layout::atom_advance(atom, cell, metrics);
             if atom.kind != AtomKind::Text
                 || &map.source()[atom.source.start - start..atom.source.end - start] != "|"

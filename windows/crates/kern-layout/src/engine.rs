@@ -2907,7 +2907,13 @@ fn block_map(
         piece.range.end -= block_start;
     }
     let len = text.len();
-    DisplayMap::from_pieces_owned(text, 0..len, pieces, 0)
+    DisplayMap::from_fragment_owned(
+        text,
+        0..len,
+        pieces,
+        0,
+        index.blocks()[position].ends_block(),
+    )
 }
 
 /// A read-only, lazily materialized view of a [`LayoutEngine`].

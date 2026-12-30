@@ -109,6 +109,8 @@ use crate::buffer::TextBuffer;
 use crate::cache::InlineCache;
 use crate::inline::{parse_inline_tree_with, InlineKind, InlineNode, InlineParse, LinkTarget};
 
+mod breaks;
+pub(crate) use breaks::standalone_break;
 mod tasks;
 pub use tasks::{apply_document_extensions, document_task_prefix, CalloutKind};
 
@@ -214,6 +216,9 @@ pub enum WidgetKind {
 /// What one decoration piece is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PieceKind {
+    /// Markdown source that represents one visible line separator.
+    /// In a table only the containing cell starts a new visual line.
+    MarkdownBreak { cell: bool },
     /// Source that renders as text, with every applicable style.
     Text { styles: StyleSet },
     /// Markdown syntax hidden by the WYSIWYG view; `marker_of` is the node
@@ -1632,6 +1637,10 @@ fn overlay(
 /// Emit a subrange of an inline piece unchanged.
 fn emit_original(pieces: &mut Vec<DecorationPiece>, kind: &PieceKind, range: Range<usize>) {
     match kind {
+        PieceKind::MarkdownBreak { .. } => pieces.push(DecorationPiece {
+            range,
+            kind: kind.clone(),
+        }),
         PieceKind::Text { styles } => push_text(pieces, range, *styles),
         PieceKind::Hidden { marker_of } => push_hidden(pieces, range, *marker_of),
         PieceKind::Widget { node, widget } => {

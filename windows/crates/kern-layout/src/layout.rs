@@ -859,6 +859,8 @@ pub(crate) struct Atom {
 pub(crate) enum AtomKind {
     Text,
     Tab,
+    /// Hard break within a single table cell. No marker glyph is drawn.
+    CellBreak,
     Widget,
     Hidden,
     /// A normalized math formula: one atom with a shaped advance.
@@ -1261,7 +1263,16 @@ fn display_line_atoms_into<M: TextMetrics>(
                     break_after: false,
                 });
             }
-            DisplayKind::LineBreak => {}
+            DisplayKind::MarkdownBreak { cell: true } => atoms.push(Atom {
+                source: start..end,
+                display: entry.display.clone(),
+                advance: 0.,
+                widget_height: 0.,
+                kind: AtomKind::CellBreak,
+                bidi: crate::bidi::Embedding::default(),
+                break_after: true,
+            }),
+            DisplayKind::LineBreak | DisplayKind::MarkdownBreak { cell: false } => {}
         }
     }
     // Retain the exact atom sizes for caret and selection walks. Measuring

@@ -121,10 +121,26 @@ fn equation_panel(source: &str, range: Range<usize>) -> bool {
             .is_some_and(|s| s.trim() == "$$")
 }
 
-/// Project math attachments, task checkboxes and callouts. A checked task can span many
-/// layout pages on a single physical line. Find the real prefix once per
-/// fragment, including the inline ownership check (e.g. `[x]` as a link).
+/// Project math attachments, tasks, callouts and Markdown line breaks.
 pub fn apply_document_extensions(
+    index: &crate::BlockIndex,
+    position: usize,
+    source: &str,
+    start: usize,
+    definitions: &crate::DefinitionMap,
+    reveal: Reveal,
+    pieces: &mut Vec<DecorationPiece>,
+) {
+    // Hard breaks can include both the last bytes of a checked task
+    // and its newline. Keep the separator intact across the style change.
+    super::breaks::apply(index, position, source, start, reveal, pieces);
+    apply_paragraph_styles(index, position, source, start, definitions, reveal, pieces);
+}
+
+/// A checked task can span many layout pages on a single physical line.
+/// Find the real prefix once per fragment, including the inline ownership
+/// check (e.g. `[x]` as a link).
+fn apply_paragraph_styles(
     index: &crate::BlockIndex,
     position: usize,
     source: &str,

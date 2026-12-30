@@ -6744,7 +6744,8 @@ fn line_runs<M: TextMetrics + Clone>(
                     ));
                 }
             },
-            DisplayKind::Hidden(_) | DisplayKind::LineBreak => {}
+            DisplayKind::Hidden(_) | DisplayKind::LineBreak | DisplayKind::MarkdownBreak { .. } => {
+            }
         }
     }
     (runs, painted, diagrams)

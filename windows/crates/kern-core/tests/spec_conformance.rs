@@ -470,6 +470,9 @@ fn check_display_map(
         let width = entry.display.end - entry.display.start;
         let slice = &source[entry.source.clone()];
         match &entry.kind {
+            DisplayKind::MarkdownBreak { .. } => {
+                return Err("document break in strict display map".into())
+            }
             DisplayKind::Text { .. } => {
                 stats.text_entries += 1;
                 if slice.chars().any(|ch| ch.len_utf16() == 2) {
@@ -626,6 +629,7 @@ fn check_display_map(
         }
         let break_source = &source[line.content_source.end..line.source.end];
         match line.break_kind {
+            LineBreak::Markdown => return Err("document break in strict display line".into()),
             LineBreak::None => {
                 if i + 1 != map.lines().len() {
                     return Err(format!("line {i} has no break but is not last"));
@@ -1290,6 +1294,9 @@ fn check_example(ex: &SpecExample) -> Result<Stats, Vec<String>> {
                     for piece in &pieces {
                         match piece.kind {
                             PieceKind::Text { .. } => stats.text_pieces += 1,
+                            PieceKind::MarkdownBreak { .. } => {
+                                fail!("document break in strict decoration")
+                            }
                             PieceKind::Hidden { .. } => {
                                 stats.hidden_pieces += 1;
                                 stats.hidden_inline_bytes += piece.range.len();
@@ -1549,6 +1556,7 @@ fn role_name(role: BlockMarkerRole) -> &'static str {
 fn encode_piece(piece: &DecorationPiece) -> Value {
     let range = json!([piece.range.start, piece.range.end]);
     match &piece.kind {
+        PieceKind::MarkdownBreak { .. } => panic!("document break in strict corpus"),
         PieceKind::Text { styles } => {
             json!({"kind": "text", "range": range, "styles": styles.bits()})
         }

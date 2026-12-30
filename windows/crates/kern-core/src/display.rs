@@ -101,6 +101,8 @@ pub enum Affinity {
 /// What one display entry is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DisplayKind {
+    /// One projected separator. Cell breaks wrap inside the physical row.
+    MarkdownBreak { cell: bool },
     /// Visible source text, with every style that applies to it.
     Text { styles: StyleSet },
     /// Zero-width syntax. The block role lets the host paint a replacement
@@ -155,6 +157,8 @@ impl DisplayKind {
 /// The source line break a [`DisplayLine`] ends with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineBreak {
+    /// A hard break or HTML separator rendered as one line feed.
+    Markdown,
     /// The last line of a block that does not end in a break.
     None,
     /// `\n`.
@@ -252,7 +256,13 @@ impl DisplayMap {
             .expect("a block that exists has a byte range");
         let source = index.text_buffer().slice(block.range.clone());
         let pieces = decorate_block(index, block_index, reveal);
-        Self::from_pieces_owned(source, block_range, &pieces, display_base)
+        Self::from_fragment_owned(
+            source,
+            block_range,
+            &pieces,
+            display_base,
+            block.ends_block(),
+        )
     }
 
     /// [`build_at`](Self::build_at) reusing an [`InlineCache`] for the block's
@@ -342,7 +352,13 @@ impl DisplayMap {
                 &mut pieces,
             );
         }
-        Self::from_pieces_owned(source, block_range, &pieces, display_base)
+        Self::from_fragment_owned(
+            source,
+            block_range,
+            &pieces,
+            display_base,
+            block.ends_block(),
+        )
     }
 
     /// Build the map from an exactly-tiling decoration piece list.
@@ -380,6 +396,18 @@ impl DisplayMap {
         block_range: Range<usize>,
         pieces: &[DecorationPiece],
         display_base: usize,
+    ) -> Self {
+        Self::from_fragment_owned(source, block_range, pieces, display_base, true)
+    }
+
+    /// Like [`Self::from_pieces_owned`] for a layout page. Only the last
+    /// page owns the empty line after a terminal HTML break.
+    pub fn from_fragment_owned(
+        source: String,
+        block_range: Range<usize>,
+        pieces: &[DecorationPiece],
+        display_base: usize,
+        ends_block: bool,
     ) -> Self {
         let text = source.as_str();
         assert_eq!(
@@ -420,6 +448,15 @@ impl DisplayMap {
                 piece.range
             );
             match &piece.kind {
+                PieceKind::MarkdownBreak { cell } => {
+                    let end = checked_end(display, 1);
+                    entries.push(DisplayEntry {
+                        source: piece.range.clone(),
+                        display: display..end,
+                        kind: DisplayKind::MarkdownBreak { cell: *cell },
+                    });
+                    display = end;
+                }
                 PieceKind::Text { styles } if styles.contains(StyleSet::MATH) => push_split(
                     &mut entries,
                     &mut display,
@@ -466,7 +503,7 @@ impl DisplayMap {
             cursor, block_range.end,
             "decoration pieces must tile the block: stop at {cursor}"
         );
-        let lines = build_lines(text, &block_range, display_base, &entries);
+        let lines = build_lines(text, &block_range, display_base, &entries, ends_block);
         Self {
             source,
             block: block_range,
@@ -609,7 +646,9 @@ impl DisplayMap {
             DisplayKind::Text { .. } | DisplayKind::LineBreak => {
                 entry.display.start + self.utf16_prefix(entry, offset)
             }
-            DisplayKind::Widget { .. } | DisplayKind::Math { .. } => {
+            DisplayKind::MarkdownBreak { .. }
+            | DisplayKind::Widget { .. }
+            | DisplayKind::Math { .. } => {
                 if offset <= entry.source.start {
                     entry.display.start
                 } else if offset >= entry.source.end {
@@ -793,6 +832,7 @@ impl DisplayMap {
                 DisplayKind::Text { .. } => out.push_str(self.source_slice(&entry.source)),
                 DisplayKind::Math { text, .. } => out.push_str(text),
                 DisplayKind::Widget { .. } => out.push('\u{FFFC}'),
+                DisplayKind::MarkdownBreak { .. } => out.push('\n'),
                 DisplayKind::LineBreak => {
                     if !entry.display.is_empty() {
                         out.push_str(self.source_slice(&entry.source));
@@ -1037,17 +1077,18 @@ fn build_lines(
     block_range: &Range<usize>,
     display_base: usize,
     entries: &[DisplayEntry],
+    ends_block: bool,
 ) -> Vec<DisplayLine> {
     let block_start = block_range.start;
-    let line_count = entries
-        .iter()
-        .filter(|entry| matches!(entry.kind, DisplayKind::LineBreak))
-        .count()
-        + usize::from(
-            entries
-                .last()
-                .is_some_and(|entry| !matches!(entry.kind, DisplayKind::LineBreak)),
-        );
+    let ends_line = |e: &DisplayEntry| {
+        matches!(
+            e.kind,
+            DisplayKind::LineBreak | DisplayKind::MarkdownBreak { cell: false }
+        )
+    };
+    let trailing_tag = ends_block && source.ends_with('>') && entries.last().is_some_and(ends_line);
+    let line_count = entries.iter().filter(|entry| ends_line(entry)).count()
+        + usize::from(trailing_tag || entries.last().is_some_and(|entry| !ends_line(entry)));
     let mut lines = Vec::with_capacity(line_count);
     let mut line_source = block_start;
     let mut line_display = display_base;
@@ -1056,7 +1097,7 @@ fn build_lines(
     let mut last_byte: Option<(usize, usize, bool)> = None;
 
     for entry in entries {
-        if matches!(entry.kind, DisplayKind::LineBreak) {
+        if ends_line(entry) {
             let mut content_source = entry.source.start;
             let mut content_display = entry.display.start;
             // A bare `\n` entry is the only one whose preceding `\r` can still
@@ -1073,7 +1114,9 @@ fn build_lines(
                     }
                 }
             }
-            let break_kind = if source[content_source - block_start..entry.source.end - block_start]
+            let break_kind = if matches!(entry.kind, DisplayKind::MarkdownBreak { .. }) {
+                LineBreak::Markdown
+            } else if source[content_source - block_start..entry.source.end - block_start]
                 .ends_with("\r\n")
             {
                 LineBreak::CrLf
@@ -1099,14 +1142,18 @@ fn build_lines(
                 DisplayKind::Hidden(_) => (0, true),
                 // A math entry's display width is the normalized text's, not
                 // its last source byte's, so it never retracts a `\r`.
-                DisplayKind::Widget { .. } | DisplayKind::Math { .. } => (0, false),
+                DisplayKind::MarkdownBreak { .. }
+                | DisplayKind::Widget { .. }
+                | DisplayKind::Math { .. } => (0, false),
                 DisplayKind::LineBreak => unreachable!("handled above"),
             };
             last_byte = Some((pos, width, retractable));
         }
     }
 
-    if line_source < block_range.end {
+    // A bare tag at the end of a paragraph has no following physical
+    // line in the source buffer. Give its empty continuation a caret row.
+    if line_source < block_range.end || trailing_tag {
         let display_end = entries
             .last()
             .map_or(line_display, |entry| entry.display.end);
@@ -1185,7 +1232,9 @@ mod tests {
                     entry.source
                 ),
                 DisplayKind::Hidden(_) => assert_eq!(width, 0, "hidden entry is not zero width"),
-                DisplayKind::Widget { .. } => assert_eq!(width, 1, "widget is not one unit"),
+                DisplayKind::MarkdownBreak { .. } | DisplayKind::Widget { .. } => {
+                    assert_eq!(width, 1, "object is not one unit")
+                }
                 DisplayKind::LineBreak => {
                     assert!(
                         source[entry.source.clone()].ends_with('\n'),
@@ -1231,6 +1280,7 @@ mod tests {
                     assert_eq!(line.content_display, line.display);
                 }
                 LineBreak::Lf => assert_eq!(break_source, "\n", "line {i}"),
+                LineBreak::Markdown => assert!(!break_source.is_empty(), "line {i}"),
                 LineBreak::CrLf => assert_eq!(break_source, "\r\n", "line {i}"),
             }
             src = line.source.end;
@@ -1958,7 +2008,9 @@ mod tests {
                     }
                 }
                 PieceKind::Hidden { .. } | PieceKind::HiddenBlock { .. } => {}
-                PieceKind::Widget { .. } => cells.push(piece.range.clone()),
+                PieceKind::MarkdownBreak { .. } | PieceKind::Widget { .. } => {
+                    cells.push(piece.range.clone())
+                }
             }
         }
         cells

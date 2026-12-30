@@ -1,0 +1,21 @@
+Rendered line breaks, 2026-12-30 KST
+Paseo conversation "Kern editor: Windows rewrite stack research".
+
+Question
+Mac saves Shift+Enter in a paragraph as a backslash followed by a newline, so the line break survives in other Markdown apps. Windows currently inserts a bare newline, which other apps can turn into a space. Which should Windows write for new breaks in rendered paragraphs? Existing text and Source mode will stay literal.
+The maintainer's reply
+"Match Mac and write a Markdown hard break"
+
+Original behavior and Windows implementation
+KernApp/Sources/Editor/NativeMarkdownTextView.swift insertLineBreak, NativeEditorViewController.swift caretCarryLocationAfterSoftBreak and NativeMarkdownCodec.swift serializeSoftLineBreaks, stripHardBreakMarker, parseHtmlLineBreak, escapeGfmTableCell.
+KernTests/NativeEditorTypingReliabilityTests.swift testShiftEnterPreservesInlineStyleAcrossSoftBreak. KernTests/NativeMarkdownCodecTests.swift testUnbalancedBackticksKeepTrailingSpacesLiteralInsteadOfBecomingHardBreak, testListPlaceholderHtmlBreakDoesNotRenderRawTag and the paragraph, list, and inline HTML break examples.
+The desktop writes a backslash and LF in rendered prose, repeats a quote prefix, continues a list at its container width and writes <br> in a table. Source, code blocks and the literal reveal view retain literal newline input. Ordinary save still preserves the chosen spelling. Existing bare br variants, a backslash, trailing tab and two or more spaces project to one separator where appropriate. A bare br at block start is interactive syntax. Strict import retains type 7 HTML blocks.
+
+Verification
+WSL cargo test --workspace --offline --locked --no-fail-fast -- --test-threads=1 passed 1836 tests. The four ignored cases regenerate golden files. The strict Rust corpus covered 1322 examples and 8521 caret maps. Format check and workspace Clippy with warnings denied passed for host and Windows GNU. The latter had no windres. MSVC compiled the Windows resources.
+MSVC ran 51 tests across long_markdown, spec_conformance, line_breaks and list_editing. The golden regeneration test was ignored. The separate native win32::tests::line_breaks case passed with DirectWrite and GDI. It dispatched WM_KEYDOWN and WM_CHAR to a test window, checked one edit, caret geometry, painting and undo and restored its thread's key state. No system-wide keyboard injection.
+Microsoft API references read 2026-12-30 KST
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setkeyboardstate
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getkeyboardstate
+MSVC x64 release B8E58C2F0376AFA961DDEDFC1918D30467B25E21A18FCECF56E8E6C0376D54ED passed scripts/test-ui-windows.ps1 -CheckRich -CheckProduct -CheckSidebar -CheckGeometry at 96 DPI on DirectWrite and GDI. The scripted UI enters a fixture in Source and verifies the exact saved document. Inspected the three prose baselines, independent table lines, empty cell line and literal code in line-breaks.png on both backends. Captures remain private.
+The Mac typing PR gate and Markdown conformance script both stopped at the missing xcodegen executable on WSL (exit 127).

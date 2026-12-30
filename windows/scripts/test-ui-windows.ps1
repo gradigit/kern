@@ -1086,6 +1086,22 @@ try {
         Invoke-MenuItem 207
     }
     if ($CheckRich) {
+        # Save real paragraph markers and forced lines inside a single
+        # table row. The hidden-window test drives Shift+Enter itself.
+        Invoke-MenuItem 501
+        Invoke-MenuItem 207
+        $breaks = @('# Field notes', '', 'First line\', 'Second line  ', 'Third line', '',
+            '| Route | Time | Notes |', '| --- | ---: | :---: |',
+            '| North<br>South | 18<br>24 | Same row |',
+            '| East<br><br>West | 32 | `code<br>text` |')
+        for ($n = 0; $n -lt $breaks.Length; $n++) {
+            if ($n -gt 0) { [KernUi]::Send($window,0x100,13) }
+            Enter-Text $breaks[$n]
+        }
+        Invoke-MenuItem 501
+        Invoke-MenuItem 103
+        Assert-Document ($breaks -join $nl)
+        Save-Frame 'line-breaks'
         # Type a complete table in source view. Tab through the fitted last
         # cell to create a row, edit the blank first cell and undo both.
         Invoke-MenuItem 501

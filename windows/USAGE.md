@@ -145,7 +145,7 @@ Save, Save As and autosave always keep the original Markdown markers.
 | `F6` / `Shift+F6` | Move between the editor and the heading sidebar |
 | `Ctrl+Shift+M` | Toggle Markdown source view |
 | `Ctrl+Shift+R` | Reveal Markdown syntax at the caret or return to rendered editing |
-| `Shift+Enter` | Insert one newline |
+| `Shift+Enter` | Start a new line in the same paragraph, list item or table cell |
 | `Ctrl+Z` | Undo |
 | `Ctrl+Y` / `Ctrl+Shift+Z` | Redo |
 | `Ctrl+A` | Select all |
@@ -184,8 +184,14 @@ one document and undo history. The view preference applies to open tabs and new 
 single step. Backspace at the start of a paragraph joins it to the preceding
 one. In a list or quote, Enter continues the marker,
 increments ordered numbers and starts new tasks unchecked. Press it on an
-empty item to exit. In a code block it inserts one line break. Use
-`Shift+Enter` for a single line break anywhere.
+empty item to exit. In a code block it inserts one line break.
+
+Use `Shift+Enter` to keep writing in the same paragraph. Kern saves a
+backslash and a newline in rendered prose. In a list, it indents the next
+line under the same item. A following `Enter` resumes the list. In a table,
+`Shift+Enter` writes `<br>` and moves down inside that cell. Markdown apps
+that disable inline HTML may show the tag. In code blocks and Markdown
+Source, `Shift+Enter` inserts a literal newline.
 
 In rendered lists, `Tab` nests the current or selected items under the
 preceding item. `Shift+Tab` moves them back one level. At the top level

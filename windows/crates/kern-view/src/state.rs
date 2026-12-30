@@ -57,6 +57,7 @@ impl SearchSnapshot {
     }
 }
 mod bidi;
+mod line_break;
 mod lists;
 mod navigation;
 mod rendered;
@@ -1201,6 +1202,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 | Command::DeleteWordBackward
                 | Command::DeleteWordForward
                 | Command::Enter
+                | Command::LineBreak
                 | Command::Join
                 | Command::Indent
                 | Command::Outdent
@@ -1222,6 +1224,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 | Command::DeleteWordBackward
                 | Command::DeleteWordForward
                 | Command::Enter
+                | Command::LineBreak
                 | Command::Join
                 | Command::Indent
                 | Command::Outdent
@@ -1296,6 +1299,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             Command::DeleteWordBackward => self.delete_word(false, &mut outcome),
             Command::DeleteWordForward => self.delete_word(true, &mut outcome),
             Command::Enter => self.enter(&mut outcome),
+            Command::LineBreak => self.line_break(&mut outcome),
             Command::Join => self.join(&mut outcome),
             Command::Indent | Command::Outdent => {
                 self.indent(matches!(command, Command::Outdent), &mut outcome);
@@ -1525,7 +1529,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let offset = at.saturating_sub(map.block().start);
         if !matches!(
             entry.kind,
-            DisplayKind::Widget { .. } | DisplayKind::Math { .. }
+            DisplayKind::Widget { .. }
+                | DisplayKind::Math { .. }
+                | DisplayKind::MarkdownBreak { .. }
         ) || offset <= entry.source.start
             || offset >= entry.source.end
         {
@@ -3152,7 +3158,13 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     fn deletion_range(&self, forward: bool) -> Range<usize> {
         let offset = self.caret.offset;
         let unit = if self.rendered() {
-            self.visible_unit(forward)
+            let unit = self.visible_unit(forward);
+            if self.metrics().document_layout() {
+                if let Some(join) = self.join_continuation(&unit, forward) {
+                    return join;
+                }
+            }
+            unit
         } else if forward {
             self.unit_after(offset)
                 .unwrap_or_else(|| self.next_char_range(offset))

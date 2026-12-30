@@ -240,3 +240,50 @@ fn editor_code_pipe_extension_never_contaminates_the_strict_gfm_cache() {
     );
     assert_ne!(BlockIndex::new(heading).blocks()[0].leaf, BlockKind::Table);
 }
+
+#[test]
+fn hard_breaks_stay_atomic_at_layout_page_boundaries() {
+    for n in 2042..=2049 {
+        for marker in ["<br>", "<BR />", "  \n", "\\\n", "\\\\\n", "\t\r\n"] {
+            check(&format!("{}{}{}", "a".repeat(n), marker, "b".repeat(33000)));
+        }
+    }
+}
+
+#[test]
+fn breaks_on_long_context_lines_keep_their_literal_and_revealed_forms() {
+    for n in [2043, 2044, 2045, 2046, 2047, 2048] {
+        for marker in [
+            "\\<br>",
+            "\\\\<br>",
+            "\\\\\\\n",
+            "\x60word  \n",
+            "<br    />",
+        ] {
+            check(&format!("{}{}{}", "a".repeat(n), marker, "b".repeat(34000)));
+        }
+        let after = format!("{}<br>{}", "a".repeat(n), "b".repeat(35000));
+        let paged = BlockIndex::interactive(&after, false);
+        let mut cache = InlineCache::with_capacity(1);
+        for i in 0..paged.blocks().len() - 1 {
+            let map =
+                DisplayMap::build_cached_with_tasks(&mut cache, &paged, i, Reveal::NONE, 0, true);
+            assert!(
+                !map.lines().last().unwrap().source.is_empty(),
+                "extra continuation row at page {i}, n={n}"
+            );
+        }
+    }
+    for marker in [
+        format!("{}\n", " ".repeat(5000)),
+        format!("<br{}>", " ".repeat(5000)),
+        format!("{}  \n", "word".repeat(11000)),
+    ] {
+        check(&format!(
+            "\x60{}{}{}",
+            "a".repeat(2042),
+            marker,
+            "b".repeat(35000)
+        ));
+    }
+}

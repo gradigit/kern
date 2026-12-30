@@ -130,6 +130,7 @@ impl Projection {
                             view.push(&source[at - start..end - start], at, 0)
                         }
                         PieceKind::Widget { .. } => view.push("\u{fffc}", at, end),
+                        PieceKind::MarkdownBreak { .. } => view.push("\n", at, end),
                         PieceKind::Hidden { .. } | PieceKind::HiddenBlock { .. } => {}
                     }
                 }
@@ -167,6 +168,7 @@ impl Projection {
             match &entry.kind {
                 DisplayKind::Text { .. } => self.push(raw, start, 0),
                 DisplayKind::LineBreak if !entry.display.is_empty() => self.push(raw, start, 0),
+                DisplayKind::MarkdownBreak { .. } => self.push("\n", start, end),
                 DisplayKind::Widget { .. } => self.push("\u{fffc}", start, end),
                 DisplayKind::Math { styles, .. } if styles.contains(StyleSet::MATH_PANEL) => {
                     self.push("\u{fffc}", start, end)

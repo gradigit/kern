@@ -101,6 +101,8 @@ pub enum Command {
     /// Continue lists and quotes, otherwise a blank line between paragraphs or a
     /// line break inside code blocks (see [`EditorState::apply`](crate::EditorState::apply)).
     Enter,
+    /// Shift+Enter. Insert one rendered line break in the current block.
+    LineBreak,
     /// Join the caret's line with the next one.
     Join,
     /// Nest selected rendered list items. Otherwise indent each selected

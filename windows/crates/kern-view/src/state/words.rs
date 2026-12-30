@@ -85,7 +85,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                         }
                     }
                     DisplayKind::Hidden(None) => {}
-                    DisplayKind::Hidden(Some(_)) | DisplayKind::LineBreak => {
+                    DisplayKind::Hidden(Some(_))
+                    | DisplayKind::LineBreak
+                    | DisplayKind::MarkdownBreak { .. } => {
                         if !visit(span.clone(), Unit::Structure) {
                             return;
                         }

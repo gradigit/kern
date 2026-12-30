@@ -466,6 +466,91 @@ fn page_end(buffer: &TextBuffer, start: usize, end: usize) -> usize {
     split
 }
 
+// Preserve a rendered break as a single caret step. Inspect only the
+// seam, without building a second copy or a per-tag index of a large
+// paragraph. Move the cut before a possible tag, including any escape.
+fn break_boundary(buffer: &TextBuffer, start: usize, cut: usize, end: usize) -> usize {
+    let Some(next) = buffer.char_at(cut) else {
+        return cut;
+    };
+    let space = |c: char| c.is_whitespace() && !matches!(c, '\n' | '\r');
+    if !(space(next)
+        || matches!(
+            next,
+            'b' | 'B' | 'r' | 'R' | '/' | '>' | '<' | '\\' | '\n' | '\r'
+        ))
+    {
+        return cut;
+    }
+    let offset = buffer.char_to_byte(cut);
+    let mut left = buffer
+        .chars_from_byte(offset, false)
+        .take(cut - start)
+        .peekable();
+    let mut at = cut;
+    while left.next_if(|&c| space(c)).is_some() {
+        at -= 1;
+    }
+    let spaces = cut - at;
+    if left.next_if_eq(&'/').is_some() {
+        at -= 1;
+        while left.next_if(|&c| space(c)).is_some() {
+            at -= 1;
+        }
+    }
+    if left.next_if(|c| c.eq_ignore_ascii_case(&'r')).is_some() {
+        at -= 1;
+    }
+    if left.next_if(|c| c.eq_ignore_ascii_case(&'b')).is_some() {
+        at -= 1;
+    }
+    if left.next_if_eq(&'<').is_some() {
+        at -= 1;
+        while left.next_if_eq(&'\\').is_some() {
+            at -= 1;
+        }
+        if at > start {
+            return at;
+        }
+        // An unusually long form with spaces may occupy an entire page.
+        let mut right = buffer
+            .chars_from_byte(offset, true)
+            .take(end - cut)
+            .peekable();
+        let mut tail = cut;
+        while right.next_if(|&c| space(c) || c == '/').is_some() {
+            tail += 1;
+        }
+        if right.next() == Some('>') {
+            return tail + 1;
+        }
+    } else if spaces > 0 && spaces < cut - start && (space(next) || matches!(next, '\r' | '\n')) {
+        // Only inspect the suffix on the first page of a whitespace
+        // run. A huge gap between two words must remain linear to scan.
+        let mut right = buffer
+            .chars_from_byte(offset, true)
+            .take(end - cut)
+            .peekable();
+        let mut tail = cut;
+        while right.next_if(|&c| space(c) || c == '\r').is_some() {
+            tail += 1;
+        }
+        if right.next() == Some('\n') {
+            return tail + 1;
+        }
+    } else if matches!(next, '\\' | '<' | '\n' | '\r') && buffer.char_at(cut - 1) == Some('\\') {
+        let count = buffer
+            .chars_from_byte(offset, false)
+            .take(cut - start)
+            .take_while(|&c| c == '\\')
+            .count();
+        if cut - count > start {
+            return cut - count;
+        }
+    }
+    cut
+}
+
 impl Scanner<'_> {
     pub(super) fn emit_source_pages(&mut self, region: Range<usize>) {
         let id = self.next_id;
@@ -504,6 +589,7 @@ impl Scanner<'_> {
                 atomic |= part.contains(['!', '$']);
             });
         }
+        let may_break = kind == BlockKind::TextPage && (markup || self.buffer.len_lines() > 1);
         let objects = if atomic {
             atomic_ranges(self.buffer, start..current.end)
         } else {
@@ -533,6 +619,19 @@ impl Scanner<'_> {
                     .min(current.end);
                 if limit - start <= LITERAL_THRESHOLD {
                     end = limit;
+                }
+            }
+            if may_break && end < current.end && self.buffer.char_at(end - 1) != Some('\n') {
+                let boundary = break_boundary(self.buffer, start, end, current.end);
+                if boundary != end {
+                    // An adjacent Prepend or combining character can
+                    // join the tag delimiter to another grapheme.
+                    let byte = self.buffer.char_to_byte(boundary);
+                    let next = self.buffer.grapheme_boundary(byte, boundary > end, true);
+                    let adjusted = self.buffer.byte_to_char(next);
+                    if adjusted > start {
+                        end = adjusted.min(current.end);
+                    }
                 }
             }
             // Atomic images and math must be measured and painted just once.

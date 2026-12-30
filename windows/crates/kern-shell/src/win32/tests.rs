@@ -2,6 +2,7 @@
 //! keystrokes, display setting changes, desktop clipboard access or user files.
 mod clipboard_roundtrip;
 mod clipboard_timing;
+mod line_breaks;
 use super::*;
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, UnregisterClassW};
