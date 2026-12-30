@@ -1576,7 +1576,7 @@ mod tests {
         let map = map("$\\frac{a}{b}$");
         let stats = map.memory_stats();
         assert!(
-            stats.widget_payload >= "a/b".len(),
+            stats.widget_payload >= "(a)⁄(b)".len(),
             "{stats:?}: the normalized text is retained"
         );
     }

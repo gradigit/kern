@@ -510,6 +510,12 @@ the text column, including inside tables. The caret steps over a rendered
 formula as one object. Use Markdown Source or Reveal Syntax at Caret to
 edit its LaTeX. Saving preserves the original expression.
 
+In rendered view, Find looks for the symbols on screen. For example,
+`\frac{a}{bc}` appears as `(a)⁄(bc)`. Replacing `bc` with `d` updates the
+formula to `\frac{a}{d}`. To search for commands such as `\frac`, switch
+to Markdown Source. Use that view if you want to change the operators or
+parentheses that Kern adds for display.
+
 ## Diagrams
 
 Use **Settings → Attachments → Mermaid diagrams** to switch renderers.

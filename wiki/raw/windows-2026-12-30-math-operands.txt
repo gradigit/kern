@@ -1,0 +1,55 @@
+Grouped math and editing, 2026-12-30 KST
+Reference: KernApp/Sources/Editor/MarkdownRichAttachments.swift, MathTextRenderer.normalize, replaceFractions and replaceSquareRoots. Both braced operands are parenthesized, separated by U+2044. Radical contents also stay parenthesized. KernApp/Sources/Editor/NativeMarkdownCodec.swift imports formula attachments.
+Implementation: windows/crates/kern-core/src/math.rs and math/mapping.rs share a bounded renderer. Braced fractions and roots use Mac grouping including Windows-supported variants and indexed roots. Unbraced \frac12 retains 1/2, a partial edit of a bare token uses the display fallback to avoid displacing the next argument. An incomplete \tfrac no longer turns into \frac. Saving alone keeps all Markdown bytes.
+Initial failures included plain a/b and √x instead of grouped operands. In the original mapper a partial match inside another command could flatten a nested formula to Unicode. The new map visits descendants first and tracks a partial edit only across contiguous displayed tokens in the same operand. A collapsed trailing space includes its entire original whitespace span. Generated operators still use the edited display fallback. Layout itself needs no edit map.
+Native x64 Windows 11 build 22631, MSVC release 01F888E9EBBADF2FBE5ADB753128FDE18A3A4EFE52C542514BC677831B9C4296. The private UI script searched for the displayed α + xy, replaced two hits with den in a document with an indexed root and multiple fractions, saved, checked exact expected source, undid and saved again. DirectWrite and GDI both recovered fixture SHA256 A136303CB0D2C4FEA9ABE0D32E589786428EB2A23267FA49614A1A766C0D110C. Both ran -CheckRich and -CheckLarge, DirectWrite also ran -CheckProduct -CheckCaret. An earlier GDI launch and MSVC test failed to connect from WSL, then ran successfully.
+Rust focused tests on Linux passed 57 (math, replacement, desktop Find, paint) and 118 further tests (including both paint goldens), two regeneration helpers ignored. MSVC passed all 25 math tests. The ordered mapping test includes 16,384 Korean matches. Linux and Windows GNU Clippy passed. Rust strict conformance 1,322 examples and 8,521 display maps. Mac typing, spec and exhaustive image gates unavailable without XcodeGen and /usr/bin/defaults.
+
+Renderer timings: Windows MSVC rustc 1.96.0 -C opt-level=3 -C codegen-units=1, same process, one warmup pair then 17 alternating pairs for each expression. Count allocations and reallocations separately from timing. This measures normalization only. The new renderer also changes the output text. Control 5d9813a, first pass with grouped operands and direct nested writes, final with byte brace scanning, literal ASCII fast path and in-place script conversion. Medians of the final comparison, ns per normalization and allocation calls:
+plain 148080 to 23746, 1 to 1
+fraction 254 to 140, 4 to 1
+nested 11304 to 4034, 41 to 1
+mixed 331348 to 145588, 4609 to 1
+Each final comparison was faster in 17/17 pairs on this machine. The first and final grouped versions produced identical text on 100,127 generated expressions. Host load varied. Compare each series within itself.
+
+Reproduction source. Use before/mod.rs and after/mod.rs containing pub mod math; and copy src/math.rs and src/math/mapping.rs from the two kern-core versions under the corresponding module folders.
+#![allow(dead_code,unused_imports)]
+mod before;
+mod after;
+use std::{alloc::{GlobalAlloc, Layout,System},hint::black_box,sync::atomic::{AtomicBool,AtomicUsize,Ordering::Relaxed},time::Instant};
+struct A;
+#[global_allocator]static ALLOC:A=A;
+static CALLS:AtomicUsize=AtomicUsize::new(0);
+static BYTES:AtomicUsize=AtomicUsize::new(0);
+static COUNT:AtomicBool=AtomicBool::new(false);
+fn bump(n:usize) {if COUNT.load(Relaxed){CALLS.fetch_add(1,Relaxed);BYTES.fetch_add(n,Relaxed);}}
+unsafe impl GlobalAlloc for A {
+ unsafe fn alloc(&self,l:Layout)->*mut u8 {bump(l.size());System.alloc(l)}
+ unsafe fn dealloc(&self,p:*mut u8,l:Layout) {System.dealloc(p,l)}
+ unsafe fn realloc(&self,p:*mut u8,l:Layout,n:usize)->*mut u8{bump(n);System.realloc(p,l,n)}
+}
+fn main(){
+ let nested=format!("{}{}{}",r"\sqrt{".repeat(40),"xy+z","}".repeat(40));
+ let cases=[
+ ("plain","x+1=".repeat(11000),70),
+ ("fraction",r"\frac{ x + 12 }{\sqrt{yz}}".to_owned(),50000),
+ ("nested",nested,800),
+ ("mixed",r"\sqrt[3]{\frac{\mathbf{xy} + \alpha}{\sqrt{x}}} + \text{한글 \& abc} ".repeat(512),25),
+ ];
+ println!("input,bytes,build,pair,iterations,calls,requested_bytes,ns_per_normalization");
+ for (k,s,n) in &cases {
+  let mut versions:[(&str,fn(&str)->String);2]=[("control",before::math::normalize_latex),("current",after::math::normalize_latex)];
+  for i in 0..18 {
+   for (v,f) in versions {
+    CALLS.store(0,Relaxed);BYTES.store(0,Relaxed);COUNT.store(true,Relaxed);
+    black_box(f(black_box(s)));COUNT.store(false,Relaxed);
+    let calls=CALLS.load(Relaxed);let bytes=BYTES.load(Relaxed);
+    let now=Instant::now();
+    for _ in 0..*n {black_box(f(black_box(s)));}
+    let elapsed=now.elapsed().as_nanos() as f64 / (*n as f64);
+    if i>0{println!("{k},{},{v},{i},{n},{calls},{bytes},{elapsed:.3}",s.len());}
+   }
+   versions.reverse()
+  }
+ }
+}

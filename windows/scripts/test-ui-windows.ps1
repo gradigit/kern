@@ -2111,16 +2111,16 @@ public static class TestRenderer {
     [KernUi]::Send($dialog,0x111,1)
 }
 
-function Test-LargeSearch([string]$original) {
+function Test-ReplaceAndUndo([string]$needle, [string]$value, [string]$expected) {
     # Rapid typing and an immediate Replace All exercise the queued action
     # before the Markdown projection has necessarily finished.
     Invoke-MenuItem 209
     $editor = [KernUi]::ActiveEditor($window)
     $query = [KernUi]::GetDlgItem($editor,1001)
     $replacement = [KernUi]::GetDlgItem($editor,1002)
-    if ($query -eq [IntPtr]::Zero -or $replacement -eq [IntPtr]::Zero) { throw 'Missing large Find bar' }
-    foreach ($c in 'emphasized'.ToCharArray()) { [KernUi]::Send($query,0x102,[int]$c) }
-    foreach ($c in 'updated'.ToCharArray()) { [KernUi]::Send($replacement,0x102,[int]$c) }
+    if ($query -eq [IntPtr]::Zero -or $replacement -eq [IntPtr]::Zero) { throw "Missing Find bar in $name" }
+    foreach ($c in $needle.ToCharArray()) { [KernUi]::Send($query,0x102,[int]$c) }
+    foreach ($c in $value.ToCharArray()) { [KernUi]::Send($replacement,0x102,[int]$c) }
     $all = [KernUi]::GetDlgItem($editor,1007)
     if (![KernUi]::IsWindowVisible($all)) { throw 'Missing Replace All button' }
     [KernUi]::Send($all,0xF5,0)
@@ -2129,16 +2129,15 @@ function Test-LargeSearch([string]$original) {
         if ($app.MainWindowTitle.StartsWith('*')) { break }
         Start-Sleep -Milliseconds 20
     }
-    if ($i -eq 500) { throw 'Replace All did not finish in a large document' }
+    if ($i -eq 500) { throw "Replace All did not finish in $name" }
     [KernUi]::Send([KernUi]::GetDlgItem($editor,1005),0xF5,0)
     Invoke-MenuItem 103
-    $expected = $original.Replace('*emphasized*','*updated*')
     if (![string]::Equals([IO.File]::ReadAllText($file), $expected, [StringComparison]::Ordinal)) {
-        throw 'Large search lost a match or changed formatting'
+        throw "Replace All lost a match or changed formatting in $name"
     }
     Invoke-MenuItem 201
     Invoke-MenuItem 103
-    if ((Get-FileHash -LiteralPath $file).Hash -ne $hash) { throw 'Large search undo failed' }
+    if ((Get-FileHash -LiteralPath $file).Hash -ne $hash) { throw "Replace All undo failed in $name" }
 }
 function Test-DiagramModes {
     $dialog=Open-Settings
@@ -2169,7 +2168,9 @@ if ($IncludeFixtures -or $CheckImages -or $CheckLarge -or $CheckRich -or $CheckD
         $equations = @'
 # Equations
 
-Inline $E = mc^2$ and $\sqrt{x} + \frac{a}{b}$ with text.
+Inline $E = mc^2$ and $\sqrt{xy} + \frac{a}{bc}$ with text.
+
+Nested $\sqrt[3]{\frac{a}{\alpha + xy}}$ and $\frac{\alpha + xy}{c}$.
 
 $$
 \begin{aligned} a &= b + c \\ x &= y^2 + \alpha \\ z &= \sqrt{1 + \beta} \end{aligned}
@@ -2280,7 +2281,15 @@ End of sample.
             if ($app.MainWindowTitle -ne "*$name - Kern") { throw "Undo should be dirty after save in $name" }
             Invoke-MenuItem 103
             if ((Get-FileHash -LiteralPath $file).Hash -ne $hash) { throw "Source undo failed in $name" }
-            if ($name -eq 'giant-rich.md') { Test-LargeSearch $original }
+            if ($name -eq 'giant-rich.md') {
+                Test-ReplaceAndUndo 'emphasized' 'updated' ($original.Replace('*emphasized*','*updated*'))
+            }
+            if ($name -eq 'math.md') {
+                # Search the visible Greek symbol. Saving must preserve both
+                # enclosing fractions, the indexed root and all other text.
+                $needle = [string][char]0x03b1 + ' + xy'
+                Test-ReplaceAndUndo $needle 'den' ($original.Replace('\alpha + xy','den'))
+            }
             if (!$app.CloseMainWindow() -or !$app.WaitForExit(15000) -or $app.ExitCode -ne 0) {
                 throw "Unclean exit for $name"
             }

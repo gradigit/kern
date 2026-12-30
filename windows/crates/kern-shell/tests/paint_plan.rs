@@ -183,7 +183,7 @@ fn math_paints_normalized_text_with_the_math_style() {
         .flat_map(|line| &line.runs)
         .find(|run| matches!(run.style, Style::Math { display: false }))
         .expect("an inline math run");
-    assert!(math.text.contains("a/b"), "{math:?}");
+    assert!(math.text.contains("(a)⁄(b)"), "{math:?}");
     assert!(math.shape.italic, "math shapes italic: {:?}", math.shape);
     assert!(math.shape.math);
     assert!(plan
@@ -213,7 +213,7 @@ fn math_paints_normalized_text_with_the_math_style() {
         .iter()
         .flat_map(|line| line.runs.iter().map(|run| run.text.as_str()))
         .collect();
-    assert!(painted.contains("√x"), "{painted:?}");
+    assert!(painted.contains("√(x)"), "{painted:?}");
     assert!(!painted.contains("$$"), "the fences are hidden");
     assert!(
         plan.lines
@@ -246,7 +246,7 @@ fn math_segments_rebase_after_unicode_edits_to_an_earlier_block() {
                 }
             })
             .collect();
-        assert_eq!(formulas, [(false, "a/b"), (true, "√x")]);
+        assert_eq!(formulas, [(false, "(a)⁄(b)"), (true, "√(x)")]);
     }
 }
 

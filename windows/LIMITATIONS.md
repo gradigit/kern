@@ -37,7 +37,7 @@ source, including syntax hidden in the rendered view. See the
   retain another 32 MiB of display pixels. A replaced file with identical
   metadata may need to be reopened.
 - **Math.** Kern approximates common LaTeX using Unicode. For example,
-  `\frac{a}{b}` displays as `a/b` and `\sqrt{x}` as `√x`. There are no
+  `\frac{a}{bc}` displays as `(a)⁄(bc)` and `\sqrt{xy}` as `√(xy)`. There are no
   stacked fractions or TeX typesetting. Standalone [equations](USAGE.md#equations)
   support multiple rows. Large formulas wrap without a length cutoff.
   Unknown commands remain literal. Glyph coverage depends on installed

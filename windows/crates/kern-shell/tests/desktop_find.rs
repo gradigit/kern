@@ -330,6 +330,26 @@ fn each_visible_match_in_a_fraction_can_be_edited_separately() {
 }
 
 #[test]
+fn replacing_a_nested_fraction_in_an_indexed_root_is_one_undoable_source_edit() {
+    let original = r"Cost $\sqrt[3]{\frac{ax}{bc}} + \frac{\alpha}{bc}$";
+    let mut app = open(original);
+    search(&mut app, "³√((ax)⁄(bc))");
+    assert_eq!(app.find().unwrap().match_count(), 1);
+    app.handle(Event::FindQueryChanged("bc".into()));
+    assert_eq!(app.find().unwrap().match_count(), 2);
+    app.handle(Event::FindReplaceChanged("d".into()));
+    app.handle(Event::FindReplaceAll);
+    assert_eq!(
+        app.text(),
+        r"Cost $\sqrt[3]{\frac{ax}{d}} + \frac{\alpha}{d}$"
+    );
+    app.handle(Event::FindClose);
+    ctrl(&mut app, 'z');
+    assert_eq!(app.text(), original);
+    app.state().assert_invariants();
+}
+
+#[test]
 fn typing_during_projection_preserves_only_the_current_revision() {
     use kern_shell::{MouseEvent, MouseKind};
     let source = format!(
