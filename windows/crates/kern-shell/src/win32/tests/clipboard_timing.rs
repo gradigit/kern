@@ -50,9 +50,15 @@ fn large_clipboard_timing() {
             0..fixture.len(),
         )));
         let (partial, rich) = measure(|| app.handle(Event::Copy));
-        let [Effect::SetRichClipboard { html, .. }] = &partial[..] else {
+        let [Effect::SetRichClipboard {
+            html,
+            markdown: private,
+            ..
+        }] = &partial[..]
+        else {
             panic!("expected a formatted selection");
         };
+        assert_eq!(private, &fixture);
         println!(
             "{round},{},{export:.3},{write:.3},{markdown:.3},{plain_read:.3},{paste:.3},{rich:.3},{}",
             text.len(),

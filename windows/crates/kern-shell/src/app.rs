@@ -247,6 +247,8 @@ pub enum Event {
     LinkEdited(Box<LinkDraft>, LinkChange),
     /// Clipboard text for a paste; `None` when the clipboard holds no text.
     Clipboard(Option<String>),
+    /// Markdown from Kern and the clipboard sequence number at read time.
+    ClipboardMarkdown(String, u32),
     /// The window gained (`true`) or lost keyboard focus.
     Focus(bool),
     /// The vertical scrollbar moved.
@@ -257,6 +259,8 @@ pub enum Event {
     Cut,
     /// A [`Effect::CutToClipboard`] succeeded. Send nothing on failure.
     CutCopied(CutTarget),
+    /// A formatted cut transferred all formats at this clipboard sequence.
+    FragmentCopied(CutTarget, u32),
     /// Paste from the clipboard (Ctrl+V, `WM_PASTE`): asks the host with
     /// [`Effect::RequestClipboard`], which answers with [`Event::Clipboard`].
     Paste,
@@ -388,12 +392,12 @@ impl Event {
             Event::PanTable { .. } => "pan_table",
             Event::Mouse(_) => "mouse",
             Event::LinkClick { .. } => "link_click",
-            Event::Clipboard(_) => "clipboard",
+            Event::Clipboard(_) | Event::ClipboardMarkdown(..) => "clipboard",
             Event::Focus(_) => "focus",
             Event::ScrollBar(_) => "scrollbar",
             Event::Copy => "copy",
             Event::Cut => "cut",
-            Event::CutCopied(_) => "cut-copied",
+            Event::CutCopied(_) | Event::FragmentCopied(..) => "cut-copied",
             Event::Paste => "paste",
             Event::FindOpen => "find_open",
             Event::FindClose => "find_close",
@@ -760,6 +764,8 @@ pub enum Effect {
     SetRichClipboard {
         /// Text for plain editors.
         text: String,
+        /// Markdown for the same selection, including attachment sources.
+        markdown: String,
         /// UTF-8 HTML Format payload with byte offsets.
         html: Vec<u8>,
         /// When cutting, remove this selection only after transfer.
@@ -819,6 +825,8 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
     desktop: bool,
     search: search::Queue,
     anchors: crate::outline::Anchors,
+    /// Where the last private clipboard cut left this document.
+    cut_location: Option<(CutTarget, u32)>,
     state: EditorState<M>,
     path: Option<PathBuf>,
     dirty: bool,
@@ -1177,6 +1185,7 @@ impl<M: TextMetrics + Clone> App<M> {
             desktop: false,
             search: search::Queue::default(),
             anchors: crate::outline::Anchors::default(),
+            cut_location: None,
             generation: 0,
             prompt_generation: None,
             focused: true,
@@ -2179,6 +2188,9 @@ impl<M: TextMetrics + Clone> App<M> {
                 self.link_click(offset, modifiers, &mut effects)
             }
             Event::Clipboard(text) => self.handle_clipboard(text, &mut effects),
+            Event::ClipboardMarkdown(text, serial) => {
+                self.paste_markdown(text, serial, &mut effects)
+            }
             Event::Focus(focused) => self.handle_focus(focused, &mut effects),
             Event::ScrollBar(request) => self.handle_scrollbar(request, &mut effects),
             Event::Copy if !self.find_focused() => self.copy(CopyFlavor::Plain, &mut effects),
@@ -2186,7 +2198,17 @@ impl<M: TextMetrics + Clone> App<M> {
             Event::CutCopied(target) if !self.find_focused() && target == self.cut_target() => {
                 self.delete_cut(&mut effects);
             }
-            Event::Copy | Event::Cut | Event::CutCopied(_) => {}
+            Event::FragmentCopied(target, serial)
+                if !self.find_focused() && target == self.cut_target() =>
+            {
+                self.delete_cut(&mut effects);
+                if serial != 0
+                    && target.revision.checked_add(1) == Some(self.state.index().revision())
+                {
+                    self.cut_location = Some((self.cut_target(), serial));
+                }
+            }
+            Event::Copy | Event::Cut | Event::CutCopied(_) | Event::FragmentCopied(..) => {}
             Event::Paste => effects.push(Effect::RequestClipboard),
             Event::FindOpen => self.open_find(&mut effects),
             Event::FindClose => self.close_find(&mut effects),
@@ -6356,6 +6378,7 @@ fn modal_captures(event: &Event) -> bool {
             | Event::Accessible(_)
             | Event::Composition(_)
             | Event::Clipboard(_)
+            | Event::ClipboardMarkdown(..)
             | Event::Mouse(_)
             | Event::LinkClick { .. }
             | Event::LinkEdited(_, _)
@@ -6365,6 +6388,7 @@ fn modal_captures(event: &Event) -> bool {
             | Event::Copy
             | Event::Cut
             | Event::CutCopied(_)
+            | Event::FragmentCopied(..)
             | Event::Paste
             | Event::FindOpen
             | Event::FindClose

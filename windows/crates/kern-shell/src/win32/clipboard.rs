@@ -1,18 +1,20 @@
 //! Windows clipboard handoff. Snapshot foreign formats before running a
 //! converter, then release the clipboard before entering Rich Edit or the
-//! document. On Cut, only a complete Unicode transfer authorizes deletion.
+//! document. Only a full transfer authorizes deleting the cut selection.
 use super::rtf;
 use crate::encoding::clipboard as unicode;
+use crate::Event;
 #[cfg(test)]
 use isolated::{
     close as CloseClipboard, empty as EmptyClipboard, get as GetClipboardData,
-    open as OpenClipboard, set as SetClipboardData,
+    open as OpenClipboard, sequence as GetClipboardSequenceNumber, set as SetClipboardData,
 };
 use std::ptr;
 use std::sync::OnceLock;
 #[cfg(not(test))]
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
+    SetClipboardData,
 };
 use windows_sys::Win32::{
     Foundation::{GlobalFree, HGLOBAL, HWND},
@@ -101,10 +103,21 @@ impl Drop for Clipboard {
     }
 }
 
+#[cfg(test)]
 pub(super) fn read(hwnd: HWND, plain: bool) -> Option<String> {
-    let clip = Clipboard::open(hwnd)?;
+    match paste(hwnd, plain) {
+        Event::Clipboard(value) => value,
+        Event::ClipboardMarkdown(value, _) => Some(value),
+        _ => unreachable!(),
+    }
+}
+
+pub(super) fn paste(hwnd: HWND, plain: bool) -> Event {
+    let Some(clip) = Clipboard::open(hwnd) else {
+        return Event::Clipboard(None);
+    };
     if plain {
-        return clip.plain();
+        return Event::Clipboard(clip.plain());
     }
     let formats = formats();
     if let Some(markdown) = clip
@@ -118,16 +131,19 @@ pub(super) fn read(hwnd: HWND, plain: bool) -> Option<String> {
         })
         .flatten()
     {
-        return Some(markdown);
+        // SAFETY: read the serial while the clipboard is still open.
+        return Event::ClipboardMarkdown(markdown, unsafe { GetClipboardSequenceNumber() });
     }
     let rtf = clip.read(formats.rtf, <[u8]>::to_vec);
     let html = clip.read(formats.html, <[u8]>::to_vec);
     let fallback = clip.plain();
     drop(clip);
-    rtf.as_deref()
-        .and_then(rtf::convert)
-        .or_else(|| html.as_deref().and_then(crate::clipboard::from_html))
-        .or(fallback)
+    Event::Clipboard(
+        rtf.as_deref()
+            .and_then(rtf::convert)
+            .or_else(|| html.as_deref().and_then(crate::clipboard::from_html))
+            .or(fallback),
+    )
 }
 
 /// Locally owned until a successful SetClipboardData.
@@ -196,32 +212,52 @@ impl Drop for Block {
     }
 }
 
-pub(super) enum Content<'a> {
+pub(super) enum Content {
     Plain,
     Markdown,
-    Html(&'a [u8]),
 }
 
-pub(super) fn put(hwnd: HWND, text: &str, content: Content<'_>) -> bool {
-    let Some(unicode) = Block::unicode(text) else {
-        return false;
-    };
-    let extra = match content {
+pub(super) fn put(hwnd: HWND, text: &str, content: Content) -> bool {
+    let markdown = match content {
         Content::Plain => None,
-        Content::Markdown => Block::bytes(text.as_bytes()).map(|block| (formats().kern, block)),
-        Content::Html(data) => Block::bytes(data).map(|block| (formats().html, block)),
+        Content::Markdown => Some(text),
     };
-    let Some(clip) = Clipboard::open(hwnd) else {
-        return false;
+    publish(hwnd, text, markdown, None).is_some()
+}
+
+pub(super) fn put_fragment(hwnd: HWND, text: &str, markdown: &str, html: &[u8]) -> Option<u32> {
+    publish(hwnd, text, Some(markdown), Some(html))
+}
+
+fn publish(hwnd: HWND, text: &str, markdown: Option<&str>, html: Option<&[u8]>) -> Option<u32> {
+    let unicode = Block::unicode(text)?;
+    let custom = |kind: u32, data: &[u8]| {
+        if kind == 0 || data.is_empty() || memchr::memchr(0, data).is_some() {
+            return None;
+        }
+        Some((kind, Block::bytes(data)?))
     };
-    // SAFETY: a complete Unicode payload is ready and the clipboard is open.
+    let kern = match markdown {
+        Some(s) => Some(custom(formats().kern, s.as_bytes())?),
+        None => None,
+    };
+    let rich = match html {
+        Some(s) => Some(custom(formats().html, s)?),
+        None => None,
+    };
+    let clip = Clipboard::open(hwnd)?;
+    // SAFETY: all payloads are ready. Transfer in preference order, still
+    // offering Unicode after a failed rich write but withholding the cut.
     if unsafe { EmptyClipboard() } == 0 {
-        return false;
+        return None;
     }
-    if let Some((format, block)) = extra {
-        block.transfer(&clip, format);
+    let mut ok = true;
+    for (kind, block) in [kern, rich].into_iter().flatten() {
+        ok &= block.transfer(&clip, kind);
     }
-    unicode.transfer(&clip, UNICODE)
+    ok &= unicode.transfer(&clip, UNICODE);
+    // SAFETY: no delayed rendering. No other writer can intervene here.
+    ok.then(|| unsafe { GetClipboardSequenceNumber() })
 }
 
 pub(super) fn set_clipboard(hwnd: HWND, text: &str) -> bool {
@@ -246,6 +282,40 @@ pub(super) fn test_formats(hwnd: HWND, text: &str, rtf: &[u8], html: &[u8], mark
     assert!(Block::unicode(text).unwrap().transfer(&clip, UNICODE));
 }
 
+#[cfg(test)]
+pub(super) fn html_fragment(hwnd: HWND) -> String {
+    let clip = Clipboard::open(hwnd).unwrap();
+    clip.read(formats().html, |b| {
+        let n = memchr::memchr(0, b).unwrap_or(b.len());
+        String::from_utf8(b[..n].to_vec()).unwrap()
+    })
+    .unwrap()
+}
+
+#[cfg(test)]
+#[test]
+fn incomplete_fragment_transfers_never_acknowledge_a_cut() {
+    let hwnd = ptr::null_mut();
+    let text = "the selection";
+    let markdown = "**the selection**";
+    let html = b"<strong>the selection</strong>";
+    assert!(set_clipboard(hwnd, "previous"));
+    assert!(put_fragment(hwnd, text, "broken\0tail", html).is_none());
+    assert_eq!(read(hwnd, false).as_deref(), Some("previous"));
+    for format in [formats().kern, formats().html, UNICODE] {
+        isolated::FAIL.set(format);
+        assert_eq!(put_fragment(hwnd, text, markdown, html), None);
+        assert_eq!(isolated::FAIL.get(), 0);
+    }
+    let serial = put_fragment(hwnd, text, markdown, html).unwrap();
+    assert_eq!(
+        paste(hwnd, false),
+        Event::ClipboardMarkdown(markdown.to_string(), serial)
+    );
+    assert_eq!(read(hwnd, true).unwrap(), text);
+    assert_eq!(html_fragment(hwnd).as_bytes(), html);
+}
+
 /// Only the Windows ownership calls are substituted. Format registration,
 /// movable storage, locking, encoding, conversions and commands stay real.
 #[cfg(test)]
@@ -258,6 +328,8 @@ mod isolated {
 
     thread_local! {
         static OPEN: Cell<bool> = const { Cell::new(false) };
+        static SEQUENCE: Cell<u32> = const { Cell::new(1) };
+        pub(super) static FAIL: Cell<u32> = const { Cell::new(0) };
         static ITEMS: RefCell<HashMap<u32, Block>> = RefCell::default();
     }
 
@@ -267,8 +339,12 @@ mod isolated {
     pub(super) unsafe fn close() -> i32 {
         i32::from(OPEN.replace(false))
     }
+    pub(super) unsafe fn sequence() -> u32 {
+        SEQUENCE.get()
+    }
     pub(super) unsafe fn empty() -> i32 {
         assert!(OPEN.get());
+        SEQUENCE.set(SEQUENCE.get().wrapping_add(1));
         ITEMS.with_borrow_mut(|items| items.clear());
         1
     }
@@ -278,6 +354,11 @@ mod isolated {
     }
     pub(super) unsafe fn set(kind: u32, data: HGLOBAL) -> HGLOBAL {
         assert!(OPEN.get());
+        if FAIL.get() == kind {
+            FAIL.set(0);
+            return ptr::null_mut();
+        }
+        SEQUENCE.set(SEQUENCE.get().wrapping_add(1));
         ITEMS.with_borrow_mut(|items| items.insert(kind, Block(data)));
         data
     }

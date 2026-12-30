@@ -179,6 +179,11 @@ In a scratch document:
 
 - [ ] Ctrl+C/Ctrl+X put plain text on the clipboard (paste into Notepad to
       verify); Ctrl+V inserts, with CRLF and CR normalized to LF.
+- [ ] Copy a partial link label, image, equation and Mermaid flowchart.
+      Paste in another tab and check the Markdown in Source mode. Check
+      the visible text in Notepad and the link in an HTML-aware editor.
+- [ ] Cut part of a bold word, paste in place and compare the source.
+      Undo twice to recover the selection. Repeat with a whole attachment.
 - [ ] Copy with a collapsed selection does not wipe the clipboard.
 - [ ] Paste a large block and undo it in one step.
 - [ ] Ctrl+Shift+C copies selected Markdown. A code header copies only the body.

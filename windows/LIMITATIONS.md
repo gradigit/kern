@@ -95,8 +95,10 @@ source, including syntax hidden in the rendered view. See the
   characters. For large files, clients should use bounded Text ranges.
   A client subscribed to Value changes requests full before and after
   values on each edit. Narrator and NVDA sessions still need testing.
-- **Clipboard.** Rich paste recognizes common inline attributes in RTF
-  and HTML. HTML uses tags and inline styles. External stylesheets,
+- **Clipboard.** Kern transfers the selected Markdown for attachments.
+  It does not copy image files or definitions outside the selection.
+  Rich paste recognizes common inline attributes in RTF and HTML.
+  HTML uses tags and inline styles. External stylesheets,
   embedded objects and page layout do not transfer. For unusual formatting
   or literal punctuation, use **Paste as Plain Text**.
 - **Input and DPI.** A Windows test composed and committed Korean text

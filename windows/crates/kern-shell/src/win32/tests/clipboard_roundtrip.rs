@@ -61,6 +61,81 @@ fn private_clipboard_and_editor_roundtrip() {
         assert!(editor().len() < rich.len());
         menu(201);
         assert_eq!(editor(), rich);
+        for (before, selection, after, markdown, visible) in [
+            (
+                "A ",
+                "![한🙂](images/hello.png \"title\")",
+                " end",
+                "![한🙂](images/hello.png \"title\")",
+                "\u{fffc}",
+            ),
+            ("A ", "$x^2$", " end", "$x^2$", "x²"),
+            ("# Title ", "부분", "\n\nbody", "**부분**", "부분"),
+            ("~~~\nlet ", "value", " = 1;\n~~~\n", "`value`", "value"),
+            (
+                "A\n\n",
+                "```mermaid\nflowchart TD\nA --> B\n```\n",
+                "\nend",
+                "```mermaid\nflowchart TD\nA --> B\n```\n",
+                "\u{fffc}",
+            ),
+            (
+                "A [**b",
+                "ol",
+                "d**](page \"title\") end",
+                "[**ol**](page \"title\")",
+                "ol",
+            ),
+            (
+                "A **one ",
+                "two** and *three",
+                " four* end",
+                "**two** and *three*",
+                "two and three",
+            ),
+        ] {
+            let raw = format!("{before}{selection}{after}");
+            dispatch(
+                h,
+                Event::Accessible(crate::AccessibleAction::SetValue(raw.clone())),
+            );
+            let start = before.len();
+            let select = || {
+                dispatch(
+                    h,
+                    Event::Accessible(crate::AccessibleAction::Select(
+                        start..start + selection.len(),
+                    )),
+                )
+            };
+            select();
+            menu(204);
+            assert_eq!(pasted(), markdown, "{raw}");
+            assert_eq!(clipboard::read(h, true).unwrap(), visible, "{raw}");
+            assert!(clipboard::html_fragment(h).contains("<!--StartFragment-->"));
+            menu(206);
+            assert_eq!(editor(), raw, "paste onto the copied selection");
+            menu(207);
+            menu(206);
+            assert_eq!(editor(), markdown, "paste into another paragraph");
+            menu(201);
+            assert_eq!(editor(), raw);
+            menu(207);
+            menu(214);
+            assert_eq!(editor(), visible, "plain paste");
+            menu(201);
+            select();
+            menu(203);
+            let deleted = editor();
+            assert_ne!(deleted, raw);
+            assert_eq!(pasted(), markdown);
+            menu(206);
+            assert_eq!(editor(), raw, "paste after cut");
+            menu(201);
+            assert_eq!(editor(), deleted);
+            menu(201);
+            assert_eq!(editor(), raw);
+        }
         drop(window);
         windows::Win32::System::Com::CoUninitialize();
     }

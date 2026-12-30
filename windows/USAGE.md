@@ -200,9 +200,14 @@ follow the order of the text in the document. Table columns keep their
 Markdown alignment.
 
 In the rendered view, copying the entire document exports Markdown using
-your export settings. For smaller selections, Copy and Cut put the visible
-text on the clipboard with formatting for apps that accept HTML. Use
-**Copy as Markdown** for the exact selected source, including hidden
+your export settings. For smaller selections, Copy and Cut offer visible
+text and formatted HTML to other apps. Pasting into Kern keeps the
+Markdown for images, diagrams, equations, links and inline formatting.
+Cut and paste back at the same spot to restore the original source.
+Each action has its own Undo step. Relative paths and reference links
+still depend on the destination document.
+
+Use **Copy as Markdown** for the exact selected source, including hidden
 markers. A failed clipboard transfer leaves the selection in the document.
 
 **Paste** uses Kern Markdown first. It can convert rich text (RTF) or HTML

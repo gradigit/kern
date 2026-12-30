@@ -3,6 +3,8 @@
 use super::*;
 use kern_core::decoration::DocumentDecorator;
 
+mod markdown;
+
 /// A read-only view of the selection, independent of the window and shaper.
 #[derive(Clone)]
 pub struct SelectedRuns<'a> {

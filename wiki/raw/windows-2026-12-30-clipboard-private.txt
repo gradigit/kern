@@ -1,0 +1,61 @@
+Windows private clipboard, 2026-12-30 KST
+Paseo conversation "Kern editor: Windows rewrite stack research".
+
+Question
+Mac Kern exports a whole-document Copy as Markdown and lets AppKit handle smaller selections. On Windows, cutting a rendered image or diagram and pasting it back can leave a placeholder. Your porting instructions ask me to check Windows-specific differences. Should Kern preserve the Markdown for attachments and other selected formatting when you copy or cut and paste inside Kern, while still offering visible text and HTML to other apps?
+
+The maintainer's answer
+"Yes, preserve the Markdown inside Kern"
+
+Original Copy implementation
+KernApp/Sources/Editor/NativeMarkdownTextView.swift (copy, markdownStringForCopySelection)
+
+Windows API references opened on 2026-12-30
+https://learn.microsoft.com/en-us/windows/win32/dataxchg/clipboard-formats
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setclipboarddata
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getclipboardsequencenumber
+https://learn.microsoft.com/en-us/windows/win32/winstation/window-stations
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-createwindowstationw
+
+Win32 tests substitute ownership, sequence numbers and transfers with thread-local storage. The editor, formats, global memory, Unicode codec and rich converters run on Windows. The private window station probe stopped before clipboard access. Windows reported 5 for the named station and 183 for the system-generated name with CWF_CREATE_ONLY. The user's interactive clipboard was never opened. Real clipboard contention, system sequence transitions and external app interoperability remain unverified.
+
+Windows 11 x64 build 22631, MSVC release. Same timing protocol as windows-2026-12-30-clipboard-selection.txt. The fixture is copied once as a 3,789,017-byte section from a 37,890,179-byte editor. Windows HTML Format output is 5,061,547 bytes. The timing stops after constructing the rich clipboard effect. All source bytes are checked by the private Markdown implementations. The file fixture does not test independently copied image files or remote downloads.
+
+The stage2 control is the earlier two-format selection reader. The fragments development binary adds the third format serially. The joined development binary prepares the Markdown on a scoped worker and assembles the HTML parts in the final buffer. Small changes to handling links, selection equality and header reservation followed these timings. Each pair alternates order across processes. First named build first in odd pairs. Each process supplied one warmup (round 0) then five retained samples. SHA-256 build and fixture hashes and pooled median times in milliseconds follow. Only compare runs within a group.
+
+windows-2026-12-30-clipboard-fragments.csv
+stage2 df47d1ce38e6375177bf90c504c6fbc4b4fe1f7c39b1ac20520bac8da43dd88c
+n = 25 medians [('export_ms', 149.603), ('write_ms', 45.849), ('markdown_ms', 7.055), ('plain_ms', 42.195), ('paste_ms', 132.907), ('partial_ms', 20.942)]
+export+write 195.452 read+paste 175.65
+fragments 14acaeab46b344dd928aa729660ffae82b8dcfad137d19362712204a9dbd308a
+n = 25 medians [('export_ms', 151.086), ('write_ms', 45.486), ('markdown_ms', 6.973), ('plain_ms', 43.585), ('paste_ms', 134.476), ('partial_ms', 22.323)]
+export+write 196.344 read+paste 177.71699999999998
+fixture b353c617164bc3e8adcbdcee7d55eee02dcb2261f7ebeca2977b1714fdb364ca
+
+windows-2026-12-30-clipboard-joined.csv
+stage2 df47d1ce38e6375177bf90c504c6fbc4b4fe1f7c39b1ac20520bac8da43dd88c
+n = 25 medians [('export_ms', 89.981), ('write_ms', 28.237), ('markdown_ms', 5.623), ('plain_ms', 25.479), ('paste_ms', 89.325), ('partial_ms', 16.885)]
+export+write 117.81099999999999 read+paste 115.518
+joined d347ac93491ef53b9debb5059a7342574bb62fe9e3a41d582e8e0d04becc44cd
+n = 25 medians [('export_ms', 88.459), ('write_ms', 27.653), ('markdown_ms', 5.625), ('plain_ms', 23.989), ('paste_ms', 88.928), ('partial_ms', 16.614)]
+export+write 117.63900000000001 read+paste 113.453
+fixture b353c617164bc3e8adcbdcee7d55eee02dcb2261f7ebeca2977b1714fdb364ca
+
+windows-2026-12-30-clipboard-combined.csv
+fragments 14acaeab46b344dd928aa729660ffae82b8dcfad137d19362712204a9dbd308a
+n = 35 medians [('export_ms', 86.405), ('write_ms', 27.12), ('markdown_ms', 5.353), ('plain_ms', 23.926), ('paste_ms', 86.371), ('partial_ms', 17.284)]
+export+write 113.348 read+paste 110.542
+joined d347ac93491ef53b9debb5059a7342574bb62fe9e3a41d582e8e0d04becc44cd
+n = 35 medians [('export_ms', 85.13), ('write_ms', 26.716), ('markdown_ms', 5.347), ('plain_ms', 23.428), ('paste_ms', 84.712), ('partial_ms', 16.233)]
+export+write 111.62299999999999 read+paste 108.21300000000001
+fixture b353c617164bc3e8adcbdcee7d55eee02dcb2261f7ebeca2977b1714fdb364ca
+
+The faster combined build had a lower per-process median in 6 out of 7 comparisons with the initial three-format implementation. Its comparison with the two-format control was inconclusive (3 out of 5). The independent Linux fixture run compared the entire 5,061,547-byte HTML representation, 3,145,923 visible UTF-8 bytes and all 3,789,017 Markdown bytes for equality across threaded and serial preparation.
+
+Native tests
+cargo test --offline --locked -p kern-shell --lib -- private_clipboard_and_editor --ignored --test-threads=1 --nocapture
+Both KERN_TEXT_BACKEND=directwrite and gdi passed. Window commands check rendered Copy, Cut, Paste, Paste as Plain Text and Undo for an image, inline math, partial heading, partial code, flowchart, partial styled link and cross-style selection.
+cargo test --offline --locked -p kern-shell --lib incomplete_fragment_transfers -- --nocapture --test-threads=1
+Passed with a forced failure at each of the three formats. Global memory and format registration remained native.
+Linux debug passed 230 kern-view tests and 309 kern-shell library, randomized, editing, rendered editing and format selection tests. Clippy passed with -D warnings on Linux and for x86_64-pc-windows-gnu (no GNU resource compiler in this checkout). The macOS typing and specification commands could not proceed past XcodeGen on WSL.
+Windows release build EB2760CDCE2BDFC9FFC7DAEAC65DE4D1697011CF7E6C6F432883AB02B14546CA passed the separate desktop suite with -CheckSidebar -CheckProduct -CheckGeometry -CheckTabs -CheckPickers -CheckRich -CheckLinks. Its external picker clients reported 11,642 and 283 ms. These checks do not exercise system clipboard ownership.

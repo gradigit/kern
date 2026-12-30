@@ -10,6 +10,74 @@ fn select(state: &mut kern_view::EditorState, start: usize, end: usize) {
     state.set_selection(Selection::new(Caret::before(start), Caret::before(end)));
 }
 
+#[test]
+fn markdown_fragments_roundtrip_visible_subselections_in_both_directions() {
+    for sample in [
+        "Start **one two** end",
+        "A ~~하나 둘~~ and *last*.",
+        "A [**hello** there](url \"T\") end",
+        "One *A **bold** and more* done",
+        "앞 ***한글*** 🙂 **two**.",
+        "a `code` b [short](target) z",
+        "a ![photo](dir/1.jpg) and **tail**",
+    ] {
+        let mut src = state_with(sample, 520., 325.);
+        src.set_reveal_syntax(false);
+        let mut points = vec![];
+        src.apply(Command::SelectAll);
+        src.selected_runs().visit(|at, _, _, s, _| {
+            if s == "\u{fffc}" {
+                points.push(at);
+            } else {
+                points.extend(s.char_indices().map(|(i, _)| at + i));
+                points.push(at + s.len());
+            }
+        });
+        points.dedup();
+        for (i, &start) in points.iter().enumerate() {
+            for &end in &points[i + 1..] {
+                select(&mut src, start, end);
+                let visible = src.selected_display_text();
+                if visible.is_empty() {
+                    continue;
+                }
+                let md = src.selected_runs().markdown().unwrap();
+                select(&mut src, end, start);
+                assert_eq!(src.selected_runs().markdown(), Some(md.clone()));
+                // Keep whitespace-only fragments in a paragraph, where
+                // the Markdown renderer retains spaces between words.
+                let mut dst = state_with(&format!("x {md} y"), 520., 325.);
+                dst.apply(Command::SelectAll);
+                assert_eq!(
+                    dst.selected_display_text(),
+                    format!("x {visible} y"),
+                    "{sample:?} {start}..{end} copied {md:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn selected_markdown_reuses_logical_inline_boundaries_across_pages() {
+    let body = "abc한🙂".repeat(10_000);
+    let text = format!("before [**{body}**](target \"title\") after");
+    let index = kern_core::BlockIndex::interactive_for_layout(&text, false);
+    assert!(index.blocks().len() > 10);
+    let mut editor = kern_view::EditorState::new(index, 500., 200., MockMetrics::monospace());
+    editor.set_reveal_syntax(false);
+    let at = text.find("abc").unwrap();
+    for (i, j) in [(1, 4000), (1, 9999), (8500, 9500), (1024, 1025)] {
+        let unit = "abc한🙂".len();
+        let (start, end) = (at + i * unit, at + j * unit);
+        select(&mut editor, start, end);
+        assert_eq!(
+            editor.selected_runs().markdown().unwrap(),
+            format!("[**{}**](target \"title\")", &text[start..end])
+        );
+    }
+}
+
 /// Assert the spans tile `range` in source order, stay inside their lines and
 /// join up across line boundaries: a line that continues the selection ends at
 /// its width and the next one starts at 0.

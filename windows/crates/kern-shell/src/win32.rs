@@ -1358,10 +1358,15 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
                     warning_box(hwnd, "Kern couldn't copy this Markdown to the clipboard.");
                 }
             }
-            Effect::SetRichClipboard { text, html, cut } => {
-                if clipboard::put(hwnd, &text, clipboard::Content::Html(&html)) {
+            Effect::SetRichClipboard {
+                text,
+                markdown,
+                html,
+                cut,
+            } => {
+                if let Some(serial) = clipboard::put_fragment(hwnd, &text, &markdown, &html) {
                     if let Some(target) = cut {
-                        dispatch(hwnd, Event::CutCopied(target));
+                        dispatch(hwnd, Event::FragmentCopied(target, serial));
                     }
                 } else {
                     warning_box(
@@ -1405,8 +1410,7 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
                 // must not run inside a host borrow.
                 let plain = matches!(effect, Effect::RequestPlainClipboard)
                     || with_host(hwnd, |host| host.app.find_focused()).unwrap_or(true);
-                let text = clipboard::read(hwnd, plain);
-                dispatch(hwnd, Event::Clipboard(text));
+                dispatch(hwnd, clipboard::paste(hwnd, plain));
             }
             Effect::SetScrollInfo(metrics) => apply_scroll_info(hwnd, metrics),
             Effect::SetTitle(title) => {
