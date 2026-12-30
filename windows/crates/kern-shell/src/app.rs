@@ -1122,7 +1122,7 @@ impl<M: TextMetrics + Clone> App<M> {
         let status_height = metrics.line_height().max(0.0) + STATUS_PADDING;
         let config = Config::default();
         let state = EditorState::new_configured(
-            BlockIndex::interactive(text, false),
+            BlockIndex::interactive_for_layout(text, false),
             width,
             (height - status_height).max(0.0),
             metrics,
@@ -1482,7 +1482,7 @@ impl<M: TextMetrics + Clone> App<M> {
     }
 
     fn index_for_window(&self, text: &str) -> BlockIndex {
-        BlockIndex::interactive(text, self.state.index().is_source())
+        BlockIndex::interactive_for_layout(text, self.state.index().is_source())
             .with_options(self.config.document_options())
     }
 

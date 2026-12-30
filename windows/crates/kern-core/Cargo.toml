@@ -8,6 +8,7 @@ description = "Portable text-buffer and Markdown parsing core for the Windows Ke
 
 [dependencies]
 ropey.workspace = true
+memchr = "2.8"
 pulldown-cmark.workspace = true
 unicase = "2.10"
 unicode-segmentation = "1.14"

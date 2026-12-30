@@ -7,7 +7,7 @@
 //! [normalized](normalize_label) label, and the first definition of a label
 //! wins (CommonMark's matching rule).
 //!
-//! The table is built from a whole-document `pulldown-cmark` parse, so
+//! The table is built by `pulldown-cmark` in document context, so
 //! multi-line definitions (`[foo]:\n  /url`) and definitions inside
 //! blockquotes or list items are recognized exactly as the parser that resolves
 //! them recognizes them. Each entry is attributed to the [`Block`] containing
@@ -27,6 +27,8 @@ use unicase::UniCase;
 
 use crate::block_index::{fnv1a64, Block, BlockIndex};
 use crate::parser::GFM_OPTIONS;
+
+mod context;
 
 /// Normalize a link label for matching, per CommonMark: trim and collapse
 /// ASCII whitespace runs to one space.
@@ -137,7 +139,7 @@ impl DefinitionMap {
 
     /// Collect definitions from `text` without block attribution.
     pub fn from_text(text: &str) -> Self {
-        Self::build(text, None)
+        Self::build(text, None, 0)
     }
 
     /// Collect definitions from `index`, attributing each to its block.
@@ -154,11 +156,17 @@ impl DefinitionMap {
         if !index.has_definition_candidates() {
             return Self::new();
         }
-        let text = index.text_buffer().to_string();
-        Self::build(&text, Some(index))
+        Self::from_index_text(index, &index.text_buffer().to_string())
     }
 
-    fn build(text: &str, index: Option<&BlockIndex>) -> Self {
+    /// The caller has already checked the block flags and owns the exact
+    /// UTF-8 text that the index was built from.
+    pub(crate) fn from_index_text(index: &BlockIndex, text: &str) -> Self {
+        let region = context::region(text);
+        Self::build(&text[region.clone()], Some(index), region.start)
+    }
+
+    fn build(text: &str, index: Option<&BlockIndex>, base: usize) -> Self {
         let parser = Parser::new_ext(text, GFM_OPTIONS);
         // `RefDefs` is a HashMap with randomized iteration order. Collect first
         // and process in document order so that when two pulldown labels fold
@@ -169,7 +177,8 @@ impl DefinitionMap {
             .iter()
             .map(|(label, definition)| {
                 let label = normalize_label(label);
-                let owner = index.and_then(|index| block_at(index, definition.span.start));
+                let start = base + definition.span.start;
+                let owner = index.and_then(|index| block_at(index, start));
                 let (block_index, block_id, block_hash) = match owner {
                     Some((block_index, block)) => {
                         (Some(block_index), Some(block.id), block.content_hash)
@@ -184,12 +193,12 @@ impl DefinitionMap {
                     block_hash,
                 );
                 (
-                    definition.span.start,
+                    start,
                     label,
                     Definition {
                         destination: definition.dest.to_string(),
                         title: definition.title.as_ref().map(|title| title.to_string()),
-                        span: definition.span.clone(),
+                        span: start..base + definition.span.end,
                         block_index,
                         block_id,
                         epoch,

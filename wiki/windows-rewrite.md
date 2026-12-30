@@ -3,7 +3,7 @@ type: decision
 title: Windows Rewrite Stack Decision
 description: The shipped Rust, Win32, DirectWrite, GDI and pulldown-cmark stack and the original Windows design proposal.
 tags: [windows, rust, directwrite, architecture, decision]
-timestamp: 2026-12-29
+timestamp: 2026-12-30
 status: stable
 ---
 # Windows Rewrite Stack Decision
@@ -91,6 +91,8 @@ The [shell](../windows/crates/kern-shell/src/app.rs) starts in rendered mode. Th
 [File monitoring](../windows/crates/kern-shell/src/app/files.rs) observes size and timestamps in a worker. Automatic reload requires a clean editor and two matching samples. An opt-in autosave stages a [synced sibling](../windows/crates/kern-shell/src/file.rs) and compares saved bytes after the flush, including when timestamps match. Only the final replacement shares a lock with input. Edits revoke a pending write or advance the save point if it committed first. See the [Windows file scenarios](../windows/scripts/test-ui-windows.ps1) and [limits](../windows/LIMITATIONS.md).
 
 [Reference resolution](../windows/crates/kern-core/src/definitions.rs) can reuse the last parse when the [edit window](../windows/crates/kern-core/src/block_index.rs) preserves candidate blocks and complete unedited blank lines isolate the change. The editor, layout and outline share that decision. Check [full-text differential tests](../windows/crates/kern-core/tests/definition_edits.rs) for multiline labels, partial whitespace, setext promotion, a final backslash in a URL and fences. The [Windows probe](../windows/scripts/measure-windows.ps1) accepts `-ReferenceEdits` to exercise Enter, undo, brackets and colon before a distant definition. Compare [raw timings](raw/windows-2026-12-29-references-runs.csv) with the [environment and binary IDs](raw/windows-2026-12-29-references-environment.json). Three alternating runs per build during the Linux suite are exploratory.
+
+When [opening for layout](../windows/crates/kern-shell/src/app.rs), [the block index](../windows/crates/kern-core/src/block_index.rs) resolves candidate definitions from the decoded file while it is still contiguous. For files at least 32 KiB long, the [context scan](../windows/crates/kern-core/src/definitions/context.rs) trims around potential `]:` markers when it can preserve parser state. An ambiguous fence or tag keeps the surrounding context. [Definition spans](../windows/crates/kern-core/src/definitions.rs) remain absolute for attribution and later edits. The tests compare the resulting maps against parsing each whole document, using both pinned spec corpora.
 
 [Windows packages](../windows/packaging/README.md) include [crate notices](../windows/THIRD-PARTY-NOTICES.txt) and the [toolchain's standard library notices](../windows/scripts/rust-notices.ps1). [Refresh the crate list](../windows/scripts/gen-notices.py) after changing dependencies. `cargo tree` selects normal and build dependencies for `kern-shell` on x64 MSVC. Using workspace metadata alone would include optional and test-only crates. The [CI job](../.github/workflows/windows.yml) checks the generated text.
 

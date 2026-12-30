@@ -278,8 +278,8 @@ pub struct BlockIndex {
     /// the edit instead of walking back to a blank-line boundary.
     checkpoints: Vec<Option<Box<ResumeState>>>,
     next_id: u64,
-    /// Document-scoped reference definitions, built on first use and dropped
-    /// by every edit. `None` until [`BlockIndex::definitions`] is called.
+    /// Document-scoped reference definitions, prepared for the first layout
+    /// or built on first use. Every edit clears this cache.
     definitions: OnceLock<DefinitionMap>,
     /// Lazily shared cross-page syntax. Plain text and code never need it.
     page_groups: OnceLock<Vec<pages::Group>>,
@@ -317,6 +317,19 @@ impl BlockIndex {
     /// across layout pages, keeping shaping and caret geometry local.
     pub fn interactive(text: &str, source_mode: bool) -> Self {
         Self::interactive_snapshot(TextBuffer::from_text(text), source_mode)
+    }
+
+    /// Open a document for immediate layout. Resolve references while the
+    /// decoded file is still available, so a first paint doesn't need a
+    /// second contiguous copy of the text. Snapshot readers stay lazy.
+    pub fn interactive_for_layout(text: &str, source_mode: bool) -> Self {
+        let index = Self::interactive(text, source_mode);
+        if index.has_definition_candidates() {
+            index
+                .definitions
+                .get_or_init(|| DefinitionMap::from_index_text(&index, text));
+        }
+        index
     }
 
     /// Build the editor projection of a shared text snapshot, including
@@ -470,7 +483,8 @@ impl BlockIndex {
 
     /// The document-scoped reference definitions of this index.
     ///
-    /// Built on first call and cached until the next
+    /// Built by [`interactive_for_layout`](Self::interactive_for_layout) when
+    /// candidates exist, otherwise on first call. Cached until the next
     /// [`apply_edit`](Self::apply_edit), so walking every block of a document
     /// with [`parse_inlines`](crate::parse_inlines) pays for one map build per
     /// document instead of one per block.
@@ -479,8 +493,7 @@ impl BlockIndex {
             .get_or_init(|| DefinitionMap::from_index(self))
     }
 
-    /// The cached definition map, if [`definitions`](Self::definitions) was
-    /// called since the last edit.
+    /// The cached definition map, if prepared or used since the last edit.
     ///
     /// A work-proof probe: after an edit the cache is empty, so a test can
     /// assert that a code path did **not** force a full definition parse by
