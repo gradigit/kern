@@ -16,6 +16,11 @@ use std::ops::Range;
 use ropey::Rope;
 use unicode_segmentation::{GraphemeCursor, GraphemeIncomplete, UnicodeSegmentation};
 
+/// User-visible characters for wrapping and shortening a visible text run.
+pub fn graphemes(text: &str) -> impl Iterator<Item = &str> {
+    text.graphemes(true)
+}
+
 /// Boundaries of extended grapheme clusters within a visible text run.
 /// Shapers can report smaller clusters for a font fallback sequence.
 pub fn grapheme_starts(text: &str) -> impl Iterator<Item = usize> + '_ {

@@ -1,0 +1,9 @@
+Kern Windows flowchart labels, 2026-12-30 KST
+Mac reference KernApp/Sources/Editor/MarkdownRichAttachments.swift, draw flowchart nodes around lines 1952–1990. It measures each wrapped label inside the frame, then centers it.
+Windows sample from scripts/test-ui-windows.ps1, Find open, sidebar open, 460x700 outer window. 96 DPI, default settings.
+Before, a247b94, histB, DirectWrite screenshot find-narrow.png f6f11940-eeca-44b3-abd9-16f419c542eb. Three empty boxes. The new Assert-FlowchartLabels passed document.png and failed find-narrow.png at (266,422). The new layout and paint unit tests also failed on a narrow node row, an accent separated on wrap and an elided partial accent.
+MSVC release SHA256 5A4CAC486CB88857F14E9B2F5E139BE1230618DB55DB7E4EB4791F231D538E1B
+DirectWrite b8c549ae-d369-480f-ae5f-b448e73cadbc -CheckGeometry -CheckProduct -CheckDiagrams. UI TEST OK. GDI fd3484fd-f713-4a89-b7f5-f8682853b2eb KERN_TEXT_BACKEND=gdi -CheckGeometry. UI TEST OK. Manually inspected both find-narrow.png captures. Read, Edit and Save each appear on one line with two directed arrows. The automatic test locates three borders and checks dark interior pixels at 96 DPI. It does not recognize letterforms.
+cargo test --locked --offline -p kern-layout --lib mermaid:: 15 passed. diagram_modes 4, widget_size 8. kern-shell --lib 232, paint_plan 16, docs 9 passed.
+The width matrix includes LR, RL, TD and BT. The grapheme cases cover Hangul jamo, accented Latin letters, flag and ZWJ emoji. A diagram larger than the hard bounds can still be scaled or elided.
+On WSL the Mac typing and spec scripts exit 127 at xcodegen, and native snapshot record and verification exit 127 at /usr/bin/defaults. No Mac outputs regenerated.

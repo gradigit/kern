@@ -31,6 +31,7 @@
 //! The layout is pure: same diagram, same metrics, same width cap - same
 //! output. No hashing order, clock or environment is consulted.
 
+mod fit;
 mod sequence;
 mod text;
 pub use text::layout_text_diagram;
@@ -204,7 +205,7 @@ pub fn layout_diagram<M: TextMetrics + ?Sized>(
     // side of the text, including siblings with no label.
     let mut gaps = vec![RANK_GAP; layers.len()];
     let mut labelled = vec![false; layers.len()];
-    let mut slot_widths: Vec<_> = sizes.iter().map(|&(width, _)| width).collect();
+    let mut slot_widths = vec![0.0f32; node_count];
     let mut top_inset = 0.0;
     for edge in &diagram.edges {
         let (Some(text), Some(&a), Some(&b)) =
@@ -237,37 +238,29 @@ pub fn layout_diagram<M: TextMetrics + ?Sized>(
         }
     }
 
-    if !vertical {
-        if let Some(widths) = column_limits(
-            diagram,
-            metrics,
-            &layers,
-            &sizes,
-            &mut gaps[..max_rank],
-            max_width,
-        ) {
-            for (i, node) in diagram.nodes.iter().enumerate() {
-                let cap = widths[ranks[i]];
-                if sizes[i].0 <= cap {
-                    continue;
-                }
-                let lines = wrap_label(
-                    metrics,
-                    &node.label,
-                    cap - 2.0 * compact_padding(node.shape),
-                );
-                // A diamond narrows above and below its center. Its outer
-                // lines need more space than the same text in a rectangle.
-                let factor = if node.shape == NodeShape::Diamond {
-                    2.5
-                } else {
-                    1.0
-                };
-                let height = lines.len() as f32 * line_height * factor + 2.0 * NODE_PAD_Y;
-                sizes[i] = (cap, height.max(MIN_NODE_HEIGHT));
-                label_lines[i] = lines;
-            }
+    // In a very narrow editor, recover the outer whitespace before
+    // splitting short words. Keep the normal top and bottom insets.
+    let margin_x = if !vertical
+        && max_width < 2. * MARGIN + layers.len() as f32 * MIN_NODE_WIDTH + max_rank as f32 * 24.
+    {
+        1.
+    } else {
+        MARGIN
+    };
+    let mut fit = fit::Fit {
+        diagram,
+        metrics,
+        sizes: &mut sizes,
+        lines: &mut label_lines,
+        line_height,
+        width: max_width - 2. * margin_x,
+    };
+    if vertical {
+        for layer in &layers {
+            fit.row(layer, &mut slot_widths);
         }
+    } else {
+        fit.columns(&layers, &mut gaps[..max_rank]);
     }
 
     // 3. Placement: rank extent along the flow axis, node stack across it.
@@ -307,7 +300,7 @@ pub fn layout_diagram<M: TextMetrics + ?Sized>(
                     MARGIN + rank_offset[index],
                 )
             } else {
-                (MARGIN + rank_offset[index], top_inset + cross)
+                (margin_x + rank_offset[index], top_inset + cross)
             };
             rects[node] = Rect::new(x, y, width, height);
             cross += if vertical { slot_widths[node] } else { height } + NODE_GAP;
@@ -319,12 +312,12 @@ pub fn layout_diagram<M: TextMetrics + ?Sized>(
             if vertical {
                 rect.y = 2.0 * MARGIN + rank_total - rect.y - rect.height;
             } else {
-                rect.x = 2.0 * MARGIN + rank_total - rect.x - rect.width;
+                rect.x = 2.0 * margin_x + rank_total - rect.x - rect.width;
             }
         }
     }
 
-    let mut width = 2.0 * MARGIN + if vertical { cross_total } else { rank_total };
+    let mut width = 2.0 * margin_x + if vertical { cross_total } else { rank_total };
     let mut height = 2.0 * MARGIN
         + if vertical {
             rank_total
@@ -382,7 +375,7 @@ pub fn layout_diagram<M: TextMetrics + ?Sized>(
             })
         });
         for point in &points {
-            width = width.max(point.x + MARGIN);
+            width = width.max(point.x + margin_x);
             height = height.max(point.y + MARGIN);
         }
         edges.push(LaidOutEdge {
@@ -481,81 +474,20 @@ fn finite_or(value: f32, fallback: f32) -> f32 {
     }
 }
 
-/// Advance of `text` under `metrics`, sanitized per char.
+/// Measure complete document labels with the same shaping as the painter.
+/// Single ASCII characters and standalone parser metrics need no shaping.
 fn text_advance<M: TextMetrics + ?Sized>(metrics: &M, text: &str) -> f32 {
+    if metrics.document_layout() && text.len() > 1 {
+        return sanitized(metrics.shape(text).advance, 0.);
+    }
     text.chars()
         .map(|ch| sanitized(metrics.advance(ch), 0.0))
         .fold(0.0f32, |sum, advance| sum + advance)
 }
 
-fn compact_padding(shape: NodeShape) -> f32 {
-    if shape == NodeShape::Diamond {
-        NODE_PAD_X
-    } else {
-        6.0
-    }
-}
-
-/// Reflow a wide horizontal graph before scaling. Keep words intact when
-/// possible by budgeting each column for its widest unbreakable part.
-fn column_limits<M: TextMetrics + ?Sized>(
-    diagram: &Diagram,
-    metrics: &M,
-    layers: &[Vec<usize>],
-    sizes: &[(f32, f32)],
-    gaps: &mut [f32],
-    max_width: f32,
-) -> Option<Vec<f32>> {
-    let natural: f32 = layers
-        .iter()
-        .map(|layer| layer.iter().map(|&i| sizes[i].0).fold(0.0, f32::max))
-        .sum();
-    let available = max_width - 2.0 * MARGIN - gaps.iter().sum::<f32>();
-    if natural <= available {
-        return None;
-    }
-    // Keep at least 24 pixels for an elbow, an arrowhead and clearance.
-    let saving = RANK_GAP - 24.0;
-    let available = available + saving * gaps.len() as f32;
-    let count = layers.len() as f32;
-    if available < MIN_NODE_WIDTH * count {
-        return None;
-    }
-    for gap in gaps {
-        *gap -= saving;
-    }
-    let mut widths: Vec<_> = layers
-        .iter()
-        .map(|layer| {
-            layer
-                .iter()
-                .map(|&i| {
-                    let node = &diagram.nodes[i];
-                    let widest = node
-                        .label
-                        .split_whitespace()
-                        .flat_map(|word| word.split_inclusive('-'))
-                        .map(|part| text_advance(metrics, part))
-                        .fold(0.0, f32::max);
-                    widest + 2.0 * compact_padding(node.shape)
-                })
-                .fold(MIN_NODE_WIDTH, f32::max)
-        })
-        .collect();
-    let spare = available - widths.iter().sum::<f32>();
-    for width in &mut widths {
-        *width = if spare >= 0.0 {
-            *width + spare / count
-        } else {
-            available / count
-        };
-    }
-    Some(widths)
-}
-
 /// Greedy word wrap of `label` to `max_width` pixels.
 ///
-/// A word wider than the limit is hard-broken at char boundaries, so the
+/// A word wider than the limit is hard-broken between graphemes, so the
 /// result is bounded for any label. At least one line is always returned.
 fn wrap_label<M: TextMetrics + ?Sized>(metrics: &M, label: &str, max_width: f32) -> Vec<String> {
     let max_width = if max_width.is_finite() && max_width > 0.0 {
@@ -584,13 +516,13 @@ fn wrap_label<M: TextMetrics + ?Sized>(metrics: &M, label: &str, max_width: f32)
                     lines.push(std::mem::take(&mut current));
                     current_width = 0.0;
                 }
-                for ch in part.chars() {
-                    let advance = sanitized(metrics.advance(ch), 0.0);
+                for cluster in kern_core::buffer::graphemes(part) {
+                    let advance = text_advance(metrics, cluster);
                     if !current.is_empty() && current_width + advance > max_width {
                         lines.push(std::mem::take(&mut current));
                         current_width = 0.0;
                     }
-                    current.push(ch);
+                    current.push_str(cluster);
                     current_width += advance;
                 }
             }
@@ -945,6 +877,48 @@ mod tests {
         let first = layout_diagram(&diagram(source), &metrics, MAX_DIAGRAM_WIDTH);
         let second = layout_diagram(&diagram(source), &metrics, MAX_DIAGRAM_WIDTH);
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn narrow_columns_and_sibling_rows_keep_their_labels() {
+        let metrics = MockMetrics::monospace().with_line_height(21.5);
+        for direction in ["LR", "RL", "TD", "BT"] {
+            let flow = if matches!(direction, "LR" | "RL") {
+                " A[Read] --> B[Edit] --> C[Save]"
+            } else {
+                " D[Start] --> A[Read]\n D --> B[Edit]\n D --> C[Save]"
+            };
+            let graph = diagram(&format!("flowchart {direction}\n{flow}"));
+            for cap in [112., 126., 128., 135., 145., 155., 180., 204., 290.] {
+                let layout = layout_diagram(&graph, &metrics, cap);
+                assert!(layout.width <= cap + 0.01);
+                assert_eq!(layout.nodes.len(), graph.nodes.len());
+                for node in &layout.nodes {
+                    let actual: String = node.labels.iter().map(|l| l.text.as_str()).collect();
+                    let original = &graph.nodes[node.node].label;
+                    assert_eq!(&actual, original, "{direction} {cap} {node:?}");
+                    for label in &node.labels {
+                        let right = label.x + text_advance(&metrics, &label.text);
+                        assert!(right <= node.rect.right() - 1.99, "{cap} {node:?}");
+                        assert!(label.y >= node.rect.y);
+                        assert!(label.y + metrics.line_height() <= node.rect.bottom());
+                    }
+                    if cap >= 155. || (cap >= 126. && !graph.direction.is_vertical()) {
+                        assert_eq!(node.labels.len(), 1, "{cap} {node:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_words_wrap_only_between_extended_graphemes() {
+        let metrics = MockMetrics::monospace();
+        for word in ["e\u{301}", "각", "🇰🇷", "👩‍💻"] {
+            let label = word.repeat(4);
+            let width = text_advance(&metrics, word) + metrics.advance('x');
+            assert_eq!(wrap_label(&metrics, &label, width), vec![word; 4]);
+        }
     }
 
     #[test]

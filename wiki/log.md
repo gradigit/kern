@@ -1,6 +1,7 @@
 # Event log
 
 ## 2026-12-30
+* **Windows**: Restored whole labels in [narrow Windows flowcharts](raw/windows-2026-12-30-flowcharts.txt) and kept graphemes together through wrapping and shortening.
 * **Windows**: Combined grouped Undo and Redo into single index updates, narrowed exact dirty comparisons and [verified the desktop histories](raw/windows-2026-12-30-history.txt).
 * **Windows**: Reused Source search pages, the sidebar index and link definitions. [Windows timings and controls](windows-benchmark-harness.md) include both views.
 * **Windows**: Exposed commands, headings and recent files to UI Automation and [verified the actions and event stream](raw/windows-2026-12-30-pickers.txt).

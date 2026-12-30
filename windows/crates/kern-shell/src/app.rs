@@ -5923,28 +5923,43 @@ fn sane(value: f32) -> f32 {
 /// family, so the plan's budget is the panel's. An empty result means not even
 /// the ellipsis fits.
 fn elide<M: TextMetrics>(text: &str, budget: f32, metrics: &M) -> String {
+    elide_measured(text, budget, |s| metrics.run_advance(s)).0
+}
+
+/// Return the measured width too so diagram paints do not shape a second time.
+/// A partial glyph sequence cannot stand in for an extended grapheme.
+fn elide_measured(text: &str, budget: f32, measure: impl Fn(&str) -> f32) -> (String, f32) {
     if !budget.is_finite() || budget <= 0.0 {
-        return String::new();
+        return (String::new(), 0.);
     }
-    if metrics.run_advance(text) <= budget {
-        return text.to_string();
+    let full = measure(text);
+    if full <= budget {
+        return (text.to_string(), full);
     }
-    const ELLIPSIS: &str = "…";
-    let mut width = metrics.run_advance(ELLIPSIS);
+    let mut width = measure("…");
     if width > budget {
-        return String::new();
+        return (String::new(), 0.);
     }
     let mut out = String::new();
-    for ch in text.chars() {
-        let advance = metrics.advance(ch);
+    for cluster in kern_core::buffer::graphemes(text) {
+        let advance = measure(cluster);
         if width + advance > budget {
             break;
         }
-        out.push(ch);
+        out.push_str(cluster);
         width += advance;
     }
-    out.push_str(ELLIPSIS);
-    out
+    // Kerning across clusters can change the total of the shortened run.
+    out.push('…');
+    width = measure(&out);
+    while width > budget && out.len() > '…'.len_utf8() {
+        out.pop();
+        let last = kern_core::buffer::grapheme_starts(&out).last().unwrap_or(0);
+        out.truncate(last);
+        out.push('…');
+        width = measure(&out);
+    }
+    (out, width)
 }
 
 /// The label one overlay row paints.
@@ -6693,7 +6708,9 @@ fn diagram_paint<M: TextMetrics>(
             },
         });
         for label in &node.labels {
-            let remaining = rect.right() - (x + label.x) - 2.0;
+            // Subtract in the diagram's local space. Adding a large origin
+            // first can round an exact-fit label just below its width.
+            let remaining = node.rect.right() - label.x - 2.0;
             push_diagram_label(&mut labels, metrics, x, y, label, remaining, false);
         }
     }
@@ -6804,44 +6821,20 @@ fn push_diagram_label<M: TextMetrics>(
     budget: f32,
     edge: bool,
 ) {
-    let text = elide_advance(metrics, &label.text, budget.min(label.max_width));
+    let (text, width) = elide_measured(&label.text, budget.min(label.max_width), |s| {
+        kern_layout::text_advance(metrics, s, 0.0)
+    });
     if text.is_empty() {
         return;
     }
     labels.push(DiagramLabelPaint {
         x: origin_x + label.x,
         y: origin_y + label.y,
-        width: kern_layout::text_advance(metrics, &text, 0.0),
+        width,
         text,
         edge,
         mono: false,
     });
-}
-
-/// `text` shortened with a trailing ellipsis until it fits `budget` pixels.
-fn elide_advance<M: TextMetrics>(metrics: &M, text: &str, budget: f32) -> String {
-    if budget <= 0.0 || !budget.is_finite() {
-        return String::new();
-    }
-    if kern_layout::text_advance(metrics, text, 0.0) <= budget {
-        return text.to_string();
-    }
-    let ellipsis = "…";
-    let mut width = kern_layout::text_advance(metrics, ellipsis, 0.0);
-    if width > budget {
-        return String::new();
-    }
-    let mut out = String::new();
-    for ch in text.chars() {
-        let advance = metrics.advance(ch);
-        if width + advance > budget {
-            break;
-        }
-        out.push(ch);
-        width += advance;
-    }
-    out.push('…');
-    out
 }
 
 /// Append `text` to the last run when the style matches, else start a run.
@@ -6882,6 +6875,24 @@ fn start_text(
 mod tests {
     use super::*;
     use kern_view::MockMetrics;
+
+    #[test]
+    fn shortened_diagram_labels_never_split_a_grapheme() {
+        let metrics = MockMetrics::monospace();
+        for part in ["e\u{301}", "각", "🇰🇷", "👩‍💻"] {
+            let text = format!("A{part}BCD");
+            let prefix = format!("A{part}…");
+            let width = kern_layout::text_advance(&metrics, &prefix, 0.0);
+            let measure = |s: &str| kern_layout::text_advance(&metrics, s, 0.);
+            assert_eq!(elide_measured(&text, width - 1.0, measure).0, "A…");
+            assert_eq!(
+                elide_measured(&text, width, measure),
+                (prefix.clone(), width)
+            );
+            assert_eq!(elide(&text, width - 1.0, &metrics), "A…");
+            assert_eq!(elide(&text, width, &metrics), prefix);
+        }
+    }
 
     /// The `ClosePicker` command really closes an open overlay.
     ///

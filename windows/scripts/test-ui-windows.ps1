@@ -185,6 +185,36 @@ function Save-Frame([string]$name,[IntPtr]$target=$window,[int]$settleMs=180) {
         $bitmap.Save((Join-Path $artifacts "$name.png"),[Drawing.Imaging.ImageFormat]::Png)
     } finally { $graphics.Dispose(); $bitmap.Dispose() }
 }
+function Assert-FlowchartLabels([string]$frame) {
+    # The default light sample contains three rectangular nodes. Locate the
+    # corners by their border so reflow, font metrics and chrome can vary.
+    $bitmap = [Drawing.Bitmap]::new((Join-Path $artifacts "$frame.png"))
+    try {
+        $border = [Drawing.Color]::FromArgb(63,102,147).ToArgb()
+        $count = 0
+        for ($y=1; $y -lt $bitmap.Height-12; $y++) {
+            for ($x=1; $x -lt $bitmap.Width-12; $x++) {
+                if ($bitmap.GetPixel($x,$y).ToArgb() -ne $border -or
+                    $bitmap.GetPixel(($x-1),$y).ToArgb() -eq $border -or
+                    $bitmap.GetPixel($x,($y-1)).ToArgb() -eq $border) { continue }
+                $r=$x+1
+                $b=$y+1
+                while ($r -lt $bitmap.Width -and $bitmap.GetPixel($r,$y).ToArgb() -eq $border) { $r++ }
+                while ($b -lt $bitmap.Height -and $bitmap.GetPixel($x,$b).ToArgb() -eq $border) { $b++ }
+                if ($r-$x -lt 12 -or $b-$y -lt 12) { continue }
+                $count++
+                $ink=0
+                for ($j=$y+2; $j -lt $b-2; $j++) {
+                    for ($i=$x+2; $i -lt $r-2; $i++) {
+                        if ($bitmap.GetPixel($i,$j).G -lt 130) { $ink++ }
+                    }
+                }
+                if ($ink -lt 12) { throw "$frame has an empty flowchart box at ($x,$y)" }
+            }
+        }
+        if ($count -ne 3) { throw "$frame has $count flowchart boxes, expected three" }
+    } finally { $bitmap.Dispose() }
+}
 function Invoke-CheckedTask([string]$frame = 'document') {
     # Find two solid perpendicular strokes inside the rounded blue box.
     # This checks actual pixels and does not assume a font or monitor DPI.
@@ -856,6 +886,10 @@ try {
     $width = $rect.right - $rect.left
     if (![KernUi]::SetWindowPos($window,[IntPtr]::Zero,0,0,460,$height,22)) { throw 'Resize failed' }
     Save-Frame 'find-narrow'
+    # At higher scale factors the sample diagram may be below the fold.
+    if ($CheckGeometry -and [KernUi]::GetDpiForWindow($window) -eq 96 -and $height -ge 680) {
+        Assert-FlowchartLabels 'find-narrow'
+    }
     if (![KernUi]::IsWindowVisible($query) -or ![KernUi]::IsWindowVisible($replacement)) {
         throw 'Resize hid the Find fields'
     }
