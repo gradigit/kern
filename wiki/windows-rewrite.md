@@ -100,6 +100,8 @@ When [opening for layout](../windows/crates/kern-shell/src/app.rs), [the block i
 
 ## Review notes for the Windows editor
 
+On Windows the [settings writer](../windows/crates/kern-shell/src/config.rs) retries a sharing violation or failure to remove the original (32 or 1175) up to three times. Other errors surface immediately. [Measured failure and native reader test](raw/windows-2026-12-30-settings.txt). Do not extend this loop to a document save without repeating its [content and revision checks](../windows/crates/kern-shell/src/app/files.rs).
+
 Desktop [Quick Open](../windows/crates/kern-shell/src/win32/quick_open.rs) follows [AppDelegate.quickOpen](../KernApp/Sources/App/AppDelegate.swift). Ctrl+P, the File menu and the palette call the single-file chooser with the active path's parent. Use `IFileDialog::SetFolder` for this command because `lpstrInitialDir` can defer to an earlier choice. The [Windows test](../windows/scripts/test-ui-windows.ps1) checks relative names in separate folders, reuse of an existing tab and cancellation with unsaved edits. [Decision, Windows references and probe](raw/windows-2026-12-30-quick-open.txt).
 
 Keep [Find field synchronization](../windows/crates/kern-shell/src/win32/find.rs) passive during focus transfer. Calling SetFocus from WM_KILLFOCUS can cancel a button press before BN_CLICKED reaches the editor. The [native regression](../windows/scripts/test-ui-windows.ps1) moves focus to the document, presses Replace and Close, and checks the saved file. The [desktop counterpart](../windows/crates/kern-shell/tests/desktop_find.rs) covers replacing a restored match during a pending search.

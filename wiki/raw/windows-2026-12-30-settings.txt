@@ -1,0 +1,21 @@
+2026-12-30 KST
+Windows 11 x64, local disposable fixture and per-process APPDATA
+windows/scripts/measure-windows.ps1 -Repeat 10 -Steps 24 -Rounds 8 -ReferenceEdits -FindRefresh -EditDuringFind
+Control SHA-256 22D5A03C71E23E173CCC7CFF14E72496F29296B2BE11F79BBB9060F6AF5CC586
+One run stopped in round 5 on command 501. The control process was still responding, with “fixture.md [Source] - Kern” as the title. A noninvasive cdb trace had its main thread in user32!MessageBoxW, user32!SoftModalMessageBox and win32u!NtUserWaitMessage.
+Modal text, temporary profile path elided
+Could not save settings to <profile>\Kern\config.json: Unable to remove the file to be replaced. (os error 1175)
+No evidence identifies the reader behind that particular failure. A separate run without changes completed eight pairs.
+
+Primary API references reviewed 2026-12-30
+https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-replacefilew
+https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew
+https://learn.microsoft.com/en-us/windows/win32/debug/system-error-codes--1000-1299-
+Error 1175 leaves both names intact. Error 32 indicates incompatible sharing rights. A different error, 1176, can leave no original at the target if the call omitted a backup filename. Error 1177 can leave the original at another name. The settings retry is restricted to 1175 and 32.
+
+Windows MSVC
+cargo test --offline --locked -p kern-shell --lib config::tests::settings -- --nocapture
+test config::tests::settings_retry_only_transient_windows_sharing_errors_and_surface_the_last_failure ... ok
+test config::tests::settings_can_be_replaced_after_a_reader_releases_the_file ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 265 filtered out
+The second case opens a fresh settings fixture without FILE_SHARE_DELETE. It verifies the original survived the first failed write and that the only file left after a retry contains the new data.

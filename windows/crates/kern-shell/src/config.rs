@@ -669,7 +669,13 @@ impl Config {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        crate::file::write_atomic(path, &self.to_json())
+        let json = self.to_json();
+        #[cfg(windows)]
+        {
+            save_windows_settings(|| crate::file::write_atomic(path, &json))
+        }
+        #[cfg(not(windows))]
+        crate::file::write_atomic(path, &json)
     }
 
     /// The JSON document a save writes (normalized, pretty, trailing newline).
@@ -918,10 +924,91 @@ pub fn config_path() -> Option<PathBuf> {
     )
 }
 
+// A Windows reader can briefly prevent replacing config.json while a
+// second settings change is already being saved. These two errors leave
+// the destination in place. Never retry an ambiguous partial replacement.
+// Keep this local to settings. Document writes have their own exact-byte
+// conflict check immediately before installation.
+#[cfg(any(windows, test))]
+fn save_windows_settings(mut write: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    const SHARING_VIOLATION: i32 = 32;
+    const UNABLE_TO_REMOVE_REPLACED: i32 = 1175;
+    for delay in [0, 1, 4] {
+        match write() {
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(SHARING_VIOLATION | UNABLE_TO_REMOVE_REPLACED)
+                ) => {}
+            result => return result,
+        }
+        if delay == 0 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
+    }
+    write()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    #[test]
+    fn settings_retry_only_transient_windows_sharing_errors_and_surface_the_last_failure() {
+        for (errors, expected) in [
+            (&[][..], None),
+            (&[1175, 32], None),
+            (&[32, 32, 32, 1175], Some(1175)),
+            (&[1176], Some(1176)),
+            (&[1177], Some(1177)),
+            (&[1175, 5], Some(5)),
+        ] {
+            let mut calls = 0;
+            let result = save_windows_settings(|| {
+                let result = errors
+                    .get(calls)
+                    .map_or(Ok(()), |e| Err(io::Error::from_raw_os_error(*e)));
+                calls += 1;
+                result
+            });
+            assert_eq!(result.err().and_then(|e| e.raw_os_error()), expected);
+            assert_eq!(calls, errors.len() + usize::from(expected.is_none()));
+        }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn settings_can_be_replaced_after_a_reader_releases_the_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let folder = crate::test_dirs::scratch_dir("settings-reader");
+        let path = folder.join("config.json");
+        std::fs::write(&path, "before").unwrap();
+        let mut reader = Some(
+            std::fs::File::options()
+                .read(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                .open(&path)
+                .unwrap(),
+        );
+        let mut attempts = 0;
+        save_windows_settings(|| {
+            attempts += 1;
+            let result = crate::file::write_atomic(&path, "after");
+            if let Some(held) = reader.take() {
+                assert!(result.is_err());
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "before");
+                drop(held);
+            }
+            result
+        })
+        .unwrap();
+        assert!(attempts > 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after");
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1);
+    }
 
     /// Parse a document the way `load` does, without a file.
     fn parse(json: &str) -> (Config, Vec<ConfigWarning>) {

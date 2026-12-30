@@ -1,6 +1,7 @@
 # Event log
 
 ## 2026-12-30
+* **Windows**: Retry [transient settings file locks](windows-rewrite.md#review-notes-for-the-windows-editor) seen while changing editor views.
 * **Windows**: Start [Quick Open](windows-rewrite.md#review-notes-for-the-windows-editor) beside the active document and preserve Find button clicks across native focus changes.
 * **Windows**: Format selected paragraphs in a single undo step and keep the active Find selection on close. Preserve the entire document on [unrepresentable formatting](windows-rewrite.md#review-notes-for-the-windows-editor).
 * **Windows**: Include the consumed empty brackets of [collapsed link and image references](windows-rewrite.md#review-notes-for-the-windows-editor) in rendered selection and dialog edits.
