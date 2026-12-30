@@ -198,3 +198,43 @@ fn invalid_input_cannot_split_the_document_or_erase_text() {
         assert_eq!(app.text(), "one\ntwo");
     }
 }
+
+#[test]
+fn link_and_image_dialogs_keep_long_fields_and_surrogate_pairs_intact() {
+    let label = format!("{}🎨끝", "a".repeat(31_999));
+    let address = format!("{}📂/notes.md", "b".repeat(32_766));
+    for image in [false, true] {
+        let mut app = editor(&label, 0, label.len());
+        let d = draft(&mut app, image);
+        assert_eq!(d.label(), label);
+        submit(&mut app, d, change(&label, &address));
+        let prefix = if image { "!" } else { "" };
+        let expected = format!("{prefix}[{label}]({address})");
+        assert_eq!(app.text(), expected);
+        app.state_mut().set_caret(Caret::before(2));
+        let reopened = draft(&mut app, image);
+        assert!(reopened.existing());
+        assert_eq!(reopened.label(), label);
+        assert_eq!(reopened.address(), address);
+        submit(&mut app, reopened, change("Edited", &address));
+        assert_eq!(app.text(), format!("{prefix}[Edited]({address})"));
+        app.state_mut().apply(Command::Undo);
+        assert_eq!(app.text(), expected);
+        app.state_mut().apply(Command::Undo);
+        assert_eq!(app.text(), label);
+    }
+}
+
+#[test]
+fn selecting_a_large_multiline_document_reports_the_single_line_rule() {
+    let source = "Short\n".repeat(22_000);
+    let mut app = editor(&source, 0, source.len());
+    let effects = app.handle(shortcut(false));
+    assert!(effects.iter().any(
+        |effect| matches!(effect, Effect::ShowWarning(message) if message.contains("one line"))
+    ));
+    assert!(effects
+        .iter()
+        .all(|effect| !matches!(effect, Effect::EditLink(_))));
+    assert_eq!(app.text(), source);
+}

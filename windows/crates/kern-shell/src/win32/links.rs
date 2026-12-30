@@ -100,11 +100,27 @@ unsafe fn choose_image(hwnd: HWND, dir: Option<&Path>) -> Result<Option<PathBuf>
     }
 }
 
-pub(super) unsafe fn field(hwnd: HWND, id: i32) -> String {
-    let len = GetWindowTextLengthW(GetDlgItem(hwnd, id)).clamp(0, 32_000);
-    let mut buf = vec![0; len as usize + 1];
-    let read = GetDlgItemTextW(hwnd, id, buf.as_mut_ptr(), len + 1);
-    String::from_utf16_lossy(&buf[..read as usize])
+/// Read the full contents of a Unicode dialog control. WM_SETTEXT may
+/// exceed an edit's typing limit. Never turn a failed read or an isolated
+/// surrogate into an edit of the underlying Markdown or preferences.
+pub(super) unsafe fn field(hwnd: HWND, id: i32) -> Option<String> {
+    use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+    let control = GetDlgItem(hwnd, id);
+    if control.is_null() {
+        return None;
+    }
+    SetLastError(0);
+    let len = GetWindowTextLengthW(control);
+    if len < 0 || (len == 0 && GetLastError() != 0) {
+        return None;
+    }
+    let capacity = len.checked_add(1)?;
+    let mut buf = vec![0; capacity as usize];
+    let read = GetDlgItemTextW(hwnd, id, buf.as_mut_ptr(), capacity);
+    if read != len as u32 {
+        return None;
+    }
+    String::from_utf16(&buf[..read as usize]).ok()
 }
 
 unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
@@ -126,12 +142,14 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         if !(*form).existing {
             ShowWindow(GetDlgItem(hwnd, REMOVE), SW_HIDE);
         }
-        for (id, text) in [
-            (LABEL, wide(&(*form).label)),
-            (TARGET, wide(&(*form).address)),
-        ] {
-            SendMessageW(GetDlgItem(hwnd, id), EM_SETLIMITTEXT, 32_000, 0);
-            SetDlgItemTextW(hwnd, id, text.as_ptr());
+        for (id, text) in [(LABEL, &(*form).label), (TARGET, &(*form).address)] {
+            // Zero selects the single-line EDIT maximum, as in Find.
+            SendMessageW(GetDlgItem(hwnd, id), EM_SETLIMITTEXT, 0, 0);
+            if SetDlgItemTextW(hwnd, id, wide(text).as_ptr()) == 0 {
+                warning_box(hwnd, "Windows could not open the full link for editing.");
+                EndDialog(hwnd, 2);
+                return 1;
+            }
         }
         let label = {
             let input = &*form;
@@ -156,8 +174,10 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     let id = (wp & 0xffff) as i32;
     let change = match id {
         1 => {
-            let label = field(hwnd, LABEL);
-            let address = field(hwnd, TARGET);
+            let (Some(label), Some(address)) = (field(hwnd, LABEL), field(hwnd, TARGET)) else {
+                warning_box(hwnd, "Windows could not read the full text of the link.");
+                return 1;
+            };
             if address.trim().is_empty() {
                 warning_box(hwnd, "Enter an address or file path.");
                 SetFocus(GetDlgItem(hwnd, TARGET));

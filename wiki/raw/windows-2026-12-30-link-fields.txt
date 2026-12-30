@@ -1,0 +1,14 @@
+2026-12-30 KST on Windows 11 x64 22631, 96 DPI, MSVC release 1D913C296D03BB38B4576E6F202FE4EA79EF932DCDDDCF9D421A99401FE9B580
+The maintainer requested dedicated link and image dialogs alongside direct Markdown editing. Mac edits the text of those constructs through Markdown.
+Microsoft documentation consulted 2026-12-30 KST
+https://learn.microsoft.com/en-us/windows/win32/controls/em-setlimittext
+https://learn.microsoft.com/en-us/windows/win32/controls/en-maxtext
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getdlgitemtextw
+EM_SETLIMITTEXT with zero selects the native single-line edit maximum. WM_SETTEXT is independent of that input limit. Reading back through a smaller buffer can lose the remainder. The caller needs space for the terminator.
+
+Before the change cargo test -p kern-shell --test link_editing passed 8 and failed 2 newly added regressions. The long single-line selection produced a warning asking for one line. A large multiline selection was told to shorten the selection instead.
+After the change all 10 passed, including link and image paths with a surrogate pair across unit 32000 and 32767. Windows GNU Clippy on kern-shell all targets passed with warnings denied.
+MSVC release with scripts/test-ui-windows.ps1 -CheckLinks -CheckPreferences and uia_probe on DirectWrite and on GDI
+Both UI TEST OK
+Each run reads EM_GETLIMITTEXT and sets a label of 32004 UTF-16 units and an address of 33027 through WM_SETTEXT. It verifies an ordinal equal file, then both fields on reopening. Accepting without edits makes no extra undo step. One Undo and Save restores the shorter original.
+Testing used isolated profiles and no interaction with the personal clipboard.

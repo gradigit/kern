@@ -3,8 +3,6 @@
 use super::*;
 use kern_core::{parse_inline_tree_in_block, LinkTarget};
 
-const MAX_FIELD: usize = 32_000;
-
 /// Immutable input to the link editor. The host can display it and send it
 /// back with a change, without re-resolving a range after the dialog closes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,7 +108,7 @@ impl LinkDraft {
 }
 
 fn field(s: &str) -> bool {
-    s.encode_utf16().count() <= MAX_FIELD && !s.contains(['\n', '\r', '\0'])
+    !s.contains(['\n', '\r', '\0'])
 }
 
 fn escape(text: &str, markers: &str) -> String {
@@ -137,12 +135,6 @@ impl<M: TextMetrics + Clone> App<M> {
         }
         let selection = self.state.selection();
         let range = selection.range();
-        if range.len() > MAX_FIELD * 4 {
-            effects.push(Effect::ShowWarning(
-                "Select a shorter label for this link.".into(),
-            ));
-            return;
-        }
         let mut draft = LinkDraft {
             generation: self.generation(),
             revision: self.state.index().revision(),
@@ -177,6 +169,18 @@ impl<M: TextMetrics + Clone> App<M> {
             }
         }
         if !draft.existing {
+            // A multiline selection cannot fit a one-line label. Do one rope
+            // lookup before materializing either representation of it.
+            if !range.is_empty()
+                && buffer
+                    .next_line_byte(range.start)
+                    .is_some_and(|end| end <= range.end)
+            {
+                effects.push(Effect::ShowWarning(
+                    "Select text on one line to edit a link.".into(),
+                ));
+                return;
+            }
             draft.raw_label = self.state.selected_source();
             draft.label = self.state.selected_display_text();
             if !image && link_scheme_allowed(&draft.label) {

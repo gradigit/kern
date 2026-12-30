@@ -151,7 +151,7 @@ public static class KernUi {
     [DllImport("user32.dll", CharSet=CharSet.Unicode, EntryPoint="SendMessageTimeoutW", ExactSpelling=true)]
     static extern IntPtr ReadText(IntPtr h,uint msg,IntPtr wp,System.Text.StringBuilder value,uint flags,uint wait,out IntPtr result);
     public static string Read(IntPtr h) {
-        var buf = new System.Text.StringBuilder(1024);
+        var buf = new System.Text.StringBuilder(Math.Max(1024, Request(h,14,0,0) + 1));
         IntPtr result;
         if(ReadText(h,13,(IntPtr)buf.Capacity,buf,2,5000,out result)==IntPtr.Zero)
             throw new Exception("Control read failed");
@@ -806,6 +806,36 @@ function Test-Links {
     [KernUi]::Fill($dlg,2102,'https://example.org')
     Assert-AccessibleDocument 'uia-link-controls' '' -Controls link -ControlParent $dlg
     Close-LinkEditor $dlg 1
+    Invoke-MenuItem 103
+    Assert-Document '[Label](https://example.org)'
+    Invoke-MenuItem 207
+    # Straddle the old readback clamp and the default Windows input limit.
+    # Compare ordinal UTF-16, including a surrogate pair at the old boundary.
+    $supplementary = [char]::ConvertFromUtf32(0x1f3a8)
+    $label = ('A' * 31999) + $supplementary + 'end'
+    $target = 'https://example.org/' + ('x' * 33000) + $supplementary + 'final'
+    $dlg = Open-LinkEditor
+    foreach ($id in 2101,2102) {
+        if ([KernUi]::Request([KernUi]::GetDlgItem($dlg,$id),0xd5,0,0) -lt $target.Length) {
+            throw "Edit $id has a short input limit"
+        }
+    }
+    [KernUi]::Fill($dlg,2101,$label)
+    [KernUi]::Fill($dlg,2102,$target)
+    Close-LinkEditor $dlg 1
+    Invoke-MenuItem 103
+    $expected = "[$label]($target)"
+    if (![string]::Equals([IO.File]::ReadAllText($path), $expected, [StringComparison]::Ordinal)) {
+        throw 'Link was truncated on save'
+    }
+    Invoke-MenuItem 207
+    $dlg = Open-LinkEditor
+    if (![string]::Equals([KernUi]::Read([KernUi]::GetDlgItem($dlg,2101)), $label, [StringComparison]::Ordinal) -or
+        ![string]::Equals([KernUi]::Read([KernUi]::GetDlgItem($dlg,2102)), $target, [StringComparison]::Ordinal)) {
+        throw 'Link was truncated on reopen'
+    }
+    Close-LinkEditor $dlg 1
+    Invoke-MenuItem 201
     Invoke-MenuItem 103
     Assert-Document '[Label](https://example.org)'
     Invoke-MenuItem 207

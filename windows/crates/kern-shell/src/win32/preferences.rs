@@ -210,6 +210,15 @@ unsafe fn font_list(dialog: HWND) {
 }
 
 unsafe fn initialize(dialog: HWND) {
+    for id in [CLI, PUPPETEER] {
+        send(
+            dialog,
+            id,
+            windows_sys::Win32::UI::Controls::EM_SETLIMITTEXT,
+            0,
+            0,
+        );
+    }
     for (name, _) in PAGES {
         send(dialog, NAV, LB_ADDSTRING, 0, wide(name).as_ptr() as isize);
     }
@@ -314,7 +323,7 @@ unsafe fn refresh(dialog: HWND) {
         (CLI, &c.official_mermaid.command),
         (PUPPETEER, &c.official_mermaid.puppeteer_config_file),
     ] {
-        if links::field(dialog, id) != *value {
+        if links::field(dialog, id).as_ref() != Some(value) {
             SetDlgItemTextW(dialog, id, wide(value).as_ptr());
         }
     }
@@ -410,7 +419,9 @@ unsafe fn changed(dialog: HWND, id: i32) {
         }
         FACE => config.font_family = text(dialog, id),
         TYPED_FACE => {
-            let face = links::field(dialog, FACE);
+            let Some(face) = links::field(dialog, FACE) else {
+                return;
+            };
             let face = face.trim();
             let face = if face.is_empty() {
                 crate::config::SYSTEM_FONT
@@ -481,13 +492,18 @@ unsafe fn changed(dialog: HWND, id: i32) {
         REMOTE => config.remote_images = checked(),
         CLI | PUPPETEER => {
             let options = &mut config.official_mermaid;
-            let command = links::field(dialog, CLI).trim().to_owned();
-            let puppeteer = links::field(dialog, PUPPETEER).trim().to_owned();
+            let (Some(command), Some(puppeteer)) =
+                (links::field(dialog, CLI), links::field(dialog, PUPPETEER))
+            else {
+                return;
+            };
+            let command = command.trim();
+            let puppeteer = puppeteer.trim();
             if command == options.command && puppeteer == options.puppeteer_config_file {
                 return;
             }
-            options.command = command;
-            options.puppeteer_config_file = puppeteer;
+            command.clone_into(&mut options.command);
+            puppeteer.clone_into(&mut options.puppeteer_config_file);
         }
         NPX => config.official_mermaid.use_npx = checked(),
         CLEAR => {

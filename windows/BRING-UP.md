@@ -112,6 +112,11 @@ the names for Find, Replace, Settings, links and images. The probe also
 reads back the editable values in the search and link dialogs. It checks
 that a label keeps its identity when the field contains text.
 
+`-CheckLinks` also reads each native field's input limit and saves,
+reopens and undoes a link with over 32,000 UTF-16 units in each field.
+The probe compares the full text, including a surrogate pair across
+the former readback boundary.
+
 To repeat the picker tests, combine `-CheckPickers` with `-PickerRounds 20`.
 Each pass uses fresh UI Automation clients for the command and heading
 sequence and the recent file sequence. The output includes both elapsed
