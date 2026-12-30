@@ -297,7 +297,7 @@ impl<M: TextMetrics + Clone> App<M> {
     /// worker reports completion. No partial save can update the UI.
     pub(super) fn finish_autosave(&mut self) -> bool {
         if let Some(text) = self.disk.revoke() {
-            self.saved_text = text;
+            self.saved = super::save_point::SavePoint::saved(text);
             self.refresh_dirty();
             self.disk.observed = None;
             self.disk.warning = None;
@@ -430,7 +430,7 @@ impl<M: TextMetrics + Clone> App<M> {
             path,
             observed: self.disk.observed,
             settling: self.disk.settling,
-            saved: self.saved_text.clone(),
+            saved: self.saved.text().clone(),
             meta: self.file_meta,
             original: self.original_bytes.clone(),
             dirty: self.dirty,
@@ -746,7 +746,7 @@ mod tests {
         // the dirty comparison and explicit save on the installed bytes.
         app.handle(Event::Text("extra ".into()));
         assert!(app.is_dirty());
-        assert_eq!(app.saved_text.to_string(), "new first");
+        assert_eq!(app.saved.text().to_string(), "new first");
         assert_eq!(app.text(), "new extra first");
         assert!(!app.save_conflicts_with(&path).unwrap());
     }

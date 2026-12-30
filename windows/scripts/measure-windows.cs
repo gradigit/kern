@@ -38,6 +38,10 @@ public static class KernHostBench {
         public long? RangePrivateBytes { get; set; }
         public long PeakWorkingSet { get; set; }
         public double FirstCharMs { get; set; }
+        public int TypingUndoSteps { get; set; }
+        public double TypingUndoMs { get; set; }
+        public double? TypingRedoMs { get; set; }
+        public double? TypingUndoAgainMs { get; set; }
         public double TypeP50Ms { get; set; }
         public double TypeP95Ms { get; set; }
         public string QuerySamplesMs { get; set; }
@@ -116,7 +120,7 @@ public static class KernHostBench {
             if(fields[5]!="0x0") sample.RangeChunkMs=Double.Parse(fields[7],culture);
         }
     }
-    public static Sample Measure(string path, string build, string backend, int n, int round, bool referenceEdits, bool findEdits, bool editDuringFind, bool findRefresh, bool sourceFind) {
+    public static Sample Measure(string path, string build, string backend, int n, int round, bool referenceEdits, bool findEdits, bool editDuringFind, bool findRefresh, bool sourceFind, bool historyEdits) {
         Sample sample = new Sample { Build=build, Round=round };
         string profile = Path.Combine(path,build+"-"+round);
         Directory.CreateDirectory(profile);
@@ -159,10 +163,20 @@ public static class KernHostBench {
                 app.Refresh();
                 if (app.MainWindowTitle!="*"+clean) throw new Exception("Input had no effect");
                 for (int i=0;i<=n && app.MainWindowTitle!=clean;++i) {
-                    Frame(h,0x111,201); // Undo
+                    sample.TypingUndoMs+=Frame(h,0x111,201);
+                    sample.TypingUndoSteps++;
                     app.Refresh();
                 }
                 if (app.MainWindowTitle!=clean) throw new Exception("Undo failed");
+                if (historyEdits) {
+                    if (sample.TypingUndoSteps!=1) throw new Exception("Typing should be one undo step");
+                    sample.TypingRedoMs=Frame(h,0x111,202);
+                    app.Refresh();
+                    if (app.MainWindowTitle!="*"+clean) throw new Exception("Redo failed");
+                    sample.TypingUndoAgainMs=Frame(h,0x111,201);
+                    app.Refresh();
+                    if (app.MainWindowTitle!=clean) throw new Exception("Could not undo after redo");
+                }
                 if (referenceEdits) {
                     sample.EnterMs=Frame(h,0x100,13);
                     app.Refresh();

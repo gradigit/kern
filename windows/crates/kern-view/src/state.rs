@@ -163,8 +163,7 @@ pub struct EditorState<M: TextMetrics = MockMetrics> {
     /// Whether `definitions` is valid for the current index. Cleared when an
     /// edit cannot be rebased exactly; the next use rebuilds it.
     definitions_valid: bool,
-    /// Primitive edits the last command applied, in order.
-    last_edits: Vec<AppliedEdit>,
+
     /// Provisional IME composition: a source-anchored overlay that is never
     /// part of the document. Cleared by document edits and undo/redo; kept by
     /// motions, selection changes and metrics changes.
@@ -325,7 +324,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             layout_dirty: false,
             definitions: Arc::new(definitions),
             definitions_valid: true,
-            last_edits: Vec::new(),
+
             composition: None,
             link_cache: RefCell::new(None),
         };
@@ -696,7 +695,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// trace against an independent `String` model by applying each edit's
     /// `range`, `removed` and `inserted` in order.
     pub fn last_edits(&self) -> &[AppliedEdit] {
-        &self.last_edits
+        self.history.last_edits()
     }
 
     /// Seal the open undo run: the next edit starts a new step.
@@ -1075,7 +1074,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         }
         self.definitions_valid = true;
         self.link_cache.get_mut().take();
-        self.last_edits.clear();
+        self.history.clear_trace();
         // Reveal at the old head *before* normalizing. A caret inside
         // image or math syntax must not jump out of its widget.
         self.layout_dirty = true;
@@ -1233,7 +1232,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// Apply one command and return what it changed.
     pub fn apply(&mut self, command: Command) -> EditOutcome {
         let mut outcome = EditOutcome::default();
-        self.last_edits.clear();
+        self.history.clear_trace();
         if matches!(
             command,
             Command::Move(_)
@@ -1396,8 +1395,8 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             Command::ReplaceAll { query, replacement } => {
                 self.replace_all(&query, &replacement, &mut outcome)
             }
-            Command::Undo => self.undo(&mut outcome),
-            Command::Redo => self.redo(&mut outcome),
+            Command::Undo => self.restore_step(true, &mut outcome),
+            Command::Redo => self.restore_step(false, &mut outcome),
             Command::SealHistory => {}
             Command::Scroll(delta) => {
                 let before = self.scroll;
@@ -3026,7 +3025,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             caret_after: caret,
             selection_after: self.selection,
         };
-        self.last_edits.push(record.applied());
+
         self.history.record(record, group);
         if !fixed {
             self.layout_dirty = true;
@@ -3392,47 +3391,41 @@ impl<M: TextMetrics + Clone> EditorState<M> {
 
     // -- undo / redo -------------------------------------------------------
 
-    /// Undo the newest step.
-    fn undo(&mut self, outcome: &mut EditOutcome) {
-        let Some(step) = self.history.begin_undo() else {
-            return;
+    /// Undo or redo a single run, preserving the original trace and
+    /// caret. Most runs have one contiguous replacement in both directions.
+    fn restore_step(&mut self, undo: bool, outcome: &mut EditOutcome) {
+        let step = if undo {
+            self.history.begin_undo()
+        } else {
+            self.history.begin_redo()
         };
-        for record in step.records.iter().rev() {
-            let inserted = record.inserted.chars().count();
-            self.write_index()
-                .apply_edit(record.start..record.start + inserted, &record.removed);
+        let Some(step) = step else { return };
+        if let Some((range, text)) = step.combined(undo) {
+            self.write_index().apply_edit(range, &text);
             self.note_edit();
-            self.last_edits.push(record.undone());
+        } else {
+            // A protected marker can turn the first deletion into a
+            // replacement. Replay such a run in its recorded order.
+            let mut changes = step.changes();
+            while let Some(edit) = if undo {
+                changes.next_back()
+            } else {
+                changes.next()
+            } {
+                let (range, text) = edit.operation(undo);
+                self.write_index().apply_edit(range, text);
+                self.note_edit();
+            }
         }
-        let first = step.records.first().expect("a step has records");
-        self.caret = first.caret_before;
-        self.selection = first.selection_before;
-        self.history.finish_undo(step);
-        self.layout_dirty = true;
-        if self.composition.take().is_some() {
-            outcome.composition_changed = true;
+        if undo {
+            self.caret = step.record.caret_before;
+            self.selection = step.record.selection_before;
+            self.history.finish_undo(step);
+        } else {
+            self.caret = step.record.caret_after;
+            self.selection = step.record.selection_after;
+            self.history.finish_redo(step);
         }
-        self.desired_x = None;
-        outcome.document_changed = true;
-        outcome.selection_changed = true;
-    }
-
-    /// Redo the newest undone step.
-    fn redo(&mut self, outcome: &mut EditOutcome) {
-        let Some(step) = self.history.begin_redo() else {
-            return;
-        };
-        for record in &step.records {
-            let removed = record.removed.chars().count();
-            self.write_index()
-                .apply_edit(record.start..record.start + removed, &record.inserted);
-            self.note_edit();
-            self.last_edits.push(record.redone());
-        }
-        let last = step.records.last().expect("a step has records");
-        self.caret = last.caret_after;
-        self.selection = last.selection_after;
-        self.history.finish_redo(step);
         self.layout_dirty = true;
         if self.composition.take().is_some() {
             outcome.composition_changed = true;

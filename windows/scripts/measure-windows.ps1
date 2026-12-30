@@ -10,6 +10,7 @@ param(
     [ValidateRange(1,20)][int]$Repeat = 1,
     [string]$Fixture,
     [switch]$ReferenceEdits,
+    [switch]$HistoryEdits,
     [switch]$FindEdits,
     [switch]$FindRefresh,
     [switch]$SourceFind,
@@ -80,6 +81,7 @@ try {
         fixture = [IO.Path]::GetFileName($Fixture)
         repeat = $Repeat
         referenceEdits = [bool]$ReferenceEdits
+        historyEdits = [bool]$HistoryEdits
         findEdits = [bool]$FindEdits
         findRefresh = [bool]$FindRefresh
         sourceFind = [bool]$SourceFind
@@ -97,7 +99,7 @@ try {
         $order = @($inputs.Keys)
         if ($round % 2 -eq 0) { [array]::Reverse($order) }
         foreach ($key in $order) {
-            $row = [KernHostBench]::Measure($scratch, $key, $Backend, $Steps, $round, [bool]$ReferenceEdits, [bool]$FindEdits, [bool]$EditDuringFind, [bool]$FindRefresh, [bool]$SourceFind)
+            $row = [KernHostBench]::Measure($scratch, $key, $Backend, $Steps, $round, [bool]$ReferenceEdits, [bool]$FindEdits, [bool]$EditDuringFind, [bool]$FindRefresh, [bool]$SourceFind, [bool]$HistoryEdits)
             if ($RangeProbe -and $row.RangeLength -ne $utf16Length) {
                 throw "UI Automation read $($row.RangeLength) UTF-16 units, expected $utf16Length"
             }

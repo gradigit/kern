@@ -306,8 +306,23 @@ impl TextBuffer {
         if self.len_bytes() != other.len_bytes() {
             return false;
         }
-        let mut left = self.rope.chunks();
-        let mut right = other.rope.chunks();
+        self.rope.is_instance(&other.rope) || Self::equal_chunks(self.chunks(), other.chunks())
+    }
+
+    /// Compare the bytes in a known common interval, skipping shared leaves.
+    /// An invalid or non-scalar boundary cannot establish equality.
+    pub fn eq_span(&self, other: &Self, span: Range<usize>) -> bool {
+        match (self.chunks_in(span.clone()), other.chunks_in(span)) {
+            (Some(left), Some(right)) => Self::equal_chunks(left, right),
+            _ => false,
+        }
+    }
+
+    // Callers have established equal lengths.
+    fn equal_chunks<'a, 'b>(
+        mut left: impl Iterator<Item = &'a str>,
+        mut right: impl Iterator<Item = &'b str>,
+    ) -> bool {
         let mut a = left.next().unwrap_or("").as_bytes();
         let mut b = right.next().unwrap_or("").as_bytes();
         loop {
@@ -924,6 +939,24 @@ mod tests {
         let expected = edited.to_string();
         assert!(edited.eq_str(&expected));
         assert!(!edited.eq_str(&expected.replace("gamma", "gama")));
+    }
+
+    #[test]
+    fn equal_byte_ranges_across_different_leaf_boundaries() {
+        let value = "한a🖤x".repeat(2000);
+        let a = TextBuffer::from_text(&value);
+        let mut b = a.clone();
+        b.insert(2000, &"z".repeat(950));
+        b.remove(2000..2950);
+        assert!(a.eq_span(&b, 3..value.len() - 1));
+        b.remove(2000..2001);
+        b.insert(2000, "문");
+        let at = a.char_to_byte(2000);
+        assert!(!a.eq_span(&b, 3..value.len() - 1));
+        assert!(a.eq_span(&b, 0..at));
+        assert!(a.eq_span(&b, at + 3..value.len()));
+        assert!(!a.eq_span(&b, at + 1..value.len()));
+        assert!(!a.eq_span(&b, 0..value.len() + 1));
     }
 
     #[test]

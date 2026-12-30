@@ -1,0 +1,26 @@
+Grouped Undo, Redo and exact saved-text comparisons on 2026-12-30 KST
+
+Windows MSVC release SHA256 15EA2058D9CA1D453EA304D53A009859A99AEA800F6E46929A7DAB31ABE82CBA
+Windows UI run f6f11940-eeca-44b3-abd9-16f419c542eb
+windows/scripts/test-ui-windows.ps1 -CheckSidebar -CheckProduct -CheckFiles -CheckGeometry -CheckLarge -CheckTabs -CheckPickers -CheckLinks -CheckRich
+UI Automation commands, recent files and headings verified
+Link and image edits verified
+Window and tab lifecycles verified
+Heading sidebar verified
+UI TEST OK
+Windows cargo test -p kern-view --test undo_redo --test randomized --test composition
+13 + 3 + 14 passed
+
+Windows DirectWrite 96 DPI
+windows/scripts/measure-windows.ps1 -Repeat 10 -Steps 72 -HistoryEdits -ReferenceEdits
+8 paired runs of 858a5d4 and the grouped history implementation
+windows-2026-12-30-grouped-undo-environment.json and windows-2026-12-30-grouped-undo-runs.csv
+9 paired runs of 858a5d4 and both grouped history and the save point change
+windows-2026-12-30-save-point-environment.json and windows-2026-12-30-save-point-runs.csv
+Every run returned to clean in one step. Worst observed first Undo in the nine-pair comparison 92.0433 ms versus 4.6948 ms. Peak working set covers the whole benchmark. Timing includes the requested paints but excludes desktop composition and display scanout.
+
+Linux tests
+kern-view --lib, composition, edit_roundtrip, randomized and undo_redo passed. The replay tests use both the restored text and the original primitive trace. Extra internal checks cover insertion inside more than one pair of markers and replay of mixed replacement and deletion.
+kern-shell --lib, app, editing, file_lifecycle, new_document, randomized, rendered_editing passed. Save point checks include 1,400 deterministic generated changes plus cancellations. Byte equality is compared against materializing both documents, including delayed saves, skipped notifications and Unicode at either end.
+kern-core buffer tests and a separate spanning-range check with independent leaf boundaries passed.
+Clippy with warnings denied passed on all targets of the three edited crates.

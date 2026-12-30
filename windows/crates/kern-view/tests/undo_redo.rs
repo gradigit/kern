@@ -19,6 +19,106 @@ fn run(state: &mut EditorState, commands: &[Command]) {
     }
 }
 
+fn check_run(mut editor: EditorState, commands: &[Command], expected: &str) {
+    let before = editor.text();
+    let from = editor.selection();
+    let mut trace = Vec::new();
+    for cmd in commands {
+        editor.apply(cmd.clone());
+        assert_eq!(editor.last_edits().len(), 1);
+        trace.extend_from_slice(editor.last_edits());
+    }
+    assert_eq!(editor.history().undo_len(), 1);
+    assert_eq!(editor.text(), expected);
+    let to = editor.selection();
+    for _ in 0..2 {
+        let revision = editor.index().revision();
+        editor.apply(Command::Undo);
+        assert_eq!(
+            editor.index().revision(),
+            revision + 1,
+            "single index update"
+        );
+        assert_eq!(editor.text(), before);
+        assert_eq!(editor.selection(), from);
+        assert_eq!(editor.last_edits().len(), trace.len());
+        for (undo, forward) in editor.last_edits().iter().zip(trace.iter().rev()) {
+            assert_eq!(undo.range.start, forward.range.start);
+            assert_eq!(undo.range.len(), forward.inserted.chars().count());
+            assert_eq!(undo.inserted, forward.removed);
+            assert_eq!(undo.removed, forward.inserted);
+        }
+        assert_valid(&editor);
+        editor.apply(Command::Redo);
+        assert_eq!(editor.index().revision(), revision + 2);
+        assert_eq!(editor.last_edits(), trace);
+        assert_eq!(editor.text(), expected);
+        assert_eq!(editor.selection(), to);
+        assert_valid(&editor);
+    }
+    editor.seal_history();
+    assert!(editor.last_edits().is_empty());
+}
+
+#[test]
+fn unicode_runs_update_the_index_once_and_replay_in_both_directions() {
+    let word = "한🙂檔éz";
+    for source in [true, false] {
+        let mut insert = state("A B");
+        insert.set_source_mode(source);
+        insert.set_caret(Caret::before(2));
+        check_run(insert, &typed(word), &format!("A {word}B"));
+        for backwards in [true, false] {
+            let mut delete = state(&format!("A {word}B"));
+            delete.set_source_mode(source);
+            delete.set_caret(Caret::before(if backwards { 2 + word.len() } else { 2 }));
+            let cmd = if backwards {
+                Command::Backspace
+            } else {
+                Command::Delete
+            };
+            check_run(delete, &vec![cmd; word.chars().count()], "A B");
+        }
+    }
+}
+
+#[test]
+fn styled_typing_replays_inside_the_first_marker_pair() {
+    use kern_view::InlineFormat::*;
+    for (style, marker) in [
+        (Bold, "**"),
+        (Italic, "*"),
+        (Strike, "~~"),
+        (Code, "\u{60}"),
+    ] {
+        let mut editor = state("");
+        editor.set_reveal_syntax(false);
+        editor.apply(Command::ToggleFormat(style));
+        check_run(editor, &typed("한🖤aé"), &format!("{marker}한🖤aé{marker}"));
+    }
+}
+
+#[test]
+fn long_history_runs_keep_rebased_links_without_a_global_resolution() {
+    let text = format!(
+        "prefix\n\n{}[word][id]\n\n[id]: /page\n",
+        "content\n\n".repeat(1024)
+    );
+    let mut editor = state(&text);
+    for _ in 0..156 {
+        editor.apply(Command::Insert("한".into()));
+    }
+    for command in [Command::Undo, Command::Redo] {
+        editor.apply(command);
+        assert_eq!(editor.last_edits().len(), 156);
+        assert!(editor.index().cached_definitions().is_none());
+        assert_eq!(
+            editor.markdown_definitions().unwrap(),
+            &kern_core::DefinitionMap::from_index(editor.index())
+        );
+    }
+}
+
 #[test]
 fn a_typed_run_is_one_undo_step() {
     let mut state = state("");

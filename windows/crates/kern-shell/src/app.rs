@@ -140,6 +140,7 @@ mod export;
 pub use export::{ExportStyle, MarkdownExport};
 mod files;
 mod links;
+mod save_point;
 mod search;
 mod table_scroll;
 use crate::encoding::{
@@ -841,7 +842,7 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
     /// A rope snapshot shares its untouched chunks with the live buffer, so
     /// the exact dirty comparison after a cancelled edit stays local instead
     /// of rescanning the document.
-    saved_text: TextBuffer,
+    saved: save_point::SavePoint,
     /// What a save requested from a prompt does once it confirms: close the
     /// window or start a new document. `None` when no prompt is waiting.
     after_save: Option<AfterSave>,
@@ -1151,7 +1152,7 @@ impl<M: TextMetrics + Clone> App<M> {
         );
         let reported_title = title_for(None, false, false);
         let reported_scroll = Some(scroll_metrics(&state));
-        let saved_text = state.index().text_buffer().clone();
+        let saved = save_point::SavePoint::clean(state.index());
         Self {
             state,
             path: None,
@@ -1164,7 +1165,7 @@ impl<M: TextMetrics + Clone> App<M> {
             disk: files::Tracking::default(),
             repaired: false,
             repair_warned: false,
-            saved_text,
+            saved,
             after_save: None,
             desktop: false,
             search: search::Queue::default(),
@@ -1344,7 +1345,7 @@ impl<M: TextMetrics + Clone> App<M> {
         };
         self.repaired = decoded.repaired;
         self.repair_warned = false;
-        self.saved_text = self.state.index().text_buffer().clone();
+        self.saved = save_point::SavePoint::clean(self.state.index());
         self.after_save = None;
         // Any answer to a prompt about the replaced document is stale now.
         self.advance_generation();
@@ -1402,6 +1403,7 @@ impl<M: TextMetrics + Clone> App<M> {
     /// wrap (M0: sealing the history on focus loss).
     pub fn state_mut(&mut self) -> &mut EditorState<M> {
         self.finish_autosave();
+        self.saved.forget_edits();
         &mut self.state
     }
 
@@ -1433,7 +1435,7 @@ impl<M: TextMetrics + Clone> App<M> {
         }
         Ok(!files::matches_saved(
             path,
-            &self.saved_text,
+            self.saved.text(),
             &self.file_meta,
             self.original_bytes.as_deref().map(Vec::as_slice),
         )?)
@@ -2237,7 +2239,7 @@ impl<M: TextMetrics + Clone> App<M> {
                     let recents_before = self.config.recent_files.clone();
                     // A cheap snapshot of the exact revision that was written.
                     // Further typing while the host saved must remain dirty.
-                    self.saved_text = pending.text;
+                    self.saved = save_point::SavePoint::saved(pending.text);
                     self.disk.reset();
                     self.error = None;
                     if !pending.passthrough {
@@ -4185,19 +4187,9 @@ impl<M: TextMetrics + Clone> App<M> {
         self.note_outcome(outcome, effects);
     }
 
-    /// Recompute [`App::is_dirty`] from the save point.
-    ///
-    /// The length check is the cheap path: almost every edit changes the byte
-    /// length, so the full text is only materialized when a comparison could
-    /// actually succeed (undo to the save point, retyping deleted text).
+    /// Compare the current text with the last confirmed save.
     fn refresh_dirty(&mut self) {
-        // Exact, but never materializes the document: a rope snapshot
-        // comparison with an early exit at the first difference. When the
-        // document returns to the save point (backspace the typed char, undo)
-        // the untouched chunks are shared with the snapshot, so equality is
-        // proven from those addresses instead of rescanning all 38 MB.
-        self.dirty = self.state.byte_len() != self.saved_text.len_bytes()
-            || !self.state.index().text_buffer().eq_buffer(&self.saved_text);
+        self.dirty = self.saved.differs(self.state.index());
     }
 
     /// Seal the undo run and request a save.
@@ -4751,7 +4743,7 @@ impl<M: TextMetrics + Clone> App<M> {
         self.original_bytes = None;
         self.repaired = false;
         self.repair_warned = false;
-        self.saved_text = self.state.index().text_buffer().clone();
+        self.saved = save_point::SavePoint::clean(self.state.index());
         self.after_save = None;
         // Any answer to a prompt about the replaced document is stale now.
         self.advance_generation();
