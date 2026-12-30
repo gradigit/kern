@@ -56,8 +56,9 @@
 //! # Pickers: quick open, the outline and the command palette
 //!
 //! Desktop Ctrl+P asks Windows to choose a file in the current document's
-//! folder. Hosts without desktop dialogs use the recent files list
-//! ([`Event::QuickOpenRequested`]): typing filters, Up/Down (and
+//! folder. The palette's Open recent file command opens the same list
+//! as [`Event::QuickOpenRequested`] on hosts without desktop dialogs.
+//! Typing filters, Up/Down (and
 //! PageUp/PageDown) move, Enter opens the selected path ([`Effect::OpenPath`],
 //! answered by [`Event::OpenPath`] so the dirty guard still applies) and
 //! Escape closes. The list is the generic
@@ -4495,6 +4496,10 @@ impl<M: TextMetrics + Clone> App<M> {
             effects.push(Effect::QuickOpenDialog(directory));
             return;
         }
+        self.open_recent(effects);
+    }
+
+    fn open_recent(&mut self, effects: &mut Vec<Effect>) {
         let items = self.recent_items();
         self.open_picker(PickerPage::Files, items, effects);
     }
@@ -4580,6 +4585,7 @@ impl<M: TextMetrics + Clone> App<M> {
             }
             Action::Replace => self.show_replace(effects),
             Action::QuickOpen => self.run_shell_action(ShellAction::QuickOpen, effects),
+            Action::OpenRecent => self.open_recent(effects),
             Action::Outline => self.run_shell_action(ShellAction::Outline, effects),
             Action::ToggleSidebar => self.run_shell_action(ShellAction::ToggleSidebar, effects),
             Action::ToggleSource => self.run_shell_action(ShellAction::ToggleSource, effects),

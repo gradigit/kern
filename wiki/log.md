@@ -1,6 +1,7 @@
 # Event log
 
 ## 2026-12-30
+* **Windows**: Offer [Open recent file](windows-rewrite.md#review-notes-for-the-windows-editor) in the command palette while Ctrl+P opens the file chooser.
 * **Windows**: Keep the original through [Windows replacement failures](windows-rewrite.md#review-notes-for-the-windows-editor) and show the recovery path if another writer occupies the target.
 * **Windows**: Reuse unchanged [rendered Find sections](windows-rewrite.md) across edits and release the editor index before parsing. [Undo, Replace and overlapping typing](windows-benchmark-harness.md#timing-the-application).
 * **Windows**: Retry [transient settings file locks](windows-rewrite.md#review-notes-for-the-windows-editor) seen while changing editor views.

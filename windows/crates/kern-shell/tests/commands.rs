@@ -65,6 +65,7 @@ fn action_of(id: &str) -> Option<Action> {
         "edit.find-previous-selected" => Action::FindPreviousSelection,
         "edit.replace" => Action::Replace,
         "app.quick-open" => Action::QuickOpen,
+        "file.open-recent" => Action::OpenRecent,
         "app.outline" => Action::Outline,
         "view.source" => Action::ToggleSource,
         "view.reveal" => Action::ToggleReveal,
@@ -228,6 +229,7 @@ fn shortcut_details_agree_with_the_key_table() {
     // The commands without a shell chord carry no detail.
     assert_eq!(command_for(Action::Quit).detail, None);
     assert_eq!(command_for(Action::ClearRecents).detail, None);
+    assert_eq!(command_for(Action::OpenRecent).detail, None);
     // Ctrl+Shift+N is not a second New chord: Shift is distinguished like
     // every neighbouring chord (Ctrl+Shift+S is Save as).
     assert_eq!(
@@ -373,6 +375,7 @@ fn query_for(action: Action) -> &'static str {
         Action::FindPreviousSelection => "find previous selected",
         Action::Replace => "replace",
         Action::QuickOpen => "quick open",
+        Action::OpenRecent => "open recent file",
         Action::Outline => "outline",
         Action::ToggleSource => "markdown source",
         Action::ToggleReveal => "reveal syntax",
@@ -396,7 +399,7 @@ fn query_for(action: Action) -> &'static str {
 fn every_action_dispatches_to_its_entry_point() {
     for action in Action::ALL {
         // The setup that makes the action available and observable.
-        let config = if action == Action::ClearRecents {
+        let config = if matches!(action, Action::OpenRecent | Action::ClearRecents) {
             Config {
                 recent_files: vec!["C:/gone.md".to_string()],
                 ..Config::default()
@@ -458,7 +461,9 @@ fn every_action_dispatches_to_its_entry_point() {
                 );
             }
             Action::Replace => assert!(app.find().is_some_and(|find| find.replace_visible())),
-            Action::QuickOpen => assert!(app.quick_open().is_some(), "the files page opened"),
+            Action::QuickOpen | Action::OpenRecent => {
+                assert!(app.quick_open().is_some(), "the files page opened")
+            }
             Action::Outline => assert!(app.outline().is_some(), "the outline page opened"),
             Action::ToggleSource => assert!(app.state().index().is_source()),
             Action::ToggleReveal => assert!(app.state().reveal_syntax()),
@@ -1008,7 +1013,9 @@ fn seeded_randomized_palette_events_keep_invariants() {
                         app.find().is_some_and(|find| find.replace_visible()),
                         "{context}"
                     ),
-                    Action::QuickOpen => assert!(app.quick_open().is_some(), "{context}"),
+                    Action::QuickOpen | Action::OpenRecent => {
+                        assert!(app.quick_open().is_some(), "{context}")
+                    }
                     Action::Outline => assert!(app.outline().is_some(), "{context}"),
                     Action::Reload => assert!(effects.iter().any(|e| matches!(
                         e,

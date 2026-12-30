@@ -1204,6 +1204,17 @@ function Test-Tabs {
         Assert-WindowTitle '*first.md'
         Invoke-QuickOpen ''
         Assert-WindowTitle '*first.md'
+        Invoke-MenuItem 403
+        Enter-Text 'Open recent file'
+        [KernUi]::Send($window,0x100,13)
+        Enter-Text 'second.md'
+        Save-Frame 'recent-files'
+        [KernUi]::Send($window,0x100,13)
+        Assert-WindowTitle 'second.md'
+        Invoke-MenuItem 611
+        Assert-WindowTitle '*first.md'
+        if ([KernUi]::ActiveEditor($window) -ne $firstEditor) { throw 'Recent files replaced the dirty tab' }
+        Assert-AccessibleDocument 'uia-recent-return' 'Edited one' '' 10
         Invoke-MenuItem 601
         Assert-WindowTitle 'second.md'
         $secondEditor = [KernUi]::ActiveEditor($window)

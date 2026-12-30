@@ -36,7 +36,7 @@ use crate::overlay::ListItem;
 ///
 /// This is the palette's vocabulary, not the key table's
 /// ([`ShellAction`](crate::ShellAction)): it has actions no single key produces
-/// (`ClearRecents`, `ClosePicker`, `Quit`) and it is what a future menu bar
+/// (`OpenRecent`, `ClearRecents`, `ClosePicker`, `Quit`) and it is what a future menu bar
 /// would dispatch too. The app maps each variant to the same entry point its
 /// shortcut uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -75,8 +75,10 @@ pub enum Action {
     FindPreviousSelection,
     /// Open the find bar's replacement row.
     Replace,
-    /// Open quick open.
+    /// Open the file chooser in the current folder.
     QuickOpen,
+    /// Choose a file from the recent documents list.
+    OpenRecent,
     /// Open the outline.
     Outline,
     /// Toggle Markdown source view for this window.
@@ -105,7 +107,7 @@ impl Action {
     /// A new variant is a compile error in [`id`](Self::id) and in the app's
     /// dispatch; its membership here, and the order against `COMMANDS`, are
     /// kept honest by the registry test rather than by the compiler.
-    pub const ALL: [Action; 28] = [
+    pub const ALL: [Action; 29] = [
         Action::New,
         Action::OpenFile,
         Action::Save,
@@ -118,6 +120,7 @@ impl Action {
         Action::FindPreviousSelection,
         Action::Replace,
         Action::QuickOpen,
+        Action::OpenRecent,
         Action::Outline,
         Action::ToggleSource,
         Action::ToggleSidebar,
@@ -155,6 +158,7 @@ impl Action {
             Action::FindPreviousSelection => "edit.find-previous-selected",
             Action::Replace => "edit.replace",
             Action::QuickOpen => "app.quick-open",
+            Action::OpenRecent => "file.open-recent",
             Action::Outline => "app.outline",
             Action::ToggleSource => "view.source",
             Action::ToggleReveal => "view.reveal",
@@ -296,6 +300,12 @@ pub const COMMANDS: &[Command] = &[
         label: "Quick open",
         detail: Some("Ctrl+P"),
         when: |_| true,
+    },
+    Command {
+        action: Action::OpenRecent,
+        label: "Open recent file",
+        detail: None,
+        when: |context| context.has_recents,
     },
     Command {
         action: Action::Outline,
@@ -574,11 +584,13 @@ mod tests {
             ..all
         };
         assert!(!actions(no_recents).contains(&Action::ClearRecents));
+        assert!(!actions(no_recents).contains(&Action::OpenRecent));
         let read_only = CommandContext {
             read_only_config: true,
             ..all
         };
         assert!(!actions(read_only).contains(&Action::ClearRecents));
+        assert!(actions(read_only).contains(&Action::OpenRecent));
         // The rest does not depend on any of them.
         for action in [
             Action::New,
@@ -645,6 +657,7 @@ mod tests {
                 (Action::FindPreviousSelection, context.has_document),
                 (Action::Replace, context.has_document),
                 (Action::QuickOpen, true),
+                (Action::OpenRecent, context.has_recents),
                 (Action::Outline, context.has_document),
                 (Action::ToggleSource, context.has_document),
                 (Action::ToggleSidebar, context.has_document),

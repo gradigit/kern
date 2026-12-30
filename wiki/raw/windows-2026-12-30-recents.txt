@@ -1,0 +1,29 @@
+2026-12-30 KST
+Paseo thread “Kern editor: Windows rewrite stack research” on keeping recent files
+The maintainer: “Keep it as ‘Open recent file’ in the palette”
+
+Windows MSVC x64 DirectWrite, isolated settings and two disposable documents
+SHA-256 3DD1C6CF2D0B36C6E2D102C4BFCE407CB3038DAC7DFA5E2F431E85865AD9FDD3
+test-ui-windows.ps1 -CheckTabs -CheckFiles -CheckPreferences -CheckProduct
+Window and tab lifecycles verified
+UI TEST OK
+
+Returning to the edited tab after filtering a recent filename and selecting a second open tab
+Name=Kern document
+ControlType=UIA_CONTROLTYPE_ID(50030)
+IsKeyboardFocusable=BOOL(1)
+HasKeyboardFocus=BOOL(1)
+Value=Edited one ReadOnly=BOOL(0)
+TextPattern2=OK Caret.Active=BOOL(1) Caret.Text= Caret.Offset=10
+DocumentText.len=10 "Edited one"
+Document.Length=1
+Selection.Length=1
+Selection.Text=
+Selection.Offset=10
+Selection.EndOffset=10
+Selection.Start.Cmp=1
+Selection.End.Cmp=1
+Clone.Compare=0
+Selection.Move(3)=0
+Selection.Moved.Text=
+Probe=OK

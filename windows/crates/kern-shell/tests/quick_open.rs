@@ -86,6 +86,50 @@ fn saves(effects: &[Effect]) -> bool {
 // -- open, close, routing -------------------------------------------------
 
 #[test]
+fn desktop_palette_routes_recent_files_independently_of_ctrl_p() {
+    let dir = scratch_dir("palette-recents");
+    let a = file(&dir, "first/한글.md", "one");
+    let b = file(&dir, "second/한글.md", "two");
+    let missing = dir.join("deleted.md");
+    let mut app = app_with_recents(&[a.clone(), missing, b.clone()]).with_desktop();
+    app.set_config_read_only(true);
+    app.handle(Event::Text("editing".into()));
+    let before = app.text();
+    let recents = app.config().recent_files.clone();
+    let open_list = |app: &mut App<MockMetrics>| {
+        app.handle(Event::CommandPaletteRequested);
+        type_query(app, "Open recent file");
+        let effects = press(app, Key::Enter);
+        assert!(!effects
+            .iter()
+            .any(|e| matches!(e, Effect::QuickOpenDialog(_))));
+        let list = app.quick_open().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list.query(), "");
+        assert_eq!(list.selected_item().unwrap().id, a.to_string_lossy());
+    };
+    open_list(&mut app);
+    type_query(&mut app, "second");
+    assert_eq!(opened(&press(&mut app, Key::Enter)), [b]);
+    assert!(!app.picker_open());
+    open_list(&mut app);
+    assert!(press_with(&mut app, Key::Char('p'), Modifiers::CTRL)
+        .contains(&Effect::QuickOpenDialog(None)));
+    assert!(!app.picker_open());
+    assert_eq!(app.text(), before);
+    assert!(app.is_dirty());
+    assert_eq!(app.config().recent_files, recents);
+    let mut empty = app_with_recents(&[]).with_desktop();
+    empty.handle(Event::CommandPaletteRequested);
+    assert!(!empty
+        .command_palette()
+        .unwrap()
+        .items()
+        .iter()
+        .any(|i| i.id == "file.open-recent"));
+}
+
+#[test]
 fn desktop_quick_open_chooses_a_single_neighbor_from_every_entry_point() {
     let mut app = app_with_recents(&[]).with_desktop();
     let ctrl_p = |app: &mut App<MockMetrics>| press_with(app, Key::Char('p'), Modifiers::CTRL);

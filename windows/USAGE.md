@@ -292,7 +292,11 @@ remembers your choice across launches.
 document. For an untitled tab, Windows chooses the starting folder. Choose
 one file to open it or press `Escape` to keep editing.
 
-In the outline and command palette, type to filter, move with `Up`/`Down`
+In the command palette, choose **Open recent file** to filter the files
+Kern remembers by name or folder. The list skips unavailable paths.
+Use **Clear recent files** to forget them.
+
+In the outline, recent files and command palette, type to filter, move with `Up`/`Down`
 or `PageUp`/`PageDown`, press `Enter` to accept or `Escape` to close.
 Click a row to select it, click it again or double-click to accept,
 click outside the list to close, or use the wheel to scroll.
