@@ -1,0 +1,42 @@
+Windows MSVC x64, 2026-12-30 KST
+Application source at e9012d8, with changes to the test script only.
+Three separate private profiles on the Windows host.
+test-ui-windows.ps1 -Executable <release> -UiaProbe <release probe> -CheckGeometry -CheckProduct -CheckExport -CheckImages
+The script reports elapsed time from the start of the capture loop, including
+screen capture, PNG encoding, filesystem and pixel scan time.
+These are test observations, not measurements of image decode latency.
+
+Run 1
+Web images verified with late and cached replies
+Verified all five image formats after 2 capture(s) in 252 ms
+Verified raster.md (C3F6488CE4E40492C56B896EC0AB8B88D14FD5587FF8AE1C2C2425330A9AF211)
+UI TEST OK
+Run 2
+Web images verified with late and cached replies
+Verified all five image formats after 2 capture(s) in 217 ms
+Verified raster.md (C3F6488CE4E40492C56B896EC0AB8B88D14FD5587FF8AE1C2C2425330A9AF211)
+UI TEST OK
+Run 3
+Web images verified with late and cached replies
+Verified all five image formats after 2 capture(s) in 204 ms
+Verified raster.md (C3F6488CE4E40492C56B896EC0AB8B88D14FD5587FF8AE1C2C2425330A9AF211)
+UI TEST OK
+
+Negative controls on Windows PowerShell 5.1 from the same script functions.
+Replayed two incomplete captures from the December 29 checkpoint (two and
+four rasters present) and the complete capture. Simulated a zero-length
+export, its disappearance and replacement with nonempty text. Exercised
+the timeout with an absent file and with a permanently empty file.
+
+OK early-raster-1
+OK early-raster-2
+OK raster.md-top
+OK empty, absent, ready
+OK missing and empty files rejected
+
+Microsoft reference checked on 2026-12-30
+https://learn.microsoft.com/en-us/windows/win32/api/commdlg/ns-commdlg-openfilenamew
+OFN_NOTESTFILECREATE describes the file creation check by the Windows
+dialog. The app uses the normal validation flags in win32.rs, write_dialog.
+A transient test file is one possible reason the existence check returned
+true before the final file could be read. No production flag changed.

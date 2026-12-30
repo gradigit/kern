@@ -171,8 +171,8 @@ public static class KernUi {
 }
 '@
 }
-function Save-Frame([string]$name,[IntPtr]$target=$window) {
-    Start-Sleep -Milliseconds 180
+function Save-Frame([string]$name,[IntPtr]$target=$window,[int]$settleMs=180) {
+    if ($settleMs -gt 0) { Start-Sleep -Milliseconds $settleMs }
     $r = New-Object KernUi+Rect
     if (![KernUi]::GetWindowRect($target,[ref]$r)) { throw 'Window lost' }
     $bitmap = [Drawing.Bitmap]::new(($r.right-$r.left),($r.bottom-$r.top))
@@ -251,24 +251,31 @@ function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$se
         !$result.Contains("Caret.Offset=$end`n")) { throw "UI Automation failure $result" }
 }
 function Invoke-MenuItem([int]$id) { [KernUi]::Send($window,0x111,$id) }
-function Read-TestPreferences {
-    # Read a single generation without blocking an atomic replacement.
-    # NTFS and WSL's file provider can briefly disagree on its availability.
-    $file = Join-Path $artifacts 'Kern\config.json'
-    for ($attempt=0; $attempt -lt 40; $attempt++) {
+function Read-NonemptySnapshot([string]$file,[int]$timeoutMs) {
+    # Kern publishes completed files by replacement. Open one generation
+    # without blocking that replacement. In particular, the Save dialog
+    # can create and remove an empty file before the export worker starts.
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $sharing = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+    do {
         try {
-            $sharing = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
             $stream = [IO.File]::Open($file,[IO.FileMode]::Open,[IO.FileAccess]::Read,$sharing)
             try {
                 $reader = [IO.StreamReader]::new($stream,[Text.Encoding]::UTF8)
-                try { $json = $reader.ReadToEnd() } finally { $reader.Dispose() }
+                try { $text = $reader.ReadToEnd() } finally { $reader.Dispose() }
             } finally { $stream.Dispose() }
-            return ($json | ConvertFrom-Json)
+            if ($text.Length) { return $text }
+            $reason = 'empty file'
         } catch [IO.IOException] {
-            if ($attempt -eq 39) { throw }
-            Start-Sleep -Milliseconds 50
+            $reason = $_.Exception.Message
         }
-    }
+        Start-Sleep -Milliseconds 40
+    } while ($clock.ElapsedMilliseconds -lt $timeoutMs)
+    throw "Timed out reading $file ($reason)"
+}
+function Read-TestPreferences {
+    $file = Join-Path $artifacts 'Kern\config.json'
+    return (Read-NonemptySnapshot $file 2000 | ConvertFrom-Json)
 }
 function Open-Settings {
     Invoke-MenuItem 105
@@ -436,10 +443,10 @@ function Test-MarkdownExport {
         Start-Sleep -Milliseconds 70
     }
     if ($i -eq 130) { throw 'Export picker missing' }
-    for ($i=0; $i -lt 100 -and ![IO.File]::Exists($copy); ++$i) {Start-Sleep -Milliseconds 60}
-    if (![IO.File]::Exists($copy)) {throw 'Export did not write the copy'}
-    $exported=[IO.File]::ReadAllText($copy)
-    if ($exported -cne $sample.Replace('## [ ] Checklist','- [ ] Checklist')) { throw "Export changed unrelated text in $copy" }
+    $exported = Read-NonemptySnapshot $copy 6000
+    if (![string]::Equals($exported,$sample.Replace('## [ ] Checklist','- [ ] Checklist'),[StringComparison]::Ordinal)) {
+        throw "Export changed unrelated text in $copy"
+    }
     $app.Refresh()
     if ((Get-FileHash -LiteralPath $path).Hash -ne $hash -or $app.MainWindowTitle -ne 'sample.md - Kern') {
         throw 'Export modified the active document'
@@ -1366,7 +1373,7 @@ function Test-WebImages {
     }
 }
 
-function Assert-RasterFrame {
+function Test-RasterFrame {
     $bitmap = [Drawing.Bitmap]::new((Join-Path $artifacts 'raster.md-top.png'))
     try {
         # Search for a horizontal cross section of the five red rectangles.
@@ -1384,10 +1391,26 @@ function Assert-RasterFrame {
                 }
             }
             if ($lengths.Length -eq 5 -and $lengths[1] -lt $lengths[0]*0.65 -and
-                $lengths[1] -gt $lengths[0]*0.35 -and $lengths[4] -eq $lengths[0]) { return }
+                $lengths[1] -gt $lengths[0]*0.35 -and $lengths[4] -eq $lengths[0]) { return $true }
         }
-        throw 'PNG, rotated JPEG, BMP, GIF or TIFF pixels missing from raster.md-top.png'
+        return $false
     } finally { $bitmap.Dispose() }
+}
+function Assert-RasterFrame {
+    # The title is ready before the asynchronous decoders have run. Check
+    # the actual pixels on each frame, keeping the last capture on failure.
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $attempt = 0
+    do {
+        if ($app.HasExited) { throw 'Raster window exited during image loading' }
+        Save-Frame 'raster.md-top' -settleMs 40
+        ++$attempt
+        if (Test-RasterFrame) {
+            Write-Host "Verified all five image formats after $attempt capture(s) in $($clock.ElapsedMilliseconds) ms"
+            return
+        }
+    } while ($clock.ElapsedMilliseconds -lt 6000)
+    throw "PNG, rotated JPEG, BMP, GIF or TIFF pixels missing from raster.md-top.png after $attempt captures"
 }
 
 function Test-OfficialDiagrams {
@@ -1606,8 +1629,7 @@ End of sample.
             }
             if ($i -eq 600) { throw "Window not ready for $name" }
             $window = $app.MainWindowHandle
-            Save-Frame "$name-top"
-            if ($name -eq 'raster.md') { Assert-RasterFrame }
+            if ($name -eq 'raster.md') { Assert-RasterFrame } else { Save-Frame "$name-top" }
             if ($name -eq 'diagrams.md') { Test-DiagramModes; Test-OfficialDiagrams }
             [KernUi]::Send($window,0x115,7)
             Save-Frame "$name-end"

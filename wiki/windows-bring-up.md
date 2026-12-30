@@ -3,10 +3,14 @@ type: evidence
 title: Windows Bring-Up Evidence
 description: Native Windows observations, repeatable editor and packaging checks, and the limits of historical benchmark runs.
 tags: [windows, bring-up, validation, evidence]
-timestamp: 2026-12-27
+timestamp: 2026-12-30
 status: stable
 ---
 # Windows Bring-Up Evidence
+
+## 2026-12-30 asynchronous file and image checks
+
+The [desktop test](../windows/scripts/test-ui-windows.ps1) now checks the five visible rasters and the rotated JPEG's dimensions until they pass or the deadline expires. The earlier 180 ms capture could still show placeholders. The export test reads a complete nonempty snapshot through one handle and compares its contents exactly. A successful existence check was insufficient. Windows [Save dialogs](https://learn.microsoft.com/en-us/windows/win32/api/commdlg/ns-commdlg-openfilenamew) can create a temporary test file and [Kern writes the copy asynchronously](../windows/crates/kern-shell/src/win32/export.rs). The exact cause of the prior transient missing file is unconfirmed. See the [native checks and negative controls](raw/windows-2026-12-30-async-checks.txt).
 
 ## 2026-12-27 release build
 

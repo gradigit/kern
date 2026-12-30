@@ -1,5 +1,8 @@
 # Event log
 
+## 2026-12-30
+* **Windows**: Wait for actual raster pixels and completed exports in the [native regression suite](windows-bring-up.md).
+
 ## 2026-12-29
 * **Windows**: Checkpoint the Windows port on local main. Reuse the [rope leaf for line queries](../windows/crates/kern-core/src/buffer.rs) and keep the [existing timing gate](raw/windows-2026-12-29-lines.txt).
 * **Windows**: Handle mixed reading directions in [editor geometry](windows-rewrite.md) and exercise client hits through [UI Automation](../windows/crates/kern-shell/examples/uia_probe.rs).
