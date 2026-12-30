@@ -174,6 +174,15 @@ fn settings_rebuild_document_layout_and_apply_the_indent_width_to_multi_line_edi
     assert!(app.state().inset() > before);
     assert_eq!(tasks(&app).len(), 1);
     check_layout(&app);
+    // In the rendered view a list command affects just the list paragraphs.
+    shortcut(&mut app, 'a');
+    app.handle(Event::Key(KeyEvent::new(Key::Tab)));
+    assert_eq!(app.text(), "Intro\n\n## Plan\n\n  - [ ] Item\n");
+    app.handle(Event::Key(KeyEvent::new(Key::Tab).with(Modifiers::SHIFT)));
+    assert_eq!(app.text(), "Intro\n\n## Plan\n\n- [ ] Item\n");
+    check_layout(&app);
+    // Source indentation continues to use the configured width on every line.
+    app.state_mut().set_source_mode(true);
     shortcut(&mut app, 'a');
     app.handle(Event::Key(KeyEvent::new(Key::Tab)));
     assert_eq!(app.text(), "  Intro\n  \n  ## Plan\n  \n  - [ ] Item\n");

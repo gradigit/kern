@@ -124,6 +124,7 @@ impl Container {
             marker_indent: marker.byte,
             content_indent: content.byte,
             width: width as u8,
+            leading: (marker.column - parent.column) as u8,
         }
     }
 }

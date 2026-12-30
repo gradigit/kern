@@ -1218,6 +1218,16 @@ pub fn container_markers(
     markers
 }
 
+/// Visit the same explicit markers as [`container_markers`] without
+/// allocating a vector for each paragraph in a multi-line edit.
+pub fn visit_container_markers(
+    content: &str,
+    containers: &[Container],
+    visit: impl FnMut(Range<usize>, BlockMarkerRole),
+) {
+    visit_markers(content, containers, visit);
+}
+
 /// Return the column and byte after the last matching container.
 fn visit_markers(
     content: &str,

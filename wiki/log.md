@@ -1,6 +1,7 @@
 # Event log
 
 ## 2026-12-30
+* **Windows**: Matched rendered [list editing](raw/windows-2026-12-30-list-editing.txt) and verified the keyboard workflow in DirectWrite and GDI.
 * **Windows**: Open [relative documents and heading links](raw/windows-2026-12-30-document-links.txt) in Windows tabs and send bare domains to HTTPS.
 * **Windows**: Apply [four-column Markdown tab stops](raw/windows-2026-12-30-tab-stops.txt) to the Windows editor, heading sidebar and export.
 * **Windows**: Separated UI Automation test client startup, picker operations and COM shutdown in [native timings](windows-bring-up.md).

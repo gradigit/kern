@@ -77,8 +77,21 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 }
             }
         }
+        // A nested list can have visible indent bytes between its quote
+        // and bullet. Home and mouse hits in that margin must edit the
+        // item, not the line break before it. Check the live marker so a
+        // continuation carrying its parent's indexed path is unaffected.
         let mut pos = at;
-        for entry in &map.entries()[index..] {
+        for (i, entry) in entries.iter().enumerate().skip(index) {
+            if matches!(entry.kind, DisplayKind::Text { styles } if styles.is_empty())
+                && matches!(
+                    entries.get(i + 1).and_then(|next| next.kind.block_marker()),
+                    Some(Role::ListMarker | Role::TaskBox { .. })
+                )
+            {
+                pos = base + entry.source.end;
+                continue;
+            }
             if base + entry.source.start != pos || !entry.kind.block_marker().is_some_and(prefix) {
                 break;
             }
@@ -219,6 +232,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let mut close = Vec::new();
         let mut open = Vec::new();
         let split = text.contains('\n');
+        let mut split_emphasis = false;
         let layout = self.layout();
         let mut previous = None;
         for block in [start, end.filter(|i| Some(*i) != start)]
@@ -326,6 +340,10 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                     }
                 }
                 if split && range.start >= inner.start && range.end <= inner.end {
+                    split_emphasis = matches!(
+                        node.kind,
+                        InlineKind::Emphasis | InlineKind::Strong | InlineKind::Strikethrough
+                    );
                     if range.start > inner.start {
                         close.push(inner.end..full.end);
                     } else {
@@ -347,10 +365,31 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             };
         }
         let mut result = String::new();
+        // Emphasis cannot open onto whitespace or close just after it.
+        // Keep the original spaces on their respective sides of the split
+        // while moving the delimiters snugly against their visible words.
+        let original = range.clone();
+        if split_emphasis && range.is_empty() && !close.is_empty() && !open.is_empty() {
+            let spaces = |forward| {
+                buffer
+                    .chars_from_byte(original.start, forward)
+                    .take_while(|ch| ch.is_whitespace() && !matches!(ch, '\r' | '\n'))
+                    .map(char::len_utf8)
+                    .sum::<usize>()
+            };
+            range.start -= spaces(false);
+            range.end += spaces(true);
+        }
         for r in close.into_iter().rev() {
             result.push_str(&buffer.slice_bytes(r).expect("inline closing boundary"));
         }
+        if range.start < original.start {
+            result.push_str(&buffer.slice_bytes(range.start..original.start).unwrap());
+        }
         result.push_str(text);
+        if range.end > original.end {
+            result.push_str(&buffer.slice_bytes(original.end..range.end).unwrap());
+        }
         let head = range.start + result.len();
         for r in open {
             result.push_str(&buffer.slice_bytes(r).expect("inline opening boundary"));

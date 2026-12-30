@@ -886,8 +886,8 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
     client_height: f32,
     /// A transient status-line message (a refused link, a warning).
     status_message: Option<String>,
-    /// A failed style toggle occupies the status row for four timer ticks.
-    format_notice_ticks: u8,
+    /// A declined Markdown edit occupies the status row for four timer ticks.
+    edit_notice: Option<(&'static str, u8)>,
     /// Cached "the buffer still fits Latin-1" answer, keyed by document
     /// revision: the encoding scan is O(document) and the status line asks
     /// every frame.
@@ -951,6 +951,7 @@ const FIND_STRIP_PADDING: f32 = 8.0;
 /// Vertical padding of the status line around its one row of text.
 const STATUS_PADDING: f32 = 4.0;
 const FORMAT_NOTICE: &str = "Markdown can’t format this selection. Text unchanged.";
+const LIST_NOTICE: &str = "Indenting this list would turn it into code. List unchanged.";
 
 /// Margin between the settings sheet panel and the client edges.
 const SHEET_MARGIN: f32 = 16.0;
@@ -1198,7 +1199,7 @@ impl<M: TextMetrics + Clone> App<M> {
             dpi: 96,
             client_height: height,
             status_message: None,
-            format_notice_ticks: 0,
+            edit_notice: None,
             latin1_fits: Cell::new(None),
             drag_anchor: None,
             selected_unit: None,
@@ -1364,7 +1365,7 @@ impl<M: TextMetrics + Clone> App<M> {
         self.dirty = false;
         self.error = None;
         self.status_message = None;
-        self.format_notice_ticks = 0;
+        self.edit_notice = None;
         self.pending_save = None;
         self.file_meta = decoded.meta;
         self.original_bytes = if decoded.round_trips {
@@ -1711,8 +1712,9 @@ impl<M: TextMetrics + Clone> App<M> {
             selection_chars: range_chars(buffer, self.state.selection().range()),
             encoding: meta.encoding,
             line_ending: meta.line_ending,
-            message: (self.format_notice_ticks > 0)
-                .then_some(FORMAT_NOTICE)
+            message: self
+                .edit_notice
+                .map(|(message, _)| message)
                 .or(self.disk.warning)
                 .map(str::to_owned)
                 .or_else(|| self.status_message.clone()),
@@ -1750,8 +1752,8 @@ impl<M: TextMetrics + Clone> App<M> {
     fn status_paint(&self) -> StatusPaint {
         StatusPaint {
             rect: self.status_rect(),
-            items: if self.format_notice_ticks > 0 {
-                vec![("message".into(), FORMAT_NOTICE.into())]
+            items: if let Some((message, _)) = self.edit_notice {
+                vec![("message".into(), message.into())]
             } else {
                 self.status_info().items()
             },
@@ -1760,7 +1762,7 @@ impl<M: TextMetrics + Clone> App<M> {
 
     #[cfg(windows)]
     pub(crate) fn needs_file_tick(&self) -> bool {
-        self.path.is_some() || self.format_notice_ticks > 0
+        self.path.is_some() || self.edit_notice.is_some()
     }
 
     /// The settings in use.
@@ -2039,9 +2041,10 @@ impl<M: TextMetrics + Clone> App<M> {
             }
         }
         let mut effects = Vec::new();
-        if matches!(event, Event::FileTick) && self.format_notice_ticks > 0 {
-            self.format_notice_ticks -= 1;
-            if self.format_notice_ticks == 0 {
+        if let (Event::FileTick, Some((_, ticks))) = (&event, &mut self.edit_notice) {
+            *ticks -= 1;
+            if *ticks == 0 {
+                self.edit_notice = None;
                 effects.push(Effect::Repaint);
             }
         }
@@ -2883,9 +2886,11 @@ impl<M: TextMetrics + Clone> App<M> {
     /// when anything moved.
     fn note_outcome(&mut self, outcome: EditOutcome, effects: &mut Vec<Effect>) {
         if outcome.format_unavailable {
-            self.format_notice_ticks = 4;
+            self.edit_notice = Some((FORMAT_NOTICE, 4));
+        } else if outcome.list_indent_unavailable {
+            self.edit_notice = Some((LIST_NOTICE, 4));
         } else if outcome.document_changed || outcome.selection_changed {
-            self.format_notice_ticks = 0;
+            self.edit_notice = None;
         }
         if outcome.document_changed {
             // The document moved on: a transient status message (a refused
@@ -4804,7 +4809,7 @@ impl<M: TextMetrics + Clone> App<M> {
         self.dirty = false;
         self.error = None;
         self.status_message = None;
-        self.format_notice_ticks = 0;
+        self.edit_notice = None;
         self.pending_save = None;
         self.file_meta = FileMeta::default();
         self.original_bytes = None;

@@ -104,6 +104,9 @@ pub struct Container {
     pub marker_indent: usize,
     /// Continuation width in columns relative to this container's parent.
     pub width: u8,
+    /// Optional indentation before this marker, in columns relative to its
+    /// parent. Marker bytes alone can't recover this across tab stops.
+    pub leading: u8,
 }
 
 /// One indexed block: a stable id, its outermost kind, its leaf construct,
@@ -1709,7 +1712,19 @@ impl<'a> Scanner<'a> {
             ) {
                 break at;
             }
-            if self.state.leaf == Leaf::Paragraph && setext_level(after).is_some() {
+            // Enter then Tab leaves a marker with a separator and no
+            // content yet. In Kern keep that child editable instead of
+            // promoting its parent to a Setext heading. Strict indexing,
+            // unspaced "-" underlines and top-level paragraphs stay literal.
+            let editing_child = self.interactive
+                && self.state.leaf == Leaf::Paragraph
+                && matches!(
+                    self.state.containers.last().map(|c| c.kind),
+                    Some(ContainerKind::List { .. })
+                )
+                && after.ends_with([' ', '\t']);
+            if self.state.leaf == Leaf::Paragraph && !editing_child && setext_level(after).is_some()
+            {
                 break at;
             }
             if is_thematic_break(after) {
@@ -1718,7 +1733,9 @@ impl<'a> Scanner<'a> {
             if let Some(marker) = parse_list_marker(text, at) {
                 // CommonMark: a list interrupts a paragraph only if the item
                 // is non-empty and an ordered list starts at 1.
-                if self.state.leaf == Leaf::Paragraph && !marker_interrupts_paragraph(&marker, text)
+                if self.state.leaf == Leaf::Paragraph
+                    && !marker_interrupts_paragraph(&marker, text)
+                    && !(editing_child && marker.content.byte == bytes.len())
                 {
                     break at;
                 }
@@ -2870,6 +2887,7 @@ mod tests {
                     content_indent: n,
                     marker_indent: n + 1,
                     width: 2,
+                    leading: 0,
                 };
                 n
             ];

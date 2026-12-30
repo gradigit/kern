@@ -205,7 +205,7 @@ fn typed_pasted_and_composed_text_stays_behind_block_prefixes() {
     }
     for (before, expected) in [
         ("# heading", "heading"),
-        ("- [x] task", "- task"),
+        ("- [x] task", "task"),
         ("> Quote", "Quote"),
     ] {
         let mut app = editor(before);

@@ -57,6 +57,7 @@ impl SearchSnapshot {
     }
 }
 mod bidi;
+mod lists;
 mod navigation;
 mod rendered;
 mod selection;
@@ -1156,6 +1157,11 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     pub fn apply(&mut self, command: Command) -> EditOutcome {
         let mut outcome = EditOutcome::default();
         self.history.clear_trace();
+        let command = if let Command::Insert(text) = &command {
+            self.list_input(text).unwrap_or(command)
+        } else {
+            command
+        };
         if matches!(
             command,
             Command::Move(_)
@@ -1291,8 +1297,12 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             Command::DeleteWordForward => self.delete_word(true, &mut outcome),
             Command::Enter => self.enter(&mut outcome),
             Command::Join => self.join(&mut outcome),
-            Command::Indent => self.indent(false, &mut outcome),
-            Command::Outdent => self.indent(true, &mut outcome),
+            Command::Indent | Command::Outdent => {
+                self.indent(matches!(command, Command::Outdent), &mut outcome);
+                if outcome.list_indent_unavailable {
+                    return outcome;
+                }
+            }
             Command::ReplaceRange { range, text } => {
                 self.replace_source(range, &text, GroupKind::None, &mut outcome);
             }
@@ -3183,6 +3193,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             return;
         }
         let range = self.deletion_range(false);
+        if self.rendered() && self.backspace_list(&range, outcome) {
+            return;
+        }
         if self.skip_grid_rule(&range, false, outcome) {
             return;
         }
@@ -3256,7 +3269,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                     },
                 )
             }) {
-                self.replace_source(prefix, &replacement, GroupKind::None, outcome);
+                self.replace_visible(prefix, &replacement, GroupKind::None, outcome);
                 return;
             }
         }
@@ -3351,9 +3364,12 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         );
     }
 
-    /// Change indentation for every selected source line as one undo step.
+    /// Change the selected list items or source lines in one undo step.
     fn indent(&mut self, remove: bool, outcome: &mut EditOutcome) {
         if self.table_key(remove, false, outcome) {
+            return;
+        }
+        if self.rendered() && self.indent_lists(remove, outcome) {
             return;
         }
         if let Some((range, text, after)) = crate::line_edit::indentation(

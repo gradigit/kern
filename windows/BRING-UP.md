@@ -160,6 +160,13 @@ In a scratch document:
       in place, “Text unchanged” appears briefly and undo history stays intact.
 - [ ] Enter continues tasks, ordered lists and quotes. Enter again on an
       empty item to exit. Shift+Enter inserts one line break.
+- [ ] Type `10. parent`, then Enter, Tab and `child`. Check for four
+      spaces and `1. child` in Source. Enter continues at 2. Undo and redo.
+- [ ] After a bullet, Enter then Tab keeps an empty nested bullet. Type
+      `[x] task`, press Home then Space to toggle it. Backspace lifts the
+      item first and removes the marker on the second press.
+- [ ] In rendered mode, Tab on a lone bullet indented by two spaces leaves
+      it unchanged and briefly explains why. In Source, Tab still indents.
 - [ ] Insert three empty paragraphs. Navigate through them with all four
       arrows, type into the middle one and undo. Check the caret and scroll
       offset. Backspace removes one paragraph break.

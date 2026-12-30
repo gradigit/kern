@@ -103,9 +103,11 @@ pub enum Command {
     Enter,
     /// Join the caret's line with the next one.
     Join,
-    /// Indent each selected line by the configured number of spaces.
+    /// Nest selected rendered list items. Otherwise indent each selected
+    /// source line by the configured number of spaces.
     Indent,
-    /// Remove one tab or up to one indent of spaces per selected line.
+    /// Lift selected rendered items or remove their top-level markers.
+    /// Otherwise remove one tab or up to one indent per selected line.
     Outdent,
     /// Replace source `range` with `text` as one undoable edit.
     ///
@@ -186,6 +188,8 @@ pub enum Command {
 pub struct EditOutcome {
     /// The requested style has no equivalent Markdown for this selection.
     pub format_unavailable: bool,
+    /// Further indentation would turn a rendered list item into code.
+    pub list_indent_unavailable: bool,
     /// The document text changed (an edit, or undo/redo).
     pub document_changed: bool,
     /// The caret or selection changed.
@@ -206,6 +210,7 @@ impl EditOutcome {
     /// Whether the shell has to repaint.
     pub fn needs_repaint(&self) -> bool {
         self.format_unavailable
+            || self.list_indent_unavailable
             || self.document_changed
             || self.selection_changed
             || self.layout_rebuilt

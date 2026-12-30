@@ -1,0 +1,51 @@
+Rendered list editing, 2026-12-30 KST
+Paseo conversation "Kern editor: Windows rewrite stack research".
+
+Question
+Mac keeps deeply indented list items styled in memory, even when the saved Markdown would reopen as code. Windows edits the Markdown directly. When Tab would turn a rendered list into code, should it keep the list unchanged and show a brief message? Source view would still allow any indentation.
+The maintainer's reply
+"Keep the list and show a brief message"
+
+Question
+Mac adds two spaces for bullets and three for ordinary numbered items. That can leave a bullet outside its intended parent, for example below `10. Parent`. Should Windows use the parent’s actual width for nesting and use Mac’s spacing when there’s no parent?
+The maintainer's reply
+"Use the parent’s width for nesting"
+
+Question
+I found a numbering conflict in the nesting tests. Mac can keep `2. Child` styled under `1. Parent` in memory. CommonMark and GitHub read that first nested `2.` as ordinary text unless there’s a blank line. Your porting instructions ask me to check changes to saved text. What should Tab do when it starts a new numbered sublist?
+The maintainer's reply
+"Start the new sublist at 1 and leave other numbers alone"
+
+Question
+Right after Enter, the new item is empty. In Markdown, indenting that empty marker can turn the parent into a heading. Mac keeps the empty item editable. How should Windows handle Tab until you type the first character?
+The maintainer's reply
+"Keep the empty marker as an editable list item in rendered mode, preserving the source"
+
+Mac sources
+KernApp/Sources/Editor/NativeEditorViewController.swift (handleListIndentCommand, listIndentStep, handleListBodyShortcutSwitchIfNeeded, applyListMarkerShortcutWithinExistingList, handleNewlineContinuationIfNeeded, Space handling)
+KernTests/NativeEditorListIndentCommandTests.swift
+KernTests/NativeEditorTypingReliabilityTests.swift
+KernTests/NativeEditorBackspaceUnlistTests.swift
+KernTests/NativeEditorBulletTaskInputRuleTests.swift
+KernTests/NativeEditorNotionListBehaviorRegressionTests.swift
+
+Specifications opened 2026-12-30
+https://spec.commonmark.org/0.31.2/#list-items
+https://github.github.com/gfm/#list-items
+https://spec.commonmark.org/0.31.2/#setext-headings
+The first nested item interrupting a paragraph must have content. An ordered marker there starts at one. Leading indentation belongs to the parent up to its actual content column. The interactive empty-child exception is specific to Kern. A single hyphen below a paragraph can be a Setext underline elsewhere.
+
+Checks
+Before the change, all five initial list regressions failed. Newly added tests also reproduced Home joining a nested item to its parent, Tab producing code through changed tab padding, literal delimiters on styled splits, Space inserting into an existing task, number 2 losing its list and Enter then Tab producing a heading. The generated matrix includes 432 combinations of quote prefix, indent, parent and child spelling. Cases that do not start as lists are excluded.
+Linux x64 cargo test -p kern-core -p kern-view -p kern-shell --locked --offline --no-fail-fast -- --test-threads=1
+1504 passed, 0 failed, 3 ignored. The regenerated shaped paint-plan baseline changes only the leading-tab code run from regular to mono. The rendered Backspace test now expects full task removal at the top level.
+cargo clippy --workspace --locked --offline --all-targets -- -D warnings passed.
+SPEC-CONFORMANCE total examples=1322 blocks=2028 inline_nodes=849 caret_runs=8521 pieces=5286 text_pieces=2900 hidden_pieces=1372 hidden_block_pieces=970 hidden_inline_bytes=2899 hidden_block_bytes=5989 widgets=44 definition_spans=165
+SPEC-CONFORMANCE-DISPLAY total maps=8521 entries=39023 text_entries=18836 hidden_entries=8441 widget_entries=96 break_entries=11650 hidden_breaks=1531 lines=11650 units=103743 max_units=167 astral_text_entries=0
+
+Windows 11 MSVC release SHA-256 96921DD9F601252F18716F9505EDDCAFCAFAB251AB583A3A248F5F618233C722
+scripts/test-ui-windows.ps1 -CheckProduct -CheckRich -CheckGeometry -CheckSidebar
+DirectWrite, 96 DPI, isolated documents. Sent Enter, Tab, Home, Space, Backspace and typed input using window messages. Read saved files and checked the UI Automation document and selection. Inspected empty-child, list-nested and list-notice frames across the two builds.
+GDI -CheckProduct -CheckGeometry passed on the same build.
+MSVC list_editing, document_layout, rendered_editing and paint_plan_golden passed 74 tests, with two ignored regeneration tests.
+./scripts/run-typing-behavior-gate.sh --lane pr and ./scripts/test-markdown-spec-conformance.sh both exited 127 before running Mac tests, xcodegen unavailable in WSL.

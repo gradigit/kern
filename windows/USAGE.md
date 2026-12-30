@@ -185,8 +185,25 @@ single step. Backspace at the start of a paragraph joins it to the preceding
 one. In a list or quote, Enter continues the marker,
 increments ordered numbers and starts new tasks unchecked. Press it on an
 empty item to exit. In a code block it inserts one line break. Use
-`Shift+Enter` for a single line break anywhere. `Tab` and `Shift+Tab` also
-work across selected lines. For Markdown structure, a tab advances to the
+`Shift+Enter` for a single line break anywhere.
+
+In rendered lists, `Tab` nests the current or selected items under the
+preceding item. `Shift+Tab` moves them back one level. At the top level
+it removes the markers. Backspace at the start of an item works the same
+way. Selecting prose along with list items leaves the prose alone.
+To change a bullet to a number, type `1.` and a space at the start of
+the item. Type a bullet such as `-` and a space to switch back.
+
+Kern uses the parent's actual marker width. When a new numbered sublist
+starts, its first number becomes 1. Other numbers stay as typed. With no
+parent, Tab adds two spaces for bullets and tasks or three for numbers.
+If the change would turn the list into code, Kern leaves it unchanged and
+briefly explains why in the status bar. An empty nested marker with a
+following space stays editable in Kern. Other Markdown readers can treat
+it as text or a heading underline until you type the item body.
+
+In Source view, Tab and Shift+Tab use the configured indentation width
+across the selected lines. For Markdown structure, a tab advances to the
 next multiple of four columns, including inside lists and quotes. A tab at
 the beginning of a new block starts indented code. Saving preserves the
 authored tabs.
@@ -219,7 +236,8 @@ and links. It falls back to Unicode text. Choose **Paste as Plain Text**
 (`Ctrl+Shift+V`) to skip conversion. Both commands normalize line endings.
 Find and Replace always use plain text.
 
-Click a rendered task box to toggle it. Kern recognizes standalone tasks
+Click a rendered task box or press Space at the checkbox to toggle it.
+Kern recognizes standalone tasks
 (`[ ] Pack`), list tasks (`- [x] Book` or `1. [ ] Call`) and heading tasks
 (`## [ ] Trip`). A checked task appears dimmed and struck through. You can
 start with `[] Pack`. The first check expands the shortcut to `[x] Pack`.

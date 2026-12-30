@@ -19,4 +19,4 @@ line 1 x=0 y=20 height=20 baseline=15 caret_visible=false caret=none
  run x=0 width=24 style=widget shape=regular text="￼"
  run x=24 width=40 style=text shape=regular text=" tail"
 line 2 x=0 y=40 height=20 baseline=15 caret_visible=false caret=none
- run x=0 width=64 style=text shape=regular text="\t tab"
+ run x=0 width=64 style=text shape=mono text="\t tab"

@@ -1032,6 +1032,58 @@ try {
         Invoke-MenuItem 103
         Assert-Document 'a?b'
         Invoke-MenuItem 207
+        # Exercise the actual keystroke route. Start a second numbered item,
+        # switch to a task, nest it under a two-digit parent and outdent it.
+        Enter-Text '10. parent'
+        [KernUi]::Send($window,0x100,13)
+        Enter-Text '- [x] child'
+        [KernUi]::Send($window,0x100,9)
+        $nested = '10. parent' + $nl + '    - [x] child'
+        Invoke-MenuItem 103
+        Assert-Document $nested
+        Assert-AccessibleDocument 'list-nested' $nested '' ($nested.Replace("`r",'').Length)
+        Save-Frame 'list-nested'
+        [KernUi]::Send($window,0x100,36) # Home
+        Enter-Text ' '
+        [KernUi]::Send($window,0x100,8)
+        Invoke-MenuItem 103
+        Assert-Document ('10. parent' + $nl + '- [ ] child')
+        [KernUi]::Send($window,0x100,8)
+        Invoke-MenuItem 103
+        Assert-Document ('10. parent' + $nl + 'child')
+        Invoke-MenuItem 201
+        Invoke-MenuItem 103
+        Assert-Document ('10. parent' + $nl + '- [ ] child')
+        Invoke-MenuItem 207
+        Enter-Text '  - test'
+        Invoke-MenuItem 103
+        [KernUi]::Send($window,0x100,9)
+        Save-Frame 'list-notice'
+        Assert-AccessibleDocument 'list-notice' '  - test' '' 8
+        Invoke-MenuItem 103
+        Assert-Document '  - test'
+        Invoke-MenuItem 207
+        Enter-Text '10. parent'
+        [KernUi]::Send($window,0x100,13)
+        [KernUi]::Send($window,0x100,9)
+        Invoke-MenuItem 103
+        Assert-Document ('10. parent' + $nl + '    1. ')
+        Enter-Text 'child'
+        [KernUi]::Send($window,0x100,13)
+        Enter-Text 'next'
+        Invoke-MenuItem 103
+        Assert-Document ('10. parent' + $nl + '    1. child' + $nl + '    2. next')
+        Invoke-MenuItem 207
+        Enter-Text '- parent'
+        [KernUi]::Send($window,0x100,13)
+        [KernUi]::Send($window,0x100,9)
+        Invoke-MenuItem 103
+        Assert-Document ('- parent' + $nl + '  - ')
+        Save-Frame 'empty-child'
+        Enter-Text 'child'
+        Invoke-MenuItem 103
+        Assert-Document ('- parent' + $nl + '  - child')
+        Invoke-MenuItem 207
     }
     if ($CheckRich) {
         # Type a complete table in source view. Tab through the fitted last
