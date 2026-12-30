@@ -12,6 +12,12 @@ public static class KernHostBench {
     [DllImport("user32.dll")] static extern bool RedrawWindow(
         IntPtr hwnd, IntPtr rect, IntPtr region, uint flags);
     [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr hwnd);
+    [StructLayout(LayoutKind.Sequential)]
+    struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
+    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr hwnd, out Rect rect);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(
+        IntPtr hwnd, IntPtr after, int x, int y, int width, int height, uint flags);
     [DllImport("kernel32.dll")] static extern bool GetSystemPowerStatus([Out] byte[] status);
     [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr h, int id);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr FindWindowExW(
@@ -25,6 +31,8 @@ public static class KernHostBench {
         public int Round { get; set; }
         public string Renderer { get; set; }
         public uint Dpi { get; set; }
+        public int ClientWidth { get; set; }
+        public int ClientHeight { get; set; }
         public double OpenMs { get; set; }
         public long OpenPrivateBytes { get; set; }
         public double? RangeCharMs { get; set; }
@@ -128,7 +136,7 @@ public static class KernHostBench {
             }
         }
     }
-    public static Sample Measure(string path, string build, string backend, int n, int round, bool referenceEdits, bool findEdits, bool editDuringFind, bool findRefresh, bool sourceFind, bool historyEdits, bool verifyRanges, bool wheel, bool paintTiming) {
+    public static Sample Measure(string path, string build, string backend, int n, int round, bool referenceEdits, bool findEdits, bool editDuringFind, bool findRefresh, bool sourceFind, bool historyEdits, bool verifyRanges, bool wheel, bool paintTiming, int windowWidth, int windowHeight) {
         Sample sample = new Sample { Build=build, Round=round };
         string profile = Path.Combine(path,build+"-"+round);
         Directory.CreateDirectory(profile);
@@ -160,6 +168,19 @@ public static class KernHostBench {
                 sample.Dpi=GetDpiForWindow(h);
                 app.Refresh();
                 sample.OpenPrivateBytes=app.PrivateMemorySize64;
+                // Keep cold open comparable. Apply a requested outer size
+                // after startup and settle layout before the timed input.
+                Rect bounds;
+                if(windowWidth>0 || windowHeight>0) {
+                    if(!GetWindowRect(h,out bounds) || !SetWindowPos(h,IntPtr.Zero,0,0,
+                       windowWidth>0 ? windowWidth : bounds.Right-bounds.Left,
+                       windowHeight>0 ? windowHeight : bounds.Bottom-bounds.Top,0x16))
+                        throw new Exception("Cannot resize the test window");
+                    Frame(h,0,0);
+                }
+                if(!GetClientRect(h,out bounds)) throw new Exception("Cannot measure the client area");
+                sample.ClientWidth=bounds.Right-bounds.Left;
+                sample.ClientHeight=bounds.Bottom-bounds.Top;
                 string probe=Path.Combine(path,"uia_probe.exe");
                 if(File.Exists(probe)) {
                     MeasureRanges(probe,h,sample,verifyRanges);

@@ -446,7 +446,10 @@ and the isolated install test's scope.
 `scripts\measure-windows.ps1` times messages to the running desktop app.
 The default scroll action is Page Down. Add `-Wheel` to send a downward
 wheel notch per sample. Compare measurements with the same fixture,
-input, zoom, DPI and renderer. The output includes the raw sample series.
+input, size, zoom, DPI and renderer. The output includes the raw sample series
+and measured client area. Use `-WindowWidth 480 -WindowHeight 818` to test
+a narrow window. Each positive dimension sets the outer size after the
+open measurement. Omit either dimension to keep its starting value.
 `-PaintTiming` also records a latency CSV per launch in the output
 directory. Use it to investigate delays, then repeat without that option
 to measure performance without logging overhead.

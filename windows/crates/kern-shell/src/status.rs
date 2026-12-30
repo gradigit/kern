@@ -141,9 +141,37 @@ pub fn elide_middle(text: &str, max_chars: usize) -> String {
     }
     let head = keep / 3;
     let tail = keep - head;
-    let head_text: String = text.chars().take(head).collect();
-    let tail_text: String = text.chars().skip(count - tail).collect();
-    format!("{head_text}…{tail_text}")
+    // The budget counts scalars. Snap inward at both cuts so that even
+    // a long decomposed syllable or emoji sequence stays whole. Most file
+    // names need no segmentation, and we can skip the elided middle.
+    let (left, right) = if text.is_ascii() && !text.contains('\r') {
+        (head, text.len() - tail)
+    } else {
+        let mut left = 0;
+        let mut remaining = head;
+        for cluster in kern_core::buffer::graphemes(text) {
+            let Some(next) = remaining.checked_sub(cluster.chars().count()) else {
+                break;
+            };
+            remaining = next;
+            left += cluster.len();
+        }
+        let mut right = text.len();
+        let mut remaining = tail;
+        for start in kern_core::buffer::grapheme_starts(text).rev() {
+            let Some(next) = remaining.checked_sub(text[start..right].chars().count()) else {
+                break;
+            };
+            remaining = next;
+            right = start;
+        }
+        (left, right)
+    };
+    let mut out = String::with_capacity(left + '…'.len_utf8() + text.len() - right);
+    out.push_str(&text[..left]);
+    out.push('…');
+    out.push_str(&text[right..]);
+    out
 }
 
 #[cfg(test)]
@@ -232,6 +260,32 @@ mod tests {
         // An inverted range is empty, not a panic.
         let (start, end) = (6, 2);
         assert_eq!(range_chars(&buffer, start..end), 0);
+    }
+
+    #[test]
+    fn elide_path_preserves_graphemes_at_both_cuts() {
+        for path in [
+            "🙂/a\u{301}/b\u{308}/👩‍💻/한글.md",
+            "C:/🇰🇷🇬🇧/부산/👨‍👧‍👧.md",
+            "C:/🌴/a\r\nb/👍🏽",
+        ] {
+            let boundaries: Vec<_> = kern_core::buffer::grapheme_starts(path)
+                .chain([path.len()])
+                .collect();
+            for count in 1..=path.chars().count() {
+                let elided = elide_middle(path, count);
+                assert!(elided.chars().count() <= count);
+                if elided != path {
+                    let (start, end) = elided.split_once('…').unwrap();
+                    assert!(path.starts_with(start) && path.ends_with(end));
+                    assert!(boundaries.contains(&start.len()), "{count}: {elided}");
+                    assert!(
+                        boundaries.contains(&(path.len() - end.len())),
+                        "{count}: {elided}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

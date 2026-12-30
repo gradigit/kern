@@ -10,6 +10,8 @@ param(
     [ValidateRange(1,1000)][int]$Steps = 32,
     [ValidateRange(1,20)][int]$Repeat = 1,
     [string]$Fixture,
+    [ValidateRange(0,16384)][int]$WindowWidth = 0,
+    [ValidateRange(0,16384)][int]$WindowHeight = 0,
     [switch]$ReferenceEdits,
     [switch]$HistoryEdits,
     [switch]$Wheel,
@@ -97,6 +99,8 @@ try {
         bytes = (Get-Item -LiteralPath $doc).Length
         sha256 = $before
         binaries = $hashes
+        requestedWidth = $WindowWidth
+        requestedHeight = $WindowHeight
         steps = $Steps
         rounds = $Rounds
     }
@@ -106,7 +110,7 @@ try {
         $order = @($inputs.Keys)
         if ($round % 2 -eq 0) { [array]::Reverse($order) }
         foreach ($key in $order) {
-            $row = [KernHostBench]::Measure($scratch, $key, $Backend, $Steps, $round, [bool]$ReferenceEdits, [bool]$FindEdits, [bool]$EditDuringFind, [bool]$FindRefresh, [bool]$SourceFind, [bool]$HistoryEdits,[bool]$VerifyRanges,[bool]$Wheel,[bool]$PaintTiming)
+            $row = [KernHostBench]::Measure($scratch, $key, $Backend, $Steps, $round, [bool]$ReferenceEdits, [bool]$FindEdits, [bool]$EditDuringFind, [bool]$FindRefresh, [bool]$SourceFind, [bool]$HistoryEdits,[bool]$VerifyRanges,[bool]$Wheel,[bool]$PaintTiming,$WindowWidth,$WindowHeight)
             if ($PaintTiming) {
                 $log = Join-Path $scratch "$key-$round\paint.csv"
                 Copy-Item -LiteralPath $log -Destination (Join-Path $output "$key-$round.csv")

@@ -1,0 +1,193 @@
+Windows UI labels and status bar, 2026-12-30 KST
+Original: 79bdc2f. MSVC x64 candidate FF0DA0B09108CDB46095B542F64817BEA3A474D3F166C491D8A7EE283C026A8B.
+
+Observed on Windows 11 build 22631
+The old width loop split the first syllable of decomposed Korean after a leading consonant at 96 DPI and 52 pixels. The status model could split the other side of a syllable when shortening a file path. Both now use extended grapheme boundaries. The model still counts scalars and favors the file name. Fit estimates count UTF-16 words. Check the actual candidate and its next whole cluster to allow for changes in glyph widths next to the ellipsis. Save and clipboard behavior are unchanged.
+
+Microsoft API references opened on 2026-12-30
+https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-gettextextentexpointw
+https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-gettextextentpoint32w
+https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-textoutw
+
+Tests
+In windows/, cargo test -p kern-shell --lib -- status::tests (seven passed). On Windows, cargo test -p kern-shell --lib -- gdi::tests win32::tests::presentation win32::tests::task_controls --test-threads=1 (nine passed). At 96, 144 and 192 DPI an independent enumeration measures every possible cut for nine label cases and checks the actual output, width and retained draw at each budget. Only the 96 DPI display is physical.
+
+Microbenchmark
+Two labels drawn into one memory DC, GdiFlush at both ends of a timer around 200 iterations after a warm-up. Seventeen alternating pairs per case. Segoe UI at 14 pixels. The microbenchmark isolates fitting, UTF-16 preparation and drawing, and omits the status model, entire app and presentation.
+windows-2026-12-30-status-initial.csv used the same fixed labels. The uncached first revision measured the new short string and its neighbor on every draw. At 480 pixels medians were 39.002 and 44.947 microseconds (control, candidate), worse than before.
+windows-2026-12-30-status-render.csv includes the final per-font cache. At 480 pixels medians were 47.080 and 25.536 microseconds for the fixed case and 40.605 and 23.413 for changing columns. Faster in 17/17 paired runs in each case. At 1200 pixels with changing columns, medians were 36.685 and 27.742. Consult the CSV for scatter. Each comparison uses its own paired control.
+
+Native application check
+From windows/, scripts/measure-windows.ps1 -Executable <candidate> -Control <control> -WindowWidth 480 -WindowHeight 818 -Wheel -PaintTiming -Repeat 1 -Steps 72 -Rounds 15
+Before timing input, Windows resized the outer window to 480 x 818. The measured client area was 464 x 759 for all 30 launches. On one copy of native-editor-benchmark.md, the medians of typing P50 were 1.601 and 1.603 ms and typing P95 2.478 and 2.436 ms. Median wheel P50 was 1.393 and 1.323 ms, P95 1.927 and 1.753. Wheel P50 fell in 13 of 15 pairs. These diagnostic trials include logging overhead and concurrent host activity. They do not establish a general speed improvement. See windows-2026-12-30-status-narrow-runs.csv and windows-2026-12-30-status-narrow-environment.json.
+
+Reproducing the isolated GDI timing
+Build the editor with the default features in release mode on MSVC x64. In windows/ save the Rust code below as target/resume/labelbench.rs. Set CARGO_TARGET_DIR to the directory containing release. Compile with this PowerShell command in a separate process, then run the resulting target/resume/labelbench.exe. Select the rlibs corresponding to kern-shell if several versions of its dependencies are present. In WSL run the Windows executable through the shared GPU queue. The fixed and changing cases share the exact control functions from 79bdc2f.
+$dep="$env:CARGO_TARGET_DIR\release\deps"; $core=(Get-ChildItem -LiteralPath $dep -Filter 'libkern_core-*.rlib'|Sort-Object LastWriteTime -Descending|Select-Object -First 1).FullName; $sys=(Get-ChildItem -LiteralPath $dep -Filter 'libwindows_sys-*.rlib'|Sort-Object LastWriteTime -Descending|Select-Object -First 1).FullName; rustc --edition=2021 -C opt-level=3 -C codegen-units=1 -C lto=fat -L "dependency=$dep" --extern "kern_core=$core" --extern "windows_sys=$sys" .\target\resume\labelbench.rs -o .\target\resume\labelbench.exe; exit $LASTEXITCODE
+
+//! Compare both status labels with the same GDI memory DC and font.
+use std::{hint::black_box, ptr, time::Instant};
+use windows_sys::Win32::{Foundation::SIZE, Graphics::Gdi::*};
+#[path = "../../crates/kern-shell/src/gdi/label.rs"]
+mod label;
+use label::Labels;
+fn draw_text(dc: HDC, x: i32, y: i32, text: &str) {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    // SAFETY: `dc` is the painter's live device context and `units` is a valid
+    // slice for the duration of the call.
+    unsafe {
+        TextOutW(dc, x, y, units.as_ptr(), units.len() as i32);
+    }
+}
+
+/// Draw `text` right-aligned, ending at `right`.
+fn draw_right(dc: HDC, right: i32, y: i32, text: &str) {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut size = SIZE::default();
+    // SAFETY: as `draw_text`; `size` is a valid out pointer.
+    unsafe {
+        GetTextExtentPoint32W(dc, units.as_ptr(), units.len() as i32, &mut size);
+        TextOutW(dc, right - size.cx, y, units.as_ptr(), units.len() as i32);
+    }
+}
+
+/// Width of `text` in the font currently selected into `dc`.
+fn text_width(dc: HDC, text: &str) -> i32 {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut size = SIZE::default();
+    // SAFETY: `dc` is live and `size` is a valid out pointer; `units` lives
+    // for the call.
+    unsafe {
+        GetTextExtentPoint32W(dc, units.as_ptr(), units.len() as i32, &mut size);
+    }
+    size.cx
+}
+
+/// `text` shortened with a trailing ellipsis until it fits `budget` pixels.
+///
+/// Measured with the font selected into `dc`. An empty result means not even
+/// the ellipsis fits; the head is kept, which is a backstop behind the status
+/// model's own path elision (that one keeps the file name).
+fn elide_to_width(dc: HDC, text: &str, budget: i32) -> String {
+    if budget <= 0 {
+        return String::new();
+    }
+    if text_width(dc, text) <= budget {
+        return text.to_string();
+    }
+    let mut width = text_width(dc, "…");
+    if width > budget {
+        return String::new();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        let mut buffer = [0u8; 4];
+        let encoded = ch.encode_utf8(&mut buffer);
+        let advance = text_width(dc, encoded);
+        if width + advance > budget {
+            break;
+        }
+        out.push(ch);
+        width += advance;
+    }
+    out.push('…');
+    out
+}
+
+const REST: &str = "Ln 123456, Col 890  0 sel  UTF-8  CRLF";
+const FILE: &str = r"*C:\Documents\Projects\Notes\…\Topic\Archive\Reports\fixture.md";
+fn old(dc: HDC, row: i32, _cache: &mut Labels, rest: &str) {
+    let right = elide_to_width(dc, rest, row * 3 / 5);
+    let width = text_width(dc, &right);
+    let file = elide_to_width(dc, FILE, (row - width - 8).max(0));
+    draw_text(dc, 8, 0, &file);
+    draw_right(dc, row + 8, 0, &right);
+}
+fn new(dc: HDC, row: i32, cache: &mut Labels, rest: &str) {
+    let right = cache.metadata.get(dc, rest, row * 3 / 5);
+    let file = cache.file.get(dc, FILE, row - right.width - 8);
+    file.draw(dc, 8, 0);
+    right.draw(dc, row + 8 - right.width, 0);
+}
+const N: u32 = 200;
+fn time(dc: HDC, render: fn(HDC, i32, &mut Labels, &str), width: i32, changing: bool) -> f64 {
+    let mut cache = Labels::default();
+    let texts: Vec<String> = (1..=N)
+        .map(|i| {
+            if changing {
+                format!("Ln 123456, Col {}  0 sel  UTF-8  CRLF", 800 + i)
+            } else {
+                REST.to_owned()
+            }
+        })
+        .collect();
+    unsafe {
+        let _ = GdiFlush();
+    }
+    let start = Instant::now();
+    for text in &texts {
+        render(
+            black_box(dc),
+            black_box(width - 16),
+            &mut cache,
+            black_box(text),
+        );
+    }
+    unsafe {
+        let _ = GdiFlush();
+    }
+    start.elapsed().as_secs_f64() * 1e6 / N as f64
+}
+fn main() {
+    unsafe {
+        let screen = GetDC(ptr::null_mut());
+        let dc = CreateCompatibleDC(screen);
+        let bm = CreateCompatibleBitmap(screen, 1600, 100);
+        ReleaseDC(ptr::null_mut(), screen);
+        let original = SelectObject(dc, bm);
+        let name: Vec<_> = "Segoe UI\0".encode_utf16().collect();
+        let font = CreateFontW(
+            -14,
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            0,
+            0,
+            CLEARTYPE_QUALITY as u32,
+            FF_SWISS as u32,
+            name.as_ptr(),
+        );
+        assert!(!dc.is_null() && !bm.is_null() && !font.is_null());
+        let original_font = SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT as i32);
+        println!("width,round,old_us,new_us,mode");
+        for (changing, mode) in [(false, "fixed"), (true, "changing")] {
+            for width in [380, 480, 760, 1200] {
+                for render in [old as fn(HDC, i32, &mut Labels, &str), new] {
+                    time(dc, render, width, changing);
+                }
+                for j in 0..17 {
+                    let (a, b);
+                    if j % 2 == 0 {
+                        a = time(dc, old, width, changing);
+                        b = time(dc, new, width, changing);
+                    } else {
+                        b = time(dc, new, width, changing);
+                        a = time(dc, old, width, changing);
+                    }
+                    println!("{width},{j},{a:.4},{b:.4},{mode}");
+                }
+            }
+        }
+        SelectObject(dc, original_font);
+        SelectObject(dc, original);
+        DeleteObject(font);
+        DeleteObject(bm);
+        DeleteDC(dc);
+    }
+}

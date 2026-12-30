@@ -15,8 +15,10 @@
 //! Everything here is Win32 glue: the layout, wrapping and paint plan it
 //! draws are decided by the platform-neutral layers and tested there.
 
+mod label;
 use kern_layout::{Cluster, ShapeStyle, ShapedRun};
-use std::cell::OnceCell;
+use label::Label;
+use std::cell::{OnceCell, RefCell};
 use std::rc::Rc;
 
 use kern_core::{CalloutKind, WidgetKind};
@@ -175,6 +177,7 @@ struct FontInner {
     formula: OnceCell<Option<Rc<FontInner>>>,
     equation: OnceCell<Option<Rc<FontInner>>>,
     chrome: OnceCell<Option<Rc<FontInner>>>,
+    labels: OnceCell<Box<RefCell<label::Labels>>>,
     /// `TEXTMETRICW` of each variant, measured once at creation (indexed by
     /// [`Variant::index`]).
     text_metrics: [TEXTMETRICW; 4],
@@ -337,6 +340,7 @@ impl FontInner {
                 formula: OnceCell::new(),
                 equation: OnceCell::new(),
                 chrome: OnceCell::new(),
+                labels: OnceCell::new(),
                 text_metrics,
                 dpi,
                 font_size,
@@ -1541,8 +1545,9 @@ impl Painter for GdiPainter<'_> {
                     }
                 });
                 if !status.is_empty() && (right > count_left) {
-                    let status = elide_to_width(self.dc, &status, right - count_left);
-                    draw_right(self.dc, right, top, &status);
+                    let mut labels = ui.labels.get_or_init(Default::default).borrow_mut();
+                    let label = labels.matches.get(self.dc, &status, right - count_left);
+                    label.draw(self.dc, right - label.width, top);
                 }
                 if strip.replace_visible {
                     let row = top + row_height.round() as i32;
@@ -1588,27 +1593,34 @@ impl Painter for GdiPainter<'_> {
                 let right = rect.right - 8;
                 let row = (right - left).max(0);
                 let left_value = status.items.first().map_or("", |(_, value)| value.as_str());
-                let rest = status
+                let mut labels = ui.labels.get_or_init(Default::default).borrow_mut();
+                let label::Labels {
+                    file,
+                    metadata,
+                    summary,
+                    ..
+                } = &mut *labels;
+                summary.clear();
+                for (_, value) in status
                     .items
                     .iter()
                     .skip(1)
-                    .map(|(_, value)| value.as_str())
-                    .filter(|value| !value.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("  ");
+                    .filter(|(_, value)| !value.is_empty())
+                {
+                    if !summary.is_empty() {
+                        summary.push_str("  ");
+                    }
+                    summary.push_str(value);
+                }
                 // Budget the right group first (it carries the position and
                 // the message), then give the file item what is left: the
                 // two groups can never overpaint each other, and each
                 // degrades by eliding.
                 let gap = 8;
-                let right_text = elide_to_width(self.dc, &rest, row * 3 / 5);
-                let right_width = text_width(self.dc, &right_text);
-                let left_text =
-                    elide_to_width(self.dc, left_value, (row - right_width - gap).max(0));
-                draw_text(self.dc, left, y, &left_text);
-                if !right_text.is_empty() {
-                    draw_right(self.dc, right, y, &right_text);
-                }
+                let tail = metadata.get(self.dc, summary, row * 3 / 5);
+                let file = file.get(self.dc, left_value, row - tail.width - gap);
+                file.draw(self.dc, left, y);
+                tail.draw(self.dc, right - tail.width, y);
                 if clipped != 0 {
                     RestoreDC(self.dc, clipped);
                 }
@@ -1728,14 +1740,11 @@ impl Painter for GdiPainter<'_> {
                 let palette = &plan.palette;
                 let height = ui_metrics.tmHeight;
                 let center = |rect: RECT, content: &str| {
-                    let text =
-                        elide_to_width(self.dc, content, (rect.right - rect.left - 2).max(0));
-                    let width = text_width(self.dc, &text);
-                    draw_text(
+                    let label = Label::fit(self.dc, content, rect.right - rect.left - 2);
+                    label.draw(
                         self.dc,
-                        (rect.left + rect.right - width) / 2,
+                        (rect.left + rect.right - label.width) / 2,
                         (rect.top + rect.bottom - height) / 2,
-                        &text,
                     );
                 };
                 let done = pixel_rect(sheet.done);
@@ -1743,11 +1752,10 @@ impl Painter for GdiPainter<'_> {
                 let edge = palette.find_bar.mix(palette.text, 56);
                 SelectObject(self.dc, ui.variants[Variant::Bold.index()]);
                 SetTextColor(self.dc, colorref(palette.text));
-                draw_text(
+                Label::fit(self.dc, "Settings", done.left - left - 8).draw(
                     self.dc,
                     left + 4,
                     (done.top + done.bottom - height) / 2,
-                    &elide_to_width(self.dc, "Settings", (done.left - left - 8).max(0)),
                 );
                 rounded(self.dc, done, 10, palette.link, palette.link);
                 SetTextColor(self.dc, colorref(palette.background));
@@ -1768,8 +1776,11 @@ impl Painter for GdiPainter<'_> {
                     let prev = pixel_rect(row.previous);
                     let next = pixel_rect(row.next);
                     SetTextColor(self.dc, colorref(palette.text));
-                    let label = elide_to_width(self.dc, &row.label, (prev.left - left - 12).max(0));
-                    draw_text(self.dc, left + 4, (top + bottom - height) / 2, &label);
+                    Label::fit(self.dc, &row.label, prev.left - left - 12).draw(
+                        self.dc,
+                        left + 4,
+                        (top + bottom - height) / 2,
+                    );
                     let value = RECT {
                         left: prev.right + 2,
                         right: next.left - 2,
@@ -2179,44 +2190,7 @@ fn draw_right(dc: HDC, right: i32, y: i32, text: &str) {
 /// Width of `text` in the font currently selected into `dc`.
 fn text_width(dc: HDC, text: &str) -> i32 {
     let units: Vec<u16> = text.encode_utf16().collect();
-    let mut size = SIZE::default();
-    // SAFETY: `dc` is live and `size` is a valid out pointer; `units` lives
-    // for the call.
-    unsafe {
-        GetTextExtentPoint32W(dc, units.as_ptr(), units.len() as i32, &mut size);
-    }
-    size.cx
-}
-
-/// `text` shortened with a trailing ellipsis until it fits `budget` pixels.
-///
-/// Measured with the font selected into `dc`. An empty result means not even
-/// the ellipsis fits; the head is kept, which is a backstop behind the status
-/// model's own path elision (that one keeps the file name).
-fn elide_to_width(dc: HDC, text: &str, budget: i32) -> String {
-    if budget <= 0 {
-        return String::new();
-    }
-    if text_width(dc, text) <= budget {
-        return text.to_string();
-    }
-    let mut width = text_width(dc, "…");
-    if width > budget {
-        return String::new();
-    }
-    let mut out = String::new();
-    for ch in text.chars() {
-        let mut buffer = [0u8; 4];
-        let encoded = ch.encode_utf8(&mut buffer);
-        let advance = text_width(dc, encoded);
-        if width + advance > budget {
-            break;
-        }
-        out.push(ch);
-        width += advance;
-    }
-    out.push('…');
-    out
+    label::measure(dc, &units)
 }
 
 /// A NUL-terminated UTF-16 string for the Win32 `W` APIs.
@@ -2227,6 +2201,51 @@ pub(crate) fn wide(text: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ui_labels_keep_whole_clusters_and_fit_selected_font_at_every_budget() {
+        for dpi in [96, 144, 192] {
+            let family = GdiFont::new_for_dpi(dpi, 16.).unwrap();
+            let dc = family.inner.ui().dc;
+            let mut slot = label::Slot::default();
+            for sample in [
+                "Settings",
+                "File name — 매일 기록.md",
+                "cafe\u{301} 한글.md",
+                "👩‍💻 at work",
+                "C:/🇨🇦/👍🏽.txt",
+                "AVATAR 123.456 — xyz",
+                "שפה العربية",
+                "one two three",
+                "",
+            ] {
+                let full = text_width(dc, sample);
+                let prefixes: Vec<_> = kern_core::buffer::grapheme_starts(sample)
+                    .map(|n| {
+                        let value = format!("{}…", &sample[..n]);
+                        (text_width(dc, &value), value)
+                    })
+                    .collect();
+                for budget in -1..=full + 1 {
+                    let label = slot.get(dc, sample, budget);
+                    let actual = label.text();
+                    assert_eq!(label.width, text_width(dc, &actual));
+                    assert!(label.width <= budget.max(0));
+                    let expected = if full <= budget {
+                        sample
+                    } else {
+                        prefixes
+                            .iter()
+                            .rev()
+                            .find(|(w, _)| *w <= budget)
+                            .map_or("", |(_, candidate)| candidate.as_str())
+                    };
+                    assert_eq!(actual, expected, "dpi={dpi} width={budget} input={sample}");
+                    assert_eq!(slot.get(dc, sample, budget).text(), expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn formula_font_covers_subscripts_and_matches_the_painted_advance() {
