@@ -1,0 +1,44 @@
+Find and Source navigation, Windows 11, 2026-12-30 KST
+
+All comparisons used the same 37,890,301-byte fixture and DirectWrite with 24 input and scroll steps. Each round alternated the order of the two processes. Each process had a separate disposable profile. The script checked the source hash after each block of runs. Times are medians per build in milliseconds. No inference about other machines or input-to-photon latency.
+
+windows/scripts/measure-windows.ps1 -Repeat 10 -Steps 24 -ReferenceEdits -FindRefresh -EditDuringFind -SourceFind
+7 pairs from picker build 511e5fc to the Source pages and immediate parallel queries
+windows-2026-12-30-source-pages-{runs.csv,environment.json}
+Undo through Replace 33.22 -> 14.25, first query through Replace 135.80 -> 122.71, CPU 1000 -> 1093.75. Median of typing p95 while searching 2.50 -> 2.62.
+
+The intermediate timing probe alternated the native Replace button with the equivalent WM_COMMAND. In three runs each, the gaps from the end of that command to the observed frame across both paths were 103 to 119 ms. The in-process latency probe on the pages build, selected rows in microseconds
+monotonic_us,event,phase,dur_us
+333529,replace_one_apply,edit,2285
+333550,find_ready,event,2324
+384298,find_ready,event,14
+384440,paint_plan,decoration,97
+420355,focus,event,4
+This records a gap after handling the replacement. It does not attribute the entire gap to one function. Inspection found an unconditional Markdown reindex after abandoning the rendered layout, followed by reference resolution to paint the visible headings.
+
+5 pairs to retaining the Markdown index for the sidebar
+windows-2026-12-30-source-headings-{runs.csv,environment.json}
+First query through Replace 119.58 -> 26.38, CPU 1093.75 -> 765.62, Undo through Replace 8.31 -> 9.23. The heading test verifies pointer reuse, the actual changed block interval, current references, selection offsets and no cached full parse through ordinary edits, Undo, Redo and returning to rendered.
+
+8 pairs with a 900 microsecond lead on the current worker before starting additional threads for large queries
+windows-2026-12-30-source-workers-{runs.csv,environment.json}
+First query through Replace 23.49 -> 18.98, query key max 3.05 -> 2.24, typing p95 during Find 2.73 -> 2.56. CPU was effectively equal. The work starts immediately and does not require a timer.
+
+Final Source comparison to 511e5fc, 9 pairs
+windows-2026-12-30-source-search-{runs.csv,environment.json}
+Rendered comparison without -SourceFind, 7 pairs
+windows-2026-12-30-rendered-search-{runs.csv,environment.json}
+Release SHA256 360C370591DE3C39C51F5A53D0D11DABC1BAE9FE4DE87B8900A162A815D94FA5
+
+Windows script -CheckSidebar -CheckProduct -CheckGeometry -CheckPickers -CheckLarge
+Run 84d53d98-aef9-4a79-800a-51887df53227
+UI Automation commands, recent files and headings verified
+Heading sidebar verified
+UI TEST OK
+
+Linux results from the changes
+kern-core borrowed chunks and next line lookup across UTF-8 offsets, 1 passed
+kern-view --lib find:: 25 passed, including 5 new continuous versus paged search cases
+kern-shell --lib outline:: 20 passed
+kern-shell --test desktop_find --test find --test outline 11 + 22 + 24 passed
+Clippy with warnings denied passed for the four affected crates. Windows UI tests and timings executed through the shared GPU queue.

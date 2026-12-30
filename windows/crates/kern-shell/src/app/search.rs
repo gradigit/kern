@@ -81,7 +81,7 @@ impl Worker {
                         continue;
                     }
                     let document = Arc::clone(&cache.as_ref().expect("current version").1);
-                    let Some(results) = document.search(job.text, cancelled) else {
+                    let Some(results) = document.search_background(job.text, cancelled) else {
                         continue;
                     };
                     if cancelled() {

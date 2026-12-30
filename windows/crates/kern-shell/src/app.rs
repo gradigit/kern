@@ -1385,6 +1385,19 @@ impl<M: TextMetrics + Clone> App<M> {
         &self.state
     }
 
+    /// Keep navigation in sync without waiting on an in-flight save.
+    #[cfg(windows)]
+    pub(crate) fn sync_headings(
+        &mut self,
+        headings: &mut crate::outline::sidebar::HeadingIndex,
+    ) -> bool {
+        headings.sync(
+            &mut self.state,
+            self.generation,
+            self.config.heading_outline,
+        )
+    }
+
     /// The editor state, for a host that needs a view setter the app does not
     /// wrap (M0: sealing the history on focus loss).
     pub fn state_mut(&mut self) -> &mut EditorState<M> {

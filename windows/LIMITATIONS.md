@@ -115,6 +115,7 @@ benchmark packets in the repository have different gate outcomes and
 incomplete source provenance. This build makes no comparative speed claim.
 For large documents, Kern lays out nearby pages as you scroll. Scrollbar
 size and position can adjust as estimates become exact. Switching views
-can retain a second sparse index until the next edit. Structural edits,
+can retain a second layout until the next edit. In Source mode the heading
+sidebar also keeps a Markdown index up to date as you type. Structural edits,
 reference-definition changes and accessibility text snapshots can require
 work across the whole document.

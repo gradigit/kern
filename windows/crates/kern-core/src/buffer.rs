@@ -174,6 +174,19 @@ impl TextBuffer {
         self.rope.chunks()
     }
 
+    /// Borrow the chunks in a byte range. Return `None` for out-of-bounds,
+    /// reversed or partial-scalar ranges, just like [Self::slice_bytes].
+    pub fn chunks_in(&self, range: Range<usize>) -> Option<impl Iterator<Item = &str> + '_> {
+        Some(self.rope.get_byte_slice(range)?.chunks())
+    }
+
+    /// Byte just after the first LF at or beyond `byte`. The byte can be
+    /// inside a scalar. Use the line tree to skip long lines in one seek.
+    pub fn next_line_byte(&self, byte: usize) -> Option<usize> {
+        let next = self.rope.try_byte_to_line(byte).ok()? + 1;
+        (next < self.len_lines()).then(|| self.rope.line_to_byte(next))
+    }
+
     /// Number of characters (Unicode scalar values) in the buffer.
     pub fn len_chars(&self) -> usize {
         self.rope.len_chars()
@@ -519,6 +532,36 @@ impl fmt::Debug for TextBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn byte_chunks_and_line_boundaries_use_utf8_coordinates() {
+        let s = format!("é한\r\n{}🖤\na", "xx한".repeat(1000));
+        let b = TextBuffer::from_text(&s);
+        for i in 0..=s.len() {
+            let expected = s.as_bytes()[i..]
+                .iter()
+                .position(|&c| c == b'\n')
+                .map(|k| i + k + 1);
+            assert_eq!(b.next_line_byte(i), expected);
+        }
+        assert_eq!(b.next_line_byte(s.len() + 1), None);
+        let reversed = 5..s.len().min(2);
+        for r in [
+            0..0,
+            1..4,
+            2..5,
+            0..4,
+            0..s.len(),
+            2..s.len() - 1,
+            reversed,
+            0..s.len() + 1,
+        ] {
+            assert_eq!(
+                b.chunks_in(r.clone()).map(|v| v.collect::<String>()),
+                s.get(r).map(str::to_owned)
+            );
+        }
+    }
 
     /// Walk every line and check that all line accessors agree.
     fn assert_line_accessors_agree(buffer: &TextBuffer) {

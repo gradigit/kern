@@ -39,13 +39,28 @@ impl<M: TextMetrics> std::fmt::Debug for EditorLayout<M> {
 
 impl<M: TextMetrics> EditorLayout<M> {
     pub fn new_with_inset(index: &BlockIndex, width: f32, metrics: M, inset: f32) -> Self {
-        if !metrics.document_layout() || !use_window(index) {
+        Self::new_with_definitions(index, width, metrics, inset, None)
+    }
+
+    /// Start from the navigation index when leaving Source mode. Like
+    /// [Self::sync_with_definitions], a supplied map must refer to this
+    /// exact revision, including span positions.
+    pub fn new_with_definitions(
+        index: &BlockIndex,
+        width: f32,
+        metrics: M,
+        inset: f32,
+        known: Option<&DefinitionMap>,
+    ) -> Self {
+        let windowed = metrics.document_layout() && use_window(index);
+        let mut engine = LayoutEngine::empty(index, metrics, inset, known);
+        if !windowed {
+            engine.sync(index, width, Reveal::NONE);
             return Self {
-                engine: LayoutEngine::new_with_inset(index, width, metrics, inset),
+                engine,
                 window: None,
             };
         }
-        let mut engine = LayoutEngine::empty(index, metrics, inset);
         engine.inline_cache = InlineCache::with_capacity(CACHE_BLOCKS);
         engine.width = width;
         engine.text_bytes = index.text_buffer().len_bytes();

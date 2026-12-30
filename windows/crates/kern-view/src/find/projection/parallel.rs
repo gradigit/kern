@@ -10,8 +10,60 @@ use std::{
     sync::{Arc, Weak},
 };
 
-const SECTION: usize = 64 * 1024;
+pub(super) const SECTION: usize = 64 * 1024;
 const PER_THREAD: usize = 2 * SECTION;
+
+/// Run the first batch on the caller, release other batches in source
+/// order, and fall back to local execution if a thread cannot start.
+pub(super) fn ordered<T: Sync, R: Send>(
+    items: &[T],
+    max: usize,
+    cancelled: &impl Fn() -> bool,
+    project: impl Fn(&[T]) -> Option<Vec<R>> + Sync,
+    mut emit: impl FnMut(R),
+) -> Option<()> {
+    let max = max.min(items.len());
+    let lanes = if max < 2 {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).clamp(1, max))
+    };
+    if lanes == 1 {
+        for result in project(items)? {
+            emit(result);
+        }
+        return Some(());
+    }
+    let project = &project;
+    std::thread::scope(|scope| {
+        let mut batches = items.chunks((items.len() + lanes - 1) / lanes);
+        let here = batches.next()?;
+        let mut tasks = Vec::with_capacity(lanes - 1);
+        for batch in batches {
+            if cancelled() {
+                return None;
+            }
+            let task = std::thread::Builder::new()
+                .name("Kern Find".into())
+                .spawn_scoped(scope, move || project(batch))
+                .ok();
+            tasks.push((task, batch));
+        }
+        for result in project(here)? {
+            emit(result);
+        }
+        for (task, batch) in tasks {
+            let group = match task {
+                Some(worker) => worker.join().expect("find worker panicked")?,
+                None => project(batch)?,
+            };
+            for result in group {
+                emit(result);
+            }
+        }
+        Some(())
+    })
+}
 
 struct Job {
     blocks: Range<usize>,
@@ -44,15 +96,51 @@ impl SearchDocument {
         if cancelled() {
             return None;
         }
-        if index.is_source() {
-            return Some(Self::plain(index.text_buffer().clone()));
-        }
         let revision = index.revision();
         let reuse = previous.and_then(|old| {
             let bounds = history.unchanged(old.stamp.as_ref()?, revision)?;
-            Some((old.visible.as_ref()?, bounds))
+            Some((old, bounds))
         });
-        let mut doc = Self::sections(index, &read, reuse, SECTION, 8, definitions, cancelled)?;
+        let mut doc = if index.is_source() {
+            let source = index.text_buffer().clone();
+            drop(index);
+            Self::plain(source)
+        } else if let Some((section, span)) = reuse
+            .filter(|(old, _)| old.visible.is_none())
+            .and_then(|(_, bounds)| identity_check(&index, bounds))
+        {
+            // A previous identity map covers both untouched ends. Check
+            // the intervening complete blocks before reusing the raw text.
+            let source = index.text_buffer().clone();
+            let current = definitions.upgrade();
+            let needs_map = index.has_definition_candidates() && current.is_none();
+            drop(index);
+            let plain = !needs_map
+                && Projection::read(
+                    section,
+                    current.as_deref().unwrap_or(&DefinitionMap::new()),
+                    &source,
+                    span.len(),
+                    cancelled,
+                )?
+                .identity(&span);
+            drop(current);
+            if plain {
+                Self::plain(source)
+            } else {
+                Self::sections(read()?, &read, None, SECTION, 8, definitions, cancelled)?
+            }
+        } else {
+            let reuse = reuse.and_then(|(old, b)| Some((old.visible.as_ref()?, b)));
+            Self::sections(index, &read, reuse, SECTION, 8, definitions, cancelled)?
+        };
+        if doc.visible.is_none() {
+            doc.raw = super::raw::Pages::build(
+                &doc.source,
+                reuse.map(|(old, b)| (&old.raw, b)),
+                cancelled,
+            )?;
+        }
         doc.stamp = Some(history.stamp(revision));
         Some(doc)
     }
@@ -143,15 +231,7 @@ impl SearchDocument {
         // Only pin the live index while copying a section's block headers.
         // Parsing, projection, allocation and joins can all outlive an edit.
         drop(index);
-        let max = max_lanes
-            .min(jobs.len())
-            .min((dirty_bytes / PER_THREAD).max(1));
-        let lanes = if max < 2 {
-            1
-        } else {
-            std::thread::available_parallelism()
-                .map_or(1, |n| n.get().saturating_sub(1).clamp(1, max))
-        };
+        let max = max_lanes.min(dirty_bytes / PER_THREAD);
         let project = |batch: &[Job]| -> Option<Vec<Section>> {
             let mut result = Vec::with_capacity(batch.len());
             for job in batch {
@@ -174,40 +254,7 @@ impl SearchDocument {
             }
             Some(result)
         };
-        if lanes == 1 {
-            for s in project(&jobs)? {
-                view.push(s);
-            }
-        } else {
-            std::thread::scope(|scope| {
-                let mut jobs = jobs.chunks((jobs.len() + lanes - 1) / lanes);
-                let here = jobs.next()?;
-                let mut tasks = Vec::with_capacity(lanes - 1);
-                for batch in jobs {
-                    if cancelled() {
-                        return None;
-                    }
-                    let task = std::thread::Builder::new()
-                        .name("Kern Find".into())
-                        .spawn_scoped(scope, move || project(batch))
-                        .ok();
-                    tasks.push((task, batch));
-                }
-                for s in project(here)? {
-                    view.push(s);
-                }
-                for (task, batch) in tasks {
-                    let group = match task {
-                        Some(worker) => worker.join().expect("find worker panicked")?,
-                        None => project(batch)?,
-                    };
-                    for s in group {
-                        view.push(s);
-                    }
-                }
-                Some(())
-            })?;
-        }
+        ordered(&jobs, max, cancelled, project, |s| view.push(s))?;
         if cancelled() {
             return None;
         }
@@ -217,9 +264,45 @@ impl SearchDocument {
         Some(Self {
             source,
             visible: (!view.identity()).then_some(view),
+            raw: super::raw::Pages::default(),
             stamp: None,
         })
     }
+}
+
+/// Check an edit to an otherwise unformatted document. Include the gap
+/// preceding the changed block, and extend through any shared syntax.
+/// The proof must cover the byte interval as well as the block interval.
+/// Large replacements can use the usual parallel projection instead.
+fn identity_check(
+    index: &BlockIndex,
+    bounds: Bounds,
+) -> Option<(DocumentSection<'static>, Range<usize>)> {
+    let blocks = index.blocks();
+    let source = index.text_buffer();
+    let size = source.len_bytes();
+    if size < 2 * SECTION || blocks.is_empty() {
+        return None;
+    }
+    let begin = index
+        .logical_blocks(bounds.prefix.min(blocks.len() - 1))
+        .start;
+    let last = (blocks.len().saturating_sub(bounds.suffix + 1)).max(begin);
+    let end = index.logical_blocks(last).end;
+    let start = if begin == 0 {
+        0
+    } else {
+        source.char_to_byte(blocks[begin - 1].range.end)
+    };
+    let stop = if end == blocks.len() {
+        size
+    } else {
+        source.char_to_byte(blocks[end - 1].range.end)
+    };
+    if start > bounds.head_bytes || size - stop > bounds.tail_bytes || stop - start > 2 * SECTION {
+        return None;
+    }
+    Some((DocumentSection::detached(index, begin..end)?, start..stop))
 }
 
 impl Sections {

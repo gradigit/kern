@@ -2,6 +2,7 @@
 //! Plain views can search the shared rope itself. A rendered view also has
 //! a compact map back to source bytes at each change of offset.
 use super::{document, index::Matches, FindQuery, FindState};
+
 use kern_core::{
     block_index::{DocumentBlock, DocumentSection},
     BlockIndex, DefinitionMap, DisplayKind, DisplayMap, PieceKind, StyleSet, TextBuffer,
@@ -11,6 +12,7 @@ mod packed;
 use packed::{Markers, Parts};
 mod edits;
 mod parallel;
+mod raw;
 mod sections;
 pub(crate) use edits::History;
 use sections::Sections;
@@ -26,6 +28,7 @@ use replacement::Markup;
 pub struct SearchDocument {
     source: TextBuffer,
     visible: Option<Sections>,
+    raw: raw::Pages,
     stamp: Option<edits::Stamp>,
 }
 
@@ -253,6 +256,7 @@ impl SearchDocument {
         Self {
             source,
             visible: None,
+            raw: raw::Pages::default(),
             stamp: None,
         }
     }
@@ -282,6 +286,7 @@ impl SearchDocument {
         Self {
             source,
             visible: (!sections.identity()).then_some(sections),
+            raw: raw::Pages::default(),
             stamp: None,
         }
     }
@@ -299,11 +304,7 @@ impl SearchDocument {
         mut cancelled: impl FnMut() -> bool,
     ) -> Option<FindState> {
         let query = FindQuery::document(text);
-        let matches = if let Some(view) = &self.visible {
-            view.search(&query, &mut cancelled)?
-        } else {
-            document::scan(self.source.chunks(), &query, usize::MAX, &mut cancelled)?.0
-        };
+        let matches = self.scan(&query, &mut cancelled)?;
         Some(FindState {
             query,
             matches,
@@ -314,6 +315,6 @@ impl SearchDocument {
 
     /// Bytes retained for the display projection, excluding the shared rope.
     pub fn projection_bytes(&self) -> usize {
-        self.visible.as_ref().map_or(0, Sections::bytes)
+        self.visible.as_ref().map_or(0, Sections::bytes) + self.raw.bytes()
     }
 }

@@ -104,11 +104,7 @@ pub(in crate::win32) unsafe fn changed(editor: HWND) {
 // hidden and visible (or a new DPI) can affect the editor's wrapping width.
 pub(super) unsafe fn sync(window: HWND, editor: HWND, force: bool) -> bool {
     let Some((dirty, changed, rows, palette, dpi)) = with_host(editor, |h| {
-        let dirty = h.headings.sync(
-            h.app.state(),
-            h.app.generation(),
-            h.app.config().heading_outline,
-        );
+        let dirty = h.app.sync_headings(&mut h.headings);
         (
             dirty,
             h.headings.changed_rows(),

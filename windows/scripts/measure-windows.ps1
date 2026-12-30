@@ -12,11 +12,12 @@ param(
     [switch]$ReferenceEdits,
     [switch]$FindEdits,
     [switch]$FindRefresh,
+    [switch]$SourceFind,
     [switch]$EditDuringFind,
     [ValidateSet('directwrite','gdi')][string]$Backend = 'directwrite'
 )
 $ErrorActionPreference = 'Stop'
-if ($FindRefresh) { $FindEdits = $true }
+if ($FindRefresh -or $SourceFind) { $FindEdits = $true }
 $root = Split-Path -Parent $PSScriptRoot
 if (!$Executable) { $Executable = Join-Path $root 'target\release\kern-shell.exe' }
 if (!$Fixture) { $Fixture = Join-Path (Split-Path -Parent $root) 'test-fixtures\native-editor-benchmark.md' }
@@ -81,6 +82,7 @@ try {
         referenceEdits = [bool]$ReferenceEdits
         findEdits = [bool]$FindEdits
         findRefresh = [bool]$FindRefresh
+        sourceFind = [bool]$SourceFind
         editDuringFind = [bool]$EditDuringFind
         measureRanges = [bool]$RangeProbe
         bytes = (Get-Item -LiteralPath $doc).Length
@@ -95,7 +97,7 @@ try {
         $order = @($inputs.Keys)
         if ($round % 2 -eq 0) { [array]::Reverse($order) }
         foreach ($key in $order) {
-            $row = [KernHostBench]::Measure($scratch, $key, $Backend, $Steps, $round, [bool]$ReferenceEdits, [bool]$FindEdits, [bool]$EditDuringFind, [bool]$FindRefresh)
+            $row = [KernHostBench]::Measure($scratch, $key, $Backend, $Steps, $round, [bool]$ReferenceEdits, [bool]$FindEdits, [bool]$EditDuringFind, [bool]$FindRefresh, [bool]$SourceFind)
             if ($RangeProbe -and $row.RangeLength -ne $utf16Length) {
                 throw "UI Automation read $($row.RangeLength) UTF-16 units, expected $utf16Length"
             }

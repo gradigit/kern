@@ -57,6 +57,13 @@ impl Section {
 }
 
 impl Projection {
+    pub fn identity(&self, source: &Range<usize>) -> bool {
+        self.text.len() == source.len()
+            && self.parts.last().map_or(true, |last| {
+                last.offset == 0 && last.source == source.start && last.atom_end == 0
+            })
+    }
+
     pub fn chunks(&self) -> impl Iterator<Item = &str> {
         let mut text = self.text.as_str();
         std::iter::from_fn(move || {
@@ -83,10 +90,8 @@ impl Sections {
 
     pub fn identity(&self) -> bool {
         self.pages.iter().all(|page| {
-            page.data.text.len() == page.source.len()
-                && page.data.parts.last().map_or(true, |last| {
-                    last.offset == 0 && last.source == page.origin && last.atom_end == 0
-                })
+            page.data
+                .identity(&(page.origin..page.origin + page.source.len()))
         })
     }
 

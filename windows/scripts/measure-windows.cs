@@ -116,7 +116,7 @@ public static class KernHostBench {
             if(fields[5]!="0x0") sample.RangeChunkMs=Double.Parse(fields[7],culture);
         }
     }
-    public static Sample Measure(string path, string build, string backend, int n, int round, bool referenceEdits, bool findEdits, bool editDuringFind, bool findRefresh) {
+    public static Sample Measure(string path, string build, string backend, int n, int round, bool referenceEdits, bool findEdits, bool editDuringFind, bool findRefresh, bool sourceFind) {
         Sample sample = new Sample { Build=build, Round=round };
         string profile = Path.Combine(path,build+"-"+round);
         Directory.CreateDirectory(profile);
@@ -130,7 +130,7 @@ public static class KernHostBench {
         string renderer = Path.Combine(profile,"backend.log");
         info.EnvironmentVariables["KERN_RENDER_LOG"]=renderer;
         info.EnvironmentVariables.Remove("KERN_LATENCY_LOG");
-        const string clean = "fixture.md - Kern";
+        string clean = "fixture.md - Kern";
         Stopwatch watch = Stopwatch.StartNew();
         using (Process app = Process.Start(info)) {
             try {
@@ -194,6 +194,12 @@ public static class KernHostBench {
                 sample.RenderedMs=Frame(h,0x111,501);
                 app.Refresh();
                 if (app.MainWindowTitle!=clean) throw new Exception("Rendered failed");
+                if(sourceFind) {
+                    Frame(h,0x111,501);
+                    clean = "fixture.md [Source] - Kern";
+                    app.Refresh();
+                    if (app.MainWindowTitle!=clean) throw new Exception("Source search failed to start");
+                }
                 if(findEdits) {
                     Frame(h,0x111,209);
                     IntPtr editor=FindWindowExW(h,IntPtr.Zero,"KernDocumentWindow",null);

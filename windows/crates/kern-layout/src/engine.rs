@@ -825,16 +825,18 @@ impl<M: TextMetrics> LayoutEngine<M> {
     /// one layout of the column instead of a full-width layout followed by a
     /// re-wrap.
     pub fn new_with_inset(index: &BlockIndex, width: f32, metrics: M, inset: f32) -> Self {
-        let mut engine = Self::empty(index, metrics, inset);
+        let mut engine = Self::empty(index, metrics, inset, None);
         engine.sync(index, width, Reveal::NONE);
         engine
     }
 
-    fn empty(index: &BlockIndex, metrics: M, inset: f32) -> Self {
+    fn empty(index: &BlockIndex, metrics: M, inset: f32, known: Option<&DefinitionMap>) -> Self {
         let inset = sanitized_inset(inset);
         // No `]:` marker anywhere proves there is no definition: skip the
         // full-document definition parse.
-        let definitions = if !index.has_definition_candidates() {
+        let definitions = if let Some(known) = known {
+            known.clone()
+        } else if !index.has_definition_candidates() {
             DefinitionMap::new()
         } else {
             index.definitions().clone()

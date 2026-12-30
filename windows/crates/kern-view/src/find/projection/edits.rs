@@ -35,9 +35,8 @@ impl History {
             return;
         };
         if Arc::strong_count(&history.identity) == 1
-            || index.is_source()
-            || index.last_definition_context_changed()
-            || !definitions_valid
+            || (!index.is_source()
+                && (index.last_definition_context_changed() || !definitions_valid))
         {
             *slot = None;
             return;

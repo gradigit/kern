@@ -1,4 +1,6 @@
 use super::*;
+
+mod raw;
 use crate::{Caret, Command, EditorState, TextMetrics};
 use std::sync::Arc;
 

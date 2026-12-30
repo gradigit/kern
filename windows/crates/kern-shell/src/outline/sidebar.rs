@@ -10,10 +10,6 @@ pub(crate) struct HeadingIndex {
     revision: u64,
     options: kern_core::DocumentOptions,
     blocks: usize,
-    // Source mode can release the alternate projection after an edit.
-    // Keep its Markdown index so subsequent edits stay incremental.
-    source: Option<Box<BlockIndex>>,
-    source_definitions: std::cell::OnceCell<Box<kern_core::DefinitionMap>>,
     changed: Option<std::ops::Range<usize>>,
 }
 
@@ -44,7 +40,7 @@ impl HeadingIndex {
         if self.generation.is_none() || self.revision != state.index().revision() {
             return None;
         }
-        state.markdown_index().or(self.source.as_deref())
+        state.markdown_index()
     }
 
     pub fn item<M: TextMetrics + Clone>(
@@ -54,15 +50,7 @@ impl HeadingIndex {
     ) -> Option<OutlineItem> {
         let index = self.index(state)?;
         let position = *self.positions.get(row)?;
-        let definitions = if self.source.is_some() {
-            Some(
-                self.source_definitions
-                    .get_or_init(|| Box::new(kern_core::DefinitionMap::from_index(index)))
-                    .as_ref(),
-            )
-        } else {
-            state.markdown_definitions()
-        };
+        let definitions = state.markdown_definitions();
         heading_at(
             &mut InlineCache::with_capacity(1),
             index,
@@ -86,11 +74,12 @@ impl HeadingIndex {
     /// True if the native control's row count or labels may have changed.
     pub fn sync<M: TextMetrics + Clone>(
         &mut self,
-        state: &EditorState<M>,
+        state: &mut EditorState<M>,
         generation: u64,
         enabled: bool,
     ) -> bool {
         self.changed = None;
+        state.track_markdown_navigation(enabled);
         if !enabled {
             if self.generation.is_none() {
                 return false;
@@ -98,44 +87,16 @@ impl HeadingIndex {
             *self = Self::default();
             return true;
         }
-        let current = state.index();
+        let index = state.markdown_index().expect("enabled heading index");
         let same = self.generation == Some(generation);
-        let options_changed = self.options != current.options();
-        self.options = current.options();
-        if options_changed {
-            if let Some(source) = &mut self.source {
-                source.set_options(self.options);
-            }
-        }
-        let rich = state.markdown_index();
-        let revision = current.revision();
-        if same && self.revision == revision && (rich.is_none() == self.source.is_some()) {
+        let options_changed = self.options != index.options();
+        self.options = index.options();
+        let revision = index.revision();
+        if same && self.revision == revision && self.blocks == index.blocks().len() {
             return options_changed;
         }
-        let mut incremental =
+        let incremental =
             same && !options_changed && self.revision.checked_add(1) == Some(revision);
-        let index = if let Some(rich) = rich {
-            incremental &= self.source.take().is_none();
-            self.source_definitions.take();
-            rich
-        } else if let (true, Some(source), Some(edit)) =
-            (incremental, self.source.as_mut(), current.last_edit())
-        {
-            source.apply_edit(edit.char_range.clone(), &edit.inserted);
-            if self
-                .source_definitions
-                .get_mut()
-                .is_some_and(|defs| !defs.rebase_index(source))
-            {
-                self.source_definitions.take();
-            }
-            debug_assert_eq!(source.revision(), revision);
-            source
-        } else {
-            incremental = false;
-            self.source_definitions.take();
-            self.source.insert(Box::new(current.reindexed(false)))
-        };
         self.generation = Some(generation);
         self.revision = revision;
         let count = index.blocks().len();
@@ -178,7 +139,7 @@ mod tests {
     use kern_core::rng::SplitMix64;
     use kern_view::{Caret, Command, MockMetrics};
 
-    fn check(index: &mut HeadingIndex, state: &EditorState<MockMetrics>, generation: u64) {
+    fn check(index: &mut HeadingIndex, state: &mut EditorState<MockMetrics>, generation: u64) {
         index.sync(state, generation, true);
         assert!(!index.sync(state, generation, true));
         let expected = outline_items(&state.index().reindexed(false));
@@ -200,7 +161,7 @@ mod tests {
         let mut index = HeadingIndex::default();
         let mut rng = SplitMix64::new(0x8146);
         for i in 0..240 {
-            check(&mut index, &state, 1);
+            check(&mut index, &mut state, 1);
             let buf = state.index().text_buffer();
             let offset = buf.char_to_byte(rng.below(buf.len_chars() + 1));
             state.set_caret(Caret::after(offset));
@@ -216,28 +177,88 @@ mod tests {
                 });
             }
         }
-        let replacement = EditorState::from_text("# New", 400., 300.);
-        check(&mut index, &replacement, 2);
-        assert!(index.sync(&replacement, 2, false));
+        let mut replacement = EditorState::from_text("# New", 400., 300.);
+        check(&mut index, &mut replacement, 2);
+        assert!(index.sync(&mut replacement, 2, false));
         assert!(index.item(&replacement, 0).is_none());
-        assert!(!index.sync(&replacement, 2, false));
-        check(&mut index, &replacement, 2);
+        assert!(!index.sync(&mut replacement, 2, false));
+        check(&mut index, &mut replacement, 2);
+    }
+
+    #[test]
+    fn the_sidebar_returns_the_same_index_and_rebased_links_to_the_editor() {
+        let text = format!(
+            "# [Title][id]\n\n{}# Last\n\n[id]: /path\n",
+            "sentence\n\n".repeat(2000)
+        );
+        let mut state = EditorState::from_text(&text, 720., 440.);
+        let mut headings = HeadingIndex::default();
+        check(&mut headings, &mut state, 1);
+        let last = headings.item(&state, 1).unwrap().source;
+        let original = state.index() as *const BlockIndex;
+        state.set_source_mode(true);
+        check(&mut headings, &mut state, 1);
+        let at = text.find("sentence").unwrap();
+        state.set_caret(Caret::before(at));
+        for cmd in [
+            Command::Insert("한글 ".into()),
+            Command::Undo,
+            Command::Redo,
+        ] {
+            state.apply(cmd);
+            let nav = state.markdown_index().unwrap();
+            assert_eq!(nav as *const _, original);
+            assert_eq!(nav.revision(), state.index().revision());
+            assert_eq!(nav.text_buffer(), state.index().text_buffer());
+            assert!(nav.last_reparse_range().unwrap().len() < 100);
+            assert!(nav.cached_definitions().is_none());
+            assert_eq!(
+                state.markdown_definitions().unwrap(),
+                &kern_core::DefinitionMap::from_index(nav)
+            );
+            check(&mut headings, &mut state, 1);
+        }
+        assert_eq!(
+            headings.item(&state, 1).unwrap().source,
+            last + "한글 ".len()
+        );
+        state.set_source_mode(false);
+        assert_eq!(state.index() as *const _, original);
+        assert!(state.index().cached_definitions().is_none());
+        check(&mut headings, &mut state, 1);
+        state.set_source_mode(true);
+        let last_id = state
+            .index()
+            .text_buffer()
+            .to_string()
+            .rfind("[id]")
+            .unwrap();
+        state.set_caret(Caret::before(last_id + 1));
+        state.apply(Command::Insert("x".to_string()));
+        check(&mut headings, &mut state, 1);
+        assert_eq!(headings.item(&state, 0).unwrap().text, "[Title][id]");
+        assert!(headings.sync(&mut state, 1, false));
+        assert!(state.markdown_index().is_none());
+        state.apply(Command::Undo);
+        assert!(state.markdown_index().is_none());
+        check(&mut headings, &mut state, 1);
+        assert_eq!(headings.item(&state, 0).unwrap().text, "Title");
     }
 
     #[test]
     fn prose_only_edit_rebases_jump_without_repainting_headings() {
         let mut state = EditorState::from_text(&("body\n\n".repeat(1024) + "## End"), 640., 480.);
         let mut index = HeadingIndex::default();
-        assert!(index.sync(&state, 0, true));
+        assert!(index.sync(&mut state, 0, true));
         let before = index.item(&state, 0).unwrap();
         state.apply(Command::Insert("new prose\n\n".into()));
-        assert!(!index.sync(&state, 0, true));
+        assert!(!index.sync(&mut state, 0, true));
         let after = index.item(&state, 0).unwrap();
         assert_eq!(before.text, after.text);
         assert_eq!(after.source, before.source + 11);
         state.apply(Command::Undo);
         state.apply(Command::Insert("# New\n\n".into()));
-        check(&mut index, &state, 0);
+        check(&mut index, &mut state, 0);
     }
 
     #[test]
@@ -247,10 +268,10 @@ mod tests {
         for source in [false, true] {
             state.set_source_mode(source);
             state.set_caret(kern_view::Caret::after(4));
-            headings.sync(&state, 1, true);
+            headings.sync(&mut state, 1, true);
             let before = headings.item(&state, 0).unwrap();
             state.apply(Command::Insert("X".into()));
-            assert!(headings.sync(&state, 1, true));
+            assert!(headings.sync(&mut state, 1, true));
             assert_eq!(headings.changed_rows(), Some(0..1));
             let result = headings.item(&state, 0).unwrap();
             assert_eq!(result.text, before.text.replacen('A', "AX", 1));

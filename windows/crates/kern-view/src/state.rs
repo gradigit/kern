@@ -57,6 +57,7 @@ impl SearchSnapshot {
     }
 }
 mod bidi;
+mod navigation;
 mod rendered;
 mod table;
 mod typing;
@@ -124,6 +125,8 @@ pub struct EditorState<M: TextMetrics = MockMetrics> {
     index: Arc<BlockIndex>,
     engine: EditorLayout<M>,
     alternate: Option<Box<Projection<M>>>,
+    track_navigation: bool,
+    navigation: Option<navigation::Navigation>,
     width: f32,
     /// The readable column width, if one is set: the layout centers a column
     /// of this width inside [`width`](Self::width).
@@ -303,6 +306,8 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             index: Arc::new(index),
             engine,
             alternate: None,
+            track_navigation: false,
+            navigation: None,
             width,
             readable_width: readable,
             inset,
@@ -378,26 +383,6 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     fn write_index(&mut self) -> &mut BlockIndex {
         self.retire_search();
         Arc::make_mut(&mut self.index)
-    }
-
-    /// Markdown index for navigation, including the alternate projection
-    /// while viewing the unchanged source. Never returns an older revision.
-    pub fn markdown_index(&self) -> Option<&BlockIndex> {
-        if self.index.is_source() {
-            self.alternate.as_deref().map(|p| p.index.as_ref())
-        } else {
-            Some(&self.index)
-        }
-    }
-
-    /// Reference resolution for `markdown_index`. The main editor can
-    /// cheaply rebase this map when an edit shifts a definition's offset.
-    pub fn markdown_definitions(&self) -> Option<&DefinitionMap> {
-        if self.index.is_source() {
-            self.alternate.as_deref().map(|p| p.definitions.as_ref())
-        } else {
-            self.definitions_valid.then_some(&self.definitions)
-        }
     }
 
     /// The current layout (revealed at the caret).
@@ -997,6 +982,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         if let Some(other) = &mut self.alternate {
             Arc::make_mut(&mut other.index).set_options(options);
         }
+        if let Some(nav) = &mut self.navigation {
+            Arc::make_mut(&mut nav.index).set_options(options);
+        }
         self.refresh_presentation()
     }
 
@@ -1061,22 +1049,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             Some((line.source.start, top - line.y))
         });
         self.typing.clear();
-        let mut projection = self.alternate.take().unwrap_or_else(|| {
-            let index = self.index.reindexed(source);
-            let engine = EditorLayout::new_with_inset(
-                &index,
-                self.width,
-                self.metrics().clone(),
-                self.inset,
-            );
-            let definitions = index.cached_definitions().cloned().unwrap_or_default();
-            Box::new(Projection {
-                index: Arc::new(index),
-                engine,
-                definitions: Arc::new(definitions),
-                empty_rows: EmptyRows::default(),
-            })
-        });
+        let mut projection = self.project_mode(source);
         debug_assert_eq!(projection.index.is_source(), source);
         debug_assert_eq!(projection.index.revision(), self.index.revision());
         self.retire_search();
@@ -1094,6 +1067,11 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             && projection.engine.resident_blocks() <= 384
         {
             self.alternate = Some(projection);
+        } else if self.definitions_valid && self.track_navigation && self.index.is_source() {
+            self.navigation = Some(navigation::Navigation::from_rendered(
+                projection.index,
+                projection.definitions,
+            ));
         }
         self.definitions_valid = true;
         self.link_cache.get_mut().take();
@@ -1204,7 +1182,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let readable_changed = readable != self.readable_width;
         let metrics_changed = metrics.is_some();
         if let Some(metrics) = metrics {
-            self.alternate = None;
+            self.release_alternate();
             self.engine.set_metrics(metrics);
         }
         if readable_changed || metrics_changed {
@@ -1506,7 +1484,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// Keep using the rebased map even for Enter and bracket keystrokes
     /// in unrelated paragraphs.
     fn note_edit(&mut self) {
-        self.alternate = None;
+        self.update_navigation();
         if !self.index.is_source() && self.definitions_valid {
             self.definitions_valid = Arc::make_mut(&mut self.definitions).rebase_index(&self.index);
         }
