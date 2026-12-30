@@ -74,7 +74,12 @@ source, including syntax hidden in the rendered view. See the
   require a decision. Autosave is optional. Both save paths compare the
   saved bytes with the file before replacing it. Another writer can still
   act between the check and replacement. Atomic replacement can break
-  hard links. Use Save As to keep both versions.
+  hard links. Use Save As to keep both versions. Windows replacements
+  require permission to create a temporary recovery folder beside the
+  file. A crash or a cleanup failure can leave this folder behind. If
+  both replacement and restoration fail, Kern reports the original's
+  recovery path. Windows may be unable to preserve all file permissions
+  or attributes.
 - **Encoding.** UTF-16 detection needs a BOM. Ambiguous bytes fall back
   to Latin-1. Open only text files. After an edit, mixed line endings can
   normalize, repaired text can replace invalid input and Latin-1 can upgrade

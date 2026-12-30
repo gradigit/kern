@@ -15,8 +15,11 @@
 //!   regular file; saving a document onto one is not a supported flow.
 //! - **Metadata.** On Unix the target's permission bits are applied to the
 //!   temp *before* the content is written, so a private file never widens. On
-//!   Windows `ReplaceFileW` keeps the target's ACLs, attributes and creation
-//!   time; a new file gets the usual defaults.
+//!   Windows, Kern requests metadata merging with `ReplaceFileW`. ACL
+//!   and attribute merge failures are tolerated. New files inherit defaults.
+//! - **Recovery.** On Windows the old file stays in a reserved sibling
+//!   directory until replacement succeeds. A failed restore reports its
+//!   location and never overwrites a concurrent writer.
 //! - **Temps.** The temp name is short and fixed-width
 //!   (`.kern-save-<pid>-<counter>.tmp`), independent of the target name, so a
 //!   saveable name stays saveable. A write that fails removes its temp: retries
@@ -79,8 +82,8 @@ impl FileComparison {
 /// Write `contents` to `path` atomically: a sibling temp file is written and
 /// synced, then installed over the target.
 ///
-/// On error the target keeps its old contents (the install is the only step
-/// that touches it) and the temp file is removed.
+/// On error the original is kept at its target or at the recovery path
+/// in the error. A failed write removes its staging file.
 pub fn write_atomic(path: &Path, contents: &str) -> io::Result<()> {
     write_atomic_bytes(path, contents.as_bytes())
 }
@@ -100,6 +103,8 @@ pub fn write_atomic_bytes(path: &Path, contents: &[u8]) -> io::Result<()> {
 pub(crate) struct PreparedWrite {
     path: PathBuf,
     temp: Option<PathBuf>,
+    #[cfg(windows)]
+    recovery: Option<recovery::Reservation>,
 }
 
 impl Drop for PreparedWrite {
@@ -114,10 +119,25 @@ impl PreparedWrite {
     pub(crate) fn target(&self) -> &Path {
         &self.path
     }
-    pub(crate) fn install(mut self) -> io::Result<()> {
+    /// Keep the owner alive until the caller can afford cleanup. An
+    /// autosave releases its short installation lock before deleting files.
+    pub(crate) fn install(&mut self) -> io::Result<()> {
         let path = &self.path;
-        let temp = self.temp.as_ref().expect("uninstalled temporary");
-        install(temp, path)?;
+        let temp = self
+            .temp
+            .as_ref()
+            .ok_or_else(|| io::Error::other("save already installed"))?;
+        #[cfg(windows)]
+        if let Some(recovery) = self.recovery.as_mut() {
+            recovery.replace(temp, path)?;
+        } else if path.try_exists()? {
+            // A previously missing target appeared during staging.
+            recovery::Reservation::new(path)?.replace(temp, path)?;
+        } else {
+            std::fs::rename(temp, path)?;
+        }
+        #[cfg(not(windows))]
+        std::fs::rename(temp, path)?;
         self.temp = None;
         // Best effort after commit. The rename already happened, so a
         // directory sync failure must not be reported as an unsaved file.
@@ -223,6 +243,8 @@ fn stage(path: PathBuf, temp: PathBuf, file: File, contents: &[u8]) -> io::Resul
     let pending = PreparedWrite {
         path,
         temp: Some(temp),
+        #[cfg(windows)]
+        recovery: None,
     };
     // Drop the handle before the temporary's cleanup guard on every exit.
     let mut file = file;
@@ -232,55 +254,44 @@ fn stage(path: PathBuf, temp: PathBuf, file: File, contents: &[u8]) -> io::Resul
     }
     file.write_all(contents)?;
     file.sync_all()?;
+    drop(file);
+    #[cfg(windows)]
+    if pending.path.try_exists()? {
+        let mut pending = pending;
+        pending.recovery = Some(recovery::Reservation::new(&pending.path)?);
+        return Ok(pending);
+    }
     Ok(pending)
 }
 
-/// Install the written temp over the target.
-///
-/// On Windows an existing target is replaced with `ReplaceFileW`, which keeps
-/// its ACLs, attributes and creation time; elsewhere a rename replaces the
-/// directory entry.
-fn install(temp: &Path, path: &Path) -> io::Result<()> {
-    #[cfg(windows)]
-    if path.exists() {
-        return replace_file(temp, path);
-    }
-    std::fs::rename(temp, path)
+#[cfg(windows)]
+mod recovery;
+
+/// A save error with an intact original at a different location. Autosave
+/// must deliver the path even if the document changes before the next tick.
+#[derive(Debug)]
+pub(crate) struct Retained {
+    original: PathBuf,
+    save: io::Error,
+    restore: io::Error,
 }
 
-/// `ReplaceFileW`: replace `path` with `temp`, preserving the target's
-/// metadata.
-#[cfg(windows)]
-fn replace_file(temp: &Path, path: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-
-    use windows_sys::Win32::Storage::FileSystem::{ReplaceFileW, REPLACEFILE_IGNORE_MERGE_ERRORS};
-
-    let wide = |path: &Path| -> Vec<u16> {
-        path.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    };
-    let replaced = wide(path);
-    let replacement = wide(temp);
-    // SAFETY: both strings are NUL-terminated and live for the call; no
-    // backup file, exclusion or reserved data is requested.
-    let result = unsafe {
-        ReplaceFileW(
-            replaced.as_ptr(),
-            replacement.as_ptr(),
-            std::ptr::null(),
-            REPLACEFILE_IGNORE_MERGE_ERRORS,
-            std::ptr::null(),
-            std::ptr::null(),
+impl std::fmt::Display for Retained {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}\n\nKern could not restore the original file ({}).\nYou can recover it from\n{}",
+            self.save,
+            self.restore,
+            self.original.display()
         )
-    };
-    if result == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
     }
+}
+
+impl std::error::Error for Retained {}
+
+pub(crate) fn recovery_message(error: &io::Error) -> Option<String> {
+    error.get_ref()?.is::<Retained>().then(|| error.to_string())
 }
 
 #[cfg(test)]

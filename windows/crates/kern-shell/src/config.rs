@@ -649,7 +649,8 @@ impl Config {
     /// The document is normalized first (a save never writes values the next
     /// load would reject), written to a sibling temp file, synced and only
     /// then installed over the target ([`crate::file::write_atomic`]): a
-    /// failed save leaves the old file exactly as it was.
+    /// failed installation preserves the old file, reporting its recovery
+    /// location if Windows cannot restore its original name.
     ///
     /// A document from a newer Kern is refused ([`io::ErrorKind::PermissionDenied`]):
     /// writing it would drop the fields this build does not understand while

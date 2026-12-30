@@ -1997,6 +1997,7 @@ impl<M: TextMetrics + Clone> App<M> {
         {
             effects.push(Effect::Repaint);
         }
+        self.report_recovery(&mut effects);
         let find_was_open = self.find.is_some();
         let find_was_focused = self.find_focused();
         // One routing table decides which modal layer owns the event (the

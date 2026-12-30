@@ -41,6 +41,7 @@ enum Disposition {
     Authorized,
     Revoked,
     Installed(TextBuffer),
+    Recovery(String),
 }
 
 type Permission = Arc<Mutex<Disposition>>;
@@ -154,7 +155,9 @@ impl Request {
         if encoding != self.meta.encoding {
             return Ok(Result::Changed(stamp));
         }
-        let prepared = prepare_write(&self.path, &bytes)?;
+        // Both staging and recovery reservation precede the final checks.
+        // Drop the authorization guard before dropping the staging owner.
+        let mut prepared = prepare_write(&self.path, &bytes)?;
         drop(bytes);
         after_staging();
         // Check exact bytes once, after encoding and synchronizing. A writer
@@ -167,8 +170,18 @@ impl Request {
         }
         let mut disposition = save.permission.lock().unwrap();
         if matches!(*disposition, Disposition::Authorized) {
-            prepared.install()?;
-            *disposition = Disposition::Installed(save.text.clone());
+            // A recovery address belongs to the same handshake as a
+            // committed save. The next edit or Close can arrive before
+            // the worker has even sent its normal completion message.
+            match prepared.install() {
+                Ok(()) => *disposition = Disposition::Installed(save.text.clone()),
+                Err(e) => {
+                    let Some(message) = crate::file::recovery_message(&e) else {
+                        return Err(e);
+                    };
+                    *disposition = Disposition::Recovery(message);
+                }
+            }
         }
         Ok(Result::Idle)
     }
@@ -209,6 +222,7 @@ impl Worker {
 pub(super) struct Tracking {
     worker: Option<Worker>,
     permission: Option<Permission>,
+    recovery: Option<String>,
     pub(super) observed: Option<Stamp>,
     settling: Option<Stamp>,
     pub(super) last_revision: Option<u64>,
@@ -227,6 +241,12 @@ impl Tracking {
         let mut state = permission.lock().unwrap();
         match std::mem::replace(&mut *state, Disposition::Revoked) {
             Disposition::Installed(text) => Some(text),
+            Disposition::Recovery(message) => {
+                self.recovery = Some(message);
+                self.observed = None;
+                self.warning = Some(UNAVAILABLE);
+                None
+            }
             _ => None,
         }
     }
@@ -289,6 +309,14 @@ impl<M: TextMetrics + Clone> App<M> {
         }
     }
 
+    pub(super) fn report_recovery(&mut self, effects: &mut Vec<Effect>) {
+        if let Some(message) = self.disk.recovery.take() {
+            self.error = Some(message.clone());
+            effects.push(Effect::ShowError(message));
+            effects.push(Effect::Repaint);
+        }
+    }
+
     pub(super) fn file_tick(&mut self, effects: &mut Vec<Effect>) {
         if self.path.is_none()
             || self.pending_save.is_some()
@@ -305,6 +333,7 @@ impl<M: TextMetrics + Clone> App<M> {
             self.disk.warning = Some(UNAVAILABLE);
             self.disk.observed = None;
         }
+        self.report_recovery(effects);
         if self.disk.warning != warning {
             effects.push(Effect::Repaint);
         }
@@ -555,6 +584,39 @@ mod tests {
             ))
             .iter()
             .any(|e| matches!(e, Effect::ConfirmDiscard(_))));
+    }
+
+    #[test]
+    fn a_recovery_path_reaches_the_user_once_even_if_the_next_event_closes_the_tab() {
+        let message = "Recover your original from\nfolder/한글.md";
+        for event in [Event::Close, Event::Text("more".into()), Event::FileTick] {
+            let (mut app, _) = open(b"original");
+            app.handle(Event::Text("edit ".into()));
+            // Model a late failure right before the worker reply. A
+            // foreground edit or Close must also see this result.
+            app.disk.permission = Some(Arc::new(Mutex::new(Disposition::Recovery(message.into()))));
+            if matches!(event, Event::FileTick) {
+                let (request, _) = mpsc::channel();
+                let (send, reply) = mpsc::channel();
+                send.send(Ok(Result::Idle)).unwrap();
+                app.disk.worker = Some(Worker {
+                    request,
+                    reply,
+                    running: true,
+                    wait_on_tick: true,
+                });
+            }
+            let effects = app.handle(event);
+            let reports = |v: &[Effect]| {
+                v.iter()
+                    .filter(|e| matches!(e,Effect::ShowError(s) if s==message))
+                    .count()
+            };
+            assert_eq!(reports(&effects), 1);
+            assert!(app.is_dirty());
+            assert_eq!(app.error(), Some(message));
+            assert_eq!(reports(&app.handle(Event::Text("!".into()))), 0);
+        }
     }
 
     #[test]

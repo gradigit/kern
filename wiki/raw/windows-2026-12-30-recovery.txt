@@ -1,0 +1,23 @@
+2026-12-30 KST
+Paseo thread “Kern editor: Windows rewrite stack research” on Windows safe save
+The maintainer: “Yes, retain the original and show its recovery path”
+
+Original sources reviewed 2026-12-30
+KernApp/Sources/Editor/EditorDocument.swift writeSafely delegates to NSDocument.
+https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-replacefilew
+When a backup is requested, 1175 and 1176 keep both original names. On 1177 Windows has renamed the original to that backup path. Without a backup, 1176 can lose the original.
+https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createdirectoryw
+An existing folder does not satisfy a request to create a new one.
+https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-movefilew
+An occupied destination makes restoration fail without replacing the new file.
+
+Windows MSVC on isolated fixtures, using real ReplaceFileW for the success case and real MoveFileW after simulating error 1177 for restoration. The failure tests set up the on-disk conditions in Microsoft's contract. No live system call was observed returning 1177.
+cargo test --offline --locked -p kern-shell --lib -- file:: app::files:: config::tests::settings --test-threads=1
+test app::files::tests::a_recovery_path_reaches_the_user_once_even_if_the_next_event_closes_the_tab ... ok
+test config::tests::settings_can_be_replaced_after_a_reader_releases_the_file ... ok
+test config::tests::settings_retry_only_transient_windows_sharing_errors_and_surface_the_last_failure ... ok
+test file::recovery::tests::a_late_failure_restores_the_old_name_and_returns_the_original_save_error ... ok
+test file::recovery::tests::a_new_file_blocks_restoration_without_losing_either_file ... ok
+test file::recovery::tests::failures_before_the_swap_leave_the_old_name_and_no_backup ... ok
+test file::recovery::tests::windows_returns_the_original_to_the_staging_owner_until_cleanup ... ok
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 247 filtered out; finished in 7.39s

@@ -94,7 +94,11 @@ Use Save or Save As to resolve them.
 Kern checks the current file against its last saved contents. If another
 program changed or deleted it, the overwrite prompt defaults to **No**.
 Decline to keep editing, then use **Save as** to write a separate copy.
-Kern writes and syncs a temporary sibling file before replacing the original.
+Kern writes and syncs a temporary file in the same folder. Windows keeps
+the original during replacement. If the replacement fails and Kern cannot
+restore the original name, the error shows the recovery file's full path.
+Open that file to read the old version. Use **Save As** to keep your edits
+in a separate file.
 
 Kern recognizes UTF-8 with or without a BOM, UTF-16 LE/BE with a BOM, and
 Latin-1 as a fallback. Text outside Latin-1 upgrades that file to UTF-8.
