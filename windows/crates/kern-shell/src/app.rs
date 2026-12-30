@@ -353,6 +353,14 @@ pub enum Event {
     OverlayQueryChanged(String),
     /// Move the list overlay's selection by this many rows (wrapping).
     OverlayMove(i32),
+    /// Select a filtered row, optionally running the same action as Enter.
+    /// A row beyond the current list never activates a different result.
+    OverlaySelect {
+        /// Zero-based position in the current filtered list.
+        position: usize,
+        /// Also run the selected row, as for Enter.
+        activate: bool,
+    },
     /// Accept the selected row: open the file (quick open), jump to the
     /// heading (outline) or run the command (command palette).
     OverlayAccept,
@@ -428,6 +436,7 @@ impl Event {
             Event::ClearRecentFiles => "clear_recent_files",
             Event::OverlayQueryChanged(_) => "overlay_query_changed",
             Event::OverlayMove(_) => "overlay_move",
+            Event::OverlaySelect { .. } => "overlay_select",
             Event::OverlayAccept => "overlay_accept",
             Event::OverlayCancel => "overlay_cancel",
         }
@@ -447,6 +456,7 @@ impl Event {
                 | Event::CommandPaletteRequested
                 | Event::OverlayQueryChanged(_)
                 | Event::OverlayMove(_)
+                | Event::OverlaySelect { .. }
                 | Event::OverlayAccept
                 | Event::OverlayCancel
         )
@@ -982,7 +992,7 @@ pub enum PickerPage {
 
 impl PickerPage {
     /// The message shown when the list has no rows at all or none match.
-    fn empty_message(self, has_query: bool) -> &'static str {
+    pub(crate) fn empty_message(self, has_query: bool) -> &'static str {
         match (self, has_query) {
             (Self::Files, false) => "No recent files",
             (Self::Files, true) => "No matching files",
@@ -1010,6 +1020,8 @@ impl PickerPage {
 struct Picker {
     kind: PickerPage,
     overlay: ListOverlay,
+    #[cfg(all(windows, feature = "uia"))]
+    invoked: Option<usize>,
     /// The row the last mouse press landed on: a release on a row that was
     /// already selected accepts it, and a derived double click belongs to it
     /// (the press is kept across a non-accepting release).
@@ -1038,6 +1050,8 @@ impl Default for Picker {
         Self {
             kind: PickerPage::Files,
             overlay: ListOverlay::default(),
+            #[cfg(all(windows, feature = "uia"))]
+            invoked: None,
             press: None,
             wheel_rows: 0.0,
         }
@@ -1962,6 +1976,10 @@ impl<M: TextMetrics + Clone> App<M> {
     where
         M: ConfigMetrics,
     {
+        #[cfg(all(windows, feature = "uia"))]
+        {
+            self.picker.invoked = None;
+        }
         // The remaining messages of a gesture that accepted or dismissed a
         // picker belong to that gesture, not to the editor behind it: after a
         // double click Windows still sends the matching button-up and, for a
@@ -2040,6 +2058,17 @@ impl<M: TextMetrics + Clone> App<M> {
                     Event::CommandPaletteRequested => self.open_commands(&mut effects),
                     Event::OverlayQueryChanged(text) => self.overlay_set_query(text, &mut effects),
                     Event::OverlayMove(delta) => self.overlay_move(delta, &mut effects),
+                    Event::OverlaySelect { position, activate } => {
+                        if self.picker_open() && position < self.picker.overlay.len() {
+                            self.picker.press = None;
+                            self.picker.overlay.select(position);
+                            if activate {
+                                self.overlay_accept(&mut effects);
+                            } else {
+                                effects.push(Effect::Repaint);
+                            }
+                        }
+                    }
                     Event::OverlayAccept => self.overlay_accept(&mut effects),
                     Event::OverlayCancel => self.overlay_cancel(&mut effects),
                     _ => {}
@@ -2340,6 +2369,7 @@ impl<M: TextMetrics + Clone> App<M> {
             | Event::CommandPaletteRequested
             | Event::OverlayQueryChanged(_)
             | Event::OverlayMove(_)
+            | Event::OverlaySelect { .. }
             | Event::OverlayAccept
             | Event::OverlayCancel => {}
             Event::ClearRecentFiles => self.clear_recents(&mut effects),
@@ -4811,6 +4841,10 @@ impl<M: TextMetrics + Clone> App<M> {
         let Some(item) = self.picker.overlay.accept() else {
             return;
         };
+        #[cfg(all(windows, feature = "uia"))]
+        {
+            self.picker.invoked = self.picker.overlay.selected();
+        }
         match self.picker.accept_action(&item) {
             AcceptAction::OpenPath(path) => effects.push(Effect::OpenPath(path)),
             // `After`: the offset is the first visible byte, so at the boundary
@@ -5120,6 +5154,40 @@ impl<M: TextMetrics + Clone> App<M> {
             capacity,
             visible_rows,
         }
+    }
+
+    /// The filtered position activated in this dispatch, before any
+    /// transition to another page or the return to the document.
+    #[cfg(all(windows, feature = "uia"))]
+    pub(crate) fn picker_invoked(&self) -> Option<usize> {
+        self.picker.invoked
+    }
+
+    /// UI Automation needs the painted geometry but none of the text
+    /// elision or measurement performed for the frame.
+    #[cfg(all(windows, feature = "uia"))]
+    pub(crate) fn picker_geometry(&self) -> (kern_view::Rect, kern_view::Rect, usize, usize, f32) {
+        use kern_view::Rect;
+        let l = self.overlay_layout();
+        let overlay = &self.picker.overlay;
+        let query = Rect::new(
+            l.rect.x,
+            l.rect.y + OVERLAY_PADDING,
+            l.rect.width,
+            l.header_height,
+        );
+        let rows = Rect::new(
+            l.rect.x,
+            query.bottom(),
+            l.rect.width,
+            l.visible_rows as f32 * l.row_height,
+        );
+        let start = window_start(
+            overlay.selected().unwrap_or(0),
+            overlay.len(),
+            l.visible_rows,
+        );
+        (query, rows, start, l.visible_rows, l.row_height)
     }
 
     /// The list overlay paint section: the query row, the visible window of

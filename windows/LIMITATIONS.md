@@ -87,8 +87,8 @@ source, including syntax hidden in the rendered view. See the
 - **Accessibility.** UI Automation exposes the Markdown source in all
   views. A client can move the caret, select one range, scroll, query
   visible bounds, hit test or replace the full value in one undo step.
-  The app-drawn pickers lack individual accessible controls. Settings
-  uses native Windows controls. On Windows 11 build 22631, a client
+  The app-drawn pickers expose their filter and list through UI Automation.
+  Settings uses native Windows controls. On Windows 11 build 22631, a client
   reading a 38 MB document in a single `GetText(-1)` call received
   `0x80040205`. Reading smaller ranges returned the complete document.
   A client subscribed to Value changes requests full before and after

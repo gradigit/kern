@@ -259,22 +259,26 @@ unsafe extern "system" fn wndproc(
         }
         #[cfg(feature = "uia")]
         crate::uia::REQUEST => {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
             use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+            use windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible;
             use windows_sys::Win32::UI::WindowsAndMessaging::{GetAncestor, PostMessageW, GA_ROOT};
-            let Some((action, menu)) = with_host(hwnd, |host| {
-                if host.app.modal_open() {
-                    return None;
-                }
-                host.a11y.take(wparam)
-            })
-            .flatten() else {
+            // SetFocus can send messages to both windows. No host borrow
+            // may survive it. Validate the request again before dispatch.
+            let enabled =
+                || IsWindowEnabled(hwnd) != 0 && IsWindowEnabled(GetAncestor(hwnd, GA_ROOT)) != 0;
+            let focus = with_host(hwnd, |h| h.a11y.requests_focus(wparam)) == Some(true);
+            if focus && enabled() && IsWindowVisible(hwnd) != 0 && GetFocus() != hwnd {
+                SetFocus(hwnd);
+            }
+            let apply = enabled() && (!focus || GetFocus() == hwnd);
+            let Some(request) =
+                with_host(hwnd, |host| host.a11y.take(wparam, &host.app, apply)).flatten()
+            else {
                 return 0;
             };
-            if IsWindowEnabled(hwnd) == 0 || IsWindowEnabled(GetAncestor(hwnd, GA_ROOT)) == 0 {
-                return 0;
-            }
-            dispatch(hwnd, Event::Accessible(action));
-            if menu {
+            dispatch(hwnd, request.event);
+            if request.menu {
                 // Opening the popup synchronously would block its caller
                 // until someone dismisses the menu.
                 return PostMessageW(hwnd, WM_CONTEXTMENU, hwnd as usize, -1) as isize;

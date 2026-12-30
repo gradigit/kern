@@ -469,6 +469,12 @@ A client can also replace the entire document through the Value pattern.
 Kern handles this as one edit. Use **Ctrl+Z** to undo or **Ctrl+Y** to redo.
 The same Save and autosave settings apply as when you type.
 
+With the command palette, outline or recent files open, the filter and
+results appear as an edit control and a list. A client can read or set the
+filter, select a result, scroll to it and invoke it with the same effect as
+`Enter`. Headings expose their nesting level and commands expose their
+shortcuts. The document stays readable while the picker owns input.
+
 ## Known limitations
 
 Kern uses DirectWrite with a GDI fallback

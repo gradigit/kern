@@ -1,0 +1,46 @@
+Kern Windows picker accessibility, 2026-12-30 KST
+The maintainer in this session, in response to matching native controls for the painted lists
+“Yes, support reading, filtering, selection and activation”
+“Keep it as ‘Open recent file’ in the palette”
+
+Original Microsoft material consulted 2026-12-30
+https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-serversideprovider
+https://learn.microsoft.com/en-us/windows/win32/api/uiautomationcore/nn-uiautomationcore-irawelementproviderfragment
+https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-supportlistcontroltype
+https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-supportlistitemcontroltype
+https://learn.microsoft.com/en-us/windows/win32/api/uiautomationcore/nf-uiautomationcore-iinvokeprovider-invoke
+https://learn.microsoft.com/en-us/windows/win32/api/uiautomationcore/nf-uiautomationcore-irawelementproviderfragment-getruntimeid
+Design applied from these references
+Expose a server-side fragment rooted in the document window. Supply navigation, hit tests and an ID relative to the host for each non-window child. Expose the single selection on the list, individual selectable results, vertical scrolling and an asynchronous Invoke for the command action.
+
+MSVC release kern-shell SHA256 6456E13FECC1170AB76D8E011871507410DD76F3B4B48490EB6D9A2AEBEAEB9F
+windows/scripts/test-ui-windows.ps1 -CheckPickers -CheckGeometry
+Run f42f4801-300b-4755-9d90-89953db747e8 DirectWrite 96 DPI, UI TEST OK
+Picker.Events selection=4 filter=2 structure=2
+Picker.Invoked=2
+With -CheckTabs -CheckPreferences -CheckProduct -CheckLarge -CheckLinks
+Run 0f44cfe4-fdce-4926-a5c4-cfe1cd1ef48a DirectWrite 96 DPI, UI TEST OK
+Selected output from uia-pickers.txt and uia-recent.txt
+Picker.Root=Kern document
+Picker.List=28 results first=New last=Quit
+Picker.Scroll=OK
+Picker.Filter=OK
+Picker.Events selection=3 filter=2 structure=2
+Picker.Invoked=2
+Picker.Heading=134
+Pickers=OK
+Geometry=OK Rectangles=15 First=[424.0, 181.0, 142.0, 58.0]
+Probe=OK
+Recent=OK
+Geometry=OK Rectangles=15 First=[424.0, 181.0, 142.0, 58.0]
+Probe=OK
+
+Negative control on the earlier implementation
+The invoked command closed its own list. The client could verify the new heading but missed the invoked event. Retaining a read-only parent chain through synchronous event delivery restored both notifications. Listener counts vary with delivery timing. The client checks that each kind arrived and that two actions produced two invocations.
+
+MSVC cargo test -p kern-shell --lib -- uia:: --test-threads=1
+12 passed, 0 failed
+Linux cargo test -p kern-shell --lib --test quick_open --test commands --test overlay_mouse --test desktop_find --test outline --test docs
+334 passed, 0 failed
+Clippy x86_64-pc-windows-gnu kern-shell all targets with warnings denied passed. The cross compiler lacks windres. Native releases use MSVC with resources.
+No physical screen reader session was performed.

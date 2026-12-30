@@ -13,6 +13,10 @@
 //!   `ITextProvider`/`ITextProvider2` (document range, selection, visible
 //!   ranges, caret). UIA ties a pattern to its element by COM identity, so
 //!   they are the same object.
+//! - As a fragment root the document exposes the current [picker] through
+//!   two children, an editable filter and a selectable list. Each result
+//!   is a child of the list. The document stays readable but becomes
+//!   read-only until the picker closes.
 //! - [`TextRange`] is the minimal `ITextRangeProvider`/`ITextRangeProvider2`
 //!   the text pattern creates (text, endpoints, expansion, movement, search).
 //!
@@ -54,6 +58,9 @@ use windows::Win32::UI::Accessibility::{
     UIA_AutomationPropertyChangedEventId, UiaClientsAreListening, UIA_EVENT_ID,
 };
 use windows::Win32::UI::Accessibility::{
+    IRawElementProviderFragment, IRawElementProviderFragmentRoot, UiaHostProviderFromHwnd,
+};
+use windows::Win32::UI::Accessibility::{
     IRawElementProviderSimple, IRawElementProviderSimple_Impl, ITextProvider, ITextProvider2,
     ITextProvider2_Impl, ITextProvider_Impl, ITextRangeProvider, ITextRangeProvider2,
     ITextRangeProvider2_Impl, ITextRangeProvider_Impl, IValueProvider, IValueProvider_Impl,
@@ -78,6 +85,7 @@ use crate::a11y::{
 use crate::app::{AccessibleAction, App};
 mod bstr;
 mod delivery;
+mod picker;
 mod request;
 pub(crate) use delivery::{deliver, destroyed, shutdown};
 use kern_view::TextMetrics;
@@ -95,11 +103,18 @@ struct Published {
     active: usize,
     focused: bool,
     viewport: VisibleText,
+    client: (f32, f32),
+    picker: Option<picker::View>,
+    picker_focus: Option<(u64, picker::Part)>,
     origin: (i32, i32),
     value_listeners: usize,
 }
 
 impl Published {
+    fn read_only(&self) -> bool {
+        self.window == 0 || self.picker.is_some()
+    }
+
     fn range(&self) -> std::ops::Range<usize> {
         self.anchor.min(self.active)..self.anchor.max(self.active)
     }
@@ -197,7 +212,10 @@ impl A11yHost {
                 text: Arc::new(AccessibleText::new(state.index().text_buffer())),
                 anchor: state.selection().anchor.offset,
                 active: state.selection().head.offset,
-                focused: app.is_focused(),
+                focused: app.is_focused() && !app.modal_open(),
+                client: (state.width(), app.client_height()),
+                picker: picker::View::capture(app, None, None),
+                picker_focus: None,
                 viewport: VisibleText::capture(state),
                 origin: self.origin,
                 value_listeners: 0,
@@ -235,7 +253,7 @@ impl A11yHost {
         let revision = app.state().index().revision();
         let generation = app.generation();
         let selection = app.state().selection();
-        let focused = app.is_focused();
+        let focused = app.is_focused() && !app.modal_open();
         let text_changed =
             crate::a11y::text_changed(bridge.revision, revision, bridge.generation, generation);
         let changes = bridge.tracker.update(
@@ -247,10 +265,13 @@ impl A11yHost {
         // Scrolling and reflow can change visible ranges even if the
         // document, selection and focus did not change.
         let viewport = VisibleText::capture(app.state());
+        let picker;
         let value = {
             let mut snapshot = lock(&bridge.shared);
             snapshot.viewport = viewport;
-            if changes.is_empty() {
+            snapshot.client = (app.state().width(), app.client_height());
+            picker = picker::publish(&bridge.shared, &mut snapshot, app);
+            if changes.is_empty() && picker.is_none() {
                 return None;
             }
             snapshot.anchor = selection.anchor.offset;
@@ -270,6 +291,7 @@ impl A11yHost {
             element: bridge.element.clone(),
             changes,
             focused,
+            picker,
             value,
         })
     }
@@ -285,6 +307,7 @@ pub struct A11yNotification {
     changes: A11yChanges,
     /// The new keyboard-focus state when it changed.
     focused: bool,
+    picker: Option<Box<picker::Changes>>,
     /// The Value property's text before and after when the document changed.
     value: Option<(Arc<AccessibleText>, Arc<AccessibleText>)>,
 }
@@ -300,6 +323,9 @@ impl A11yNotification {
         unsafe {
             if !UiaClientsAreListening().as_bool() {
                 return;
+            }
+            if let Some(update) = self.picker {
+                update.raise(&self.element);
             }
             if self.changes.focus {
                 if self.focused {
@@ -361,6 +387,8 @@ impl A11yNotification {
 #[implement(
     IRawElementProviderSimple,
     IRawElementProviderAdviseEvents,
+    IRawElementProviderFragment,
+    IRawElementProviderFragmentRoot,
     IValueProvider,
     ITextProvider,
     ITextProvider2
@@ -478,8 +506,13 @@ impl IRawElementProviderSimple_Impl for DocumentProvider_Impl {
     }
 
     fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> {
-        // A fragment root: S_OK with a null host provider.
-        Err(Error::empty())
+        let hwnd = lock(&self.get_impl().shared).window;
+        if hwnd == 0 {
+            return Err(Error::empty());
+        }
+        // SAFETY: the bridge publishes its owning editor HWND. No snapshot
+        // lock is held across this call into UI Automation.
+        unsafe { UiaHostProviderFromHwnd(windows::Win32::Foundation::HWND(hwnd as _)) }
     }
 }
 
@@ -600,7 +633,7 @@ impl IValueProvider_Impl for DocumentProvider_Impl {
     }
 
     fn IsReadOnly(&self) -> Result<BOOL> {
-        Ok((lock(&self.get_impl().shared).window == 0).into())
+        Ok((lock(&self.get_impl().shared).read_only()).into())
     }
 }
 
@@ -722,7 +755,7 @@ impl ITextRangeProvider_Impl for TextRange_Impl {
         attributeid: windows::Win32::UI::Accessibility::UIA_TEXTATTRIBUTE_ID,
     ) -> Result<VARIANT> {
         Ok(match attributeid {
-            UIA_IsReadOnlyAttributeId => variant_bool(lock(&self.get_impl().shared).window == 0),
+            UIA_IsReadOnlyAttributeId => variant_bool(lock(&self.get_impl().shared).read_only()),
             // The contract: an unsupported attribute is the reserved
             // NotSupported value, not an empty variant.
             _ => {
@@ -901,13 +934,13 @@ fn empty_array(element: windows::Win32::System::Variant::VARENUM) -> Result<*mut
     }
 }
 
-/// One `VT_UNKNOWN` SAFEARRAY holding `ranges`.
+/// One `VT_UNKNOWN` SAFEARRAY holding text ranges or selected elements.
 ///
 /// Each range is stored as its `IUnknown` interface pointer: `SafeArrayPutElement`
 /// takes its own reference for the array, and the array's destructor releases
 /// it (OleAut releases interface-typed elements), so nothing here leaks or
 /// double-frees.
-fn range_array(ranges: Vec<ITextRangeProvider>) -> Result<*mut SAFEARRAY> {
+fn range_array<T: Interface>(ranges: Vec<T>) -> Result<*mut SAFEARRAY> {
     // SAFETY: the array is created here and destroyed on every failure path;
     // the element pointers stay valid while the array holds them.
     unsafe {
@@ -916,7 +949,13 @@ fn range_array(ranges: Vec<ITextRangeProvider>) -> Result<*mut SAFEARRAY> {
             return Err(Error::from_hresult(E_OUTOFMEMORY));
         }
         for (index, range) in ranges.into_iter().enumerate() {
-            let unknown: IUnknown = range.cast()?;
+            let unknown: IUnknown = match range.cast() {
+                Ok(u) => u,
+                Err(error) => {
+                    let _ = SafeArrayDestroy(array);
+                    return Err(error);
+                }
+            };
             let position = index as i32;
             if let Err(error) =
                 SafeArrayPutElement(array, &position, unknown.as_raw() as *const c_void)
@@ -926,6 +965,19 @@ fn range_array(ranges: Vec<ITextRangeProvider>) -> Result<*mut SAFEARRAY> {
             }
         }
         Ok(array)
+    }
+}
+
+fn variant_f64(value: f64) -> VARIANT {
+    let mut inner = VARIANT_0_0 {
+        vt: VT_R8,
+        ..VARIANT_0_0::default()
+    };
+    inner.Anonymous.dblVal = value;
+    VARIANT {
+        Anonymous: VARIANT_0 {
+            Anonymous: ManuallyDrop::new(inner),
+        },
     }
 }
 
@@ -1325,6 +1377,89 @@ mod tests {
             app.state_mut().scroll_to(f32::INFINITY);
             assert!(host.publish(&app).is_none());
             assert!(lock(&shared).viewport.visible().start > 0);
+        }
+    }
+
+    #[test]
+    fn picker_focus_hit_testing_and_identity_follow_the_painted_window() {
+        use windows::Win32::UI::Accessibility::{
+            NavigateDirection_FirstChild as First, NavigateDirection_LastChild as Last,
+            NavigateDirection_NextSibling as Next, UIA_E_ELEMENTNOTAVAILABLE,
+        };
+        let _com = Com::new();
+        let mut app = App::from_text(
+            MockMetrics::monospace(),
+            "# A\n\n## B\n\n## B\n",
+            440.,
+            260.,
+        );
+        let mut host = A11yHost::default();
+        host.set_origin(-998, 475);
+        let element = host.root_provider(&app).unwrap();
+        let doc: IRawElementProviderFragment = element.cast().unwrap();
+        let root: IRawElementProviderFragmentRoot = element.cast().unwrap();
+        app.handle(Event::Focus(true));
+        app.handle(Event::OutlineRequested);
+        assert!(host.publish(&app).unwrap().picker.is_some());
+        assert!(host.publish(&app).is_none());
+        // SAFETY: initialized COM on this thread. Every returned runtime
+        // array is consumed here and destroyed before returning.
+        unsafe {
+            let id = |node: &IRawElementProviderFragment| {
+                let array = node.GetRuntimeId().unwrap();
+                assert_eq!(SafeArrayGetVartype(array).unwrap(), VT_I4);
+                let mut values = [0i32; 6];
+                assert_eq!(SafeArrayGetUBound(array, 1).unwrap(), 5);
+                for (n, value) in values.iter_mut().enumerate() {
+                    SafeArrayGetElement(array, &(n as i32), std::ptr::from_mut(value).cast())
+                        .unwrap();
+                }
+                SafeArrayDestroy(array).unwrap();
+                values
+            };
+            let query = doc.Navigate(First).unwrap();
+            assert_eq!(id(&root.GetFocus().unwrap()), id(&query));
+            let list = query.Navigate(Next).unwrap();
+            let second = list.Navigate(First).unwrap().Navigate(Next).unwrap();
+            let third = list.Navigate(Last).unwrap();
+            assert_ne!(
+                id(&second),
+                id(&third),
+                "duplicate heading titles must stay distinct"
+            );
+            let paint = app.paint_plan().overlay.unwrap();
+            let row = &paint.rows[1];
+            let rect = second.BoundingRectangle().unwrap();
+            assert!((rect.top - f64::from(row.y) - 475.).abs() < 0.01);
+            assert!((rect.left - f64::from(paint.rect.x) + 998.).abs() < 0.01);
+            let hit = root
+                .ElementProviderFromPoint(rect.left + 8., rect.top + rect.height * 0.5)
+                .unwrap();
+            assert_eq!(id(&hit), id(&second));
+
+            app.handle(Event::OverlaySelect {
+                position: 1,
+                activate: false,
+            });
+            host.publish(&app).unwrap();
+            assert_eq!(id(&root.GetFocus().unwrap()), id(&second));
+            app.handle(Event::OverlayQueryChanged("B".into()));
+            host.publish(&app).unwrap();
+            assert_eq!(id(&root.GetFocus().unwrap()), id(&query));
+            assert_eq!(id(&list.Navigate(First).unwrap()), id(&second));
+            assert_eq!(id(&list.Navigate(Last).unwrap()), id(&third));
+            app.handle(Event::OverlayCancel);
+            host.publish(&app).unwrap();
+            app.handle(Event::OutlineRequested);
+            host.publish(&app).unwrap();
+            let fresh = doc.Navigate(Last).unwrap().Navigate(Last).unwrap();
+            assert_ne!(id(&fresh), id(&third));
+            assert_eq!(
+                third.BoundingRectangle().unwrap_err().code(),
+                HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32)
+            );
+            drop(host);
+            assert!(fresh.BoundingRectangle().is_err());
         }
     }
 

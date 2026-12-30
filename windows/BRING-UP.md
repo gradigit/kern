@@ -87,11 +87,11 @@ A passing unit test run makes no performance claim.
 
 On a Windows desktop, exercise both text paths. The script reports the
 directory containing screenshots, probe output and the edited file.
-The probe is optional when testing a build without UI Automation.
+For a build without UI Automation, omit both `-UiaProbe` and `-CheckPickers`.
 
 ```powershell
 $probe = '.\target\release\examples\uia_probe.exe'
-.\scripts\test-ui-windows.ps1 -UiaProbe $probe -IncludeFixtures -CheckGeometry -CheckProduct -CheckRich -CheckImages -CheckFiles -CheckLarge -CheckPreferences -CheckLinks -CheckTabs -CheckSidebar -CheckExport -CheckStartup
+.\scripts\test-ui-windows.ps1 -UiaProbe $probe -IncludeFixtures -CheckGeometry -CheckProduct -CheckPickers -CheckRich -CheckImages -CheckFiles -CheckLarge -CheckPreferences -CheckLinks -CheckTabs -CheckSidebar -CheckExport -CheckStartup
 $previous = $env:KERN_TEXT_BACKEND
 try {
     $env:KERN_TEXT_BACKEND = 'gdi'
@@ -199,8 +199,14 @@ In a scratch document:
 - [ ] Open two documents in different folders. Ctrl+P must start in the
       active document's folder each time. Pick a neighbor by name. Cancel
       once with unsaved edits and verify the current document stays dirty.
-- [ ] Open a file: it becomes the first recent file. Open the same file again:
-      no duplicate. Restart: the list persisted (`%APPDATA%\Kern\config.json`).
+- [ ] Choose **Open recent file** from the palette, filter by folder and
+      select a document already open in another tab. Check that the old
+      tab kept its edits and caret. Open another file and confirm it is
+      first in the list. Open the same file again and check that there is
+      no duplicate. Restart and check the list in `%APPDATA%\Kern\config.json`.
+- [ ] With a screen reader, filter the palette, scroll through results
+      and activate Outline. Choose a heading and check the caret. Verify
+      the empty-list announcement and that Escape returns to the editor.
 - [ ] Ctrl+Shift+O lists the document headings, indented; filtering; Enter jumps
       the caret to the heading and scrolls it into view.
 - [ ] Ctrl+Shift+P opens the palette; every row's chord text matches the real

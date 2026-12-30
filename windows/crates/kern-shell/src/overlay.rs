@@ -36,10 +36,9 @@
 //! quick open, most recent first - is not re-sorted). A query with no matches
 //! leaves an empty list.
 //!
-//! Matching allocates the lowercased strings per item per query, which is the
-//! right trade for a picker list (quick open is capped at
-//! [`MAX_RECENT_FILES`](crate::config::MAX_RECENT_FILES) items), not a general
-//! text search.
+//! Fold the needle once, then stream ASCII names and details without
+//! building a combined string or a character array per result. Unicode
+//! names retain the contextual case conversion of `str::to_lowercase`.
 //!
 //! # Selection policy
 //!
@@ -56,6 +55,8 @@
 //! viewport step: it **clamps** at the ends and does nothing when the whole
 //! list already fits one page. [`ListOverlay::move_clamped`] (the wheel) and
 //! [`ListOverlay::select`] (a mouse row) are clamped direct positioning.
+
+use std::sync::Arc;
 
 /// One row of a list overlay.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,9 +105,11 @@ impl ListItem {
 /// `Option` and a state machine.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ListOverlay {
-    items: Vec<ListItem>,
-    query: String,
-    filtered: Vec<usize>,
+    // A published accessibility snapshot borrows the immutable order.
+    // Moving the selection should never copy thousands of heading labels.
+    items: Arc<Vec<ListItem>>,
+    query: Arc<String>,
+    filtered: Arc<Vec<usize>>,
     selected: usize,
     open: bool,
 }
@@ -122,8 +125,8 @@ impl ListOverlay {
 
     /// Replace the items, clear the query and open the overlay.
     pub fn open_with(&mut self, items: Vec<ListItem>) {
-        self.items = items;
-        self.query.clear();
+        self.items = Arc::new(items);
+        self.query = Arc::default();
         self.open = true;
         // Nothing survives from the previous session: `filtered` indexes the
         // old items, so keeping the selected id would read a stale row and
@@ -139,6 +142,11 @@ impl ListOverlay {
     /// Every item, in input order.
     pub fn items(&self) -> &[ListItem] {
         &self.items
+    }
+
+    #[cfg(any(test, all(windows, feature = "uia")))]
+    pub(crate) fn same_items(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.items, &other.items)
     }
 
     /// The current query, as typed.
@@ -185,7 +193,7 @@ impl ListOverlay {
     /// is still in the list.
     pub fn set_items(&mut self, items: Vec<ListItem>) {
         let keep = self.selected_item().map(|item| item.id.clone());
-        self.items = items;
+        self.items = Arc::new(items);
         self.apply_filter(keep);
     }
 
@@ -195,35 +203,41 @@ impl ListOverlay {
         // The query is one line: control characters (a pasted newline, a tab)
         // are dropped here so every path - keys, text, the dedicated event -
         // agrees. A host with a real text field keeps its own filtering.
-        self.query = query.into().chars().filter(|ch| !ch.is_control()).collect();
+        let mut query = query.into();
+        query.retain(|ch| !ch.is_control());
+        if *self.query == query {
+            return;
+        }
+        self.query = Arc::new(query);
         self.refilter();
     }
 
     /// Append one character to the query.
     pub fn push_query(&mut self, ch: char) {
-        let mut query = std::mem::take(&mut self.query);
-        query.push(ch);
-        self.set_query(query);
+        if !ch.is_control() {
+            Arc::make_mut(&mut self.query).push(ch);
+            self.refilter();
+        }
     }
 
     /// Remove the last character of the query.
     pub fn pop_query(&mut self) {
-        let mut query = std::mem::take(&mut self.query);
-        query.pop();
-        self.set_query(query);
+        if Arc::make_mut(&mut self.query).pop().is_some() {
+            self.refilter();
+        }
     }
 
     /// Remove the last word of the query (trailing whitespace first, then the
     /// word before it) - Ctrl+Backspace.
     pub fn pop_query_word(&mut self) {
-        let mut query = std::mem::take(&mut self.query);
+        let query = Arc::make_mut(&mut self.query);
         while query.chars().last().is_some_and(char::is_whitespace) {
             query.pop();
         }
         while query.chars().last().is_some_and(|ch| !ch.is_whitespace()) {
             query.pop();
         }
-        self.set_query(query);
+        self.refilter();
     }
 
     /// Move the selection `delta` rows, wrapping at both ends. No-op when
@@ -339,7 +353,7 @@ impl ListOverlay {
     /// Recompute the ranked list; `keep` is the id that stays selected when it
     /// survives the new ranking.
     fn apply_filter(&mut self, keep: Option<String>) {
-        self.filtered = filter(&self.items, &self.query);
+        self.filtered = Arc::new(filter(&self.items, &self.query));
         self.selected = keep
             .and_then(|id| {
                 self.filtered
@@ -361,56 +375,76 @@ pub fn filter(items: &[ListItem], query: &str) -> Vec<usize> {
     if query.is_empty() {
         return (0..items.len()).collect();
     }
-    let query_lower = query.to_lowercase();
-    let mut matched: Vec<(usize, usize, usize, usize, &str, &str)> = items
+    let folded = query.to_lowercase();
+    let needle: Vec<_> = folded.chars().collect();
+    let mut matches: Vec<_> = items
         .iter()
         .enumerate()
         .filter_map(|(index, item)| {
-            let start = subsequence_match(query, &item.haystack())?;
-            // The detail is secondary text (a shortcut chord, a directory):
-            // a row whose whole detail is the query is the one the user is
-            // naming, even if another row's label scatters the same letters.
-            let exact_detail = match item.detail.as_deref() {
-                Some(detail) if detail.to_lowercase() == query_lower => 0,
-                _ => 1,
+            let detail = item.detail.as_deref();
+            let ascii = item.label.is_ascii() && detail.is_none_or(str::is_ascii);
+            let start = if ascii {
+                let bytes = item
+                    .label
+                    .bytes()
+                    .chain(detail.map(|_| b' '))
+                    .chain(detail.unwrap_or_default().bytes());
+                subsequence(&needle, bytes.map(|b| char::from(b.to_ascii_lowercase())))?
+            } else {
+                let text = item.haystack().to_lowercase();
+                subsequence(&needle, text.chars())?
             };
-            Some((
-                index,
-                exact_detail,
-                start,
-                item.label.chars().count(),
-                item.label.as_str(),
-                item.id.as_str(),
-            ))
+            let exact = detail.is_some_and(|s| {
+                if ascii {
+                    s.eq_ignore_ascii_case(&folded)
+                } else {
+                    s.to_lowercase() == folded
+                }
+            });
+            let length = if ascii {
+                item.label.len()
+            } else {
+                item.label.chars().count()
+            };
+            Some((index, !exact, start, length))
         })
         .collect();
-    matched.sort_by(|a, b| (a.1, a.2, a.3, a.4, a.5).cmp(&(b.1, b.2, b.3, b.4, b.5)));
-    matched.into_iter().map(|row| row.0).collect()
+    // Preserve the input order for duplicate ids as well as duplicate
+    // labels, without allocating a second sort buffer.
+    matches.sort_unstable_by(|a, b| {
+        (a.1, a.2, a.3)
+            .cmp(&(b.1, b.2, b.3))
+            .then_with(|| items[a.0].label.cmp(&items[b.0].label))
+            .then_with(|| items[a.0].id.cmp(&items[b.0].id))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    matches.into_iter().map(|row| row.0).collect()
 }
 
 /// Whether `query` is a case-insensitive subsequence of `haystack`, and the
 /// character index of its first matched character.
-///
-/// The match is greedy left-to-right, which finds the earliest possible first
-/// position. An empty query matches at 0. `/` and `\` match each other.
 pub fn subsequence_match(query: &str, haystack: &str) -> Option<usize> {
-    let query: Vec<char> = query.to_lowercase().chars().collect();
-    let haystack: Vec<char> = haystack.to_lowercase().chars().collect();
+    let query: Vec<_> = query.to_lowercase().chars().collect();
+    subsequence(&query, haystack.to_lowercase().chars())
+}
+
+fn subsequence(query: &[char], chars: impl Iterator<Item = char>) -> Option<usize> {
     if query.is_empty() {
         return Some(0);
     }
-    let mut wanted = 0;
-    let mut first = None;
-    for (index, ch) in haystack.iter().enumerate() {
-        if wanted == query.len() {
-            break;
-        }
-        if chars_match(query[wanted], *ch) {
-            first.get_or_insert(index);
+    let (mut wanted, mut first) = (0, 0);
+    for (index, ch) in chars.enumerate() {
+        if chars_match(query[wanted], ch) {
+            if wanted == 0 {
+                first = index;
+            }
             wanted += 1;
+            if wanted == query.len() {
+                return Some(first);
+            }
         }
     }
-    (wanted == query.len()).then_some(first.unwrap_or(0))
+    None
 }
 
 /// Whether a query character matches a haystack character: equal, or both a
@@ -422,6 +456,31 @@ fn chars_match(query: char, haystack: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn published_lists_share_rows_and_preserve_the_filter_at_capture_time() {
+        let mut list = ListOverlay::new(vec![
+            ListItem::new("1", "Alpha"),
+            ListItem::new("2", "άλλος"),
+            ListItem::new("3", "Another"),
+        ]);
+        let original = list.clone();
+        list.select(2);
+        assert!(list.same_items(&original));
+        assert!(Arc::ptr_eq(&original.filtered, &list.filtered));
+        assert_eq!(original.selected(), Some(0));
+        list.set_query("a");
+        let narrowed = list.clone();
+        list.push_query('l');
+        assert_eq!(narrowed.query(), "a");
+        assert_eq!(narrowed.len(), 2);
+        assert_eq!(list.len(), 1);
+        assert_eq!(original.len(), 3);
+        assert!(list.same_items(&original));
+        list.cancel();
+        list.open_with(original.items().to_owned());
+        assert!(!list.same_items(&original));
+    }
     use kern_core::rng::SplitMix64;
 
     fn items(labels: &[&str]) -> Vec<ListItem> {

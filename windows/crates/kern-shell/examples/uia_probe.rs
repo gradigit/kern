@@ -13,6 +13,10 @@
 //! ```
 
 #[cfg(windows)]
+#[path = "uia_probe/picker.rs"]
+mod picker;
+
+#[cfg(windows)]
 fn main() -> windows::core::Result<()> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::System::Com::{
@@ -74,6 +78,12 @@ fn main() -> windows::core::Result<()> {
         }
         if std::env::args().any(|arg| arg == "--exercise-accessibility") {
             exercise_accessibility(&element)?;
+        }
+        if std::env::args().any(|arg| arg == "--recent-picker") {
+            picker::recent(&uia, &element)?;
+        }
+        if std::env::args().any(|arg| arg == "--pickers") {
+            picker::exercise(&uia, &element)?;
         }
         if std::env::args().any(|arg| arg == "--directions") {
             exercise_directions(&element)?;

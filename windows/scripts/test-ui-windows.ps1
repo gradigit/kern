@@ -1,7 +1,7 @@
 # GUI regression gate. Targets only the window this script creates.
 # No foreground keystrokes, user settings, or system clipboard are needed.
 [CmdletBinding()]
-param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct, [switch]$CheckRich, [switch]$CheckDiagrams, [switch]$CheckMath, [switch]$CheckImages, [switch]$CheckFiles, [switch]$CheckExport, [switch]$CheckLarge, [switch]$CheckPreferences, [switch]$CheckLinks, [switch]$CheckTabs, [switch]$CheckSidebar, [switch]$CheckStartup)
+param([string]$Executable, [string]$UiaProbe, [switch]$IncludeFixtures, [switch]$CheckGeometry, [switch]$CheckProduct, [switch]$CheckPickers, [switch]$CheckRich, [switch]$CheckDiagrams, [switch]$CheckMath, [switch]$CheckImages, [switch]$CheckFiles, [switch]$CheckExport, [switch]$CheckLarge, [switch]$CheckPreferences, [switch]$CheckLinks, [switch]$CheckTabs, [switch]$CheckSidebar, [switch]$CheckStartup)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if (!$Executable) { $Executable = Join-Path $root 'target\release\kern-shell.exe' }
@@ -214,13 +214,19 @@ function Invoke-CheckedTask([string]$frame = 'document') {
         throw 'Checked task missing in the captured frame'
     } finally { $image.Dispose() }
 }
-function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$selection = '', [int]$start = 0, [switch]$Exercise, [switch]$Directions) {
+function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$selection = '', [int]$start = 0, [switch]$Exercise, [switch]$Directions, [switch]$Pickers, [switch]$Recent) {
     if (!$UiaProbe) { return }
     # Rust writes UTF-8 to redirected stdout. Windows PowerShell 5.1
     # otherwise decodes native output through the current console code page.
     $probeInfo = New-Object Diagnostics.ProcessStartInfo
     $probeInfo.FileName = (Resolve-Path -LiteralPath $UiaProbe).ProviderPath
     $probeInfo.Arguments = [string]$window.ToInt64()
+    if ($Pickers) {
+        $probeInfo.Arguments = [string]([KernUi]::ActiveEditor($window)).ToInt64() + ' --pickers'
+    }
+    if ($Recent) {
+        $probeInfo.Arguments = [string]([KernUi]::ActiveEditor($window)).ToInt64() + ' --recent-picker'
+    }
     if ($CheckGeometry) { $probeInfo.Arguments += ' --geometry' }
     if ($Directions) { $probeInfo.Arguments += ' --directions' }
     if ($Exercise) { $probeInfo.Arguments += ' --exercise-accessibility' }
@@ -241,7 +247,7 @@ function Assert-AccessibleDocument([string]$name, [string]$expected, [string]$se
     [IO.File]::WriteAllText((Join-Path $artifacts "$name.txt"),$result)
     $expected = $expected.Replace("`r","")
     $end = $start + $selection.Length
-    if ($exit -or ($Directions -and $result -notmatch 'Directions=OK') -or ($Exercise -and $result -notmatch 'Exercise=OK') -or $result -notmatch 'Probe=OK' -or ($CheckGeometry -and $result -notmatch 'Geometry=OK') -or
+    if ($exit -or ($Recent -and $result -notmatch 'Recent=OK') -or ($Pickers -and $result -notmatch 'Pickers=OK') -or ($Directions -and $result -notmatch 'Directions=OK') -or ($Exercise -and $result -notmatch 'Exercise=OK') -or $result -notmatch 'Probe=OK' -or ($CheckGeometry -and $result -notmatch 'Geometry=OK') -or
         $result -notmatch 'TextPattern2=OK' -or $result -match 'Pattern=ERR' -or
         !$result.Contains("Value=$expected ReadOnly=BOOL(0)") -or
         !$result.Contains("DocumentText.len=$($expected.Length) ") -or
@@ -733,6 +739,15 @@ try {
         Assert-Document $sample
     }
     Assert-AccessibleDocument 'uia-open' $sample
+    if ($CheckPickers) {
+        if (!$UiaProbe) { throw 'CheckPickers needs the native UIA client (-UiaProbe)' }
+        Invoke-MenuItem 403
+        Save-Frame 'commands'
+        Assert-AccessibleDocument 'uia-pickers' $sample -Pickers
+        Invoke-MenuItem 403
+        Assert-AccessibleDocument 'uia-recent' $sample -Recent
+        Write-Host 'UI Automation commands, recent files and headings verified'
+    }
     if ($CheckProduct -and $UiaProbe) {
         $mixed = [IO.File]::ReadAllText((Join-Path $root 'crates\kern-shell\tests\common\directions.md'))
         Assert-AccessibleDocument 'uia-bidi' $mixed -Directions

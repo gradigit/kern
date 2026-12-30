@@ -396,6 +396,66 @@ fn query_for(action: Action) -> &'static str {
 }
 
 #[test]
+fn selecting_and_activating_a_filtered_row_match_the_keyboard() {
+    for (entry, query, needle) in [
+        (Event::OutlineRequested, "a", "Beta"),
+        (
+            Event::CommandPaletteRequested,
+            "source",
+            "Toggle Markdown source",
+        ),
+    ] {
+        let mut direct = app_with("# Alpha\n\n## Beta\n\nText", 740., 600.).with_desktop();
+        let mut keys = app_with("# Alpha\n\n## Beta\n\nText", 740., 600.).with_desktop();
+        for app in [&mut direct, &mut keys] {
+            app.handle(entry.clone());
+            app.handle(Event::OverlayQueryChanged(query.into()));
+        }
+        let (_, list) = direct.picker().unwrap();
+        let position = list
+            .filtered()
+            .iter()
+            .position(|&i| list.items()[i].label.trim() == needle)
+            .unwrap();
+        let at = list.selected().unwrap();
+        direct.handle(Event::OverlaySelect {
+            position: usize::MAX,
+            activate: true,
+        });
+        assert_eq!(direct.picker().unwrap().1.selected(), Some(at));
+        direct.handle(Event::OverlaySelect {
+            position,
+            activate: false,
+        });
+        assert_eq!(direct.picker().unwrap().1.selected(), Some(position));
+        assert_eq!(direct.text(), keys.text());
+        assert_eq!(direct.state().selection(), keys.state().selection());
+        press(&mut keys, Key::Home);
+        for _ in 0..position {
+            press(&mut keys, Key::Down);
+        }
+        let actions = direct.handle(Event::OverlaySelect {
+            position,
+            activate: true,
+        });
+        let expected = press(&mut keys, Key::Enter);
+        assert_eq!(actions, expected);
+        assert!(!direct.picker_open());
+        assert_eq!(direct.state().selection(), keys.state().selection());
+        assert_eq!(
+            direct.state().index().is_source(),
+            keys.state().index().is_source()
+        );
+        let before = direct.text();
+        direct.handle(Event::OverlaySelect {
+            position,
+            activate: true,
+        });
+        assert_eq!(direct.text(), before);
+    }
+}
+
+#[test]
 fn every_action_dispatches_to_its_entry_point() {
     for action in Action::ALL {
         // The setup that makes the action available and observable.
