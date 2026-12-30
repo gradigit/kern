@@ -71,9 +71,9 @@ fn exit_2_on_an_unusable_baseline() {
     let status = bench()
         .args(["--runs", "3", "--warmup", "0", "--baseline"])
         .arg(&garbage)
-        .status()
-        .expect("spawns");
-    assert_eq!(status.code(), Some(2));
+        .status();
+    std::fs::remove_file(&garbage).expect("remove the test's invalid report");
+    assert_eq!(status.expect("spawns").code(), Some(2));
 }
 
 #[test]
