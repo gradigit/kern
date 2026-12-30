@@ -61,6 +61,7 @@ mod navigation;
 mod rendered;
 mod table;
 mod typing;
+mod words;
 
 /// The editor state machine: one document, one layout, one caret and
 /// selection, one scroll offset.
@@ -89,9 +90,9 @@ mod typing;
 ///
 /// # Word class
 ///
-/// [`Motion::WordLeft`] / [`Motion::WordRight`] use one class table:
-/// alphanumeric chars plus `_` are word chars; everything else (whitespace,
-/// punctuation, Markdown markers) separates words.
+/// [`Motion::WordLeft`] and [`Motion::WordRight`] treat alphanumerics
+/// and `_` as word characters, including their combining marks. Rendered
+/// navigation skips hidden inline Markdown and treats objects atomically.
 ///
 /// # Edits
 ///
@@ -2331,11 +2332,14 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// Skip words then separators forward and separators then words back.
     /// A combining mark or joiner never changes class inside a cluster.
     fn word_boundary(&self, offset: usize, forward: bool) -> usize {
+        if self.rendered() {
+            return self.rendered_word_step(offset, forward, false).0;
+        }
         let buffer = self.index.text_buffer();
         let mut pos = buffer.grapheme_boundary(offset, !forward, true);
         let mut second = false;
         for (next, ch) in buffer.grapheme_heads_from_byte(pos, forward) {
-            let next_phase = (char_class(ch) == 0) != forward;
+            let next_phase = (char_class(ch) == CharClass::Word) != forward;
             if second && !next_phase {
                 break;
             }
@@ -2557,8 +2561,15 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     fn word_range(&self, offset: usize, caret: bool) -> Range<usize> {
         let buffer = self.index.text_buffer();
         let offset = buffer.grapheme_boundary(offset, false, true);
-        if let Some(widget) = self.widget_at(offset, caret) {
-            return widget;
+        if !self.rendered() || caret {
+            if let Some(widget) = self.widget_at(offset, caret) {
+                return widget;
+            }
+        }
+        if self.rendered() {
+            if let Some(word) = self.rendered_word_range(offset) {
+                return word;
+            }
         }
         let Some(class) = self
             .char_at(offset)
@@ -3366,7 +3377,20 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             return;
         }
         let offset = self.caret.offset;
-        let range = if forward {
+        let range = if self.rendered() {
+            let (_, word) = self.rendered_word_step(offset, forward, true);
+            if word.is_empty() {
+                // At a line boundary or table rule keep the same joining
+                // and navigation behavior as ordinary Delete/Backspace.
+                let edge = self.deletion_range(forward);
+                if self.skip_grid_rule(&edge, forward, outcome) {
+                    return;
+                }
+                edge
+            } else {
+                word
+            }
+        } else if forward {
             offset..self.word_boundary(offset, true)
         } else {
             self.word_boundary(offset, false)..offset
@@ -3624,12 +3648,19 @@ pub fn link_url(link: &LinkInfo) -> &str {
 
 /// The character class word selection treats as one run: word chars (the
 /// motion class), whitespace, everything else.
-fn char_class(ch: char) -> u8 {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CharClass {
+    Word,
+    Space,
+    Other,
+}
+
+fn char_class(ch: char) -> CharClass {
     if ch.is_alphanumeric() || ch == '_' {
-        0
+        CharClass::Word
     } else if ch.is_whitespace() {
-        1
+        CharClass::Space
     } else {
-        2
+        CharClass::Other
     }
 }

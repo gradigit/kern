@@ -1,0 +1,20 @@
+Kern Windows, 2026-12-30 KST. Word operations.
+
+Reference
+KernApp/Sources/Editor/NativeMarkdownTextView.swift uses rendered NSTextView storage.
+https://developer.apple.com/documentation/appkit/nsstandardkeybindingresponding/deletewordbackward(_:)
+https://developer.apple.com/documentation/appkit/nstextview/selectiongranularity
+
+Reproduction before the change
+Ctrl+Right from the label in 'start [reader](https://example.org/hidden/path) next' stopped at byte 13 instead of 48. Ctrl+Delete left two spaces. Double-click in 'pre**view**er' selected only the first three letters. In '| hello | world |' deleting the first word also removed a cell separator. A Hebrew line stopped on hidden markers at byte 11.
+
+After
+cargo test --locked --offline -p kern-view --no-fail-fast -- --test-threads=1
+228 passed on Linux.
+cargo test --locked --offline -p kern-shell -p kern-view --test bidirectional --test rich_blocks --test word_navigation
+23 passed, including a 101,000-character word across page boundaries. Clippy passed with warnings denied.
+
+Windows 11 build 22631. Native hidden window tests filtered by shaped_word_hits and captured_selection passed with both DirectWrite and GDI. Sent WM_LBUTTONDBLCLK on a shaped glyph in '[pre**view**er](https://example.org/a/b)', tested word motion and deletion through the host, and verified exact undo. Held mouse capture outside the window and verified timer updates and release.
+MSVC x64 release SHA-256 9011431867df8607ebed3857e7a7408ecf12e2f38e9a94e9c88149c97f8cedff.
+scripts/test-ui-windows.ps1 -CheckProduct -CheckGeometry -CheckLinks -CheckPickers -PickerRounds 5 -CheckRich -CheckImages passed DirectWrite at 96 DPI.
+Mac typing and conformance gates unavailable on WSL (missing xcodegen, exit 127).

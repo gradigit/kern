@@ -205,6 +205,27 @@ fn enter_below_header_preserves_alignment_row_and_protects_separators() {
 }
 
 #[test]
+fn deleting_a_word_in_a_rendered_cell_does_not_consume_a_grid_rule() {
+    let source = "| Name | Value |\n|---|---|\n| hello | world |";
+    let mut app = editor(source);
+    let hello = source.find("hello").unwrap();
+    place(&mut app, hello);
+    app.state_mut().apply(Command::DeleteWordForward);
+    assert_eq!(app.text(), source.replace("hello ", ""));
+    app.state_mut().apply(Command::Undo);
+    let boundary = source.find("| world").unwrap();
+    for (at, cmd, after) in [
+        (boundary, Command::DeleteWordForward, boundary + 1),
+        (boundary + 1, Command::DeleteWordBackward, boundary),
+    ] {
+        place(&mut app, at);
+        app.state_mut().apply(cmd);
+        assert_eq!(app.state().caret().offset, after);
+        assert_eq!(app.text(), source);
+    }
+}
+
+#[test]
 fn callout_aliases_keep_their_source_tags_and_native_title() {
     use kern_core::CalloutKind::*;
     for (labels, kind) in [

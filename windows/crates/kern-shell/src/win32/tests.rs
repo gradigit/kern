@@ -483,6 +483,52 @@ fn context_menu_follows_selection_and_the_third_windows_press_selects_the_line()
 }
 
 #[test]
+fn shaped_word_hits_and_word_delete_use_the_visible_link_label() {
+    let w = Window::new("KernTestWordHit");
+    let hwnd = w.0;
+    let source = "start [pre**view**er](https://example.org/a/b) next";
+    // SAFETY: all mouse messages target this private test window. The key
+    // events enter its ordinary dispatcher without changing system key state.
+    unsafe {
+        let point = with_host(hwnd, |host| {
+            host.app.open_text("words.md".into(), source);
+            let state = host.app.state_mut();
+            state.set_reveal_syntax(false);
+            let line = state.layout().line(0).unwrap();
+            let target = source.find("view").unwrap();
+            let run = state
+                .line_stops(0)
+                .unwrap()
+                .segment_iter()
+                .find(|s| s.source.contains(&target))
+                .unwrap();
+            let x = line.x + run.x + run.advance * 0.75;
+            let y = state.line_y(line.y) + line.height * 0.5 - state.scroll();
+            x as isize | ((y as isize) << 16)
+        })
+        .unwrap();
+        SendMessageW(hwnd, WM_LBUTTONDBLCLK, 1, point);
+        SendMessageW(hwnd, WM_LBUTTONUP, 0, point);
+        let selected = with_host(hwnd, |host| host.app.state().selected_text()).unwrap();
+        assert_eq!(selected, "previewer");
+        with_host(hwnd, |host| {
+            host.app.state_mut().set_caret(kern_view::Caret::before(0))
+        });
+        let ctrl = |key| dispatch(hwnd, Event::Key(KeyEvent::new(key).with(Modifiers::CTRL)));
+        ctrl(Key::Right);
+        ctrl(Key::Right);
+        assert_eq!(
+            with_host(hwnd, |h| h.app.state().caret().offset),
+            source.find("next")
+        );
+        ctrl(Key::Backspace);
+        assert_eq!(with_host(hwnd, |h| h.app.text()).unwrap(), "start next");
+        ctrl(Key::Char('z'));
+        assert_eq!(with_host(hwnd, |h| h.app.text()).unwrap(), source);
+    }
+}
+
+#[test]
 fn captured_selection_scrolls_while_stationary_and_stops_on_release_or_lost_capture() {
     use std::time::{Duration, Instant};
     use windows_sys::Win32::UI::WindowsAndMessaging::{PeekMessageW, PM_REMOVE};

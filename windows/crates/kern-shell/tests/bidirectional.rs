@@ -58,6 +58,18 @@ fn visual_word_commands_do_not_stop_after_a_combining_mark() {
 }
 
 #[test]
+fn visual_word_commands_treat_hidden_styles_as_part_of_one_visible_word() {
+    let text = "pre**view**er next אבג";
+    let mut app = open(text, 440.);
+    app.state_mut().set_reveal_syntax(false);
+    for (key, expected) in [(Key::Right, text.find("next").unwrap()), (Key::Left, 0)] {
+        app.handle(Event::Key(KeyEvent::new(key).with(Modifiers::CTRL)));
+        assert_eq!(app.state().caret().offset, expected);
+        app.state().assert_invariants();
+    }
+}
+
+#[test]
 fn mixed_runs_leave_both_edges_reachable() {
     let mut app = open("ab אב cd", 400.);
     let stops = app.state().line_stops(0).unwrap();

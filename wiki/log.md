@@ -1,6 +1,7 @@
 # Event log
 
 ## 2026-12-30
+* **Windows**: Word selection, movement and deletion follow visible Markdown across styles, links, table cells and page boundaries. [Native and model results](raw/windows-2026-12-30-rendered-words.txt).
 * **Windows**: Recorded [120 repeated picker checks](raw/windows-2026-12-30-picker-rounds.csv) after an intermittent external UI Automation timeout.
 * **Windows**: Matched [whole-word and line selection](raw/windows-2026-12-30-selection.txt), continued drag scrolling and Unicode word movement on Windows.
 * **Windows**: Limited [image previews](raw/windows-2026-12-30-preview-paths.txt) to relative paths under the document folder and opt-in HTTPS. Tested a retargeted NTFS junction and a private TLS listener.

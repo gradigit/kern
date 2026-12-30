@@ -188,6 +188,11 @@ empty item to exit. In a code block it inserts one line break. Use
 `Shift+Enter` for a single line break anywhere. `Tab` and `Shift+Tab` also
 work across selected lines.
 
+In rendered view, word shortcuts skip hidden Markdown, including link
+destinations. You can select a word even when only part of it is styled.
+Images and formulas act as single objects. Word deletion stops at a cell
+divider. Use Markdown Source to move through the underlying syntax.
+
 Paragraphs beginning with a strong right-to-left character align to the
 right. Arabic, Hebrew, numbers and Latin text can share a line. Left and
 Right move the caret visually. Selection, copying, Backspace and Delete

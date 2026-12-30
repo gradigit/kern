@@ -66,17 +66,9 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             if word
                 && edge.display != line.content_display.end
                 && edge.display != line.content_display.start
+                && !self.starts_word(edge.source)
             {
-                let pos = edge.source;
-                let buffer = self.index.text_buffer();
-                if !self.char_at(pos).is_some_and(|ch| char_class(ch) == 0)
-                    || buffer
-                        .grapheme_heads_from_byte(pos, false)
-                        .next()
-                        .is_some_and(|(_, ch)| char_class(ch) == 0)
-                {
-                    continue;
-                }
+                continue;
             }
             best = delta;
             target = Some(at_edge(edge, &line));
