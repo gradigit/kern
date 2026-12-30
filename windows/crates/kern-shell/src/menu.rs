@@ -38,6 +38,7 @@ pub(crate) const MENUS: &[(&str, &[Item])] = &[
         &[
             ctrl(101, "&New Window", 'n'),
             ctrl(102, "&Open...", 'o'),
+            ctrl(401, "&Quick Open...", 'p'),
             ctrl(103, "&Save", 's'),
             shifted(104, "Save &As...", 's'),
             ctrl(106, "&Reload from Disk", 'r'),
@@ -86,7 +87,6 @@ pub(crate) const MENUS: &[(&str, &[Item])] = &[
     (
         "&Go",
         &[
-            ctrl(401, "&Quick Open...", 'p'),
             shifted(402, "&Outline...", 'o'),
             shifted(403, "Command &Palette...", 'p'),
         ],

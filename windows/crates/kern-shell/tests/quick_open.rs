@@ -86,6 +86,55 @@ fn saves(effects: &[Effect]) -> bool {
 // -- open, close, routing -------------------------------------------------
 
 #[test]
+fn desktop_quick_open_chooses_a_single_neighbor_from_every_entry_point() {
+    let mut app = app_with_recents(&[]).with_desktop();
+    let ctrl_p = |app: &mut App<MockMetrics>| press_with(app, Key::Char('p'), Modifiers::CTRL);
+    assert!(ctrl_p(&mut app).contains(&Effect::QuickOpenDialog(None)));
+    assert!(!app.picker_open());
+    for path in [
+        PathBuf::from("report.md"),
+        PathBuf::from("한 글").join("a.md"),
+        std::env::temp_dir().join("other").join("next.md"),
+    ] {
+        app.open_text(path.clone(), "# Saved\n\nWork");
+        let directory = std::env::current_dir()
+            .unwrap()
+            .join(&path)
+            .parent()
+            .unwrap()
+            .to_owned();
+        app.handle(Event::Text("Z".into()));
+        assert!(app.is_dirty());
+        let before = app.text();
+        for how in 0..4 {
+            let effects = match how {
+                0 => ctrl_p(&mut app),
+                1 => app.handle(Event::QuickOpenRequested),
+                2 => {
+                    app.handle(Event::OutlineRequested);
+                    assert!(app.picker_open());
+                    ctrl_p(&mut app)
+                }
+                _ => {
+                    app.handle(Event::CommandPaletteRequested);
+                    app.handle(Event::OverlayQueryChanged("quick open".into()));
+                    app.handle(Event::OverlayAccept)
+                }
+            };
+            assert!(
+                effects.contains(&Effect::QuickOpenDialog(Some(directory.clone()))),
+                "{effects:?}"
+            );
+            assert!(!app.picker_open());
+            app.handle(Event::OpenPath(None));
+            assert_eq!(app.text(), before);
+            assert!(app.is_dirty());
+            assert_eq!(app.path(), Some(path.as_path()));
+        }
+    }
+}
+
+#[test]
 fn ctrl_p_opens_and_escape_closes_without_touching_the_document() {
     let dir = scratch_dir("open-close");
     let alpha = file(&dir, "alpha.md", "");

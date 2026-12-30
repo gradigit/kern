@@ -204,25 +204,25 @@ impl Fields {
                 SendMessageW(edit, EM_SETSEL, end, end as isize);
             }
         }
-        if let Some(field) = snapshot.focus {
+        // A passive refresh can run inside WM_KILLFOCUS, before the new
+        // EDIT has sent EN_SETFOCUS or the button has delivered BN_CLICKED.
+        // Redirecting focus at that point cancels the user's click.
+        if let Some(field) = snapshot
+            .focus
+            .filter(|_| activate || self.geometry.is_none())
+        {
             let edit = if field == FindField::Query {
                 self.query
             } else {
                 self.replace
             };
-            if activate
-                || self.geometry.is_none()
-                || self.actions.contains(&focused)
-                || controls.contains(&focused) && focused != edit
-            {
-                if GetFocus() != edit {
-                    SetFocus(edit);
-                }
-                if activate {
-                    SendMessageW(edit, EM_SETSEL, 0, -1);
-                }
+            if GetFocus() != edit {
+                SetFocus(edit);
             }
-        } else if controls.contains(&focused) || self.actions.contains(&focused) {
+            if activate {
+                SendMessageW(edit, EM_SETSEL, 0, -1);
+            }
+        } else if activate && (controls.contains(&focused) || self.actions.contains(&focused)) {
             SetFocus(hwnd);
         }
         self.geometry = Some(geometry);
@@ -308,6 +308,21 @@ pub(super) unsafe fn notification(hwnd: HWND, command: WPARAM, sender: HWND) {
             _ => return,
         };
         dispatch(hwnd, event);
+        // Return to the previous typing target only after a completed
+        // click. Closing Find may already have destroyed these controls.
+        if GetFocus() == sender && IsWindow(hwnd) != 0 {
+            let target = with_host(hwnd, |host| {
+                if !host.app.find_focused() {
+                    return None;
+                }
+                let fields = host.find_fields.as_ref()?;
+                Some(match host.app.find_field()? {
+                    FindField::Query => fields.query,
+                    FindField::Replace => fields.replace,
+                })
+            });
+            SetFocus(target.flatten().unwrap_or(hwnd));
+        }
         return;
     }
     if !matches!(id, QUERY | REPLACE) {

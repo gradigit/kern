@@ -55,7 +55,8 @@
 //!
 //! # Pickers: quick open, the outline and the command palette
 //!
-//! Ctrl+P opens a filterable list of the recent files
+//! Desktop Ctrl+P asks Windows to choose a file in the current document's
+//! folder. Hosts without desktop dialogs use the recent files list
 //! ([`Event::QuickOpenRequested`]): typing filters, Up/Down (and
 //! PageUp/PageDown) move, Enter opens the selected path ([`Effect::OpenPath`],
 //! answered by [`Event::OpenPath`] so the dirty guard still applies) and
@@ -335,7 +336,7 @@ pub enum Event {
     SettingsAdjust(i32),
     /// Activate the selected setting (Enter): advance its value one step.
     SettingsActivate,
-    /// Open quick open (Ctrl+P): the recent files in a filterable list.
+    /// Choose a file in the current document's folder (Ctrl+P).
     QuickOpenRequested,
     /// Open the outline (Ctrl+Shift+O): the document's headings in the same
     /// filterable list.
@@ -723,6 +724,9 @@ pub enum Effect {
     },
     /// Show the open dialog; the host returns [`Event::OpenPath`].
     OpenDialog,
+    /// Show the single-file chooser in this folder. Untitled documents
+    /// leave its initial location up to the host.
+    QuickOpenDialog(Option<PathBuf>),
     /// Show the save-as dialog; the host returns [`Event::SaveAsPath`].
     SaveAsDialog,
     /// Pick a new destination for an immutable, converted snapshot.
@@ -4468,12 +4472,25 @@ impl<M: TextMetrics + Clone> App<M> {
         effects.push(Effect::Repaint);
     }
 
-    /// Open quick open over the existing recent files (Ctrl+P).
-    ///
-    /// The list is the configured recents that still exist, most recent first
-    /// (see [`recent_items`](Self::recent_items)); the query starts empty. It
-    /// replaces an open outline: one overlay slot, one visible list.
+    /// Quick Open follows the active document even if a different folder
+    /// was recently used for Open or Save As. Keep relative launch paths
+    /// relative to the process working directory, including a bare filename.
     fn open_quick_open(&mut self, effects: &mut Vec<Effect>) {
+        if self.desktop {
+            if self.picker_open() {
+                self.overlay_cancel(effects);
+            }
+            let directory = self.path().and_then(|path| {
+                let full = if path.is_relative() {
+                    std::env::current_dir().ok()?.join(path)
+                } else {
+                    path.to_path_buf()
+                };
+                full.parent().map(Path::to_path_buf)
+            });
+            effects.push(Effect::QuickOpenDialog(directory));
+            return;
+        }
         let items = self.recent_items();
         self.open_picker(PickerPage::Files, items, effects);
     }
@@ -4841,7 +4858,7 @@ impl<M: TextMetrics + Clone> App<M> {
     {
         match shell_shortcut(key) {
             Some(ShellAction::QuickOpen) => {
-                if self.picker.kind == PickerPage::Files {
+                if !self.desktop && self.picker.kind == PickerPage::Files {
                     self.overlay_cancel(effects);
                 } else {
                     self.open_quick_open(effects);

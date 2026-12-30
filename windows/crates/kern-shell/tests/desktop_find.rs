@@ -232,6 +232,45 @@ fn deferred_actions_run_on_the_correct_query_and_replace_in_one_undo_step() {
 }
 
 #[test]
+fn undo_with_find_open_can_replace_the_restored_match_immediately() {
+    use kern_shell::{MouseEvent, MouseKind};
+    let source = format!(
+        "This **editor** test uses editneedle once.\n\n{}\n\n[ref]: /next\n",
+        "more **words** in a [link][ref]\n\n".repeat(5200)
+    );
+    let (mut app, rx) = open_async(&source);
+    app.handle(Event::FindToggleReplace);
+    app.handle(Event::FindReplaceChanged("z".into()));
+    app.handle(Event::FindQueryChanged("editneedle".into()));
+    let edited = source.replacen("editneedle", "z", 1);
+    app.handle(Event::FindReplaceOne);
+    while app.text() == source {
+        rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        app.handle(Event::FindReady);
+    }
+    assert!(app.text() == edited);
+    for kind in [MouseKind::Down, MouseKind::Up] {
+        app.handle(Event::Mouse(MouseEvent {
+            kind,
+            x: 21.0,
+            y: 155.0,
+            modifiers: Modifiers::NONE,
+        }));
+    }
+    ctrl(&mut app, 'z');
+    assert!(app.text() == source);
+    assert!(app.find().unwrap().searching());
+    app.handle(Event::FindReplaceOne);
+    collect(&mut app, &rx);
+    assert!(app.text() == edited);
+    assert_eq!(app.find().unwrap().match_count(), 0);
+    ctrl(&mut app, 'z');
+    collect(&mut app, &rx);
+    assert!(app.text() == source);
+    assert_eq!(app.find().unwrap().match_count(), 1);
+}
+
+#[test]
 fn closing_or_changing_a_search_cannot_apply_a_late_replacement() {
     let source = "[one](./one) two\n\n".repeat(2000);
     let (mut app, rx) = open_async(&source);

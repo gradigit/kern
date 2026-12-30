@@ -1,0 +1,44 @@
+2026-12-30 KST
+Paseo thread “Kern editor: Windows rewrite stack research”
+Quick Open answer, verbatim
+Match Mac and go straight to the file chooser
+
+Reading, filtering, selecting and activating in the palette and heading picker, verbatim
+Yes, support reading, filtering, selection and activation
+
+KernApp/Sources/App/AppDelegate.swift, quickOpen(_:)
+The panel chooses one file and uses the active document's parent when available.
+
+Windows API references read 2026-12-30
+https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-ifiledialog-setfolder
+https://learn.microsoft.com/en-us/windows/win32/api/commdlg/ns-commdlg-openfilenamew
+https://learn.microsoft.com/en-us/windows/win32/shell/common-file-dialog
+Microsoft documents how the shell can override the initial folder passed to OPENFILENAME with a remembered one. SetFolder requests a specific location for this invocation. Kern uses this distinction to implement Ctrl+P. Ctrl+O keeps the traditional dialog.
+
+Windows x64, MSVC release, DirectWrite, 96 dpi
+Before the focus change, changing focus to the document and pressing Replace then Close stopped with “Close click lost after focus moved from the editor”. The isolated Undo and Replace reproduction recorded only one find_replace_one event for two button presses.
+The corrected button trace recorded both events. The saved text changed from first draft to next draft and Undo restored the original bytes. One separate run under load failed the bidirectional text probe with HRESULT 0x80131509. Both Directions=OK and Probe=OK were recorded on the next full run.
+Build AEEEF24D2D7D3CE6AA0B566FC9C8C1E6D5868464C3BCC7676394B9F36AD574AE
+windows/scripts/test-ui-windows.ps1 -Executable <release> -UiaProbe <release probe> -CheckGeometry -CheckProduct -CheckTabs -CheckLarge
+Result UI TEST OK
+
+UIA read of neighbor.md chosen by bare name in a second folder
+Name=Kern document
+ControlType=UIA_CONTROLTYPE_ID(50030)
+IsKeyboardFocusable=BOOL(1)
+HasKeyboardFocus=BOOL(1)
+Value=Beside the second tab ReadOnly=BOOL(0)
+TextPattern2=OK Caret.Active=BOOL(1) Caret.Text= Caret.Offset=0
+Geometry=OK Rectangles=1 First=[80.81875228881836, 111.0, 155.3515625, 33.62437438964844]
+DocumentText.len=21 "Beside the second tab"
+Document.Length=1
+Selection.Length=1
+Selection.Text=
+Selection.Offset=0
+Selection.EndOffset=0
+Selection.Start.Cmp=0
+Selection.End.Cmp=0
+Clone.Compare=0
+Selection.Move(3)=3
+Selection.Moved.Text=
+Probe=OK

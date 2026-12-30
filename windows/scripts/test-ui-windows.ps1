@@ -845,11 +845,19 @@ try {
         throw 'Resize hid the Find fields'
     }
     if (![KernUi]::SetWindowPos($window,[IntPtr]::Zero,0,0,$width,$height,22)) { throw 'Restore failed' }
+    # Transfer focus back to the document before pressing Replace. Focus
+    # changes during the native button press must let the click complete.
+    $documentPoint = (155 -shl 16) -bor 105
+    [KernUi]::SendAt($editor,0x201,1,$documentPoint)
+    [KernUi]::SendAt($editor,0x202,0,$documentPoint)
     # BM_CLICK on the native Replace and Close buttons.
     foreach ($id in 1006,1005) {
         $button = [KernUi]::GetDlgItem($editor,$id)
         if ($button -eq [IntPtr]::Zero) { throw "Missing search button $id" }
         [KernUi]::Send($button,0xF5,0)
+    }
+    if ([KernUi]::GetDlgItem($editor,1001) -ne [IntPtr]::Zero) {
+        throw 'Close click lost after focus moved from the editor'
     }
     Invoke-MenuItem 103
     Assert-Document ($sample.Replace('first draft','next draft'))
@@ -1115,13 +1123,38 @@ function Test-ProviderClose([IntPtr]$editor, [scriptblock]$close) {
         $client.Dispose()
     }
 }
+function Invoke-QuickOpen([string]$name) {
+    if (![KernUi]::PostMessageW($window,0x111,[IntPtr]401,[IntPtr]::Zero)) { throw 'Quick Open failed' }
+    for ($i=0; $i -lt 200; ++$i) {
+        $picker = [KernUi]::GetLastActivePopup($window)
+        if ($picker -ne $window -and [KernUi]::IsWindowVisible($picker) -and
+            [KernUi]::Read($picker) -eq 'Quick Open') {
+            if (!$name) {
+                [KernUi]::Send($picker,0x111,2)
+                break
+            }
+            if ([KernUi]::PickFile($picker,$name)) { break }
+        }
+        Start-Sleep -Milliseconds 50
+    }
+    if ($i -eq 200) { throw 'Quick Open did not show a native file chooser' }
+    for ($i=0; $i -lt 200; ++$i) {
+        if (![KernUi]::IsWindowVisible($picker)) { return }
+        Start-Sleep -Milliseconds 50
+    }
+    throw "Quick Open did not resolve the relative filename '$name' in the active document folder"
+}
+
 function Test-Tabs {
     $first = Join-Path $artifacts 'first.md'
-    $second = Join-Path $artifacts 'second.md'
+    $folder = Join-Path $artifacts 'Open here'
+    [void][IO.Directory]::CreateDirectory($folder)
+    $second = Join-Path $folder 'second.md'
+    [IO.File]::WriteAllText((Join-Path $folder 'neighbor.md'),'Beside the second tab')
     [IO.File]::WriteAllText($first,'First draft')
     [IO.File]::WriteAllText($second,'Second draft')
     # Selecting the first file again must not create another document.
-    $info.Arguments = 'first.md second.md first.md'
+    $info.Arguments = 'first.md "Open here\second.md" first.md'
     $app = [Diagnostics.Process]::Start($info)
     try {
         for ($i=0; $i -lt 150; ++$i) {
@@ -1137,6 +1170,19 @@ function Test-Tabs {
         if (![KernUi]::PathCommands($window,$true)) { throw 'Saved document missing File commands' }
         $firstEditor = [KernUi]::ActiveEditor($window)
         if ($firstEditor -eq [IntPtr]::Zero) { throw 'Missing first editor' }
+        # Only bare filenames are supplied. Switching tabs must override
+        # both the process working directory and the last dialog location.
+        Invoke-MenuItem 612
+        Assert-WindowTitle 'second.md'
+        Invoke-QuickOpen 'neighbor.md'
+        Assert-WindowTitle 'neighbor.md'
+        Assert-AccessibleDocument 'uia-quick-open' 'Beside the second tab'
+        Invoke-MenuItem 109
+        Assert-WindowTitle 'second.md'
+        Invoke-MenuItem 611
+        Invoke-QuickOpen 'first.md'
+        Assert-WindowTitle 'first.md'
+        if ([KernUi]::ActiveEditor($window) -ne $firstEditor) { throw 'Quick Open duplicated a tab' }
         if ($CheckPreferences) {
             Invoke-MenuItem 833
             if (![KernUi]::CurrentTheme($window,833)) { throw 'Custom theme not restored on relaunch' }
@@ -1155,6 +1201,8 @@ function Test-Tabs {
         }
         Invoke-MenuItem 207
         Enter-Text 'Edited one'
+        Assert-WindowTitle '*first.md'
+        Invoke-QuickOpen ''
         Assert-WindowTitle '*first.md'
         Invoke-MenuItem 601
         Assert-WindowTitle 'second.md'

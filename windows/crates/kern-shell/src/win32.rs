@@ -89,6 +89,7 @@ mod find;
 mod frame;
 mod links;
 mod preferences;
+mod quick_open;
 mod rtf;
 mod typography;
 
@@ -1422,15 +1423,11 @@ unsafe fn apply_effects(hwnd: HWND, effects: Vec<Effect>) {
                 }
             }
             Effect::Window(action) => frame::command(frame::owner(hwnd), action),
-            Effect::OpenDialog => match open_file_dialog(hwnd) {
-                Ok(path) => frame::open_path(hwnd, path),
-                Err(message) => {
-                    // A failed dialog is not a cancel: report it, then leave
-                    // the app unchanged as a cancel would.
-                    message_box(hwnd, &message);
-                    dispatch(hwnd, Event::OpenPath(None));
-                }
-            },
+            Effect::OpenDialog => finish_open_dialog(hwnd, open_file_dialog(hwnd)),
+            Effect::QuickOpenDialog(directory) => finish_open_dialog(
+                hwnd,
+                quick_open::show(frame::owner(hwnd), directory.as_deref()),
+            ),
             Effect::OpenPath(path) => {
                 frame::open_path(hwnd, Some(path));
             }
@@ -1674,6 +1671,19 @@ fn path_from_buffer(buffer: &[u16]) -> Option<PathBuf> {
         return None;
     }
     Some(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len])))
+}
+
+unsafe fn finish_open_dialog(hwnd: HWND, result: Result<Option<PathBuf>, String>) {
+    if IsWindow(hwnd) == 0 {
+        return;
+    }
+    match result {
+        Ok(path) => frame::open_path(hwnd, path),
+        Err(message) => {
+            message_box(hwnd, &message);
+            dispatch(hwnd, Event::OpenPath(None));
+        }
+    }
 }
 
 /// Run the open dialog; `Some` is the chosen path, `Ok(None)` a user cancel.

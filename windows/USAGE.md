@@ -101,7 +101,7 @@ Latin-1 as a fallback. Text outside Latin-1 upgrades that file to UTF-8.
 Clean saves retain the original bytes. Edited files use the detected LF,
 CRLF or CR line ending, so editing a mixed-ending file can normalize it.
 
-Quick Open remembers full paths in `%APPDATA%\Kern\config.json`, including
+Kern remembers full paths in `%APPDATA%\Kern\config.json`, including
 files opened from a terminal with a relative path. Choose **Clear recent
 files** from the command palette to forget them.
 
@@ -280,14 +280,18 @@ remembers your choice across launches.
 
 | Shortcut | Action |
 |---|---|
-| `Ctrl+P` | Quick open: recent files |
+| `Ctrl+P` | Quick Open in the current file's folder |
 | `Ctrl+Shift+O` | Outline: the document's headings |
 | `Ctrl+Shift+P` | Command palette: the command registry with shortcuts |
 
-Type to filter, `Up`/`Down` and `PageUp`/`PageDown` to move, `Enter` to accept,
-`Escape` to close. Mouse: click a row to select it, click the selected row again
-(or double-click) to accept, click outside the list to close, wheel to scroll.
-The three pages share one overlay: opening another replaces the current one.
+**File → Quick Open** opens the Windows file chooser beside the active
+document. For an untitled tab, Windows chooses the starting folder. Choose
+one file to open it or press `Escape` to keep editing.
+
+In the outline and command palette, type to filter, move with `Up`/`Down`
+or `PageUp`/`PageDown`, press `Enter` to accept or `Escape` to close.
+Click a row to select it, click it again or double-click to accept,
+click outside the list to close, or use the wheel to scroll.
 
 ## Command palette
 

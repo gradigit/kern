@@ -1,6 +1,7 @@
 # Event log
 
 ## 2026-12-30
+* **Windows**: Start [Quick Open](windows-rewrite.md#review-notes-for-the-windows-editor) beside the active document and preserve Find button clicks across native focus changes.
 * **Windows**: Format selected paragraphs in a single undo step and keep the active Find selection on close. Preserve the entire document on [unrepresentable formatting](windows-rewrite.md#review-notes-for-the-windows-editor).
 * **Windows**: Include the consumed empty brackets of [collapsed link and image references](windows-rewrite.md#review-notes-for-the-windows-editor) in rendered selection and dialog edits.
 * **Windows**: Reuse the UTF-8 file allocation for uniform line breaks and compare [saved bytes](windows-rewrite.md#review-notes-for-the-windows-editor) incrementally. [Uniform and mixed line-ending measurements](windows-benchmark-harness.md#timing-the-application).

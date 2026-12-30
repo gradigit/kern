@@ -33,14 +33,13 @@ performance. Parser and layout measurements describe those layers only.
 - File fidelity: UTF-8, UTF-8 with BOM, UTF-16 LE/BE and Latin-1; LF, CRLF and
   CR line endings preserved on save.
 - Editing: caret/selection, motions, undo/redo, word-wise deletes, paste
-  normalization, find bar with smart-case search, next/prev with wrap, replace
+  normalization, case- and accent-insensitive Find, next/prev with wrap, replace
   one and replace all (one undo step).
 - `Ctrl+,` opens a native Settings window. Changes apply across windows
   and persist in `%APPDATA%\Kern\config.json`.
-- Navigation: quick open over recent files (Ctrl+P), outline (Ctrl+Shift+O),
-  command palette (Ctrl+Shift+P), all one overlay slot, all three
-  mouse-interactive (click to select, click again/double-click to accept,
-  click away to close, wheel to scroll).
+- Quick Open (Ctrl+P) starts a native file chooser beside the current file.
+  The outline (Ctrl+Shift+O) and command palette (Ctrl+Shift+P) share a
+  filterable list with mouse and keyboard navigation.
 - Ctrl+click follows same-document heading links and opens external
   http/https/mailto links. The status row reports refusals, path, dirty
   marker, line and column, selection, encoding and line ending.
@@ -197,9 +196,9 @@ In a scratch document:
 
 ## 7. Pickers: quick open, outline, command palette
 
-- [ ] Ctrl+P lists the recent files (newest first, deduped). Type to filter;
-      Up/Down/PageUp/PageDown move; Enter opens the selected file (dirty guard
-      applies); Escape closes.
+- [ ] Open two documents in different folders. Ctrl+P must start in the
+      active document's folder each time. Pick a neighbor by name. Cancel
+      once with unsaved edits and verify the current document stays dirty.
 - [ ] Open a file: it becomes the first recent file. Open the same file again:
       no duplicate. Restart: the list persisted (`%APPDATA%\Kern\config.json`).
 - [ ] Ctrl+Shift+O lists the document headings, indented; filtering; Enter jumps
@@ -207,8 +206,8 @@ In a scratch document:
 - [ ] Ctrl+Shift+P opens the palette; every row's chord text matches the real
       shortcut; Enter runs the selected command exactly like its shortcut.
       Quit from the palette prompts when dirty.
-- [ ] Page switching: with quick open showing, Ctrl+Shift+O replaces it (one
-      list, query reset), and the reverse.
+- [ ] Switch between the outline and the command palette. Only one list
+      appears at a time and the new query starts empty.
 - [ ] Stacking: open the find bar, then a picker (find loses focus but stays
       open); open Ctrl+, above the picker; Escape unwinds one layer at a time.
 - [ ] Ctrl+Shift+O is the outline, not an alias of Ctrl+O.
@@ -216,7 +215,7 @@ In a scratch document:
 - [ ] Mouse in the overlay (KU-win-036): click a row selects it; clicking the
       selected row again (or double-clicking) accepts; clicking outside the
       list closes it; the wheel scrolls and clamps at both ends; a drag does
-      nothing. The same for all three pages.
+      nothing. Repeat on each list.
 - [ ] In the native Find and Replace fields, select and edit a substring.
       Verify Tab, Shift+Tab, mouse focus, clipboard and undo stay in the field.
       Make the window narrow, widen it again and verify the query survives.
