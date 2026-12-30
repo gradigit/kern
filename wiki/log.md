@@ -1,6 +1,7 @@
 # Event log
 
 ## 2026-12-30
+* **Windows**: Reuse unchanged [rendered Find sections](windows-rewrite.md) across edits and release the editor index before parsing. [Undo, Replace and overlapping typing](windows-benchmark-harness.md#timing-the-application).
 * **Windows**: Retry [transient settings file locks](windows-rewrite.md#review-notes-for-the-windows-editor) seen while changing editor views.
 * **Windows**: Start [Quick Open](windows-rewrite.md#review-notes-for-the-windows-editor) beside the active document and preserve Find button clicks across native focus changes.
 * **Windows**: Format selected paragraphs in a single undo step and keep the active Find selection on close. Preserve the entire document on [unrepresentable formatting](windows-rewrite.md#review-notes-for-the-windows-editor).

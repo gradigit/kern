@@ -31,6 +31,7 @@ struct Shared {
     ready: Mutex<Option<Reply>>,
     version: AtomicUsize,
     number: AtomicUsize,
+    requested: AtomicUsize,
 }
 struct Worker {
     shared: Arc<Shared>,
@@ -53,7 +54,7 @@ impl Worker {
                     };
                     // Superseded automatic refreshes should never compete
                     // with a burst of edits. Explicit queries run immediately.
-                    while job.defer {
+                    while job.defer && state.requested.load(Ordering::Acquire) != job.number {
                         match rx.recv_timeout(std::time::Duration::from_millis(16)) {
                             Ok(()) => {
                                 if let Some(newer) = state.pending.lock().unwrap().take() {
@@ -69,8 +70,8 @@ impl Worker {
                         continue;
                     }
                     if cache.as_ref().map(|(v, _)| *v) != Some(job.version) {
-                        cache.take();
-                        let Some(document) = job.index.project(stale) else {
+                        let previous = cache.as_ref().map(|(_, doc)| doc.as_ref());
+                        let Some(document) = job.index.project_reusing(previous, stale) else {
                             continue;
                         };
                         cache = Some((job.version, Arc::new(document)));
@@ -119,6 +120,16 @@ pub(super) struct Queue {
 }
 
 impl Queue {
+    /// Typing can be coalesced. Once the user asks to navigate or replace,
+    /// wake the job immediately, even if it already took the pending slot.
+    pub(super) fn expedite(&self) {
+        if let Some(worker) = &self.worker {
+            let number = worker.shared.number.load(Ordering::Relaxed);
+            worker.shared.requested.store(number, Ordering::Release);
+            let _ = worker.sender.try_send(());
+        }
+    }
+
     pub(super) fn close(&mut self) {
         self.worker.take();
     }

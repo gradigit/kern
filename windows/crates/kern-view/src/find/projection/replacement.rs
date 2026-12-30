@@ -1,6 +1,6 @@
 //! Compose a single source edit from any number of visible matches.
 //! Both the search result cursor and the syntax cursor only go forward.
-use super::{packed::MarkersIter, Markers, SearchDocument};
+use super::{Markers, SearchDocument, Sections};
 use crate::{FindState, Replacement};
 use kern_core::{InlineKind, InlineParse, TextBuffer};
 use std::{cmp::Reverse, ops::Range};
@@ -41,15 +41,15 @@ impl Markup {
     }
 }
 
-struct Pairs<'a> {
+struct Pairs<'a, I: Iterator<Item = Markup>> {
     source: &'a TextBuffer,
-    remaining: std::iter::Peekable<MarkersIter<'a>>,
+    remaining: std::iter::Peekable<I>,
     active: Vec<Markup>,
     close: Vec<Range<usize>>,
     open: Vec<Range<usize>>,
 }
 
-impl Pairs<'_> {
+impl<I: Iterator<Item = Markup>> Pairs<'_, I> {
     fn adjust(
         &mut self,
         mut range: Range<usize>,
@@ -200,12 +200,7 @@ impl SearchDocument {
         let mut patch = String::new();
         let mut pairs = Pairs {
             source: &self.source,
-            remaining: self
-                .visible
-                .as_ref()
-                .map(|v| v.markup.iter())
-                .unwrap_or_default()
-                .peekable(),
+            remaining: self.visible.iter().flat_map(Sections::markup).peekable(),
             active: Vec::new(),
             close: Vec::new(),
             open: Vec::new(),
@@ -240,7 +235,8 @@ impl SearchDocument {
                     hit.end = next.end;
                     end = part.right.end;
                 }
-                let display = self.visible.as_ref()?.text.get(start..end)?;
+                let text = self.visible.as_ref()?.text(start..end)?;
+                let display = text.as_ref();
                 let raw = self.source.slice_bytes(hit.clone())?;
                 if offsets.iter().all(|r| &display[r.clone()] == replacement) {
                     identity = true;

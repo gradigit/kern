@@ -28,13 +28,31 @@ use crate::paragraphs::EmptyRows;
 /// only a weak pointer. A completed projection owns its rope independently.
 pub struct SearchSnapshot {
     index: Weak<BlockIndex>,
+    definitions: Weak<DefinitionMap>,
     cancelled: Arc<AtomicBool>,
+    history: crate::find::SearchHistory,
 }
 impl SearchSnapshot {
     /// Build an immutable search document if the revision is still current.
     pub fn project(self, stale: impl Fn() -> bool + Sync) -> Option<crate::SearchDocument> {
+        self.project_reusing(None, stale)
+    }
+
+    /// Reuse sections proven unchanged by this editor since `previous`.
+    /// A different document, mode, or expired edit history rebuilds in full.
+    pub fn project_reusing(
+        self,
+        previous: Option<&crate::SearchDocument>,
+        stale: impl Fn() -> bool + Sync,
+    ) -> Option<crate::SearchDocument> {
         let cancelled = || self.cancelled.load(Ordering::Acquire) || stale();
-        let document = crate::SearchDocument::with_reader(|| self.index.upgrade(), &cancelled)?;
+        let document = crate::SearchDocument::with_reader(
+            || (!cancelled()).then(|| self.index.upgrade()).flatten(),
+            &cancelled,
+            previous,
+            &self.history,
+            &self.definitions,
+        )?;
         (!cancelled()).then_some(document)
     }
 }
@@ -102,6 +120,7 @@ mod typing;
 #[derive(Debug)]
 pub struct EditorState<M: TextMetrics = MockMetrics> {
     search_reader: Option<Arc<AtomicBool>>,
+    search_history: Option<crate::find::SearchHistory>,
     index: Arc<BlockIndex>,
     engine: EditorLayout<M>,
     alternate: Option<Box<Projection<M>>>,
@@ -137,7 +156,7 @@ pub struct EditorState<M: TextMetrics = MockMetrics> {
     layout_dirty: bool,
     /// Retained definition map, kept in the document's current byte
     /// coordinates by [`EditorState::note_edit`].
-    definitions: DefinitionMap,
+    definitions: Arc<DefinitionMap>,
     /// Whether `definitions` is valid for the current index. Cleared when an
     /// edit cannot be rebased exactly; the next use rebuilds it.
     definitions_valid: bool,
@@ -159,7 +178,7 @@ pub struct EditorState<M: TextMetrics = MockMetrics> {
 struct Projection<M: TextMetrics> {
     index: Arc<BlockIndex>,
     engine: EditorLayout<M>,
-    definitions: DefinitionMap,
+    definitions: Arc<DefinitionMap>,
     empty_rows: EmptyRows,
 }
 
@@ -280,6 +299,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         let revealed_caret = caret.offset;
         let mut state = Self {
             search_reader: None,
+            search_history: None,
             index: Arc::new(index),
             engine,
             alternate: None,
@@ -298,7 +318,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             revealed_caret,
             reveal_syntax,
             layout_dirty: false,
-            definitions,
+            definitions: Arc::new(definitions),
             definitions_valid: true,
             last_edits: Vec::new(),
             composition: None,
@@ -325,7 +345,16 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             .get_or_insert_with(|| Arc::new(AtomicBool::new(false)));
         SearchSnapshot {
             index: Arc::downgrade(&self.index),
+            definitions: if self.definitions_valid && self.index.has_definition_candidates() {
+                Arc::downgrade(&self.definitions)
+            } else {
+                Weak::new()
+            },
             cancelled: Arc::clone(cancelled),
+            history: self
+                .search_history
+                .get_or_insert_with(Default::default)
+                .clone(),
         }
     }
 
@@ -365,7 +394,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// cheaply rebase this map when an edit shifts a definition's offset.
     pub fn markdown_definitions(&self) -> Option<&DefinitionMap> {
         if self.index.is_source() {
-            self.alternate.as_deref().map(|p| &p.definitions)
+            self.alternate.as_deref().map(|p| p.definitions.as_ref())
         } else {
             self.definitions_valid.then_some(&self.definitions)
         }
@@ -963,6 +992,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         if self.index.options() == options {
             return EditOutcome::default();
         }
+        self.search_history = None;
         self.write_index().set_options(options);
         if let Some(other) = &mut self.alternate {
             Arc::make_mut(&mut other.index).set_options(options);
@@ -1043,13 +1073,14 @@ impl<M: TextMetrics + Clone> EditorState<M> {
             Box::new(Projection {
                 index: Arc::new(index),
                 engine,
-                definitions,
+                definitions: Arc::new(definitions),
                 empty_rows: EmptyRows::default(),
             })
         });
         debug_assert_eq!(projection.index.is_source(), source);
         debug_assert_eq!(projection.index.revision(), self.index.revision());
         self.retire_search();
+        self.search_history = None;
         std::mem::swap(&mut self.index, &mut projection.index);
         std::mem::swap(&mut self.engine, &mut projection.engine);
         std::mem::swap(&mut self.definitions, &mut projection.definitions);
@@ -1477,14 +1508,19 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     fn note_edit(&mut self) {
         self.alternate = None;
         if !self.index.is_source() && self.definitions_valid {
-            self.definitions_valid = self.definitions.rebase_index(&self.index);
+            self.definitions_valid = Arc::make_mut(&mut self.definitions).rebase_index(&self.index);
         }
+        crate::find::SearchHistory::record(
+            &mut self.search_history,
+            &self.index,
+            self.definitions_valid,
+        );
     }
 
     /// Sync the layout with the caret revealed.
     fn rebuild_layout(&mut self, outcome: &mut EditOutcome) {
         if !self.definitions_valid {
-            self.definitions = self.index.definitions().clone();
+            self.definitions = Arc::new(self.index.definitions().clone());
             self.definitions_valid = true;
         }
         let scroll_before = self.scroll;
@@ -1496,7 +1532,7 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         );
         if stats.definitions_changed {
             // The engine rebuilt the map from the index; take its copy.
-            self.definitions = self.index.definitions().clone();
+            self.definitions = Arc::new(self.index.definitions().clone());
         }
         self.revealed_caret = self.caret.offset;
         self.layout_dirty = false;

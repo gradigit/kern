@@ -1,7 +1,7 @@
 //! Search, highlight and replace walk the Markdown in order. Most offsets
 //! differ by a few bytes. Record the distances without narrowing document
-//! positions, with an independent cursor per reader. Joining workers only
-//! rebases the first record of each section.
+//! positions, with an independent cursor per reader. Each section retains
+//! its original absolute source positions until a cursor consumes them.
 use super::super::index::{decode, encode};
 use super::{replacement::Markup, Part};
 
@@ -11,22 +11,11 @@ pub(super) struct Parts {
     pub bytes: Vec<u8>,
 }
 
-impl Part {
-    fn shifted(mut self, by: usize) -> Self {
-        self.offset += by;
-        self
-    }
-}
-
 impl Parts {
     pub fn last(&self) -> Option<Part> {
         self.last
     }
 
-    pub fn identity(&self) -> bool {
-        self.last
-            .map_or(true, |p| p.offset == 0 && p.source == 0 && p.atom_end == 0)
-    }
     pub fn push(&mut self, p: Part) {
         let previous = self.last.unwrap_or_default();
         // A display string cannot exceed isize::MAX, so this extra bit fits.
@@ -45,23 +34,6 @@ impl Parts {
             bytes: &self.bytes,
             last: Part::default(),
         }
-    }
-    pub fn append(&mut self, other: &Self, by: usize) {
-        let mut records = other.iter();
-        let Some(mut first) = records.next() else {
-            return;
-        };
-        // A section boundary in a continuous plain run must never turn
-        // a literal match into a partial token.
-        if self.last.is_some_and(|a| {
-            a.atom_end == 0 && first.atom_end == 0 && a.source + (by - a.offset) == first.source
-        }) {
-            let Some(next) = records.next() else { return };
-            first = next;
-        }
-        self.push(first.shifted(by));
-        self.bytes.extend_from_slice(records.bytes);
-        self.last = other.last.map(|p| p.shifted(by));
     }
 }
 
@@ -103,14 +75,7 @@ impl Markers {
             .push(u8::from(p.flanking) << 1 | u8::from(p.escape));
         self.last = p.outer.start;
     }
-    pub fn append(&mut self, other: &Self) {
-        let mut bytes = &other.bytes[..];
-        if !bytes.is_empty() {
-            encode(&mut self.bytes, decode(&mut bytes) - self.last);
-            self.bytes.extend_from_slice(bytes);
-            self.last = other.last;
-        }
-    }
+
     pub fn iter(&self) -> MarkersIter<'_> {
         MarkersIter {
             bytes: &self.bytes,
@@ -151,6 +116,7 @@ mod tests {
     use super::*;
     #[test]
     fn offsets_keep_long_runs_arbitrary_width_commands_and_continuity() {
+        use super::super::{sections::Section, Projection, Sections};
         let mut out = Parts::default();
         out.push(Part {
             offset: 0,
@@ -173,9 +139,27 @@ mod tests {
             source: 300_008,
             atom_end: 0,
         });
-        out.append(&next, 200_000);
+        let mut pages = Sections::default();
+        pages.push(Section::new(
+            0..1,
+            0..200_003,
+            Projection {
+                text: "a".repeat(200_000),
+                parts: out,
+                ..Projection::default()
+            },
+        ));
+        pages.push(Section::new(
+            1..2,
+            200_003..300_010,
+            Projection {
+                text: "b".repeat(33_006),
+                parts: next,
+                ..Projection::default()
+            },
+        ));
         assert_eq!(
-            out.iter().collect::<Vec<_>>(),
+            pages.parts().collect::<Vec<_>>(),
             [
                 Part {
                     offset: 0,
@@ -197,7 +181,6 @@ mod tests {
         let mut runs = Markers::default();
         let mut expected = vec![];
         for n in [0, 1, 127, 128, 65535, 65536, usize::MAX / 4] {
-            let mut block = Markers::default();
             for (i, flags) in (0..4).enumerate() {
                 let m = Markup {
                     outer: n..n + 80000 - i,
@@ -205,10 +188,9 @@ mod tests {
                     flanking: flags & 2 != 0,
                     escape: flags & 1 != 0,
                 };
-                block.push(&m);
+                runs.push(&m);
                 expected.push(m);
             }
-            runs.append(&block);
         }
         assert_eq!(runs.iter().collect::<Vec<_>>(), expected);
     }

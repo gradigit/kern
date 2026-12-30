@@ -3796,6 +3796,7 @@ impl<M: TextMetrics + Clone> App<M> {
     fn replace_one_inner(&mut self, effects: &mut Vec<Effect>) {
         if let Some(pending) = self.find.as_mut().and_then(|find| find.pending.as_mut()) {
             pending.replace_all = Some(false);
+            self.search.expedite();
             return;
         }
         if self
@@ -3892,6 +3893,7 @@ impl<M: TextMetrics + Clone> App<M> {
     fn replace_all_inner(&mut self, effects: &mut Vec<Effect>) {
         if let Some(pending) = self.find.as_mut().and_then(|find| find.pending.as_mut()) {
             pending.replace_all = Some(true);
+            self.search.expedite();
             return;
         }
         let Some(find) = &self.find else {
@@ -3952,6 +3954,7 @@ impl<M: TextMetrics + Clone> App<M> {
             return;
         };
         if let Some(pending) = &mut find.pending {
+            self.search.expedite();
             if let search::Target::Refresh(None) = pending.target {
                 pending.target = search::Target::From {
                     anchor: caret,

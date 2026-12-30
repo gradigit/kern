@@ -54,6 +54,7 @@ use std::ops::Range;
 use kern_core::TextBuffer;
 mod document;
 mod projection;
+pub(crate) use projection::History as SearchHistory;
 pub use projection::SearchDocument;
 mod index;
 use index::Matches;

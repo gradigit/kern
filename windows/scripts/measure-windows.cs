@@ -47,6 +47,7 @@ public static class KernHostBench {
         public double? QueryP50Ms { get; set; }
         public double? QueryMaxMs { get; set; }
         public double? QueryToEditMs { get; set; }
+        public double? RefreshToEditMs { get; set; }
         public long? FindPrivateBytes { get; set; }
         public double? EnterMs { get; set; }
         public double? UndoEnterMs { get; set; }
@@ -115,7 +116,7 @@ public static class KernHostBench {
             if(fields[5]!="0x0") sample.RangeChunkMs=Double.Parse(fields[7],culture);
         }
     }
-    public static Sample Measure(string path, string build, string backend, int n, int round, bool referenceEdits, bool findEdits, bool editDuringFind) {
+    public static Sample Measure(string path, string build, string backend, int n, int round, bool referenceEdits, bool findEdits, bool editDuringFind, bool findRefresh) {
         Sample sample = new Sample { Build=build, Round=round };
         string profile = Path.Combine(path,build+"-"+round);
         Directory.CreateDirectory(profile);
@@ -228,6 +229,35 @@ public static class KernHostBench {
                     sample.QueryMaxMs=chars[chars.Length-1];
                     app.Refresh();
                     sample.FindPrivateBytes=app.PrivateMemorySize64;
+                    if(findRefresh) {
+                        // Undo restores the only occurrence. Keep the query open
+                        // and require the replacement of the newly restored hit
+                        // to reach the window before stopping the clock.
+                        const int documentPoint=(155<<16)|105;
+                        Send(editor,0x201,1,documentPoint);
+                        Send(editor,0x202,0,documentPoint);
+                        time.Restart();
+                        Frame(h,0x111,201);
+                        app.Refresh();
+                        if(app.MainWindowTitle!=clean || GetDlgItem(editor,1001)!=query)
+                            throw new Exception("Undo with Find open, title "+app.MainWindowTitle+
+                                ", same query control "+(GetDlgItem(editor,1001)==query));
+                        // Time the command even on older releases where a
+                        // focus transfer can cancel the button's mouse-up.
+                        // The UI suite separately drives the real button.
+                        IntPtr reply;
+                        if (SendMessageTimeoutW(editor,0x111,(IntPtr)1006,one,2,90000,out reply)==IntPtr.Zero)
+                            throw new Exception("Cannot send Replace after undo");
+                        do {
+                            app.Refresh();
+                            if(app.HasExited || time.ElapsedMilliseconds>90000)
+                                throw new Exception("Find did not replace the restored hit");
+                            if(app.MainWindowTitle=="*"+clean) break;
+                            Thread.Sleep(1);
+                        } while(true);
+                        Frame(h,0,0);
+                        sample.RefreshToEditMs=time.Elapsed.TotalMilliseconds;
+                    }
                     Send(close,0xF5,0);
                     Frame(h,0x111,201);
                     app.Refresh();

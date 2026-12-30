@@ -42,9 +42,12 @@ use crate::buffer::TextBuffer;
 use crate::definitions::DefinitionMap;
 
 mod pages;
+mod section;
 mod summary;
+
 pub(crate) use pages::has_markup;
 use pages::{Page, LITERAL_THRESHOLD};
+pub use section::{DocumentBlock, DocumentSection};
 use summary::summarize;
 
 /// Kind of a block in the index.

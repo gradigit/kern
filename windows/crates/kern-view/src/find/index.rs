@@ -1,6 +1,6 @@
 //! Full-document match navigation without a range allocation per hit.
 //!
-//! A group of 128 equally spaced matches needs only a start and a stride.
+//! A group of up to 128 equally spaced matches needs a rank, start and stride.
 //! When the pattern changes within a group we store byte gaps, and explicit
 //! lengths only where the matched text differs in width from the query.
 //! Group boundaries let a viewport jump in by source offset or result rank.
@@ -20,14 +20,36 @@ const GROUP: usize = 128;
 
 #[derive(Clone, Debug)]
 struct Group {
+    rank: usize,
     start: usize,
-    data: Data,
+    encoded: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
 enum Data {
     Stride(usize),
     Packed(usize),
+}
+
+// Byte strides and offsets never exceed isize::MAX. Store the tag in
+// the spare bit to keep each group at three machine words.
+impl Data {
+    fn encode(self) -> usize {
+        match self {
+            Self::Stride(n) => n << 1,
+            Self::Packed(n) => (n << 1) | 1,
+        }
+    }
+}
+
+impl Group {
+    fn data(&self) -> Data {
+        if self.encoded & 1 == 0 {
+            Data::Stride(self.encoded >> 1)
+        } else {
+            Data::Packed(self.encoded >> 1)
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -75,13 +97,13 @@ impl Matches {
             range.start >= self.previous && range.end >= self.end && range.start < range.end
         );
         self.overlaps |= range.start < self.end;
-        let index = self.count % GROUP;
+        let index = self.groups.last().map_or(0, |g| self.count - g.rank);
         let width = range.len();
         let gap = range.start - self.previous;
         self.previous = range.start;
         self.count += 1;
         self.end = range.end;
-        if index == 0 {
+        if index == 0 || index == GROUP {
             let data = if width == self.width {
                 Data::Stride(width)
             } else {
@@ -90,16 +112,17 @@ impl Matches {
                 Data::Packed(offset)
             };
             self.groups.push(Group {
+                rank: self.count - 1,
                 start: range.start,
-                data,
+                encoded: data.encode(),
             });
             return;
         }
         let group = self.groups.last_mut().expect("group started");
-        if let Data::Stride(stride) = group.data {
+        if let Data::Stride(stride) = group.data() {
             if width == self.width {
                 if index == 1 && gap >= width {
-                    group.data = Data::Stride(gap);
+                    group.encoded = Data::Stride(gap).encode();
                     return;
                 }
                 if gap == stride {
@@ -107,13 +130,46 @@ impl Matches {
                 }
             }
             // Convert once. The prefix has constant spacing and width.
-            group.data = Data::Packed(self.deltas.len());
+            group.encoded = Data::Packed(self.deltas.len()).encode();
             self.deltas.push(0);
             for _ in 1..index {
                 encode(&mut self.deltas, stride << 1);
             }
         }
         encode_range(&mut self.deltas, gap, width, self.width);
+    }
+
+    /// Join whole compressed groups, including the last, possibly short
+    /// group of every search section. The bytes within each group are
+    /// relative, so moving them needs no per-match decode or re-encode.
+    pub(super) fn append(&mut self, other: &Self, original: usize, source: usize, display: usize) {
+        if other.is_empty() {
+            return;
+        }
+        debug_assert_eq!(self.width, other.width);
+        debug_assert!(self.flat.get().is_none());
+        let shift = |at| at - original + source;
+        let rank = self.count;
+        let base = self.deltas.len();
+        self.overlaps |= other.overlaps || shift(other.groups[0].start) < self.end;
+        self.groups.extend(other.groups.iter().map(|g| Group {
+            rank: rank + g.rank,
+            start: shift(g.start),
+            encoded: match g.data() {
+                Data::Stride(_) => g.encoded,
+                Data::Packed(offset) => Data::Packed(offset + base).encode(),
+            },
+        }));
+        self.deltas.extend_from_slice(&other.deltas);
+        self.partial
+            .extend(other.partial.iter().map(|m| PartialToken {
+                rank: rank + m.rank,
+                left: m.left.start + display..m.left.end + display,
+                right: m.right.start + display..m.right.end + display,
+            }));
+        self.count += other.count;
+        self.end = shift(other.end);
+        self.previous = shift(other.previous);
     }
 
     pub(super) fn len(&self) -> usize {
@@ -141,17 +197,30 @@ impl Matches {
 
     pub(super) fn iter_from(&self, rank: usize) -> Iter<'_> {
         let rank = rank.min(self.count);
+        let guess = rank / GROUP;
+        let group =
+            if rank == self.count || self.groups.get(guess + 1).map_or(true, |g| g.rank > rank) {
+                guess
+            } else {
+                self.groups.partition_point(|g| g.rank <= rank) - 1
+            };
         let mut iter = Iter {
             matches: self,
-            rank: rank - rank % GROUP,
+            group,
+            stop: self.groups.get(group + 1).map_or(self.count, |g| g.rank),
+            rank: if rank == self.count {
+                rank
+            } else {
+                self.groups[group].rank
+            },
             previous: 0,
             deltas: &[],
         };
         if rank != iter.rank {
-            if matches!(self.groups[rank / GROUP].data, Data::Stride(_)) {
+            if matches!(self.groups[group].data(), Data::Stride(_)) {
                 iter.rank = rank;
             } else {
-                for _ in 0..rank % GROUP {
+                for _ in iter.rank..rank {
                     iter.next();
                 }
             }
@@ -181,10 +250,10 @@ impl Matches {
             return 0;
         }
         let group = group - 1;
-        let first = group * GROUP;
-        let stop = (first + GROUP).min(self.count);
         let page = &self.groups[group];
-        if let Data::Stride(stride) = page.data {
+        let first = page.rank;
+        let stop = self.groups.get(group + 1).map_or(self.count, |g| g.rank);
+        if let Data::Stride(stride) = page.data() {
             let delta = offset - page.start;
             let skipped = if by_end {
                 if delta < self.width {
@@ -234,6 +303,8 @@ impl From<Vec<Range<usize>>> for Matches {
 
 pub(super) struct Iter<'a> {
     matches: &'a Matches,
+    group: usize,
+    stop: usize,
     rank: usize,
     previous: usize,
     deltas: &'a [u8],
@@ -246,10 +317,14 @@ impl Iterator for Iter<'_> {
         if self.rank >= m.count {
             return None;
         }
-        let page = &m.groups[self.rank / GROUP];
-        let relative = self.rank % GROUP;
+        if self.rank == self.stop {
+            self.group += 1;
+            self.stop = m.groups.get(self.group + 1).map_or(m.count, |g| g.rank);
+        }
+        let page = &m.groups[self.group];
+        let relative = self.rank - page.rank;
         self.rank += 1;
-        match page.data {
+        match page.data() {
             Data::Stride(step) => {
                 let start = page.start + relative * step;
                 Some(start..start + m.width)
@@ -365,6 +440,64 @@ mod tests {
                 assert_eq!(before, index);
             }
         }
+    }
+
+    #[test]
+    fn joining_short_groups_preserves_ranks_source_offsets_and_formula_edges() {
+        let mut joined = Matches::new(2);
+        let mut flat = Matches::new(2);
+        let mut at = 9;
+        for (i, count) in [1, 0, 7, 129, 128, 1165, 1, 1, 1, 0, 27]
+            .into_iter()
+            .enumerate()
+        {
+            let original = if i % 2 == 0 { 8_888_888 } else { 5 };
+            let mut page = Matches::new(2);
+            let display = i * 11_000;
+            let mut pos = 0;
+            for n in 0..count {
+                let width = if i == 5 && n % 11 == 0 { 177 } else { 2 };
+                if n == 2 {
+                    page.partial.push(PartialToken {
+                        rank: n,
+                        left: 4..5,
+                        right: 7..8,
+                    });
+                    flat.partial.push(PartialToken {
+                        rank: flat.len(),
+                        left: display + 4..display + 5,
+                        right: display + 7..display + 8,
+                    });
+                }
+                page.push(original + pos..original + pos + width);
+                flat.push(at + pos..at + pos + width);
+                pos += width + if i % 2 == 0 { n % 5 } else { 0 };
+            }
+            joined.append(&page, original, at, display);
+            at += pos + i;
+        }
+        joined.push(at..at + 5);
+        flat.push(at..at + 5);
+        assert_eq!(joined, flat);
+        assert_eq!(joined.iter_from(usize::MAX).next(), None);
+        for (i, r) in flat.iter_from(0).enumerate() {
+            assert_eq!(joined.get(i), Some(r.clone()));
+            assert_eq!(joined.position(r.clone()), Some(i));
+            for pos in [r.start - 1, r.start, r.end - 1, r.end] {
+                for end in [true, false] {
+                    assert_eq!(joined.seek(pos, end), flat.seek(pos, end));
+                }
+            }
+        }
+        let mut formula = Matches::new(2);
+        for _ in 0..200 {
+            formula.push(78..90);
+        }
+        joined.append(&formula, 78, at, 0);
+        assert_eq!(joined.seek(at, true), flat.len() - 1);
+        assert_eq!(joined.seek(at + 5, true), flat.len());
+        assert_eq!(joined.seek(at + 11, true), flat.len());
+        assert_eq!(joined.seek(at + 12, true), joined.len());
     }
 
     #[test]

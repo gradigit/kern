@@ -1,31 +1,60 @@
-//! Independent Markdown blocks can be projected concurrently. All jobs
-//! borrow the same immutable index, including the reference definitions
-//! and cross-page trees. The owner joins them in document order.
-use super::{BlockIndex, Projection, SearchDocument};
+//! Build independent ranges of complete Markdown blocks off the window thread.
+//! A short edit needs just the affected sections. Each owns the gap before
+//! its first block and the last section also owns any trailing whitespace.
+use super::{
+    edits::Bounds, sections::Section, BlockIndex, History, Projection, SearchDocument, Sections,
+};
+use kern_core::{block_index::DocumentSection, DefinitionMap};
+use std::{
+    ops::{Deref, Range},
+    sync::{Arc, Weak},
+};
+
+const SECTION: usize = 64 * 1024;
+const PER_THREAD: usize = 2 * SECTION;
+
+struct Job {
+    blocks: Range<usize>,
+    source: Range<usize>,
+}
 
 impl SearchDocument {
-    /// Prepare a large rendered snapshot away from the message thread. Small
-    /// snapshots avoid creating threads. Check cancellation between blocks.
+    /// Prepare a large rendered snapshot away from the message thread.
     pub fn build_background(
         index: &BlockIndex,
         cancelled: impl Fn() -> bool + Sync,
     ) -> Option<Self> {
-        Self::with_reader(|| Some(index), &cancelled)
+        Self::with_reader(
+            || Some(index),
+            &cancelled,
+            None,
+            &History::default(),
+            &Weak::new(),
+        )
     }
 
-    pub(crate) fn with_reader<R: std::ops::Deref<Target = BlockIndex>>(
+    pub(crate) fn with_reader<R: Deref<Target = BlockIndex>>(
         read: impl Fn() -> Option<R> + Sync,
         cancelled: &(impl Fn() -> bool + Sync),
+        previous: Option<&Self>,
+        history: &History,
+        definitions: &Weak<DefinitionMap>,
     ) -> Option<Self> {
-        const PER_THREAD: usize = 128 * 1024;
         let index = read()?;
-        let max = (index.text_buffer().len_bytes() / PER_THREAD).min(8);
-        let lanes = if max < 2 || index.is_source() {
-            1
-        } else {
-            std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(1).min(max))
-        };
-        Self::sections(index, &read, lanes, cancelled)
+        if cancelled() {
+            return None;
+        }
+        if index.is_source() {
+            return Some(Self::plain(index.text_buffer().clone()));
+        }
+        let revision = index.revision();
+        let reuse = previous.and_then(|old| {
+            let bounds = history.unchanged(old.stamp.as_ref()?, revision)?;
+            Some((old.visible.as_ref()?, bounds))
+        });
+        let mut doc = Self::sections(index, &read, reuse, SECTION, 8, definitions, cancelled)?;
+        doc.stamp = Some(history.stamp(revision));
+        Some(doc)
     }
 
     #[cfg(test)]
@@ -34,108 +63,214 @@ impl SearchDocument {
         lanes: usize,
         cancelled: &(impl Fn() -> bool + Sync),
     ) -> Option<Self> {
-        Self::sections(index, &|| Some(index), lanes, cancelled)
+        let step = (index.text_buffer().len_bytes() / lanes).max(1);
+        Self::sections(
+            index,
+            &|| Some(index),
+            None,
+            step,
+            lanes,
+            &Weak::new(),
+            cancelled,
+        )
     }
 
-    fn sections<R: std::ops::Deref<Target = BlockIndex>>(
+    fn sections<R: Deref<Target = BlockIndex>>(
         index: R,
         read: &(impl Fn() -> Option<R> + Sync),
-        lanes: usize,
+        reuse: Option<(&Sections, Bounds)>,
+        step: usize,
+        max_lanes: usize,
+        definitions: &Weak<DefinitionMap>,
         cancelled: &(impl Fn() -> bool + Sync),
     ) -> Option<Self> {
-        let blocks = index.blocks();
         if cancelled() {
             return None;
         }
-        if lanes < 2 || index.is_source() || blocks.len() < 2 {
-            return Self::build(&index, None, cancelled);
+        let blocks = index.blocks();
+        if index.is_source() || blocks.len() < 2 {
+            return Self::build(&index, definitions.upgrade().as_deref(), cancelled);
         }
         let source = index.text_buffer().clone();
-        let step = source.len_chars() / lanes;
-        let mut cuts = Vec::with_capacity(lanes + 1);
-        cuts.push(0);
-        for n in 1..lanes {
-            let end = blocks.partition_point(|b| b.range.start < n * step);
-            if cuts.last() != Some(&end) && end < blocks.len() {
-                cuts.push(end);
-            }
+        let size = source.len_bytes();
+        let mut view = Sections::default();
+        let mut tail = Vec::new();
+        if let Some((old, bounds)) = reuse {
+            old.keep_ends(&index, bounds, &mut view, &mut tail);
         }
-        cuts.push(blocks.len());
-        // No reader should keep the live index pinned while starting
-        // threads, waiting for slower sections or joining their buffers.
-        drop(index);
-        let project = |a: usize, b: usize| {
+
+        let (mut first, mut start) = view
+            .pages
+            .last()
+            .map_or((0, 0), |s| (s.blocks.end, s.source.end));
+        let (limit, end) = tail
+            .first()
+            .map_or((blocks.len(), size), |s| (s.blocks.start, s.source.start));
+        let mut jobs = Vec::new();
+        let dirty_bytes = end - start;
+        while first < limit {
+            // Planning can itself involve hundreds of rope seeks. An edit
+            // must be able to retire this reader during planning too.
             if cancelled() {
                 return None;
             }
-            let index = read()?;
-            let blocks = index.blocks();
-            let offset = |i: usize| {
-                if i == 0 {
-                    0
-                } else {
-                    source.char_to_byte(blocks[i - 1].range.end)
+            let mut next = limit;
+            let mut at = end;
+            if end - start > step {
+                let target = source.byte_to_char(start + step);
+                let cut = blocks[first..limit].partition_point(|b| b.range.start < target);
+                next = index.logical_blocks(first + cut.saturating_sub(1)).end;
+                if next < limit {
+                    at = source.char_to_byte(blocks[next - 1].range.end);
                 }
-            };
-            Projection::read(
-                &index,
-                index.definitions(),
-                a..b,
-                offset(b) - offset(a),
-                cancelled,
-            )
+            }
+            jobs.push(Job {
+                blocks: first..next,
+                source: start..at,
+            });
+            first = next;
+            start = at;
+        }
+
+        // The editor supplies its current map. Standalone callers may
+        // instead need to resolve it once from the complete document.
+        let empty = DefinitionMap::new();
+        let resolved = if index.has_definition_candidates() && definitions.strong_count() == 0 {
+            Some(Arc::new(index.definitions().clone()))
+        } else {
+            None
         };
-        // Run one section here too. Thread creation failures just assign
-        // that slice to this worker. No partial document can escape.
-        let sections = std::thread::scope(|scope| {
-            let mut tasks = Vec::with_capacity(cuts.len() - 2);
-            for pair in cuts[1..].windows(2) {
+        // Only pin the live index while copying a section's block headers.
+        // Parsing, projection, allocation and joins can all outlive an edit.
+        drop(index);
+        let max = max_lanes
+            .min(jobs.len())
+            .min((dirty_bytes / PER_THREAD).max(1));
+        let lanes = if max < 2 {
+            1
+        } else {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get().saturating_sub(1).clamp(1, max))
+        };
+        let project = |batch: &[Job]| -> Option<Vec<Section>> {
+            let mut result = Vec::with_capacity(batch.len());
+            for job in batch {
                 if cancelled() {
                     return None;
                 }
-                let (a, b) = (pair[0], pair[1]);
-                let task = std::thread::Builder::new()
-                    .name("Kern Find".into())
-                    .spawn_scoped(scope, move || project(a, b))
-                    .ok();
-                tasks.push((task, a, b));
+                let index = read()?;
+                let section = DocumentSection::detached(&index, job.blocks.clone())?;
+                let current = definitions.upgrade();
+                drop(index);
+                let data = Projection::read(
+                    section,
+                    current.as_deref().or(resolved.as_deref()).unwrap_or(&empty),
+                    &source,
+                    job.source.len(),
+                    cancelled,
+                )?;
+                drop(current);
+                result.push(Section::new(job.blocks.clone(), job.source.clone(), data));
             }
-            let mut values = Vec::with_capacity(cuts.len() - 1);
-            values.push(project(0, cuts[1])?);
-            for (task, a, b) in tasks {
-                values.push(match task {
-                    Some(worker) => worker.join().expect("find worker panicked")?,
-                    None => project(a, b)?,
-                });
+            Some(result)
+        };
+        if lanes == 1 {
+            for s in project(&jobs)? {
+                view.push(s);
             }
-            Some(values)
-        })?;
+        } else {
+            std::thread::scope(|scope| {
+                let mut jobs = jobs.chunks((jobs.len() + lanes - 1) / lanes);
+                let here = jobs.next()?;
+                let mut tasks = Vec::with_capacity(lanes - 1);
+                for batch in jobs {
+                    if cancelled() {
+                        return None;
+                    }
+                    let task = std::thread::Builder::new()
+                        .name("Kern Find".into())
+                        .spawn_scoped(scope, move || project(batch))
+                        .ok();
+                    tasks.push((task, batch));
+                }
+                for s in project(here)? {
+                    view.push(s);
+                }
+                for (task, batch) in tasks {
+                    let group = match task {
+                        Some(worker) => worker.join().expect("find worker panicked")?,
+                        None => project(batch)?,
+                    };
+                    for s in group {
+                        view.push(s);
+                    }
+                }
+                Some(())
+            })?;
+        }
         if cancelled() {
             return None;
         }
-        Some(Self::from_projection(source, Projection::join(sections)))
+        for section in tail {
+            view.push(section);
+        }
+        Some(Self {
+            source,
+            visible: (!view.identity()).then_some(view),
+            stamp: None,
+        })
     }
 }
 
-impl Projection {
-    fn join(sections: Vec<Self>) -> Self {
-        let mut sections = sections.into_iter();
-        let mut out = sections.next().expect("at least one section");
-        let rest = sections.as_slice();
-        out.text
-            .reserve_exact(rest.iter().map(|s| s.text.len()).sum());
-        // Only the first record of each section may grow during rebasing.
-        out.markup
-            .bytes
-            .reserve_exact(rest.iter().map(|s| s.markup.bytes.len() + 16).sum());
-        out.parts
-            .bytes
-            .reserve_exact(rest.iter().map(|s| s.parts.bytes.len() + 16).sum());
-        for section in sections {
-            out.parts.append(&section.parts, out.text.len());
-            out.markup.append(&section.markup);
-            out.text.push_str(&section.text);
+impl Sections {
+    fn keep_ends(
+        &self,
+        index: &BlockIndex,
+        bounds: Bounds,
+        head: &mut Sections,
+        tail: &mut Vec<Section>,
+    ) {
+        let Some(last) = self.pages.last() else {
+            return;
+        };
+        let blocks = index.blocks();
+        let size = index.text_buffer().len_bytes();
+        let total = last.blocks.end;
+        // A flat projection (including a single Markdown block) carries
+        // no partition information. It cannot contribute a complete end.
+        if total == 0 {
+            return;
         }
-        out
+        let prior = last.source.end;
+        // Rebuild through the final block when its trailing gap can change.
+        for old in &self.pages {
+            if old.blocks.end > bounds.prefix
+                || old.source.end > bounds.head_bytes
+                || old.blocks.end >= total
+                || old.blocks.end >= blocks.len()
+                || !blocks[old.blocks.end - 1].ends_block()
+            {
+                break;
+            }
+            head.push(old.clone());
+        }
+        let min = head.pages.last().map_or(0, |s| s.blocks.end);
+        for old in self.pages[head.pages.len()..].iter().rev() {
+            let n = total - old.blocks.start;
+            let bytes = prior - old.source.start;
+            if n > bounds.suffix
+                || bytes > bounds.tail_bytes
+                || n >= blocks.len() - min
+                || !blocks[blocks.len() - n].starts_block()
+            {
+                break;
+            }
+            let mut s = old.clone();
+            let pos = blocks.len() - n;
+            s.blocks = pos..pos + old.blocks.len();
+            s.source = size - bytes..size - bytes + old.source.len();
+            tail.push(s);
+        }
+        tail.reverse();
     }
 }

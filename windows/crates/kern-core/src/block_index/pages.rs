@@ -131,6 +131,29 @@ impl BlockIndex {
         first..last + 1
     }
 
+    /// Keep already parsed syntax for complete logical blocks. Copy only
+    /// shared handles, never force a parse or copy the inline tree.
+    pub(super) fn section_groups(
+        &self,
+        positions: Range<usize>,
+        base: usize,
+    ) -> OnceLock<Vec<Group>> {
+        let Some(groups) = self.page_groups.get() else {
+            return OnceLock::new();
+        };
+        let from = groups.partition_point(|g| g.blocks.start < positions.start);
+        groups[from..]
+            .iter()
+            .take_while(|g| g.blocks.end <= positions.end)
+            .map(|g| Group {
+                blocks: g.blocks.start - base..g.blocks.end - base,
+                syntax: g.syntax.clone(),
+                claims: g.claims.clone(),
+            })
+            .collect::<Vec<_>>()
+            .into()
+    }
+
     fn page_group(&self, at: usize) -> &Group {
         let groups = self.page_groups.get_or_init(|| {
             let mut groups = Vec::new();

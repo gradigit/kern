@@ -2,6 +2,8 @@
 use super::*;
 use kern_core::{InlineCache, Reveal};
 
+mod incremental;
+
 fn reference(
     index: &BlockIndex,
     definitions: Option<&DefinitionMap>,
@@ -56,11 +58,7 @@ fn reference(
         cursor = map.block().end;
     }
     view.gap(&source, cursor..source.len_bytes());
-    let identity = view.text.len() == source.len_bytes() && view.parts.identity();
-    Some(SearchDocument {
-        source,
-        visible: (!identity).then_some(view),
-    })
+    Some(SearchDocument::from_projection(source, view))
 }
 
 #[test]
