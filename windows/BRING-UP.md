@@ -450,6 +450,10 @@ input, size, zoom, DPI and renderer. The output includes the raw sample series
 and measured client area. Use `-WindowWidth 480 -WindowHeight 818` to test
 a narrow window. Each positive dimension sets the outer size after the
 open measurement. Omit either dimension to keep its starting value.
+For wheel samples check the system setting in `wheelLines`. A zero means
+wheel scrolling is disabled and 4294967295 selects a whole page.
+`ScrollPrivateBytes` samples the process after the last scroll step,
+before the jumps to the bottom and top.
 `-PaintTiming` also records a latency CSV per launch in the output
 directory. Use it to investigate delays, then repeat without that option
 to measure performance without logging overhead.

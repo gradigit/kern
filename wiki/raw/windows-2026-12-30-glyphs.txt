@@ -1,0 +1,33 @@
+DirectWrite painting and Windows wheel settings, 2026-12-30 KST
+
+Reference behavior and primary documentation consulted on this date
+KernApp/Sources/Editor/NativeEditorViewController.swift sets up the native NSScrollView and lets the platform handle wheel amounts.
+Windows reads both scroll settings without changing either one. Zero means no movement, page means the same distance as a native page request, counts above a viewport also page. WM_MOUSEHWHEEL and Shift+wheel use the pointed wide table when enabled. Fractional detents scale the distance. WM_SETTINGCHANGE invalidates the UI thread cache. Ctrl+wheel retains its zoom behavior.
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-systemparametersinfow
+https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-mousewheel
+https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-mousehwheel
+https://learn.microsoft.com/en-us/windows/win32/winmsg/wm-settingchange
+
+DirectWrite returns an ink rectangle that can extend outside the target. The memory DC contains the target's 32-bit top-down bitmap. Keep its COM owner alive and replace the whole target when dimensions or text metrics change. Check its dense 32-bit layout and flush GDI work on the GUI thread before touching its bytes. Unsupported surfaces, out-of-bounds runs, missing arrays and misses still draw via DirectWrite.
+https://learn.microsoft.com/en-us/windows/win32/api/dwrite/nf-dwrite-idwritebitmaprendertarget-drawglyphrun
+https://learn.microsoft.com/en-us/windows/win32/api/dwrite/nf-dwrite-idwritetextlayout-draw
+https://learn.microsoft.com/en-us/windows/win32/api/dwrite/nf-dwrite-idwritebitmaprendertarget-getmemorydc
+https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-gdiflush
+https://learn.microsoft.com/en-us/windows/win32/api/dwrite/ns-dwrite-dwrite_glyph_run
+https://learn.microsoft.com/en-us/windows/win32/api/dwrite/nf-dwrite-idwritetextrenderer-drawglyphrun
+https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-getobjectw
+https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-dibsection
+https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-createdibsection
+
+Implementation and live validation
+windows/crates/kern-shell/src/dwrite_com/raster.rs records bounds on the first draw. On the second it captures both pixel regions, compressing vertically repeated input rows to one row. Only an exact match for the run, face, measuring mode, color, position except integer y offset and every destination pixel can skip a draw. At most 512 signatures of 256 glyphs and 2 MiB of pixel capacity per active target. One region is at most 65,536 pixels. The lookup hash is a hint only.
+MSVC test group passed 13/13 including 1,440 cached vs direct glyph comparisons at 96/144/192 DPI, 312 whole-document frames, 1,024 entry changes, clipped and highlighted text, mixed scripts, wheel input, settings and caret/scrollbar presentation. A separate build without UI Automation passed 14/14. Simulated DPI uses native metrics and memory bitmaps. The two physical monitors each reported 96 DPI. Windows 11 build 22631 UI driver passed on DirectWrite (geometry, caret, product, rich documents, images, pickers and large files) and GDI (geometry, caret, product, rich documents and pickers). Linux and Windows GNU Clippy passed. The Rust spec lane checked 1,322 official examples and 8,521 maps. Mac gates could not run in WSL.
+
+Measurements
+See wiki/windows-benchmark-harness.md for input, output and host records. MSVC x64 release, alternating isolated processes, each pair repeated the same input on the same host with other workloads running. Values below are medians of process percentiles in ms unless specified. Count compares paired differences. Times include Windows message handling through immediate repaint in the test harness. They do not measure presentation to a physical display. No claim about other editors or other machines.
+Status follow-up comparing 79bdc2f with c366261 on a 37,890,179-byte fixture at usual width was mixed. Of 13 pairs typing P95 was lower in 5 and wheel P95 in 7. Use the microbenchmark only for label layout.
+The initial 4 MiB cache cut the median raster stage from 1,537 to 821 microseconds across 1,152 wheel inputs per build with diagnostic logging. On the ten-copy input without logging wheel P50 went from 2.160 to 1.432, P95 from 2.834 to 2.389. Page Down P50 went from 2.693 to 2.293, P95 from 3.338 to 3.103. Compared with that version, 2 MiB with repeated background rows stored once reduced post-scroll private bytes by a paired median 2,007,040 and improved median wheel times in 11/11 pairs.
+Final A8EB0472 vs FF0DA0B0 (c366261). The system wheel setting was three lines.
+37,890,179 bytes, 128 wheel steps x 17 pairs. P50 2.189 to 1.317 (17/17), P95 2.930 to 2.590 (13/17). Paired median post-scroll private byte delta +2,494,464. Typing P50 2.238 to 2.244. Source switch 31.560 to 34.680 (5/17 lower).
+Same file, 120 Page Down steps x 13 pairs. P50 2.131 to 1.630, P95 2.807 to 2.390 (both 13/13). Median extra private memory after scrolling 966,656 bytes by pair. Source switch 27.708 to 22.249.
+38,420,509 bytes of Rust, 96 wheel steps x 11 pairs. P50 2.750 to 2.218 (9/11), P95 3.543 to 3.115 (10/11). Post-scroll paired median +77,824 bytes. Typing P50 0.849 to 0.922 and P95 1.270 to 1.446 (both 4/11 lower). Source switch 26.435 to 23.488. No general claim for typing, switching or startup.

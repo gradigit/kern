@@ -12,6 +12,19 @@ status: stable
 
 ## Timing the application
 
+The [DirectWrite scroll measurements](raw/windows-2026-12-30-glyphs.txt) compare successive changes. Read `wheelLines` in the latest environment files. `ScrollPrivateBytes` is the sample just after scrolling. On the 37.9 MB fixture the final cache saved 0.863 ms per median wheel step by paired median and used 2.38 MiB more private memory at that point. Check the separate typing, switching and startup results before drawing broader conclusions.
+
+| Workload | Samples | Conditions |
+| --- | --- | --- |
+| Full-width status labels | [13 pairs](raw/windows-2026-12-30-status-window-runs.csv) | [Builds and fixture](raw/windows-2026-12-30-status-window-environment.json) |
+| Initial cache with [paint phases](raw/windows-2026-12-30-glyph-diagnostic-phases.csv) | [9 pairs](raw/windows-2026-12-30-glyph-diagnostic-runs.csv) | [Builds and fixture](raw/windows-2026-12-30-glyph-diagnostic-environment.json) |
+| Initial cache, wheel | [11 pairs](raw/windows-2026-12-30-glyph-wheel-runs.csv) | [Builds and fixture](raw/windows-2026-12-30-glyph-wheel-environment.json) |
+| Initial cache, Page Down | [9 pairs](raw/windows-2026-12-30-glyph-page-runs.csv) | [Builds and fixture](raw/windows-2026-12-30-glyph-page-environment.json) |
+| Compressed rows against first cache | [11 pairs](raw/windows-2026-12-30-glyph-compressed-runs.csv) | [Builds and fixture](raw/windows-2026-12-30-glyph-compressed-environment.json) |
+| Final wheel, prose | [17 pairs](raw/windows-2026-12-30-glyph-final-wheel-runs.csv) | [Builds and fixture](raw/windows-2026-12-30-glyph-final-wheel-environment.json) |
+| Final Page Down, prose | [13 pairs](raw/windows-2026-12-30-glyph-final-page-runs.csv) | [Builds and fixture](raw/windows-2026-12-30-glyph-final-page-environment.json) |
+| Final wheel, code | [11 pairs](raw/windows-2026-12-30-glyph-final-code-runs.csv) | [Builds and fixture](raw/windows-2026-12-30-glyph-final-code-environment.json) |
+
 Use `-WindowWidth` and `-WindowHeight` on the [Windows driver](../windows/scripts/measure-windows.ps1) to set outer size after the open measurement. Compare ClientWidth and ClientHeight in the [raw samples](raw/windows-2026-12-30-status-narrow-runs.csv) with the requested [environment](raw/windows-2026-12-30-status-narrow-environment.json). The [status bar experiment](raw/windows-2026-12-30-status.txt) records a regression from checking [every changed label](raw/windows-2026-12-30-status-initial.csv) and the [paired results with font-local reuse](raw/windows-2026-12-30-status-render.csv).
 
 Compare [clipped paints and native scrollbars](raw/windows-2026-12-30-paint.txt) using the [driver](../windows/scripts/measure-windows.ps1). The default input is Page Down. `-Wheel` sends one downward notch per sample. The [Page Down series](raw/windows-2026-12-30-paint-page-runs.csv) improved P95 in 17 of 17 pairs. In the [wheel series](raw/windows-2026-12-30-paint-wheel-runs.csv) and the [longer wheel and Find series](raw/windows-2026-12-30-paint-wheel-find-runs.csv) the median wheel step got faster and P95 got slower. On the [38 MB listing](raw/windows-2026-12-30-paint-code-runs.csv) typing P95 fell from 3.566 to 0.629 ms. [GDI](raw/windows-2026-12-30-paint-gdi-runs.csv) had a slower median jump to the end. The [page](raw/windows-2026-12-30-paint-page-environment.json), [wheel](raw/windows-2026-12-30-paint-wheel-environment.json), [long wheel](raw/windows-2026-12-30-paint-wheel-find-environment.json), [listing](raw/windows-2026-12-30-paint-code-environment.json) and [GDI](raw/windows-2026-12-30-paint-gdi-environment.json) metadata identify exact inputs and builds. `-PaintTiming` adds launch-specific [phase logs](raw/windows-2026-12-30-paint-diagnostic-phases.csv) for diagnostics. The [instrumented run](raw/windows-2026-12-30-paint-diagnostic-environment.json) preceded the scrollbar optimization.

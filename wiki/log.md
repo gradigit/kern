@@ -1,6 +1,7 @@
 # Event log
 
 ## 2026-12-30
+* **Windows**: Honored Windows wheel settings and reduced scrolling work through [pixel-verified reuse of DirectWrite glyphs](raw/windows-2026-12-30-glyphs.txt).
 * **Windows**: Kept status, Find and Settings labels intact at grapheme boundaries. [Measured both cached and changing text](raw/windows-2026-12-30-status.txt) in a private Windows bitmap and the running editor.
 * **Windows**: Exposed rendered tasks as [undoable checkboxes](raw/windows-2026-12-30-uia-tasks.txt) with state and position notifications. Verified them with an independent Windows client after correcting its handling of borrowed event data.
 * **Windows**: Removed the 32,000-unit [link and image field limit](raw/windows-2026-12-30-link-fields.txt) and verified a full saved link on both renderers.

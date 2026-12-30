@@ -28,6 +28,18 @@ impl<M: TextMetrics + Clone> App<M> {
         (x >= t.left && x < t.right()).then_some((index, line, t))
     }
 
+    /// Measure Windows' horizontal wheel preference in character widths.
+    /// A modal picker above a table owns its own wheel input.
+    #[cfg(any(windows, test))]
+    pub(crate) fn table_wheel_distance(&self, x: f32, y: f32, chars: u32) -> Option<f32> {
+        if self.modal_open() {
+            return None;
+        }
+        let (_, _, viewport) = self.table_row(x, y)?;
+        let width = self.state.metrics().advance('0').max(1.);
+        Some((width * chars as f32).min(viewport.width))
+    }
+
     /// Whether the pointing device is over an overflowing table.
     pub fn over_wide_table(&self, x: f32, y: f32) -> bool {
         self.table_row(x, y).is_some()
@@ -93,5 +105,66 @@ impl<M: TextMetrics + Clone> App<M> {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use super::*;
+    use crate::metrics::TabbedMetrics;
+    use kern_view::MockMetrics;
+
+    #[test]
+    fn vertical_lines_and_pages_track_editor_and_picker_sizes() {
+        let mut app = App::from_text(MockMetrics::monospace(), &"word\n".repeat(500), 450., 390.);
+        let line = app.state.metrics().line_height();
+        assert_eq!(app.wheel_distance(0), 0.);
+        assert_eq!(app.wheel_distance(3), 3. * line);
+        let jump = app.wheel_distance(u32::MAX);
+        assert_eq!(app.wheel_distance(1000), jump);
+        app.handle(Event::ScrollBar(ScrollBarEvent::PageDown));
+        assert_eq!(app.state.scroll(), jump);
+        app.handle(Event::FindOpen);
+        assert!(app.wheel_distance(u32::MAX) < jump);
+        app.handle(Event::FindClose);
+        app.handle(Event::CommandPaletteRequested);
+        let visible = app.overlay_layout().capacity;
+        let step = app.wheel_distance(u32::MAX);
+        assert_eq!(step, line * visible as f32);
+        let offset = app.state.scroll();
+        for part in [0.25, 0.5, 0.25] {
+            app.handle(Event::Wheel(step * part));
+        }
+        assert_eq!(app.command_palette().unwrap().selected(), Some(visible));
+        assert_eq!(app.state.scroll(), offset);
+    }
+
+    #[test]
+    fn horizontal_wheel_respects_characters_and_the_table_viewport() {
+        let text = format!(
+            "Intro\n\n| A | B |\n|---|---|\n| {} | tail |\n\nEnd",
+            "words ".repeat(30)
+        );
+        let metrics = TabbedMetrics::new(MockMetrics::monospace(), 4).with_document_layout();
+        let mut app = App::from_text(metrics, &text, 380., 550.);
+        let at = text.find("tail").unwrap();
+        let mut config = app.config().clone();
+        config.horizontal_tables = true;
+        app.handle(Event::SettingsChanged(config));
+        let layout = app.state.layout();
+        let view = layout
+            .table_viewport(layout.block_at_source(at).unwrap())
+            .unwrap();
+        let x = view.left + 3.;
+        let y = app.state.line_y(layout.caret_rect(at).unwrap().y) + 2.;
+        assert_eq!(app.table_wheel_distance(x, y, 0), Some(0.));
+        assert_eq!(
+            app.table_wheel_distance(x, y, 3),
+            Some(app.state.metrics().advance('0') * 3.)
+        );
+        assert_eq!(app.table_wheel_distance(x, y, u32::MAX), Some(view.width));
+        assert_eq!(app.table_wheel_distance(x, 0., 3), None);
+        app.handle(Event::CommandPaletteRequested);
+        assert_eq!(app.table_wheel_distance(x, y, 3), None);
     }
 }

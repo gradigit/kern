@@ -90,6 +90,7 @@ try {
         historyEdits = [bool]$HistoryEdits
         paintTiming = [bool]$PaintTiming
         scrollInput = if ($Wheel) { 'wheel' } else { 'page' }
+        wheelLines = [KernHostBench]::WheelLines()
         findEdits = [bool]$FindEdits
         findRefresh = [bool]$FindRefresh
         sourceFind = [bool]$SourceFind

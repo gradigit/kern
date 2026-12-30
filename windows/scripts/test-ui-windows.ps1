@@ -189,6 +189,12 @@ public static class KernUi {
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern bool SystemParametersInfoW(
+        uint action, uint unused, out uint value, uint flags);
+    public static bool HorizontalWheelEnabled() {
+        uint chars;
+        return !SystemParametersInfoW(0x006c,0,out chars,0) || chars!=0; // SPI_GETWHEELSCROLLCHARS
+    }
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int w,int height,uint flags);
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h,IntPtr dc,uint flags);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h,out Rect rect);
@@ -471,7 +477,11 @@ function Test-TableScroll([string]$expected) {
                 if ($p -ne $c.GetPixel($x,$y).ToArgb()) { ++$restored }
             }
         }
-        if ($moved -lt 100 -or $restored -gt 100) { throw "Horizontal wheel failed ($moved changed, $restored after return)" }
+        if ([KernUi]::HorizontalWheelEnabled()) {
+            if ($moved -lt 100 -or $restored -gt 100) { throw "Horizontal wheel failed ($moved changed, $restored after return)" }
+        } elseif ($moved -gt 100 -or $restored -gt 100) {
+            throw "Wheel movement despite disabled horizontal scrolling ($moved, $restored)"
+        }
     } finally { $a.Dispose(); $b.Dispose(); $c.Dispose() }
     Set-HorizontalTables $false
     Assert-Document $expected

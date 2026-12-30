@@ -27,6 +27,8 @@
 //! (render target or layout creation) degrades that line to GDI text; the
 //! target is then released so the next attempt rebuilds it.
 
+mod raster;
+
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::io::Write as _;
@@ -858,6 +860,8 @@ pub fn report_backend(metrics: &FallbackMetrics) {
 /// The `IDWriteBitmapRenderTarget` bound to one paint surface size, kept
 /// across paints and recreated only when the size changes.
 pub struct DwriteTarget {
+    family: std::rc::Weak<DwriteText>,
+    raster: Option<Rc<RefCell<raster::Cache>>>,
     target: IDWriteBitmapRenderTarget,
     renderers: RefCell<Vec<(Color, IDWriteTextRenderer)>>,
     width: i32,
@@ -872,9 +876,11 @@ fn ensure_target<'a>(
     width: i32,
     height: i32,
 ) -> Option<&'a DwriteTarget> {
-    let matches = slot
-        .as_ref()
-        .is_some_and(|target| target.width == width && target.height == height);
+    let matches = slot.as_ref().is_some_and(|target| {
+        target.width == width
+            && target.height == height
+            && target.family.as_ptr() == Rc::as_ptr(&text.text)
+    });
     if !matches {
         // Whatever was cached is released: a target of the wrong size (or one
         // whose creation is about to fail) must not stay alive.
@@ -890,6 +896,8 @@ fn ensure_target<'a>(
         // SAFETY: plain call on an owned interface.
         unsafe { target.SetPixelsPerDip(1.0).ok()? };
         *slot = Some(DwriteTarget {
+            family: Rc::downgrade(&text.text),
+            raster: raster::Cache::new(&target, width, height),
             target,
             renderers: RefCell::new(Vec::new()),
             width,
@@ -987,6 +995,7 @@ fn draw_piece(
                 renderers.clear();
             }
             let renderer: IDWriteTextRenderer = BitmapRenderer {
+                raster: target.raster.clone(),
                 target: target.target.clone(),
                 rendering_params: text.rendering_params().clone(),
                 color: COLORREF(colorref(color)),
@@ -1203,6 +1212,7 @@ impl LineTextSink for DwriteTextSink<'_> {
 /// target.
 #[implement(IDWriteTextRenderer)]
 struct BitmapRenderer {
+    raster: Option<Rc<RefCell<raster::Cache>>>,
     target: IDWriteBitmapRenderTarget,
     rendering_params: IDWriteRenderingParams,
     color: COLORREF,
@@ -1262,15 +1272,28 @@ impl IDWriteTextRenderer_Impl for BitmapRenderer_Impl {
         // SAFETY: the caller (DirectWrite) passes a valid glyph run for the
         // duration of the call; the target and parameters are owned by self.
         unsafe {
-            self.target.DrawGlyphRun(
-                baseline_origin_x,
-                baseline_origin_y,
-                measuring_mode,
-                glyph_run,
-                &self.rendering_params,
-                self.color,
-                None,
-            )
+            let draw = |bounds| {
+                self.target.DrawGlyphRun(
+                    baseline_origin_x,
+                    baseline_origin_y,
+                    measuring_mode,
+                    glyph_run,
+                    &self.rendering_params,
+                    self.color,
+                    bounds,
+                )
+            };
+            if let Some(mut cache) = self.raster.as_ref().and_then(|r| r.try_borrow_mut().ok()) {
+                return cache.draw(
+                    &*glyph_run,
+                    baseline_origin_x,
+                    baseline_origin_y,
+                    measuring_mode,
+                    self.color,
+                    draw,
+                );
+            }
+            draw(None)
         }
     }
 
@@ -1329,7 +1352,7 @@ mod tests {
 
     /// Initialize COM on this test thread (each test runs on a fresh thread;
     /// a failure - e.g. an already-initialized apartment - is not fatal).
-    fn com() {
+    pub(super) fn com() {
         // SAFETY: the thread lives for the test and no COM object outlives it.
         let _ = unsafe {
             windows::Win32::System::Com::CoInitializeEx(

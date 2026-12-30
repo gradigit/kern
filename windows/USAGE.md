@@ -543,8 +543,10 @@ while dragging to keep scrolling.
 
 Right-click for editing and formatting commands. Right-clicking inside
 selected text keeps the selection. Use the wheel or drag the scrollbar
-thumb to scroll. Click a picker row to select it. Click inside either
-search field to edit at that position.
+thumb to scroll. Kern follows the Windows mouse wheel settings for
+lines, whole pages and horizontal character counts. A wheel over an open
+picker moves through results. Click a picker row to select it. Click
+inside either search field to edit at that position.
 
 ## When something goes wrong
 

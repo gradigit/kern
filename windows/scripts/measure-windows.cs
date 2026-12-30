@@ -12,6 +12,13 @@ public static class KernHostBench {
     [DllImport("user32.dll")] static extern bool RedrawWindow(
         IntPtr hwnd, IntPtr rect, IntPtr region, uint flags);
     [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool SystemParametersInfoW(
+        uint action, uint unused, out uint value, uint flags);
+    public static uint? WheelLines() {
+        uint lines;
+        if (!SystemParametersInfoW(0x0068, 0, out lines, 0)) return null; // SPI_GETWHEELSCROLLLINES
+        return lines;
+    }
     [StructLayout(LayoutKind.Sequential)]
     struct Rect { public int Left, Top, Right, Bottom; }
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
@@ -70,6 +77,7 @@ public static class KernHostBench {
         public double? UndoColonMs { get; set; }
         public double ScrollP50Ms { get; set; }
         public double ScrollP95Ms { get; set; }
+        public long ScrollPrivateBytes { get; set; }
         public double BottomMs { get; set; }
         public double SourceMs { get; set; }
         public double RenderedMs { get; set; }
@@ -233,6 +241,8 @@ public static class KernHostBench {
                 // A wheel notch reuses most of the previous viewport.
                 for (int i=0;i<n;++i)
                     scroll[i]=wheel ? Frame(h,0x20A,-120 << 16) : Frame(h,0x115,3);
+                app.Refresh();
+                sample.ScrollPrivateBytes=app.PrivateMemorySize64;
                 sample.BottomMs=Frame(h,0x115,7);
                 Frame(h,0x115,6); // Top
                 sample.SourceMs=Frame(h,0x111,501);

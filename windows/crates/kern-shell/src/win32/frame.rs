@@ -860,6 +860,9 @@ unsafe extern "system" fn frame_proc(
             0
         }
         WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+            if message == WM_SETTINGCHANGE {
+                wheel::settings_changed();
+            }
             let palette = appearance::system(true);
             for page in documents(window) {
                 if message == WM_SETTINGCHANGE {

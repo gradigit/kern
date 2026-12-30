@@ -4271,11 +4271,33 @@ impl<M: TextMetrics + Clone> App<M> {
         effects.push(Effect::Repaint);
     }
 
+    /// The vertical track's page step keeps one line of context.
+    fn page_distance(&self) -> f32 {
+        let line = self.state.metrics().line_height().max(1.0);
+        (self.state.viewport_height() - line).max(line)
+    }
+
+    /// One vertical detent in pixels. Windows uses UINT_MAX for one page
+    /// and treats a line count larger than the viewport as the same gesture.
+    #[cfg(any(windows, test))]
+    pub(crate) fn wheel_distance(&self, lines: u32) -> f32 {
+        let line = self.state.metrics().line_height().max(1.);
+        if self.picker_open() {
+            return (lines as usize).min(self.overlay_layout().capacity.max(1)) as f32 * line;
+        }
+        let distance = line * lines as f32;
+        if lines == u32::MAX || distance > self.state.viewport_height() {
+            self.page_distance()
+        } else {
+            distance
+        }
+    }
+
     /// One scrollbar request: lines and pages use the measured line height,
     /// the thumb jumps to its pixel position, top and bottom clamp.
     fn handle_scrollbar(&mut self, request: ScrollBarEvent, effects: &mut Vec<Effect>) {
         let line = self.state.metrics().line_height().max(1.0);
-        let page = (self.state.viewport_height() - line).max(line);
+        let page = self.page_distance();
         let command = match request {
             ScrollBarEvent::LineUp => Command::Scroll(-line),
             ScrollBarEvent::LineDown => Command::Scroll(line),

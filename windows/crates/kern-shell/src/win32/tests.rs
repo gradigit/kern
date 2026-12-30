@@ -7,7 +7,9 @@ mod line_breaks;
 mod native_caret;
 mod presentation;
 mod spelling;
+#[cfg(feature = "uia")]
 mod task_controls;
+mod wheel_input;
 use super::*;
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, UnregisterClassW};
