@@ -3,7 +3,7 @@ type: reference
 title: Windows Benchmark Harness
 description: Windows application startup, typing, scroll and view change measurements alongside the kern-bench library protocol.
 tags: [benchmarks, windows, rust, harness]
-timestamp: 2026-12-29
+timestamp: 2026-12-30
 status: stable
 ---
 # Windows Benchmark Harness
@@ -11,6 +11,10 @@ status: stable
 `windows/crates/kern-bench` is the Windows-side measurement harness. KU-win-003 built v1 (JSON schema v2). [S1]
 
 ## Timing the application
+
+On 2026-12-30 the [block summaries](../windows/crates/kern-core/src/block_index/summary.rs) moved after boundary detection. Independent workers read disjoint spans of the same rope when a scan covers at least 1,048,576 characters. Edits use the size of the reparsed span. [A local page edit](../windows/crates/kern-core/src/block_index/pages.rs) uses the same routine to refresh its line count, bracket state and content hash.
+
+The [ten large pairs](raw/windows-2026-12-30-summary-10x-runs.csv) used the [37.9 MB fixture](raw/windows-2026-12-30-summary-10x-environment.json) and compared the e9012d8 checkpoint with the change above. Median Source entry fell from 74.8 to 36.9 ms, and median open from 293 to 244 ms. Whole-process CPU rose from 508 to 563 ms. The [twelve smaller pairs](raw/windows-2026-12-30-summary-1x-runs.csv) used the [3.8 MB fixture](raw/windows-2026-12-30-summary-1x-environment.json). Median open stayed near 110 ms and Source entry fell from 15.5 to 12.3 ms. Typing tails moved in opposite directions across these two sizes. These short runs on a shared host are diagnostic only.
 
 The [PowerShell driver](../windows/scripts/measure-windows.ps1) copies a release build and a disposable fixture to a local volume. It launches each process with a private profile and can alternate two executables with `-Control`. It records file and binary hashes, environment, actual renderer and DPI alongside per-run samples in `windows/target/perf`. In WSL use the shared GPU queue. The [message loop](../windows/scripts/measure-windows.cs) times launch through first redraw, then input through synchronous repaint. Include child windows in the forced redraw because the [active tab](../windows/crates/kern-shell/src/win32/frame.rs) owns the editor surface. The driver checks dirty state, undo, both view switches and shutdown. Display composition, scanout and hardware input are outside those intervals. The driver uses nearest-rank percentiles per launch. Retain raw samples and follow the [claim requirements](../windows/benchmarks/CLAIMS-TEMPLATE.md) before drawing comparisons.
 

@@ -1,6 +1,7 @@
 # Event log
 
 ## 2026-12-30
+* **Windows**: Compute large block summaries concurrently and refresh page metadata on edit. [Timing and CPU tradeoffs](windows-benchmark-harness.md#timing-the-application).
 * **Windows**: Wait for actual raster pixels and completed exports in the [native regression suite](windows-bring-up.md).
 
 ## 2026-12-29

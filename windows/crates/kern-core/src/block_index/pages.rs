@@ -338,9 +338,7 @@ impl BlockIndex {
         }
         let block = &mut self.blocks[at];
         block.range.end = new_end;
-        let slice = updated.slice(block.range.clone());
-        block.content_hash = fnv1a64(slice.as_bytes());
-        block.physical_lines = slice.split_inclusive('\n').count() as u32;
+        summarize(&updated, std::slice::from_mut(block));
         self.buffer = updated;
         if delta != 0 {
             for block in &mut self.blocks[at + 1..] {
@@ -459,6 +457,7 @@ impl Scanner<'_> {
             convergeable: region.start == 0,
             resume: None,
         });
+        summarize(self.buffer, &mut self.blocks);
     }
 
     // Split only after the scanner has recognized the complete construct.

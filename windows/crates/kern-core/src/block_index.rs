@@ -42,8 +42,10 @@ use crate::buffer::TextBuffer;
 use crate::definitions::DefinitionMap;
 
 mod pages;
+mod summary;
 pub(crate) use pages::has_markup;
 use pages::{Page, LITERAL_THRESHOLD};
+use summary::summarize;
 
 /// Kind of a block in the index.
 ///
@@ -1124,7 +1126,6 @@ impl Paths {
 
 struct Scanner<'a> {
     interactive: bool,
-    reader: Option<BlockReader<'a>>,
     paths: Paths,
     buffer: &'a TextBuffer,
     state: ScanState,
@@ -1165,7 +1166,6 @@ impl<'a> Scanner<'a> {
         Self {
             buffer,
             interactive: false,
-            reader: None,
             paths: Paths::default(),
             state: ScanState {
                 containers,
@@ -1210,7 +1210,6 @@ impl<'a> Scanner<'a> {
         Self {
             buffer,
             interactive: false,
-            reader: None,
             paths: Paths::default(),
             state: checkpoint.state,
             blocks: Vec::new(),
@@ -1292,6 +1291,8 @@ impl<'a> Scanner<'a> {
                     .line_to_char(line)
                     .unwrap_or_else(|| self.buffer.len_chars());
                 if stop(offset, self) {
+                    // A resumed open block belongs to the untouched suffix.
+                    summarize(self.buffer, &mut self.blocks);
                     return line;
                 }
             }
@@ -1304,6 +1305,7 @@ impl<'a> Scanner<'a> {
 
     fn finish(&mut self) {
         self.close_current();
+        summarize(self.buffer, &mut self.blocks);
     }
 
     fn close_current(&mut self) {
@@ -1324,43 +1326,19 @@ impl<'a> Scanner<'a> {
     }
 
     fn emit_block(&mut self, current: Builder, page: Option<Page>) {
-        // Hash and scan the block's bytes straight from the rope chunks:
-        // no per-block slice allocation. `]:` can straddle a chunk
-        // boundary, so `prev` persists across chunks.
-        let mut hash = FNV_OFFSET_BASIS;
-        let mut has_definition_marker = false;
-        let mut bracket_depth: usize = 0;
-        let mut prev = 0u8;
-        let mut breaks = 0usize;
-        let reader = self
-            .reader
-            .get_or_insert_with(|| BlockReader::new(self.buffer, current.start));
-        reader.until(current.start, |_| {});
-        reader.until(current.end, |chunk| {
-            for &byte in chunk.as_bytes() {
-                hash = (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME);
-                match byte {
-                    b'\n' => breaks += 1,
-                    b'[' => bracket_depth += 1,
-                    b']' => bracket_depth = bracket_depth.saturating_sub(1),
-                    b':' if prev == b']' => has_definition_marker = true,
-                    _ => {}
-                }
-                prev = byte;
-            }
-        });
-        let lines = breaks + usize::from(prev != b'\n');
+        // Only the block boundaries affect later parsing. Fill the byte
+        // summaries together when this scan reaches EOF or converges.
         self.blocks.push(Block {
             id: current.id,
             kind: current.kind,
             leaf: current.leaf,
-            content_hash: hash,
+            content_hash: 0,
             range: current.start..current.end,
             containers: current.containers,
             page,
-            has_definition_marker,
-            definition_relevant: has_definition_marker || bracket_depth > 0,
-            physical_lines: lines.min(u32::MAX as usize) as u32,
+            has_definition_marker: false,
+            definition_relevant: false,
+            physical_lines: 0,
         });
         self.convergeable.push(current.convergeable);
         self.checkpoints.push(current.resume);
