@@ -140,6 +140,7 @@ mod export;
 pub use export::{ExportStyle, MarkdownExport};
 mod files;
 mod links;
+mod mouse;
 mod picker_input;
 mod save_point;
 mod search;
@@ -878,6 +879,7 @@ pub struct App<M: TextMetrics = PlatformMetrics> {
     latin1_fits: Cell<Option<(u64, bool)>>,
     /// The selection anchor a drag extends from; set by a mouse press.
     drag_anchor: Option<kern_view::Caret>,
+    selected_unit: Option<mouse::UnitSelection>,
     table_drag: Option<table_scroll::Drag>,
     /// The scrollbar metrics last reported to the host, so an effect carries
     /// only changes.
@@ -1182,6 +1184,7 @@ impl<M: TextMetrics + Clone> App<M> {
             format_notice_ticks: 0,
             latin1_fits: Cell::new(None),
             drag_anchor: None,
+            selected_unit: None,
             table_drag: None,
             reported_scroll,
             find: None,
@@ -2984,6 +2987,12 @@ impl<M: TextMetrics + Clone> App<M> {
     /// anchor), a drag extends from the press, a double click selects a word
     /// and a triple click a line.
     fn handle_mouse(&mut self, mouse: MouseEvent, effects: &mut Vec<Effect>) {
+        if !matches!(mouse.kind, MouseKind::Drag | MouseKind::Up) {
+            self.drag_anchor = None;
+            if mouse.kind != MouseKind::Down || !mouse.modifiers.shift {
+                self.selected_unit = None;
+            }
+        }
         if self.table_mouse(mouse, effects) {
             return;
         }
@@ -3059,6 +3068,10 @@ impl<M: TextMetrics + Clone> App<M> {
                         return;
                     }
                 }
+                if mouse.modifiers.shift && self.extend_unit(mouse.x, mouse.y) {
+                    effects.push(Effect::Repaint);
+                    return;
+                }
                 let caret = self.caret_at(mouse.x, mouse.y);
                 if link_click_opens(mouse.modifiers) {
                     if let Some(link) = self.link_at_point(mouse.x, mouse.y) {
@@ -3109,26 +3122,27 @@ impl<M: TextMetrics + Clone> App<M> {
                     0.0
                 };
                 if overshoot != 0.0 {
-                    self.state.apply(Command::Scroll(overshoot));
+                    // Limit each step so moving the pointer far past the
+                    // window cannot skip an entire page of text.
+                    let limit = (height / 3.).max(1.);
+                    self.state
+                        .apply(Command::Scroll(overshoot.clamp(-limit, limit)));
                 }
                 let y = mouse.y.clamp(0.0, height.max(0.0));
-                let head = self.caret_at(mouse.x, y);
-                self.state.set_selection(Selection::new(anchor, head));
+                if !self.extend_unit(mouse.x, y) {
+                    let head = self.caret_at(mouse.x, y);
+                    self.state.set_selection(Selection::new(anchor, head));
+                }
                 effects.push(Effect::Repaint);
             }
             MouseKind::Up => self.drag_anchor = None,
-            MouseKind::DoubleClick => {
-                let Some(offset) = self.offset_at(mouse.x, mouse.y) else {
-                    return;
+            MouseKind::DoubleClick | MouseKind::TripleClick => {
+                let unit = if mouse.kind == MouseKind::DoubleClick {
+                    mouse::Unit::Word
+                } else {
+                    mouse::Unit::Line
                 };
-                self.state.select_word(offset);
-                self.drag_anchor = Some(self.state.selection().head);
-                effects.push(Effect::Repaint);
-            }
-            MouseKind::TripleClick => {
-                let offset = self.line_start_at(mouse.x, mouse.y);
-                self.state.select_line(offset);
-                self.drag_anchor = Some(self.state.selection().head);
+                self.select_unit(unit, mouse.x, mouse.y);
                 effects.push(Effect::Repaint);
             }
         }
@@ -4682,6 +4696,8 @@ impl<M: TextMetrics + Clone> App<M> {
     /// Start a new document generation: no answer to a prompt about the old
     /// document may act on the one that replaces it.
     fn advance_generation(&mut self) {
+        self.selected_unit = None;
+        self.table_drag = None;
         self.disk.reset();
         self.generation = self.generation.wrapping_add(1);
         self.prompt_generation = None;

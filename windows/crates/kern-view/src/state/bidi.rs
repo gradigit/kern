@@ -67,10 +67,13 @@ impl<M: TextMetrics + Clone> EditorState<M> {
                 && edge.display != line.content_display.end
                 && edge.display != line.content_display.start
             {
-                let letter = |ch: char| ch.is_alphanumeric() || ch == '_';
                 let pos = edge.source;
-                if !self.char_at(pos).is_some_and(letter)
-                    || (pos > 0 && self.char_at(self.prev_char_offset(pos)).is_some_and(letter))
+                let buffer = self.index.text_buffer();
+                if !self.char_at(pos).is_some_and(|ch| char_class(ch) == 0)
+                    || buffer
+                        .grapheme_heads_from_byte(pos, false)
+                        .next()
+                        .is_some_and(|(_, ch)| char_class(ch) == 0)
                 {
                     continue;
                 }

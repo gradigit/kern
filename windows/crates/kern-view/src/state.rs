@@ -2328,23 +2328,19 @@ impl<M: TextMetrics + Clone> EditorState<M> {
         )
     }
 
-    /// Skip word characters then separators in the forward direction,
-    /// separators then word characters backward. Seek the rope only once.
+    /// Skip words then separators forward and separators then words back.
+    /// A combining mark or joiner never changes class inside a cluster.
     fn word_boundary(&self, offset: usize, forward: bool) -> usize {
-        let mut pos = offset.min(self.doc_end());
+        let buffer = self.index.text_buffer();
+        let mut pos = buffer.grapheme_boundary(offset, !forward, true);
         let mut second = false;
-        for ch in self.index.text_buffer().chars_from_byte(pos, forward) {
-            let word = ch.is_alphanumeric() || ch == '_';
-            let next_phase = word != forward;
+        for (next, ch) in buffer.grapheme_heads_from_byte(pos, forward) {
+            let next_phase = (char_class(ch) == 0) != forward;
             if second && !next_phase {
                 break;
             }
             second = next_phase;
-            if forward {
-                pos += ch.len_utf8()
-            } else {
-                pos -= ch.len_utf8()
-            }
+            pos = next;
         }
         pos
     }
@@ -2549,51 +2545,86 @@ impl<M: TextMetrics + Clone> EditorState<M> {
     /// offset at or inside it selects its whole source range, consistently
     /// whether or not the caret currently reveals it as text.
     pub fn word_range_at(&self, offset: usize) -> Range<usize> {
-        let end = self.doc_end();
-        let buffer = self.index.text_buffer();
-        let offset = buffer.char_to_byte(buffer.byte_to_char(offset.min(buffer.len_bytes())));
-        if let Some(widget) = self.widget_at(offset) {
-            return widget;
-        }
-        let class = match self.char_at(offset) {
-            Some(ch) => Some(char_class(ch)),
-            // At the document end the run before the caret decides.
-            None if offset > 0 => self.char_at(self.prev_char_offset(offset)).map(char_class),
-            None => None,
-        };
-        let Some(class) = class else {
-            return offset..offset;
-        };
-        let run = |forward| {
-            buffer
-                .chars_from_byte(offset, forward)
-                .take_while(|ch| char_class(*ch) == class)
-                .map(char::len_utf8)
-                .sum::<usize>()
-        };
-        offset - run(false)..(offset + run(true)).min(end)
+        self.word_range(offset, true)
     }
 
-    /// Source range of the widget at `offset`, if any.
-    ///
-    /// An offset inside a widget or exactly on either edge belongs to it. The
-    /// map is unrevealed, so the answer does not depend on the caret's current
-    /// reveal (a widget is one object even while its Markdown is shown).
-    fn widget_at(&self, offset: usize) -> Option<Range<usize>> {
-        let block = self.block_containing(offset)?;
-        let map = self.block_map(block, Reveal::NONE)?;
-        let widget = |probe: usize| -> Option<Range<usize>> {
-            let entry = &map.entries()[map.entry_at_source(probe)?];
-            matches!(entry.kind, DisplayKind::Widget { .. }).then(|| entry.source.clone())
-        };
-        widget(offset)
-            .filter(|source| source.start <= offset && offset <= source.end)
+    /// Hit-testing a painted character disambiguates a shared edge. A
+    /// space immediately following an image belongs to the space.
+    pub fn word_at_character(&self, offset: usize) -> Range<usize> {
+        self.word_range(offset, false)
+    }
+
+    fn word_range(&self, offset: usize, caret: bool) -> Range<usize> {
+        let buffer = self.index.text_buffer();
+        let offset = buffer.grapheme_boundary(offset, false, true);
+        if let Some(widget) = self.widget_at(offset, caret) {
+            return widget;
+        }
+        let Some(class) = self
+            .char_at(offset)
             .or_else(|| {
-                offset
-                    .checked_sub(1)
-                    .and_then(widget)
-                    .filter(|source| source.end == offset)
+                buffer
+                    .grapheme_heads_from_byte(offset, false)
+                    .next()
+                    .map(|(_, ch)| ch)
             })
+            .map(char_class)
+        else {
+            return offset..offset;
+        };
+        let edge = |forward| {
+            buffer
+                .grapheme_heads_from_byte(offset, forward)
+                .take_while(|&(_, ch)| char_class(ch) == class)
+                .last()
+                .map_or(offset, |(at, _)| at)
+        };
+        edge(false)..edge(true)
+    }
+
+    /// Use the resident layout for ordinary mouse moves. Only an evicted
+    /// block or one revealing syntax needs a fresh, unrevealed projection.
+    fn widget_at(&self, offset: usize, caret: bool) -> Option<Range<usize>> {
+        if self.index.is_source() {
+            return None;
+        }
+        let block = self.block_containing(offset)?;
+        let layout = self.layout();
+        let resident = layout.block_display_map(block).filter(|map| {
+            self.reveal()
+                .caret
+                .map_or(true, |c| !map.block().contains(&c) && c != map.block().end)
+        });
+        let fresh = resident
+            .is_none()
+            .then(|| self.block_map(block, Reveal::NONE))
+            .flatten();
+        let widget = |probe: usize| -> Option<Range<usize>> {
+            // Layout stores block-relative entries. A standalone map has
+            // absolute entries even when the block is far from the start.
+            let (entry, base) = if let Some(map) = &resident {
+                (
+                    &map.entries()[map.entry_at_source(probe)?],
+                    map.block().start,
+                )
+            } else {
+                let map = fresh.as_ref()?;
+                (&map.entries()[map.entry_at_source(probe)?], 0)
+            };
+            matches!(entry.kind, DisplayKind::Widget { .. })
+                .then(|| base + entry.source.start..base + entry.source.end)
+        };
+        let hit = widget(offset);
+        if hit.as_ref().is_some_and(|r| r.contains(&offset)) {
+            return hit;
+        }
+        if !caret {
+            return None;
+        }
+        offset
+            .checked_sub(1)
+            .and_then(widget)
+            .filter(|r| r.end == offset)
     }
 
     /// The source line at `offset`, its line break included (the last line

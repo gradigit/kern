@@ -418,16 +418,86 @@ fn double_click_on_an_image_selects_the_widget() {
 }
 
 #[test]
-fn double_click_then_drag_extends_from_the_word_head() {
-    let mut app = app_with("alpha beta", 400.0, 120.0);
+fn a_double_click_drag_or_shift_click_extends_by_whole_words_in_either_direction() {
+    let mut app = app_with("alpha beta gamma delta", 400.0, 120.0);
     app.handle(mouse(MouseKind::DoubleClick, column(7), 5.0));
-    assert_eq!(app.state().selection().range(), 6..10);
-    app.handle(mouse(MouseKind::Drag, column(2), 5.0));
+    assert_eq!(app.state().selected_source(), "beta");
+    for (position, expected, head) in [
+        (8, "beta", 10),
+        (12, "beta gamma", 16),
+        (2, "alpha beta", 0),
+        (20, "beta gamma delta", 22),
+        (7, "beta", 10),
+    ] {
+        app.handle(mouse(MouseKind::Drag, column(position), 5.0));
+        assert_eq!(
+            app.state().selected_source(),
+            expected,
+            "drag to {position}"
+        );
+        assert_eq!(app.state().caret().offset, head);
+    }
+    app.handle(mouse(MouseKind::Up, column(7), 5.0));
+    for (position, expected) in [(1, "alpha beta"), (12, "beta gamma")] {
+        app.handle(shift_mouse(MouseKind::Down, column(position), 5.0));
+        app.handle(mouse(MouseKind::Up, column(position), 5.0));
+        assert_eq!(app.state().selected_source(), expected);
+    }
+    app.handle(mouse(MouseKind::Down, column(3), 5.0));
+    app.handle(shift_mouse(MouseKind::Down, column(11), 5.0));
+    assert_eq!(app.state().selection().range(), 3..11);
+}
+
+#[test]
+fn double_click_uses_the_painted_character_including_its_trailing_half() {
+    let mut app = app_with("alpha beta  gamma", 400., 120.);
+    for (x, expected) in [(4.9, "alpha"), (5.9, " "), (9.9, "beta"), (11.8, "  ")] {
+        app.handle(mouse(
+            MouseKind::DoubleClick,
+            x * MockMetrics::MONOSPACE_ADVANCE,
+            5.0,
+        ));
+        assert_eq!(app.state().selected_source(), expected, "x = {x}");
+    }
+}
+
+#[test]
+fn triple_click_drag_keeps_whole_hard_lines_across_wraps_and_reversals() {
+    let text = "one\nsecond line is long\nthree\nfour";
+    let mut app = app_with(text, column(9), 400.0);
+    let y = |offset| {
+        let layout = app.state().layout();
+        let line = layout.line(layout.line_at_source(offset).unwrap()).unwrap();
+        line.y + line.height * 0.5
+    };
+    let (first, second, third, fourth) = (y(1), y(19), y(25), y(31));
+    app.handle(mouse(MouseKind::TripleClick, column(3), second));
+    assert_eq!(app.state().selected_source(), "second line is long\n");
+    app.handle(mouse(MouseKind::Drag, column(1), third));
     assert_eq!(
-        app.state().selection().range(),
-        2..10,
-        "the drag keeps the word head as its anchor"
+        app.state().selected_source(),
+        "second line is long\nthree\n"
     );
+    app.handle(mouse(MouseKind::Drag, column(1), first));
+    assert_eq!(app.state().selected_source(), "one\nsecond line is long\n");
+    app.handle(mouse(MouseKind::Up, column(1), first));
+    app.handle(shift_mouse(MouseKind::Down, column(2), fourth));
+    assert_eq!(
+        app.state().selected_source(),
+        "second line is long\nthree\nfour"
+    );
+}
+
+#[test]
+fn a_new_edit_resets_word_extension_even_after_undo() {
+    let mut app = app_with("alpha beta gamma", 400., 120.);
+    app.handle(mouse(MouseKind::DoubleClick, column(7), 5.0));
+    app.handle(mouse(MouseKind::Up, column(7), 5.0));
+    type_text(&mut app, "test");
+    app.handle(Event::Key(ctrl(Key::Char('z'))));
+    assert_eq!(app.state().selected_source(), "beta");
+    app.handle(shift_mouse(MouseKind::Down, column(13), 5.0));
+    assert_eq!(app.state().selection().range(), 6..13);
 }
 
 #[test]

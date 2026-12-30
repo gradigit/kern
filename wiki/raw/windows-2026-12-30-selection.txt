@@ -1,0 +1,20 @@
+2026-12-30 KST. Desktop selection and word commands.
+
+Reference
+KernApp/Sources/Editor/NativeMarkdownTextView.swift forwards non-checkbox mouse presses to NSTextView.
+https://support.apple.com/guide/mac-help/select-items-mchlp1378/mac
+https://developer.apple.com/documentation/appkit/nstextview/selectiongranularity
+https://developer.apple.com/documentation/appkit/nsclipview/autoscroll(with:)
+https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/CocoaViewsGuide/SubclassingNSView/SubclassingNSView.html
+https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-capturechanged
+https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-killtimer
+Apple documents word and paragraph selection by click count. AppKit keeps the chosen unit during mouse extension. In the Windows buffer one hard line includes all wrapped rows and its trailing break. ReleaseCapture also delivers a capture change. A timer message may already be pending when a timer is retired.
+
+Before this work
+Dragging after a double click could discard the original word. Clicking the right half of the last glyph could select the following space. Triple-click extension into "three" reduced the selection to "t". A stationary out-of-window pointer could not continue extending. A double click in decomposed "naïve" chose only its first three bytes. Ctrl+Right in "naïve next אבג" stopped at byte 5.
+
+Verification
+Linux tests compared painted cluster hits against the same drawn runs and both rope traversal directions against contiguous Unicode segmentation, including a combining sequence spanning several chunks. Command, selection, editing, bidirectional, paint, image, document layout and table scroll suites passed. Linux and Windows GNU Clippy passed. The GNU resource compiler was absent. MSVC built the resources.
+On Windows 11 x64, a private native window received WM_LBUTTONDBLCLK and one WM_MOUSEMOVE. An actual queued WM_TIMER increased scroll and selection without further movement. Returning inside, button release and loss of capture stopped it. A simulated queued tick after release and capture loss had no effect. MSVC passed 3 filtered unit and 12 integration cases.
+The DirectWrite release passed -CheckProduct -CheckGeometry -CheckPickers -CheckLarge on a rerun. The first run timed out at the UI Automation Recent Files probe. The window reported it was responsive afterward. This failure is separate from the selection checks and was retained for investigation.
+The macOS typing and conformance commands stopped before building on WSL because XcodeGen was unavailable.

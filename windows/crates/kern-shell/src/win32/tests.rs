@@ -483,6 +483,80 @@ fn context_menu_follows_selection_and_the_third_windows_press_selects_the_line()
 }
 
 #[test]
+fn captured_selection_scrolls_while_stationary_and_stops_on_release_or_lost_capture() {
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PeekMessageW, PM_REMOVE};
+    let window = Window::new("KernTestDragScroll");
+    let hwnd = window.0;
+    let xy = |x: i32, y: i32| ((y as u16 as usize) << 16 | x as u16 as usize) as LPARAM;
+    // SAFETY: the HWND and message queue are private to this test thread.
+    unsafe {
+        let (press, bottom) = with_host(hwnd, |host| {
+            host.app
+                .open_text("drag.md".into(), &"alpha beta gamma\n\n".repeat(500));
+            let line = &host.app.paint_plan().lines[0];
+            let x = (line.x + 7.) as i32;
+            (
+                xy(x, (line.y + line.height * 0.5) as i32),
+                xy(x, host.app.state().viewport_height() as i32 + 35),
+            )
+        })
+        .unwrap();
+        let snapshot = || {
+            with_host(hwnd, |host| {
+                (
+                    host.app.state().scroll(),
+                    host.app.state().selection().range(),
+                    host.drag_scroll.is_some(),
+                )
+            })
+            .unwrap()
+        };
+        SendMessageW(hwnd, WM_LBUTTONDBLCLK, 1, press);
+        assert_eq!(snapshot().1, 0..5);
+        assert_eq!(GetCapture(), hwnd);
+        SendMessageW(hwnd, WM_MOUSEMOVE, 1, bottom);
+        let initial = snapshot();
+        assert!(initial.0 > 0. && initial.2, "{initial:?}");
+        // No more movement. Wait for a real Win32 timer on just this HWND.
+        let until = Instant::now() + Duration::from_secs(3);
+        let mut message = MSG::default();
+        while snapshot().0 <= initial.0 && Instant::now() < until {
+            if PeekMessageW(&mut message, hwnd, WM_TIMER, WM_TIMER, PM_REMOVE) != 0 {
+                DispatchMessageW(&message);
+            } else {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let next = snapshot();
+        assert!(
+            next.0 > initial.0 && next.1.end > initial.1.end,
+            "{initial:?} -> {next:?}"
+        );
+        assert_eq!(next.1.start, 0);
+        SendMessageW(hwnd, WM_MOUSEMOVE, 1, press);
+        assert!(!snapshot().2);
+        SendMessageW(hwnd, WM_MOUSEMOVE, 1, bottom);
+        assert!(snapshot().2);
+        SendMessageW(hwnd, WM_LBUTTONUP, 0, bottom);
+        let done = snapshot();
+        assert!(!done.2);
+        SendMessageW(hwnd, WM_TIMER, drag::TIMER, 0);
+        assert_eq!(snapshot(), done);
+
+        SendMessageW(hwnd, WM_LBUTTONDOWN, 1, press);
+        SendMessageW(hwnd, WM_MOUSEMOVE, 1, xy(25, -25));
+        assert!(snapshot().2);
+        ReleaseCapture();
+        let cancelled = snapshot();
+        assert!(!cancelled.2);
+        SendMessageW(hwnd, WM_TIMER, drag::TIMER, 0);
+        SendMessageW(hwnd, WM_MOUSEMOVE, 1, bottom);
+        assert_eq!(snapshot(), cancelled);
+    }
+}
+
+#[test]
 fn native_view_menu_tracks_the_active_projection_without_dirtying_the_file() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetMenu, GetMenuState, GetSubMenu, MF_BYCOMMAND, MF_CHECKED,

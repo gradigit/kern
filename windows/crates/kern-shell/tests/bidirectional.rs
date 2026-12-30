@@ -46,6 +46,18 @@ fn rtl_paragraph_places_its_logical_start_on_the_right() {
 }
 
 #[test]
+fn visual_word_commands_do_not_stop_after_a_combining_mark() {
+    let word = "nai\u{308}ve";
+    let text = format!("{word} next אבג");
+    let mut app = open(&text, 440.);
+    for (key, expected) in [(Key::Right, word.len() + 1), (Key::Left, 0)] {
+        app.handle(Event::Key(KeyEvent::new(key).with(Modifiers::CTRL)));
+        assert_eq!(app.state().caret().offset, expected);
+        app.state().assert_invariants();
+    }
+}
+
+#[test]
 fn mixed_runs_leave_both_edges_reachable() {
     let mut app = open("ab אב cd", 400.);
     let stops = app.state().line_stops(0).unwrap();

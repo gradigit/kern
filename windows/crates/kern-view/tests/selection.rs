@@ -434,6 +434,25 @@ fn word_selection_treats_a_widget_as_one_word() {
 }
 
 #[test]
+fn word_hits_distinguish_both_edges_of_a_widget_in_a_later_block() {
+    let text = "heading\n\ntext ![photo](image.png) tail";
+    let start = text.find("![").unwrap();
+    let end = text.find(" tail").unwrap();
+    let mut editor = state_with(text, 400.0, 400.0);
+    for reveal in [false, true] {
+        editor.set_reveal_syntax(reveal);
+        for pos in [0, start, end] {
+            editor.set_caret(Caret::before(pos));
+            assert_eq!(editor.word_at_character(start), start..end);
+            assert_eq!(editor.word_range_at(end), start..end);
+            assert_eq!(editor.word_at_character(end), end..end + 1);
+        }
+    }
+    editor.set_source_mode(true);
+    assert_ne!(editor.word_at_character(start), start..end);
+}
+
+#[test]
 fn word_range_at_stays_inside_the_document() {
     // F-AR-008: a mid-char offset used to start a run on a non-boundary and
     // overshoot the document end.
@@ -453,6 +472,43 @@ fn word_range_at_stays_inside_the_document() {
     // The exact repro: offset 11 is inside 🙂 (9..13) and the run continues
     // into the adjacent punctuation (13..14).
     assert_eq!(editor.word_range_at(11), 9..14);
+}
+
+#[test]
+fn word_commands_keep_combining_marks_and_joined_characters_with_their_bases() {
+    for word in [
+        "nai\u{308}ve",
+        "cafe\u{301}",
+        "한글",
+        "👩🏽‍💻",
+        "❤️",
+        "中\u{FE00}文",
+    ] {
+        let source = format!("go {word} end");
+        let mut editor = state(&source);
+        for offset in 3..3 + word.len() {
+            assert_eq!(
+                editor.word_range_at(offset),
+                3..3 + word.len(),
+                "{word} byte {offset}"
+            );
+        }
+        if word.starts_with(char::is_alphabetic) {
+            editor.set_caret(Caret::before(3));
+            editor.apply(Command::Move(Motion::WordRight));
+            assert_eq!(editor.caret().offset, 4 + word.len(), "{word} forward");
+            editor.apply(Command::Move(Motion::WordLeft));
+            assert_eq!(editor.caret().offset, 3, "{word} backward");
+            editor.apply(Command::DeleteWordForward);
+            assert_eq!(editor.text(), "go end");
+            editor.apply(Command::Undo);
+            editor.set_caret(Caret::before(3 + word.len()));
+            editor.apply(Command::DeleteWordBackward);
+            assert_eq!(editor.text(), "go  end");
+            editor.apply(Command::Undo);
+            assert_eq!(editor.text(), source);
+        }
+    }
 }
 
 #[test]

@@ -411,6 +411,21 @@ impl LineStops {
         self.segment_iter().collect()
     }
 
+    /// The painted cluster containing a local x, including its leading
+    /// pixel and excluding the next cluster's. A caret hit instead chooses
+    /// the closer edge, which can belong to the next word.
+    pub fn segment_at_x(&self, x: f32) -> Option<LineSegment> {
+        if self.is_bidirectional() {
+            return self
+                .segment_iter()
+                .find(|s| s.x <= x && x < s.x + s.advance);
+        }
+        // Equal positions include hidden Markdown and zero-advance runs.
+        // The last such stop begins the next visible segment.
+        let end = self.stops.partition_point(|s| s.x <= x);
+        Self::segment(self.stops.get(end.checked_sub(1)?)?, self.stops.get(end)?)
+    }
+
     /// Stream the same segments as [`Self::segments`] without allocating.
     /// Adjacent stops at a shared display offset describe hidden syntax.
     pub fn segment_iter(&self) -> impl DoubleEndedIterator<Item = LineSegment> + '_ {
@@ -686,6 +701,27 @@ mod tests {
         assert_eq!(displays, vec![0, 2, 3]);
         assert_eq!(stops.x_at_with(1, Affinity::Before), 0.0);
         assert_eq!(stops.x_at_with(1, Affinity::After), 16.0);
+    }
+
+    #[test]
+    fn pointer_segments_match_the_painted_runs_at_both_edges() {
+        for text in [
+            "abc **xyz** _foo_ [link](u) ![img](p.png) end\nnext line",
+            "한글🙂\tmore **bold**",
+            "a שלום 42 עולם z",
+            "**bold**",
+            "",
+        ] {
+            for (_, row) in stops(text, 114.) {
+                for x in (-1..=240).map(|n| n as f32 / 2.) {
+                    assert_eq!(
+                        row.segment_at_x(x),
+                        row.segment_iter().find(|s| s.x <= x && x < s.x + s.advance),
+                        "{text:?} x={x}",
+                    );
+                }
+            }
+        }
     }
 
     #[test]

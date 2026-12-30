@@ -50,6 +50,92 @@ struct LineHead<'a> {
     next_byte: Option<usize>,
 }
 
+/// A grapheme cursor over the original rope. Keep its current chunk and
+/// Unicode context across a word walk, including backward walks.
+struct GraphemeWalk<'a> {
+    rope: &'a Rope,
+    text: &'a str,
+    base: usize,
+    cursor: GraphemeCursor,
+}
+
+impl<'a> GraphemeWalk<'a> {
+    fn new(rope: &'a Rope, at: usize) -> Self {
+        let mut pos = at.min(rope.len_bytes());
+        let (text, base, _, _) = rope.chunk_at_byte(pos);
+        while !text.is_char_boundary(pos - base) {
+            pos -= 1;
+        }
+        Self {
+            rope,
+            text,
+            base,
+            cursor: GraphemeCursor::new(pos, rope.len_bytes(), true),
+        }
+    }
+
+    fn step(&mut self, forward: bool, mut check: bool) -> Option<usize> {
+        loop {
+            let step = if check {
+                match self.cursor.is_boundary(self.text, self.base) {
+                    Ok(true) => return Some(self.cursor.cur_cursor()),
+                    Ok(false) => {
+                        check = false;
+                        continue;
+                    }
+                    Err(need) => Err(need),
+                }
+            } else if forward {
+                self.cursor.next_boundary(self.text, self.base)
+            } else {
+                self.cursor.prev_boundary(self.text, self.base)
+            };
+            let next_chunk = match step {
+                Ok(boundary) => return boundary,
+                Err(GraphemeIncomplete::NextChunk) => self.base + self.text.len(),
+                Err(GraphemeIncomplete::PrevChunk) => self.base - 1,
+                Err(GraphemeIncomplete::PreContext(end)) => {
+                    let (previous, start, _, _) = self.rope.chunk_at_byte(end - 1);
+                    self.cursor.provide_context(&previous[..end - start], start);
+                    continue;
+                }
+                Err(GraphemeIncomplete::InvalidOffset) => {
+                    unreachable!("cursor stays in the active rope chunk")
+                }
+            };
+            (self.text, self.base, _, _) = self.rope.chunk_at_byte(next_chunk);
+        }
+    }
+
+    fn next_head(&mut self, forward: bool) -> Option<(usize, char)> {
+        let at = self.cursor.cur_cursor();
+        // Two adjacent ASCII bytes always have a boundary except CRLF.
+        // This covers long identifiers without a Unicode lookup per byte.
+        let local = at - self.base;
+        let pair = if forward {
+            Some(local)
+        } else {
+            local.checked_sub(2)
+        };
+        if let Some([a, b]) = pair.and_then(|i| self.text.as_bytes().get(i..i + 2)) {
+            if a.is_ascii() && b.is_ascii() && (*a, *b) != (b'\r', b'\n') {
+                let (next, ch) = if forward { (at + 1, *a) } else { (at - 1, *b) };
+                self.cursor.set_cursor(next);
+                return Some((next, char::from(ch)));
+            }
+        }
+        let next = self.step(forward, false)?;
+        let start = at.min(next);
+        let (text, base) = if (self.base..self.base + self.text.len()).contains(&start) {
+            (self.text, self.base)
+        } else {
+            let (text, base, _, _) = self.rope.chunk_at_byte(start);
+            (text, base)
+        };
+        Some((next, text[start - base..].chars().next()?))
+    }
+}
+
 impl TextBuffer {
     /// Create an empty buffer.
     pub fn new() -> Self {
@@ -73,45 +159,22 @@ impl TextBuffer {
         if at == 0 && (!forward || inclusive) || at == n && (forward || inclusive) {
             return at;
         }
-        let (mut text, mut base, _, _) = self.rope.chunk_at_byte(at);
-        let mut pos = at;
-        while !text.is_char_boundary(pos - base) {
-            pos -= 1;
-        }
-        let mut cursor = GraphemeCursor::new(pos, n, true);
-        let mut check = inclusive && (pos == at || !forward);
-        loop {
-            let step = if check {
-                match cursor.is_boundary(text, base) {
-                    Ok(true) => return pos,
-                    Ok(false) => {
-                        check = false;
-                        continue;
-                    }
-                    Err(need) => Err(need),
-                }
-            } else if forward {
-                cursor.next_boundary(text, base)
-            } else {
-                cursor.prev_boundary(text, base)
-            };
-            match step {
-                Ok(boundary) => return boundary.unwrap_or(if forward { n } else { 0 }),
-                Err(GraphemeIncomplete::NextChunk) => {
-                    (text, base, _, _) = self.rope.chunk_at_byte(base + text.len());
-                }
-                Err(GraphemeIncomplete::PrevChunk) => {
-                    (text, base, _, _) = self.rope.chunk_at_byte(base - 1);
-                }
-                Err(GraphemeIncomplete::PreContext(end)) => {
-                    let (previous, start, _, _) = self.rope.chunk_at_byte(end - 1);
-                    cursor.provide_context(&previous[..end - start], start);
-                }
-                Err(GraphemeIncomplete::InvalidOffset) => {
-                    unreachable!("cursor stays in the active rope chunk")
-                }
-            }
-        }
+        let mut walk = GraphemeWalk::new(&self.rope, at);
+        let check = inclusive && (walk.cursor.cur_cursor() == at || !forward);
+        walk.step(forward, check)
+            .unwrap_or(if forward { n } else { 0 })
+    }
+
+    /// Visit whole visible characters starting at a grapheme boundary.
+    /// Each item gives the next byte boundary in the direction of travel
+    /// and the first scalar of the character just crossed.
+    pub fn grapheme_heads_from_byte(
+        &self,
+        at: usize,
+        forward: bool,
+    ) -> impl Iterator<Item = (usize, char)> + '_ {
+        let mut walk = GraphemeWalk::new(&self.rope, at);
+        std::iter::from_fn(move || walk.next_head(forward))
     }
 
     /// O(1) immutable snapshot of the current contents.
@@ -1021,6 +1084,35 @@ mod tests {
 #[cfg(test)]
 mod grapheme_tests {
     use super::*;
+    #[test]
+    fn a_continuous_grapheme_walk_keeps_its_context_across_chunks() {
+        for text in [
+            String::new(),
+            "ascii words\r\n".repeat(201),
+            "a🇰🇷🇺🇸한👩🏽‍💻한e\u{301}\r\nनमस्ते. á b ".repeat(221),
+            format!("abc{}xyz", "\u{301}".repeat(2800)),
+        ] {
+            let buffer = TextBuffer::from_text(&text);
+            let forward = text
+                .grapheme_indices(true)
+                .map(|(i, g)| (i + g.len(), g.chars().next().unwrap()));
+            let backward = text
+                .grapheme_indices(true)
+                .rev()
+                .map(|(i, g)| (i, g.chars().next().unwrap()));
+            assert_eq!(
+                buffer.grapheme_heads_from_byte(0, true).collect::<Vec<_>>(),
+                forward.collect::<Vec<_>>()
+            );
+            assert_eq!(
+                buffer
+                    .grapheme_heads_from_byte(text.len(), false)
+                    .collect::<Vec<_>>(),
+                backward.collect::<Vec<_>>()
+            );
+        }
+    }
+
     #[test]
     fn rope_steps_match_contiguous_segmentation_across_chunk_boundaries() {
         let text = format!(

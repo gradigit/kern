@@ -449,12 +449,16 @@ timeout is 30 seconds. Use `KERN_OFFICIAL_MERMAID_RENDERER_COMMAND` to override 
 
 ## Mouse
 
-Click to place the caret, drag to select, `Shift+click` to extend,
-double-click to select a word, triple-click to select a line. Right-click
-for editing and formatting commands. Right-clicking inside selected text
-keeps the selection. The wheel
-scrolls, and the scrollbar thumb can be dragged. Click a picker row to
-select it. Click inside either search field to edit at that position.
+Click to place the caret, drag to select, or `Shift+click` to extend.
+Double-click selects a word. Triple-click selects a whole line including
+its wrapped rows. Drag or `Shift+click` after either gesture to extend
+by whole words or lines. Hold the pointer above or below the editor
+while dragging to keep scrolling.
+
+Right-click for editing and formatting commands. Right-clicking inside
+selected text keeps the selection. Use the wheel or drag the scrollbar
+thumb to scroll. Click a picker row to select it. Click inside either
+search field to edit at that position.
 
 ## When something goes wrong
 

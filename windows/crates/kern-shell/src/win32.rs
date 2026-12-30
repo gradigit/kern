@@ -84,6 +84,7 @@ mod about;
 mod appearance;
 mod clipboard;
 mod context;
+mod drag;
 mod export;
 mod find;
 mod frame;
@@ -130,6 +131,7 @@ struct Host {
     pending_resize: Option<(f32, f32)>,
     /// Time and client point of a potential triple click's second press.
     last_double: Option<(std::time::Instant, f32, f32)>,
+    drag_scroll: Option<(f32, f32)>,
     /// The UI Automation bridge: empty (and free) until a client asks for the
     /// provider, then kept current after every event.
     #[cfg(feature = "uia")]
@@ -291,6 +293,10 @@ unsafe extern "system" fn wndproc(
         }
         IMAGES_READY => {
             dispatch(hwnd, Event::ImagesReady);
+            0
+        }
+        WM_TIMER if wparam == drag::TIMER => {
+            drag::tick(hwnd);
             0
         }
         WM_TIMER if wparam == typography::ZOOM_TIMER => {
@@ -632,6 +638,7 @@ unsafe extern "system" fn wndproc(
             0
         }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            drag::stop(hwnd);
             let (x, y) = mouse_position(lparam);
             SetFocus(hwnd);
             SetCapture(hwnd);
@@ -674,6 +681,11 @@ unsafe extern "system" fn wndproc(
             );
             0
         }
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_CAPTURECHANGED => {
+            drag::stop(hwnd);
+            with_host(hwnd, |host| host.app.cancel_selection_drag());
+            0
+        }
         WM_LBUTTONUP => {
             ReleaseCapture();
             let (x, y) = mouse_position(lparam);
@@ -694,15 +706,7 @@ unsafe extern "system" fn wndproc(
                 return DefWindowProcW(hwnd, message, wparam, lparam);
             }
             let (x, y) = mouse_position(lparam);
-            dispatch(
-                hwnd,
-                Event::Mouse(MouseEvent {
-                    kind: MouseKind::Drag,
-                    x,
-                    y,
-                    modifiers: modifiers(),
-                }),
-            );
+            drag::moved(hwnd, x, y);
             0
         }
         WM_SETCURSOR => {
@@ -1200,6 +1204,7 @@ unsafe fn attach_host(hwnd: HWND, loaded: crate::config::LoadedConfig) -> bool {
         pending_zoom: None,
         pending_resize: None,
         last_double: None,
+        drag_scroll: None,
         #[cfg(feature = "uia")]
         a11y: crate::uia::A11yHost::for_window(hwnd as usize),
     });
